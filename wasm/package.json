@@ -1,0 +1,27 @@
+{
+  "name": "@deepstrike/wasm",
+  "version": "0.1.16",
+  "description": "DeepStrike WASM SDK — browser, Cloudflare Workers, Deno Deploy",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build:wasm": "wasm-pack build ../../crates/deepstrike-wasm --target bundler --out-dir ../../wasm/pkg",
+    "build": "tsc",
+    "test": "node --experimental-vm-modules node_modules/.bin/jest"
+  },
+  "dependencies": {
+    "@deepstrike/wasm-kernel": "0.1.16"
+  },
+  "devDependencies": {
+    "@types/jest": "^30.0.0",
+    "@types/node": "^22.0.0",
+    "jest": "^29.0.0",
+    "ts-jest": "^29.0.0",
+    "typescript": "^5.0.0"
+  }
+}

@@ -1,0 +1,91 @@
+from importlib.metadata import PackageNotFoundError, version
+
+try:
+    __version__ = version("deepstrike")
+except PackageNotFoundError:
+    __version__ = "0+unknown"
+
+from deepstrike._kernel import (
+    Message, ToolCall, ToolResult, ToolSchema,
+    SkillMetadata,
+)
+from deepstrike.runtime import (
+    RuntimeRunner,
+    RuntimeOptions,
+    collect_text,
+    LocalExecutionPlane,
+    InMemorySessionLog,
+    FileSessionLog,
+    SessionLog,
+    ProviderReplay,
+)
+from deepstrike.governance import Governance, GovernanceVerdict
+from deepstrike.providers import (
+    LLMProvider, RenderedContext, ProviderRunState, RuntimePolicy,
+    AnthropicProvider, OpenAIProvider,
+    QwenProvider, DeepSeekProvider, MiniMaxProvider, OllamaProvider, KimiProvider,
+    StreamEvent, TextDelta, ThinkingDelta,
+    ToolCallEvent, ToolDeltaEvent, ToolSuspendEvent, ToolResultEvent, DoneEvent, ErrorEvent,
+    PermissionRequestEvent,
+    RetryConfig, CircuitBreaker, TokenUsage, ProviderToolSpec,
+)
+from deepstrike.tools import RegisteredTool, tool, streaming_tool, validate_tool_arguments, execute_tools, read_file
+from deepstrike.memory import (
+    WorkingMemory,
+    DreamStore, DreamResult, SessionData, MemoryEntry, CurationResult, CurationStats,
+)
+from deepstrike.safety import PermissionManager, PermissionMode, Permission, PermissionDecision
+from deepstrike.harness import (
+    QualityGate,
+    SinglePassHarness, HarnessLoop, EvalLoopHarness,
+    HarnessRequest, HarnessOutcome,
+)
+from deepstrike.skills import SkillRegistry
+from deepstrike.knowledge import KnowledgeSource
+from deepstrike.signals import RuntimeSignal, SignalSource, ScheduledPrompt, SignalGateway
+from deepstrike.collaboration import (
+    AcceptanceCriterion, VerificationContract, ContractCheckResult,
+    ContractBuilder, format_contract_for_system_prompt, contract_to_criteria_strings,
+    AgentPool, AgentRole, IsolatedVerifierContext,
+    ContractDrivenHarness, ContractOutcome, ContractHarnessOptions, Violation,
+    HandoffArtifact, HandoffBus, ContractOutcomeInput,
+    CreatorVerifierMode, OrchestrationMode, CreatorVerifierMetrics,
+)
+__all__ = [
+    "RuntimeRunner",
+    "RuntimeOptions",
+    "collect_text",
+    "LocalExecutionPlane",
+    "InMemorySessionLog",
+    "FileSessionLog",
+    "SessionLog",
+    "ProviderReplay",
+    "ProviderReplay",
+    "ProviderReplay",
+    "LLMProvider", "RenderedContext", "ProviderRunState", "RuntimePolicy", "AnthropicProvider", "OpenAIProvider",
+    "QwenProvider", "DeepSeekProvider", "MiniMaxProvider", "OllamaProvider", "KimiProvider",
+    "StreamEvent", "TextDelta", "ThinkingDelta",
+    "ToolCallEvent", "ToolDeltaEvent", "ToolSuspendEvent", "ToolResultEvent", "DoneEvent", "ErrorEvent",
+    "PermissionRequestEvent",
+    "RetryConfig", "CircuitBreaker", "TokenUsage", "ProviderToolSpec",
+    "RegisteredTool", "tool", "streaming_tool", "validate_tool_arguments", "execute_tools", "read_file",
+    "WorkingMemory",
+    "DreamStore", "DreamResult", "SessionData", "MemoryEntry", "CurationResult", "CurationStats",
+    "PermissionManager", "PermissionMode", "Permission", "PermissionDecision",
+    "QualityGate",
+    "SinglePassHarness", "HarnessLoop", "EvalLoopHarness", "HarnessRequest", "HarnessOutcome",
+    "SkillRegistry",
+    "KnowledgeSource",
+    "RuntimeSignal", "SignalSource", "ScheduledPrompt", "SignalGateway",
+    "Message", "ToolCall", "ToolResult", "ToolSchema",
+    "SkillMetadata",
+    "Governance", "GovernanceVerdict",
+    # Collaboration layer
+    "AcceptanceCriterion", "VerificationContract", "ContractCheckResult",
+    "ContractBuilder", "format_contract_for_system_prompt", "contract_to_criteria_strings",
+    "AgentPool", "AgentRole", "IsolatedVerifierContext",
+    "ContractDrivenHarness", "ContractOutcome", "ContractHarnessOptions", "Violation",
+    "HandoffArtifact", "HandoffBus", "ContractOutcomeInput",
+    "CreatorVerifierMode", "OrchestrationMode", "CreatorVerifierMetrics",
+    "__version__",
+]

@@ -1,0 +1,31 @@
+{
+  "name": "@deepstrike/sdk",
+  "version": "0.1.16",
+  "description": "DeepStrike Node.js SDK",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "test": "node --experimental-vm-modules node_modules/.bin/jest",
+    "test:local-core": "cd ../crates/deepstrike-node && napi build --platform && cd ../../node && npm test",
+    "smoke:providers": "node ../scripts/smoke-node-provider-loops.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.39.0",
+    "@deepstrike/core": "0.1.16",
+    "@google/generative-ai": "^0.24.1",
+    "openai": "^4.77.0"
+  },
+  "devDependencies": {
+    "@types/jest": "^30.0.0",
+    "@types/node": "^22.0.0",
+    "jest": "^29.0.0",
+    "ts-jest": "^29.0.0",
+    "typescript": "^5.0.0"
+  }
+}

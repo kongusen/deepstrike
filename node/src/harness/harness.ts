@@ -1,0 +1,194 @@
+import type { RuntimeRunner } from "../runtime/runner.js"
+import { collectText } from "../runtime/runner.js"
+import type { DoneEvent, TextDelta } from "../types.js"
+import { writeFile } from "fs/promises"
+import path from "path"
+import { getKernel } from "../kernel.js"
+
+export interface Criterion {
+  text: string
+  required: boolean
+  weight?: number
+}
+
+export interface CriterionResult {
+  criterion: string
+  passed: boolean
+  score: number
+  feedback: string
+}
+
+export interface HarnessRequest {
+  goal: string
+  criteria?: Criterion[]
+  extensions?: Record<string, unknown>
+}
+
+export interface HarnessOutcome {
+  result: string
+  passed: boolean
+  iterations: number
+  totalTokens: number
+  status: string
+  overallScore?: number
+  feedback?: string
+  details?: CriterionResult[]
+}
+
+export interface Verdict {
+  passed: boolean
+  overallScore: number
+  feedback: string
+  details: CriterionResult[]
+}
+
+export type HarnessEvent =
+  | { type: "token"; text: string }
+  | { type: "tool_call"; id: string; name: string }
+  | { type: "tool_delta"; callId: string; delta?: string; chunk?: Record<string, unknown> }
+  | { type: "tool_suspend"; callId: string; suspensionId: string; payload?: Record<string, unknown> }
+  | { type: "tool_result"; callId: string; content: string; isError: boolean }
+  | { type: "supervising" }
+  | { type: "revising"; verdict: Verdict }
+  | { type: "done"; verdict: Verdict; iterations: number; totalTokens: number; status: string }
+  | { type: "max_attempts_reached" }
+
+async function runOnce(runner: RuntimeRunner, req: HarnessRequest): Promise<HarnessOutcome> {
+  let text = ""
+  let done: DoneEvent | undefined
+  const sessionId = crypto.randomUUID()
+  for await (const evt of runner.run({ sessionId, goal: req.goal, criteria: req.criteria?.map(c => c.text), extensions: req.extensions })) {
+    if (evt.type === "text_delta") text += (evt as TextDelta).delta
+    else if (evt.type === "done") done = evt as DoneEvent
+  }
+  return { result: text, passed: false, iterations: done?.iterations ?? 0, totalTokens: done?.totalTokens ?? 0, status: done?.status ?? "error" }
+}
+
+export interface QualityGate {
+  evaluate(request: HarnessRequest, outcome: HarnessOutcome): Promise<boolean>
+}
+
+export class SinglePassHarness {
+  constructor(private runner: RuntimeRunner) {}
+  async run(request: HarnessRequest): Promise<HarnessOutcome> {
+    return { ...await runOnce(this.runner, request), passed: true }
+  }
+}
+
+export class EvalLoopHarness {
+  constructor(private runner: RuntimeRunner, private gate: QualityGate, private maxAttempts = 3) {}
+
+  async run(request: HarnessRequest): Promise<HarnessOutcome> {
+    let outcome: HarnessOutcome = { result: "", passed: false, iterations: 0, totalTokens: 0, status: "error" }
+    for (let i = 0; i < this.maxAttempts; i++) {
+      outcome = await runOnce(this.runner, request)
+      if (await this.gate.evaluate(request, outcome)) return { ...outcome, passed: true }
+    }
+    return outcome
+  }
+}
+
+export interface HarnessLoopOptions {
+  maxAttempts?: number
+  skillDir?: string
+}
+
+export class HarnessLoop {
+  private maxAttempts: number
+  private skillDir?: string
+
+  constructor(
+    private runner: RuntimeRunner,
+    private evalProvider: import("../types.js").LLMProvider,
+    options: HarnessLoopOptions = {},
+  ) {
+    this.maxAttempts = options.maxAttempts ?? 3
+    this.skillDir = options.skillDir
+  }
+
+  async *runStreaming(request: HarnessRequest): AsyncIterable<HarnessEvent> {
+    const kernel = getKernel()
+    const pipeline = new kernel.EvalPipeline({ extractSkillOnPass: true })
+    const criteria = request.criteria ?? []
+
+    let currentGoal = request.goal
+    let lastIterations = 0
+    let lastTotalTokens = 0
+    let lastStatus = "error"
+    let lastResult = ""
+
+    for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
+      const sessionId = crypto.randomUUID()
+      for await (const evt of this.runner.run({ sessionId, goal: currentGoal, criteria: criteria.map(c => c.text), extensions: request.extensions })) {
+        if (evt.type === "text_delta") {
+          lastResult += (evt as TextDelta).delta
+          yield { type: "token", text: (evt as TextDelta).delta }
+        } else if (evt.type === "tool_call") {
+          const tc = evt as unknown as { id: string; name: string }
+          yield { type: "tool_call", id: tc.id, name: tc.name }
+        } else if (evt.type === "tool_delta") {
+          const td = evt as unknown as { callId: string; delta?: string; chunk?: Record<string, unknown> }
+          yield { type: "tool_delta", callId: td.callId, ...(td.delta ? { delta: td.delta } : {}), ...(td.chunk ? { chunk: td.chunk } : {}) }
+        } else if (evt.type === "tool_suspend") {
+          const ts = evt as unknown as { callId: string; suspensionId: string; payload?: Record<string, unknown> }
+          yield { type: "tool_suspend", callId: ts.callId, suspensionId: ts.suspensionId, ...(ts.payload ? { payload: ts.payload } : {}) }
+        } else if (evt.type === "tool_result") {
+          const tr = evt as unknown as { callId: string; content: string; isError: boolean }
+          yield { type: "tool_result", callId: tr.callId, content: tr.content, isError: tr.isError }
+        } else if (evt.type === "done") {
+          const d = evt as DoneEvent
+          lastIterations = d.iterations
+          lastTotalTokens = d.totalTokens
+          lastStatus = d.status
+        }
+      }
+
+      yield { type: "supervising" }
+
+      const evalAction = pipeline.feedOutcome(request.goal, criteria, lastResult, attempt)
+      if (evalAction.kind !== "evaluate") break
+
+      let evalText = ""
+      const evalMsgs = evalAction.messages ?? []
+      const evalContext = {
+        systemText: evalMsgs.filter((m: { role: string }) => m.role === "system").map((m: { content: string }) => m.content).join("\n\n"),
+        turns: evalMsgs.filter((m: { role: string }) => m.role !== "system"),
+      }
+      for await (const evt of this.evalProvider.stream(evalContext, [], undefined)) {
+        if (evt.type === "text_delta") evalText += (evt as TextDelta).delta
+      }
+
+      const doneAction = pipeline.feedEvalResult(evalText)
+      if (doneAction.kind !== "done") break
+
+      const verdict: Verdict = {
+        passed: doneAction.passed ?? false,
+        overallScore: doneAction.overallScore ?? 0,
+        feedback: doneAction.feedback ?? "",
+        details: doneAction.details ?? [],
+      }
+
+      if (verdict.passed) {
+        if (doneAction.skillCandidate && this.skillDir) {
+          const { name, description, whenToUse, content } = doneAction.skillCandidate
+          const fm = ["---", `name: ${name}`, `description: ${description}`,
+            whenToUse ? `when_to_use: ${whenToUse}` : null, "---", ""]
+            .filter(Boolean).join("\n")
+          await writeFile(path.join(this.skillDir, `${name}.md`), fm + content, "utf8")
+        }
+        yield { type: "done", verdict, iterations: lastIterations, totalTokens: lastTotalTokens, status: lastStatus }
+        return
+      }
+
+      yield { type: "revising", verdict }
+      currentGoal = `${request.goal}\n\n[Attempt ${attempt} feedback: ${verdict.feedback}]`
+      lastResult = ""
+      pipeline.reset()
+    }
+
+    yield { type: "max_attempts_reached" }
+  }
+}
+
+// Re-export collectText so harness callers can use it without knowing runner internals.
+export { collectText }
