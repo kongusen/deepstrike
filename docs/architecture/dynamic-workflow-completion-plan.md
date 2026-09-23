@@ -50,6 +50,17 @@ Acceptance: same artifact and inputs reuse completed work; changed source, args,
 - After Slice 3: artifact store/catalog tests and docs drift pass.
 - After Slice 4: replay tests, full Node suite, contracts verify, and docs drift pass.
 
+## Implementation status
+
+All four slices are implemented on the current branch:
+
+- Slice 1: `DynamicWorkflowApprovalRequest` and ordered lifecycle events.
+- Slice 2: restricted `DynamicWorkflowVmExecutor` with bounded source and execution time.
+- Slice 3: multi-root artifact catalog, digest validation, bundle transport, and distribution.
+- Slice 4: version-2 replay snapshots with input identity, event history, successful-result reuse, and failed/cancelled tails.
+
+The VM is intentionally a host boundary. Strong adversarial isolation still requires an OS-level worker or sandbox, and lifecycle events remain exposed through the executor/replay store rather than a new cross-layer kernel wire format.
+
 ## Non-goals
 
 - The VM is a host isolation boundary for workflow source, not a replacement for OS-level sandboxing.
