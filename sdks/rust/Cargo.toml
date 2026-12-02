@@ -1,0 +1,18 @@
+[package]
+name = "ds-sdk"
+description = "DeepStrike v0.3 thin idiomatic Rust SDK over ds-kernel and ds-runtime"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+
+[dependencies]
+ds-kernel = { path = "../../crates/ds-kernel" }
+ds-runtime = { path = "../../crates/ds-runtime" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+reqwest.workspace = true

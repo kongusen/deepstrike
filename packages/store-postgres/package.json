@@ -1,0 +1,14 @@
+{
+  "name": "@deepstrike/store-postgres",
+  "version": "0.3.0",
+  "description": "Cloud Postgres + S3 and Database-Service RPC reference backends for DeepStrike v0.3",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  }
+}

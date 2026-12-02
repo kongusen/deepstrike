@@ -1,0 +1,19 @@
+[package]
+name = "ds-bindings-node"
+description = "Node.js native bindings for DeepStrike v0.3 kernel and runtime"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi = { version = "2", default-features = false, features = ["napi6"] }
+napi-derive = "2"
+ds-kernel = { path = "../ds-kernel" }
+ds-runtime = { path = "../ds-runtime" }
+serde_json.workspace = true
+
+[build-dependencies]
+napi-build = "2"

@@ -1,0 +1,14 @@
+{
+  "name": "@deepstrike/workgraph",
+  "version": "0.3.0",
+  "description": "Optional declarative DAG scheduler built on DeepStrike v0.3 RunGroup and Step Memoization",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  }
+}
