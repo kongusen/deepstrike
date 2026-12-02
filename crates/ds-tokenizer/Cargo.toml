@@ -1,0 +1,17 @@
+[package]
+name = "ds-tokenizer"
+description = "Deterministic BPE token counting and UTF-8 safe truncation engine for DeepStrike v0.3"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+
+[features]
+default = ["cl100k"]
+cl100k = ["dep:tiktoken-rs"]
+o200k = ["dep:tiktoken-rs"]
+
+[dependencies]
+tiktoken-rs = { version = "0.6", optional = true }
+
+[dev-dependencies]
+pretty_assertions = "1"

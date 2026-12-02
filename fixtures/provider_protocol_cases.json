@@ -1,0 +1,101 @@
+{
+  "turn_normalization_cases": [
+    {
+      "name": "duplicate_call_ids",
+      "input": {
+        "content": "",
+        "tool_calls": [
+          { "id": "dup_1", "name": "read_file", "arguments": { "path": "a.txt" } },
+          { "id": "dup_1", "name": "read_file", "arguments": { "path": "b.txt" } }
+        ]
+      },
+      "expected_ids": ["dup_1", "dup_1_1"],
+      "expected_arguments": [{ "path": "a.txt" }, { "path": "b.txt" }]
+    },
+    {
+      "name": "missing_call_id",
+      "input": {
+        "content": null,
+        "tool_calls": [
+          { "id": "", "name": "ping", "arguments": {} }
+        ]
+      },
+      "expected_ids": ["call_0"],
+      "expected_content": "",
+      "expected_arguments": [{}]
+    },
+    {
+      "name": "stringified_and_malformed_json_args",
+      "input": {
+        "content": "calling",
+        "tool_calls": [
+          { "id": "c1", "name": "search", "arguments": "{\"q\":\"deepstrike\"}" },
+          { "id": "c2", "name": "search", "arguments": "{not valid json" },
+          { "id": "c3", "name": "search", "arguments": "[1,2,3]" }
+        ]
+      },
+      "expected_ids": ["c1", "c2", "c3"],
+      "expected_arguments": [{ "q": "deepstrike" }, {}, {}]
+    }
+  ],
+  "confounder_detection_cases": [
+    {
+      "name": "clean_sequence",
+      "turns": [
+        { "role": "assistant", "content": "Checking status.", "tool_calls": [{ "id": "ok_1", "name": "status", "arguments": {} }] },
+        { "role": "tool", "call_id": "ok_1", "tool_name": "status", "content": "green", "is_error": false }
+      ],
+      "expected_clean": true,
+      "expected_duplicate_ids": 0,
+      "expected_text_leaks": 0,
+      "expected_missing_results": 0
+    },
+    {
+      "name": "duplicate_tool_call_id_confounder",
+      "turns": [
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            { "id": "x1", "name": "a", "arguments": {} },
+            { "id": "x1", "name": "b", "arguments": {} }
+          ]
+        },
+        { "role": "tool", "call_id": "x1", "tool_name": "a", "content": "1", "is_error": false }
+      ],
+      "expected_clean": false,
+      "expected_duplicate_ids": 1,
+      "expected_text_leaks": 0,
+      "expected_missing_results": 0
+    },
+    {
+      "name": "text_tool_call_leak_confounder",
+      "turns": [
+        {
+          "role": "assistant",
+          "content": "<tool_call>{\"name\":\"shell\",\"arguments\":{\"cmd\":\"id\"}}</tool_call>",
+          "tool_calls": []
+        }
+      ],
+      "expected_clean": false,
+      "expected_duplicate_ids": 0,
+      "expected_text_leaks": 1,
+      "expected_missing_results": 0
+    },
+    {
+      "name": "missing_tool_result_confounder",
+      "turns": [
+        {
+          "role": "assistant",
+          "content": "running",
+          "tool_calls": [{ "id": "orphan_1", "name": "fetch", "arguments": {} }]
+        },
+        { "role": "user", "content": "follow up without tool result" }
+      ],
+      "expected_clean": false,
+      "expected_duplicate_ids": 0,
+      "expected_text_leaks": 0,
+      "expected_missing_results": 1
+    }
+  ]
+}

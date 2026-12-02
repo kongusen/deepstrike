@@ -1,0 +1,23 @@
+//! # DeepStrike v0.3 Microkernel (`ds-kernel`)
+//!
+//! Pure, deterministic, zero-I/O state machine for executing a single bounded Agent Run.
+
+pub mod abi;
+pub mod context;
+pub mod governance;
+pub mod state_machine;
+pub mod voice;
+
+pub use abi::{
+    ApprovalDecision, ApprovalRequestItem, ArchiveBatch, AuthorizedToolCall, BudgetConfig,
+    BudgetUsage, CancelReason, ContextConfig, EffectEnvelope, EffectId, ExternalHandle,
+    GovernanceConstraint, GovernancePolicy, GovernanceRateLimit, HostControlCommand,
+    InitialKnowledgeItem, KERNEL_SNAPSHOT_SCHEMA_VERSION, KernelEffect, KernelFault, KernelInput,
+    KernelObservation, KernelSnapshot, MemoryIndexEntry, PermissionAction, PermissionRule,
+    PrefixFingerprint, PreparedRequest, PromptBudgetConfig, ProviderTurnResult, RepeatFuseConfig,
+    ResourceOpRequest, ResourceOpResult, RunConfig, RunPhase, RunTerminal, SkillMetadata,
+    StepOutput, SuspensionId, SuspensionKind, SuspensionResolution, SuspensionSpec,
+    TerminationReason, TokenUsage, ToolCall, ToolErrorKind, ToolResultEnvelope, ToolSchema,
+    TurnMessage, WaitMode,
+};
+pub use state_machine::RunKernel;

@@ -1,0 +1,16 @@
+[package]
+name = "ds-bindings-py"
+description = "Python PyO3 bindings for DeepStrike v0.3 kernel and runtime"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310", "generate-import-lib"] }
+ds-kernel = { path = "../ds-kernel" }
+ds-runtime = { path = "../ds-runtime" }
+serde_json.workspace = true

@@ -1,0 +1,309 @@
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ds_kernel::{ExternalHandle, ToolErrorKind, ToolResultEnvelope, ToolSchema};
+use ds_runtime::{
+    AgentStore, BlobStore, EnqueueOutboxCmd, MissedPolicy, OutboxPolicy, OutboxPriority,
+    TimerKind, UpsertTimerCmd,
+};
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustTier {
+    HostTrusted,
+    Sandboxed,
+    McpExternal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideEffect {
+    ReadOnly,
+    WriteReversible,
+    WriteIrreversible,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolContext {
+    pub run_id: String,
+    pub call_id: String,
+}
+
+pub type ToolExecFn = Arc<
+    dyn Fn(Value, ToolContext) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+pub struct ToolDef {
+    pub schema: ToolSchema,
+    pub trust_tier: TrustTier,
+    pub side_effect: SideEffect,
+    pub exec: ToolExecFn,
+}
+
+pub fn fn_tool<F, Fut>(
+    name: impl Into<String>,
+    description: impl Into<String>,
+    parameters: Value,
+    trust_tier: TrustTier,
+    side_effect: SideEffect,
+    func: F,
+) -> ToolDef
+where
+    F: Fn(Value, ToolContext) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<String, String>> + Send + 'static,
+{
+    ToolDef {
+        schema: ToolSchema {
+            name: name.into(),
+            description: description.into(),
+            parameters,
+        },
+        trust_tier,
+        side_effect,
+        exec: Arc::new(move |args, ctx| Box::pin(func(args, ctx))),
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ToolRegistry {
+    map: BTreeMap<String, ToolDef>,
+}
+
+impl ToolRegistry {
+    pub fn new(tools: impl IntoIterator<Item = ToolDef>) -> Self {
+        let mut reg = Self::default();
+        for t in tools {
+            reg.register(t);
+        }
+        reg
+    }
+
+    pub fn register(&mut self, tool: ToolDef) -> &mut Self {
+        self.map.insert(tool.schema.name.clone(), tool);
+        self
+    }
+
+    pub fn get(&self, name: &str) -> Option<&ToolDef> {
+        self.map.get(name)
+    }
+
+    pub fn schemas(&self) -> Vec<ToolSchema> {
+        self.map.values().map(|t| t.schema.clone()).collect()
+    }
+}
+
+pub fn format_tool_output_with_blob(
+    call_id: &str,
+    content: String,
+    tenant_id: &str,
+    blob_store: Option<&dyn BlobStore>,
+    inline_limit_bytes: usize,
+) -> ToolResultEnvelope {
+    let bytes = content.as_bytes();
+    if let Some(bs) = blob_store
+        && bytes.len() > inline_limit_bytes
+    {
+        if let Ok(put) = bs.put(tenant_id, bytes) {
+            let preview_end = bytes.len().min(512);
+            let preview = String::from_utf8_lossy(&bytes[..preview_end]).to_string();
+            return ToolResultEnvelope::External {
+                call_id: call_id.to_string(),
+                handle: ExternalHandle {
+                    blob_ref: put.blob_ref,
+                    sha256: put.sha256,
+                    byte_len: put.byte_len,
+                    preview,
+                },
+                is_error: false,
+            };
+        }
+    }
+    ToolResultEnvelope::Inline {
+        call_id: call_id.to_string(),
+        content,
+        is_error: false,
+        error_kind: None,
+    }
+}
+
+pub fn system_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn create_always_on_tools(
+    store: Arc<dyn AgentStore>,
+    tenant_id: String,
+    agent_id: String,
+    run_id: String,
+    outbox_policy: OutboxPolicy,
+    now_fn: Arc<dyn Fn() -> u64 + Send + Sync>,
+) -> Vec<ToolDef> {
+    let s1 = store.clone();
+    let t1 = tenant_id.clone();
+    let a1 = agent_id.clone();
+    let c1 = now_fn.clone();
+    let schedule_followup = fn_tool(
+        "schedule_followup",
+        "Schedule a one-shot follow-up wake-up timer for yourself.",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "delay_seconds": { "type": "integer", "minimum": 60 },
+                "reason": { "type": "string" }
+            },
+            "required": ["name", "delay_seconds", "reason"]
+        }),
+        TrustTier::HostTrusted,
+        SideEffect::WriteReversible,
+        move |args, _ctx| {
+            let s = s1.clone();
+            let tid = t1.clone();
+            let aid = a1.clone();
+            let now = c1();
+            async move {
+                let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let delay = args.get("delay_seconds").and_then(|v| v.as_u64()).unwrap_or(60);
+                let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let rec = s
+                    .upsert_timer(UpsertTimerCmd {
+                        tenant_id: tid,
+                        agent_id: aid,
+                        kind: TimerKind::Followup,
+                        name,
+                        cron_expr: None,
+                        timezone: "UTC".into(),
+                        next_fire_at_ms: Some(now + delay * 1000),
+                        missed_policy: MissedPolicy::Coalesce,
+                        payload_json: json!({ "reason": reason }),
+                        created_by: "model".into(),
+                        now_ms: now,
+                    })
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_string(&rec).map_err(|e| e.to_string())
+            }
+        },
+    );
+
+    let s2 = store.clone();
+    let t2 = tenant_id.clone();
+    let a2 = agent_id.clone();
+    let c2 = now_fn.clone();
+    let cancel_followup = fn_tool(
+        "cancel_followup",
+        "Cancel an active follow-up timer by name.",
+        json!({
+            "type": "object",
+            "properties": { "name": { "type": "string" } },
+            "required": ["name"]
+        }),
+        TrustTier::HostTrusted,
+        SideEffect::WriteReversible,
+        move |args, _ctx| {
+            let s = s2.clone();
+            let tid = t2.clone();
+            let aid = a2.clone();
+            let now = c2();
+            async move {
+                let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let ok = s.cancel_timer(&tid, &aid, name, now).map_err(|e| e.to_string())?;
+                Ok(json!({ "cancelled": ok }).to_string())
+            }
+        },
+    );
+
+    let s3 = store.clone();
+    let t3 = tenant_id.clone();
+    let a3 = agent_id.clone();
+    let list_followups = fn_tool(
+        "list_followups",
+        "List active follow-up and scheduled timers.",
+        json!({ "type": "object", "properties": {} }),
+        TrustTier::HostTrusted,
+        SideEffect::ReadOnly,
+        move |_args, _ctx| {
+            let s = s3.clone();
+            let tid = t3.clone();
+            let aid = a3.clone();
+            async move {
+                let timers = s.list_timers(&tid, &aid).map_err(|e| e.to_string())?;
+                serde_json::to_string(&timers).map_err(|e| e.to_string())
+            }
+        },
+    );
+
+    let notify_user = fn_tool(
+        "notify_user",
+        "Queue an outbound notification via the Outbox (subject to Quiet Hours, dedupe, and rate caps).",
+        json!({
+            "type": "object",
+            "properties": {
+                "channel": { "type": "string" },
+                "priority": { "type": "string", "enum": ["low", "normal", "high", "critical"] },
+                "subject": { "type": "string" },
+                "body": { "type": "string" },
+                "dedupe_key": { "type": "string" }
+            },
+            "required": ["channel", "subject", "body"]
+        }),
+        TrustTier::HostTrusted,
+        SideEffect::WriteIrreversible,
+        move |args, _ctx| {
+            let s = store.clone();
+            let tid = tenant_id.clone();
+            let aid = agent_id.clone();
+            let rid = run_id.clone();
+            let pol = outbox_policy.clone();
+            let now = now_fn();
+            async move {
+                let priority = match args.get("priority").and_then(|v| v.as_str()) {
+                    Some("low") => OutboxPriority::Low,
+                    Some("high") => OutboxPriority::High,
+                    Some("critical") => OutboxPriority::Critical,
+                    _ => OutboxPriority::Normal,
+                };
+                let res = s
+                    .enqueue_outbox(EnqueueOutboxCmd {
+                        tenant_id: tid,
+                        agent_id: aid,
+                        run_id: Some(rid),
+                        channel: args.get("channel").and_then(|v| v.as_str()).unwrap_or("default").to_string(),
+                        priority,
+                        dedupe_key: args.get("dedupe_key").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+                        batch_key: None,
+                        subject: args.get("subject").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        body: args.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        metadata_json: None,
+                        policy: pol,
+                        now_ms: now,
+                    })
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_string(&res).map_err(|e| e.to_string())
+            }
+        },
+    );
+
+    vec![
+        schedule_followup,
+        cancel_followup,
+        list_followups,
+        notify_user,
+    ]
+}
+
+pub fn soft_recoverable_error(call_id: &str, message: impl Into<String>) -> ToolResultEnvelope {
+    ToolResultEnvelope::Inline {
+        call_id: call_id.to_string(),
+        content: message.into(),
+        is_error: true,
+        error_kind: Some(ToolErrorKind::Recoverable),
+    }
+}

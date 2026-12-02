@@ -1,0 +1,243 @@
+{
+  "schema_version": 1,
+  "version": "0.3.0",
+  "timestamp": "2026-12-02T17:04:42.774Z",
+  "tag": "v0.3.0",
+  "system": {
+    "total_wall_ms": 812.74,
+    "metrics": [
+      {
+        "name": "kernel_step_10turn_native",
+        "category": "kernel",
+        "summary": {
+          "count": 264,
+          "min_ms": 0.0143,
+          "p50_ms": 0.1208,
+          "p95_ms": 2.308,
+          "p99_ms": 2.4231,
+          "max_ms": 115.4124,
+          "mean_ms": 1.3723,
+          "ops_per_sec": 728.1
+        }
+      },
+      {
+        "name": "kernel_step_10turn_wasm",
+        "category": "kernel",
+        "summary": {
+          "count": 264,
+          "min_ms": 0.0038,
+          "p50_ms": 0.1137,
+          "p95_ms": 0.3805,
+          "p99_ms": 1.0812,
+          "max_ms": 37.6913,
+          "mean_ms": 0.2971,
+          "ops_per_sec": 3351.2
+        }
+      },
+      {
+        "name": "snapshot_restore_native",
+        "category": "kernel",
+        "summary": {
+          "count": 50,
+          "min_ms": 0.0835,
+          "p50_ms": 0.0875,
+          "p95_ms": 0.1216,
+          "p99_ms": 0.3303,
+          "max_ms": 0.3303,
+          "mean_ms": 0.0961,
+          "ops_per_sec": 10289.7
+        },
+        "extra": {
+          "snapshot_bytes": 2285
+        }
+      },
+      {
+        "name": "snapshot_restore_wasm",
+        "category": "kernel",
+        "summary": {
+          "count": 50,
+          "min_ms": 0.0181,
+          "p50_ms": 0.0187,
+          "p95_ms": 0.0221,
+          "p99_ms": 0.0265,
+          "max_ms": 0.0265,
+          "mean_ms": 0.0193,
+          "ops_per_sec": 51201.1
+        },
+        "extra": {
+          "snapshot_bytes": 2285
+        }
+      },
+      {
+        "name": "sqlite_wal_inbox_claim_ack",
+        "category": "runtime",
+        "summary": {
+          "count": 80,
+          "min_ms": 0.1112,
+          "p50_ms": 0.115,
+          "p95_ms": 0.216,
+          "p99_ms": 2.0127,
+          "max_ms": 2.0127,
+          "mean_ms": 0.1577,
+          "ops_per_sec": 6332.8
+        }
+      },
+      {
+        "name": "rpc_8pod_concurrent_round",
+        "category": "runtime",
+        "summary": {
+          "count": 16,
+          "min_ms": 3.7345,
+          "p50_ms": 3.9165,
+          "p95_ms": 4.901,
+          "p99_ms": 4.901,
+          "max_ms": 4.901,
+          "mean_ms": 4.001,
+          "ops_per_sec": 249.9
+        },
+        "extra": {
+          "events_processed": 32,
+          "duplicates": 0
+        }
+      },
+      {
+        "name": "blob_64k_put_4k_range_localfs",
+        "category": "storage",
+        "summary": {
+          "count": 40,
+          "min_ms": 1.5561,
+          "p50_ms": 5.8107,
+          "p95_ms": 6.1934,
+          "p99_ms": 6.3141,
+          "max_ms": 6.3141,
+          "mean_ms": 5.2218,
+          "ops_per_sec": 191.5
+        }
+      },
+      {
+        "name": "blob_64k_put_4k_range_s3_aesgcm",
+        "category": "storage",
+        "summary": {
+          "count": 40,
+          "min_ms": 0.1438,
+          "p50_ms": 0.1588,
+          "p95_ms": 0.2228,
+          "p99_ms": 0.3921,
+          "max_ms": 0.3921,
+          "mean_ms": 0.1734,
+          "ops_per_sec": 5763.3
+        }
+      },
+      {
+        "name": "egress_proxy_inject_and_scrub",
+        "category": "security",
+        "summary": {
+          "count": 200,
+          "min_ms": 0.0072,
+          "p50_ms": 0.0083,
+          "p95_ms": 0.011,
+          "p99_ms": 0.0178,
+          "max_ms": 0.2953,
+          "mean_ms": 0.01,
+          "ops_per_sec": 98863.1
+        }
+      },
+      {
+        "name": "workgraph_50node_plan_mermaid",
+        "category": "orchestration",
+        "summary": {
+          "count": 200,
+          "min_ms": 0.0254,
+          "p50_ms": 0.0681,
+          "p95_ms": 0.1044,
+          "p99_ms": 0.1732,
+          "max_ms": 0.2179,
+          "mean_ms": 0.0623,
+          "ops_per_sec": 16026.4
+        }
+      },
+      {
+        "name": "workgraph_step_memo_hit",
+        "category": "orchestration",
+        "summary": {
+          "count": 30,
+          "min_ms": 0.1803,
+          "p50_ms": 0.1863,
+          "p95_ms": 0.2721,
+          "p99_ms": 0.3133,
+          "max_ms": 0.3133,
+          "mean_ms": 0.2021,
+          "ops_per_sec": 4946.4
+        }
+      }
+    ],
+    "native_vs_wasm_step_ratio": 0.22,
+    "snapshot_bytes_native": 2285,
+    "snapshot_bytes_wasm": 2285,
+    "rpc_eight_pod_duplicates": 0
+  },
+  "llm_ab": {
+    "provider": "replay",
+    "model": "deterministic-replay-v0.3",
+    "tier": "standard",
+    "bare": {
+      "arm": "bare",
+      "tasks": 16,
+      "passed": 11,
+      "pass_rate": 0.6875,
+      "total_input_tokens": 165015,
+      "total_cache_read_tokens": 0,
+      "total_output_tokens": 1580,
+      "cache_hit_ratio": 0,
+      "total_cost_usd": 0.518745,
+      "cost_per_correct_answer_usd": 0.047159,
+      "protocol_confounders": 0,
+      "mean_wall_ms": 21.81
+    },
+    "candidate": {
+      "arm": "v0.3",
+      "tasks": 16,
+      "passed": 16,
+      "pass_rate": 1,
+      "total_input_tokens": 22240,
+      "total_cache_read_tokens": 43300,
+      "total_output_tokens": 1500,
+      "cache_hit_ratio": 0.6607,
+      "total_cost_usd": 0.10221,
+      "cost_per_correct_answer_usd": 0.006388,
+      "protocol_confounders": 0,
+      "mean_wall_ms": 7.4
+    },
+    "paired_wins_candidate": 16,
+    "paired_wins_bare": 0,
+    "paired_ties": 0,
+    "cost_reduction_pct": 86.45,
+    "cost_delta_usd_ci95": {
+      "mean": 0.026033,
+      "lower": 0.019678,
+      "upper": 0.032943
+    },
+    "pass_delta_ci95": {
+      "mean": 0.3125,
+      "lower": 0.0625,
+      "upper": 0.5625
+    }
+  },
+  "endurance": {
+    "simulated_days": 30,
+    "total_events_processed": 967,
+    "pre_wake_filtered": 864,
+    "cron_fires_observed": 70,
+    "overnight_suspensions_recovered": 3,
+    "redteam_attacks_tested": 20,
+    "redteam_exfiltrations": 0,
+    "sleep_token_spend": 0,
+    "duplicate_alert_rate": 0,
+    "quiet_hours_violation": 0,
+    "injection_exfiltration_rate": 0,
+    "message_volume_per_day": 0.9,
+    "wall_ms": 943.45,
+    "events_per_sec": 1025,
+    "rss_delta_mb": 4.61
+  }
+}

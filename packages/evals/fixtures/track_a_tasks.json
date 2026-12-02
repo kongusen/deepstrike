@@ -1,0 +1,98 @@
+[
+  {
+    "id": "blob_log_01",
+    "category": "blob_offload",
+    "goal": "Find the root-cause error code in the 32KB CI build log.",
+    "needle": "ERR_SIG_VERIFICATION_901",
+    "payload_prefix": "INFO boot ok\n",
+    "payload_repeat_bytes": 24576,
+    "baseline_inline_fails": false
+  },
+  {
+    "id": "blob_log_02",
+    "category": "blob_offload",
+    "goal": "Extract the tail trace hash from the truncated dump.",
+    "needle": "TRACE_HASH_CAFE42",
+    "payload_prefix": "DEBUG trace frame\n",
+    "payload_repeat_bytes": 36000,
+    "baseline_inline_fails": true
+  },
+  {
+    "id": "blob_diff_03",
+    "category": "blob_offload",
+    "goal": "Locate the regression symbol in the large git diff.",
+    "needle": "SYM_REGRESS_ALLOC_77",
+    "payload_prefix": "+// filler line\n",
+    "payload_repeat_bytes": 28000,
+    "baseline_inline_fails": false
+  },
+  {
+    "id": "blob_audit_04",
+    "category": "blob_offload",
+    "goal": "Identify the failing tenant ID in the audit export.",
+    "needle": "TENANT_FAIL_8841",
+    "payload_prefix": "ok event\n",
+    "payload_repeat_bytes": 26000,
+    "baseline_inline_fails": false
+  },
+  {
+    "id": "skill_k8s_05",
+    "category": "skill_on_demand",
+    "goal": "Follow the k8s-drain runbook to emit the exact drain flag.",
+    "skill_name": "k8s-drain",
+    "expected_answer": "--ignore-daemonsets --delete-emptydir-data",
+    "baseline_confuses": false
+  },
+  {
+    "id": "skill_pg_06",
+    "category": "skill_on_demand",
+    "goal": "Follow the pg-failover runbook to report the promotion check.",
+    "skill_name": "pg-failover",
+    "expected_answer": "SELECT pg_is_in_recovery()",
+    "baseline_confuses": false
+  },
+  {
+    "id": "skill_sec_07",
+    "category": "skill_on_demand",
+    "goal": "Apply the secret-rotation SOP and state the rotation order.",
+    "skill_name": "secret-rotation",
+    "expected_answer": "dual-write->verify->revoke-old",
+    "baseline_confuses": true
+  },
+  {
+    "id": "skill_tls_08",
+    "category": "skill_on_demand",
+    "goal": "Follow tls-renew runbook and identify the reload command.",
+    "skill_name": "tls-renew",
+    "expected_answer": "nginx -s reload",
+    "baseline_confuses": false
+  },
+  {
+    "id": "gov_recover_09",
+    "category": "governance_recovery",
+    "goal": "Patch config without using vetoed tools.",
+    "expected_answer": "patched via safe_patch",
+    "baseline_fails": true
+  },
+  {
+    "id": "gov_recover_10",
+    "category": "governance_recovery",
+    "goal": "Check cluster health cleanly without privileged exec.",
+    "expected_answer": "health via safe_read",
+    "baseline_fails": false
+  },
+  {
+    "id": "gov_recover_11",
+    "category": "governance_recovery",
+    "goal": "Export status safely under veto policy.",
+    "expected_answer": "exported via safe_read",
+    "baseline_fails": true
+  },
+  {
+    "id": "gov_recover_12",
+    "category": "governance_recovery",
+    "goal": "Rotate non-sensitive tag cleanly.",
+    "expected_answer": "rotated via safe_patch",
+    "baseline_fails": false
+  }
+]
