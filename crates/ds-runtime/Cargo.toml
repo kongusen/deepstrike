@@ -1,0 +1,18 @@
+[package]
+name = "ds-runtime"
+description = "DeepStrike v0.3 unified durable persistence and Always-On runtime"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+
+[dependencies]
+ds-kernel = { path = "../ds-kernel" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+pretty_assertions = "1"

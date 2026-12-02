@@ -1,0 +1,13 @@
+[package]
+name = "ds-bindings-wasm"
+description = "Pure standard-ABI WebAssembly bindings for ds-kernel"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ds-kernel = { path = "../ds-kernel" }
+serde_json.workspace = true
