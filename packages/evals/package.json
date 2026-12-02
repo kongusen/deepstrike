@@ -1,0 +1,14 @@
+{
+  "name": "@deepstrike/evals",
+  "version": "0.3.0",
+  "description": "DeepStrike v0.3 dual-track evaluation suite (DEC-13 Track A + 7-day Always-On Track B)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  }
+}

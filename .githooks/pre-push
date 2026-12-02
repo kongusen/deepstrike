@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # .githooks/pre-push
 #
-# Blocks pushes when any platform SDK version is out of sync with VERSION.
-# Install once per clone: git config core.hooksPath .githooks
+# Blocks pushes when any v0.3 manifest version is out of sync with VERSION.
 
 set -euo pipefail
 
@@ -10,15 +9,27 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
 if ! command -v node &>/dev/null; then
-  exit 0   # node not available in this environment — skip silently
-fi
-
-if node scripts/sync-release-version.mjs --check 2>/dev/null; then
   exit 0
 fi
 
-echo ""
-echo "pre-push: version drift detected. Fix with:"
-echo "  ./scripts/release.sh $(cat VERSION)"
-echo ""
-exit 1
+node -e '
+const fs = require("node:fs");
+const expected = fs.readFileSync("VERSION", "utf8").trim();
+const checks = [
+  ["package.json", JSON.parse(fs.readFileSync("package.json", "utf8")).version],
+  ["sdks/typescript/package.json", JSON.parse(fs.readFileSync("sdks/typescript/package.json", "utf8")).version],
+  ["sdks/wasm/package.json", JSON.parse(fs.readFileSync("sdks/wasm/package.json", "utf8")).version],
+  ["packages/egress-proxy/package.json", JSON.parse(fs.readFileSync("packages/egress-proxy/package.json", "utf8")).version],
+  ["packages/evals/package.json", JSON.parse(fs.readFileSync("packages/evals/package.json", "utf8")).version],
+  ["packages/store-postgres/package.json", JSON.parse(fs.readFileSync("packages/store-postgres/package.json", "utf8")).version],
+  ["packages/workgraph/package.json", JSON.parse(fs.readFileSync("packages/workgraph/package.json", "utf8")).version],
+  ["benchmarks/package.json", JSON.parse(fs.readFileSync("benchmarks/package.json", "utf8")).version],
+  ["Cargo.toml ([workspace.package])", (/^\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m.exec(fs.readFileSync("Cargo.toml", "utf8")) || [])[1]],
+  ["sdks/python/pyproject.toml", (/^version\s*=\s*"([^"]+)"/m.exec(fs.readFileSync("sdks/python/pyproject.toml", "utf8")) || [])[1]],
+];
+const bad = checks.filter(([, v]) => v !== expected);
+if (bad.length > 0) {
+  console.error("pre-push: version drift against VERSION (" + expected + "):", bad);
+  process.exit(1);
+}
+'

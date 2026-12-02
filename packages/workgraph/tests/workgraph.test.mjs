@@ -1,0 +1,273 @@
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import test from "node:test";
+import {
+  AesGcmEnvelopeCodec,
+  DatabaseServiceHandler,
+  MemoryS3Client,
+  RemoteRpcAgentStore,
+  RemoteRpcBlobStore,
+  S3BlobStore,
+} from "../../store-postgres/dist/index.js";
+import {
+  createRuleRiskClassifier,
+  SqliteAgentStore,
+  tool,
+} from "../../../sdks/typescript/dist/index.js";
+import {
+  computeCriticalPath,
+  renderMermaid,
+  validateWorkGraph,
+  WorkGraphExecutor,
+  WorkGraphValidationError,
+} from "../dist/index.js";
+
+test("DAG validation, critical path scheduling, and Mermaid status visualization", () => {
+  assert.throws(
+    () =>
+      validateWorkGraph({
+        graphId: "cyclic",
+        nodes: [
+          { id: "a", kind: "agent", deps: ["b"], prompt: "a" },
+          { id: "b", kind: "agent", deps: ["a"], prompt: "b" },
+        ],
+      }),
+    WorkGraphValidationError,
+  );
+
+  assert.throws(
+    () =>
+      validateWorkGraph({
+        graphId: "missing-dep",
+        nodes: [{ id: "a", kind: "agent", deps: ["ghost"], prompt: "a" }],
+      }),
+    WorkGraphValidationError,
+  );
+
+  const spec = {
+    graphId: "cp-test",
+    nodes: [
+      { id: "start", kind: "agent", deps: [], prompt: "s", estimatedWeight: 5 },
+      { id: "fast", kind: "agent", deps: ["start"], prompt: "f", estimatedWeight: 3 },
+      { id: "slow_1", kind: "agent", deps: ["start"], prompt: "s1", estimatedWeight: 20 },
+      { id: "slow_2", kind: "agent", deps: ["slow_1"], prompt: "s2", estimatedWeight: 15 },
+      { id: "join", kind: "reduce", deps: ["fast", "slow_2"], reducer: () => "ok", estimatedWeight: 1 },
+    ],
+  };
+  validateWorkGraph(spec);
+  const { criticalPath, priorityByNode } = computeCriticalPath(spec);
+  assert.deepEqual(criticalPath, ["start", "slow_1", "slow_2", "join"]);
+  assert.ok(priorityByNode.slow_1 > priorityByNode.fast);
+
+  const mermaid = renderMermaid(spec, {
+    graphId: "cp-test",
+    tenantId: "default",
+    agentId: "a",
+    groupId: "wg:cp-test",
+    status: "suspended",
+    criticalPath,
+    nodes: {
+      start: { id: "start", kind: "agent", status: "completed" },
+      fast: { id: "fast", kind: "agent", status: "completed" },
+      slow_1: { id: "slow_1", kind: "agent", status: "suspended" },
+      slow_2: { id: "slow_2", kind: "agent", status: "pending" },
+      join: { id: "join", kind: "reduce", status: "pending" },
+    },
+    updatedAtMs: 1,
+  });
+  assert.match(mermaid, /flowchart LR/);
+  assert.match(mermaid, /slow_1\[.*\]:::suspended/);
+  assert.match(mermaid, /start --> slow_1/);
+});
+
+test("Declarative DAG cross-approval suspension + restart recovery + 0-token reduce over RemoteRpcAgentStore & S3BlobStore", async () => {
+  const backendStore = SqliteAgentStore.openInMemory();
+  const codec = new AesGcmEnvelopeCodec({ keyId: "wg-k1", key: randomBytes(32) });
+  const backendBlob = new S3BlobStore({ client: new MemoryS3Client(), bucket: "ds-wg-blobs", codec });
+  const handler = new DatabaseServiceHandler({
+    store: backendStore,
+    blobStore: backendBlob,
+    authorizeTenant: (tok, tenant) => tok === `tok-${tenant}`,
+  });
+  const transport = async (req) => handler.handleRpc(req);
+
+  const rpcStore = new RemoteRpcAgentStore({ transport, bearerToken: "tok-acme" });
+  const rpcBlob = new RemoteRpcBlobStore({ transport, bearerToken: "tok-acme" });
+
+  let deployCount = 0;
+  const callCounts = { plan: 0, branch_a: 0, branch_b: 0, final_report: 0 };
+
+  const deployStaging = tool({
+    name: "deploy_staging",
+    description: "Deploy release to staging",
+    sideEffect: "write_irreversible",
+    execute: async (args) => {
+      deployCount += 1;
+      return `staging-deployed:${args.tag}`;
+    },
+  });
+
+  const routedProvider = {
+    async complete(req) {
+      const text = req.state_turn;
+      if (text.includes("[NODE_PLAN]")) {
+        callCounts.plan += 1;
+        return { content: "PLAN_READY", tool_calls: [], usage: { input_tokens: 50, output_tokens: 10 } };
+      }
+      if (text.includes("[NODE_BRANCH_A]")) {
+        callCounts.branch_a += 1;
+        return { content: "A_OK(from=PLAN_READY)", tool_calls: [], usage: { input_tokens: 40, output_tokens: 10 } };
+      }
+      if (text.includes("[NODE_BRANCH_B]")) {
+        callCounts.branch_b += 1;
+        const toolResults = req.turns.filter((t) => t.role === "tool");
+        if (toolResults.length === 0) {
+          return {
+            content: "",
+            tool_calls: [{ id: "dep_b", name: "deploy_staging", arguments: { tag: "v0.3.0-rc1" } }],
+            usage: { input_tokens: 60, output_tokens: 15 },
+          };
+        }
+        return {
+          content: `B_OK(${toolResults[0].content})`,
+          tool_calls: [],
+          usage: { input_tokens: 45, output_tokens: 10 },
+        };
+      }
+      if (text.includes("[NODE_FINAL]")) {
+        callCounts.final_report += 1;
+        return {
+          content: `REPORT::${text}`,
+          tool_calls: [],
+          usage: { input_tokens: 30, output_tokens: 10 },
+        };
+      }
+      throw new Error(`Unexpected prompt in routedProvider: ${text}`);
+    },
+  };
+
+  let now = 1_767_700_000_000;
+  const spec = {
+    graphId: "release-pipeline",
+    tenantId: "acme",
+    agentId: "release-bot",
+    maxConcurrent: 2,
+    nodes: [
+      { id: "plan", kind: "agent", deps: [], prompt: "[NODE_PLAN] Create release plan", estimatedWeight: 10 },
+      {
+        id: "branch_a",
+        kind: "agent",
+        deps: ["plan"],
+        prompt: (deps) => `[NODE_BRANCH_A] audit=${deps.plan}`,
+        estimatedWeight: 5,
+      },
+      {
+        id: "branch_b",
+        kind: "agent",
+        deps: ["plan"],
+        prompt: (deps) => `[NODE_BRANCH_B] deploy=${deps.plan}`,
+        tools: [deployStaging],
+        governance: { rules: [{ tool_pattern: "deploy_staging", action: "auto_or_defer" }] },
+        riskClassifier: createRuleRiskClassifier({ highRiskTools: ["deploy_staging"] }),
+        estimatedWeight: 20,
+      },
+      {
+        id: "merge_reduce",
+        kind: "reduce",
+        deps: ["branch_a", "branch_b"],
+        reducer: (deps) => `MERGED[${deps.branch_a} + ${deps.branch_b}]`,
+        estimatedWeight: 1,
+      },
+      {
+        id: "final_report",
+        kind: "agent",
+        deps: ["merge_reduce"],
+        prompt: (deps) => `[NODE_FINAL] ${deps.merge_reduce}`,
+        estimatedWeight: 5,
+      },
+    ],
+  };
+
+  // Phase 1: Executor 1 runs until branch_b suspends for approval
+  const exec1 = new WorkGraphExecutor({
+    store: rpcStore,
+    blobStore: rpcBlob,
+    provider: routedProvider,
+    tenantId: "acme",
+    agentId: "release-bot",
+    now: () => now,
+  });
+  const res1 = await exec1.run(spec);
+  assert.equal(res1.status, "suspended");
+  assert.equal(res1.suspendedNodes.length, 1);
+  assert.equal(res1.suspendedNodes[0].nodeId, "branch_b");
+  assert.equal(res1.snapshot.nodes.plan.status, "completed");
+  assert.equal(res1.snapshot.nodes.branch_a.status, "completed");
+  assert.equal(res1.snapshot.nodes.merge_reduce.status, "pending");
+  assert.equal(res1.snapshot.nodes.final_report.status, "pending");
+  assert.equal(deployCount, 0);
+
+  const callsBeforeRestart = { ...callCounts };
+  assert.deepEqual(callsBeforeRestart, { plan: 1, branch_a: 1, branch_b: 1, final_report: 0 });
+
+  // Phase 2: Simulated process crash & restart with a brand-new WorkGraphExecutor
+  now += 60_000;
+  const exec2 = new WorkGraphExecutor({
+    store: rpcStore,
+    blobStore: rpcBlob,
+    provider: routedProvider,
+    tenantId: "acme",
+    agentId: "release-bot",
+    now: () => now,
+  });
+  const res2 = await exec2.resumeApproval(spec, res1.suspendedNodes[0].suspensionId, {
+    approved: true,
+    responder: "alice",
+    reason: "staging signoff",
+  });
+
+  assert.equal(res2.status, "completed");
+  assert.equal(deployCount, 1);
+  // Upstream nodes were NOT re-run after restart
+  assert.equal(callCounts.plan, 1);
+  assert.equal(callCounts.branch_a, 1);
+  // Zero-token reducer combined both outputs cleanly
+  assert.equal(res2.outputs.merge_reduce, "MERGED[A_OK(from=PLAN_READY) + B_OK(staging-deployed:v0.3.0-rc1)]");
+  assert.equal(res2.snapshot.nodes.merge_reduce.tokensUsed, 0);
+  assert.match(res2.outputs.final_report, /MERGED\[A_OK\(from=PLAN_READY\) \+ B_OK\(staging-deployed:v0\.3\.0-rc1\)\]/);
+  assert.match(res2.mermaid, /✅ final_report/);
+});
+
+test("WorkGraph Step Memoization re-run hits cache at 0 tokens and cancel propagates cleanly", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  let llmCalls = 0;
+  const provider = {
+    async complete(req) {
+      llmCalls += 1;
+      return { content: `ok:${req.turn}`, tool_calls: [], usage: { input_tokens: 10, output_tokens: 5 } };
+    },
+  };
+  const spec = {
+    graphId: "memo-dag",
+    nodes: [
+      { id: "n1", kind: "agent", deps: [], prompt: "step 1" },
+      { id: "n2", kind: "reduce", deps: ["n1"], reducer: (d) => `sum(${d.n1})` },
+    ],
+  };
+  const exec = new WorkGraphExecutor({ store, provider, now: () => 1_000 });
+  const first = await exec.run(spec);
+  assert.equal(first.status, "completed");
+  assert.equal(llmCalls, 1);
+
+  // Re-running the same WorkGraphSpec hits RunGroup Step Memoization -> 0 extra LLM calls!
+  const second = await exec.run(spec);
+  assert.equal(second.status, "completed");
+  assert.equal(second.outputs.n2, "sum(ok:1)");
+  assert.equal(second.snapshot.nodes.n1.memoHit, true);
+  assert.equal(llmCalls, 1);
+
+  const cancelled = await exec.cancel(spec, "operator stop");
+  assert.equal(cancelled.status, "cancelled");
+  const grp = await store.getRunGroup("default", "wg:memo-dag");
+  assert.equal(grp.status, "cancelled");
+});
