@@ -155,11 +155,14 @@ jobs:
           for dir in sdks/typescript/npm/*/; do npm pack "$dir" --pack-destination packs; done
           ls -l packs
           # The SDK carries no addon of its own; each platform package carries exactly one.
-          if tar -tzf packs/deepstrike-sdk-*.tgz | grep -E '\.node$'; then
+          # (List first: `tar | grep -q` fails under pipefail when grep exits early.)
+          files="$(tar -tzf packs/deepstrike-sdk-*.tgz)"
+          if grep -E '\.node$' <<<"$files"; then
             echo "::error::@deepstrike/sdk must not contain a native addon"; exit 1
           fi
           for tgz in packs/deepstrike-core-*.tgz; do
-            tar -tzf "$tgz" | grep -qx 'package/ds_native.node'
+            files="$(tar -tzf "$tgz")"
+            grep -qx 'package/ds_native.node' <<<"$files"
           done
 
       - name: Smoke-test the packed SDK (linux-x64-gnu)

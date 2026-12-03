@@ -76,8 +76,10 @@ jobs:
           set -euo pipefail
           mkdir -p packs
           npm pack ./sdks/wasm --pack-destination packs
+          # List first: `tar | grep -q` fails under pipefail when grep exits early.
+          files="$(tar -tzf packs/deepstrike-wasm-*.tgz)"
           for f in ds_bindings_wasm.wasm ds_bindings_wasm_lite.wasm; do
-            tar -tzf packs/deepstrike-wasm-*.tgz | grep -qx "package/native/$f"
+            grep -qx "package/native/$f" <<<"$files"
           done
 
       - name: Smoke-test the packed package
