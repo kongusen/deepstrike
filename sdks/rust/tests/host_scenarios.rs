@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use ds_kernel::{
@@ -480,16 +480,17 @@ async fn rust_runtime_scheduler_immediate_wake_outbox_merge_and_durable_flow_sus
         }
     }
 
-    let runtime = AgentRuntime::new(store.clone()).with_poll_interval(Duration::from_secs(2));
+    // A push wakes the scheduler at once: the run starts long before the next poll would.
+    // The bound is far below the poll interval, not an absolute latency, so a slow CI runner
+    // does not fail it.
+    let runtime = AgentRuntime::new(store.clone()).with_poll_interval(Duration::from_secs(30));
     let h = runtime.mount(AgentSpec::new("sched-rs", Arc::new(WakeModel(notif_c))));
     runtime.start().await.expect("start");
-    let pushed = Instant::now();
     h.push_inbox("api", "event", json!({ "goal": "wake fast" }))
         .expect("push");
-    tokio::time::timeout(Duration::from_millis(500), notified.notified())
+    tokio::time::timeout(Duration::from_secs(5), notified.notified())
         .await
-        .expect("scheduler must wake immediately");
-    assert!(pushed.elapsed() < Duration::from_millis(250));
+        .expect("a push must wake the scheduler before the next poll");
     runtime.stop();
 
     let deploy = fn_tool(
