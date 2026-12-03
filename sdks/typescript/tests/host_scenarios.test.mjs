@@ -227,8 +227,10 @@ test("Native AsyncTask store does not block the Node.js event loop and supports 
     clearInterval(timer);
   }
 
-  // RuntimeScheduler immediate wake (< 250ms despite 2000ms poll interval)
-  const runtime = createRuntime({ store, pollIntervalMs: 2_000, maxConcurrentRuns: 2 });
+  // A push wakes the scheduler at once: the run starts long before the next poll would. The
+  // bound is far below the poll interval, not an absolute latency, so a slow CI runner does not
+  // fail it.
+  const runtime = createRuntime({ store, pollIntervalMs: 30_000, maxConcurrentRuns: 2 });
   let wokeAt = 0;
   const a1 = runtime.mount(
     defineAgent({
@@ -245,12 +247,10 @@ test("Native AsyncTask store does not block the Node.js event loop and supports 
   try {
     const pushedAt = Date.now();
     await a1.inbox.push({ source: "api", payload: { goal: "wake now" } });
-    while (!wokeAt && Date.now() - pushedAt < 1000) {
+    while (!wokeAt && Date.now() - pushedAt < 5_000) {
       await new Promise((r) => setTimeout(r, 10));
     }
-    assert.ok(wokeAt > 0, "RuntimeScheduler failed to wake mounted agent");
-    const latency = wokeAt - pushedAt;
-    assert.ok(latency < 250, `expected immediate wake latency < 250ms, got ${latency}ms`);
+    assert.ok(wokeAt > 0, "a push must wake the scheduler before the next poll");
   } finally {
     await runtime.stop();
   }
