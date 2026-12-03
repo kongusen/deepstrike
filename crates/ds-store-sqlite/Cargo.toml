@@ -1,0 +1,18 @@
+[package]
+name = "ds-store-sqlite"
+description = "Optional SQLite WAL storage backend for DeepStrike ds-runtime"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+
+[dependencies]
+ds-kernel = { path = "../ds-kernel" }
+ds-runtime = { path = "../ds-runtime" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+time.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+pretty_assertions = "1"

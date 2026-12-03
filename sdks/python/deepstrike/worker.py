@@ -1,25 +1,50 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import inspect
-import json
 import uuid
 from typing import Any, Callable
 
 from .driver import DriveRunContext, drive_run
-from .native import AgentStore, BlobStore, now_ms
+from .native import (
+    AgentStore,
+    BlobStore,
+    host_compute_step_digest,
+    host_derive_wakeup_run_id,
+    host_merge_outbox_policy,
+    host_plan_wakeup,
+    now_ms,
+)
 from .providers import LLMProvider
 from .tools import ToolDef, ToolRegistry, create_always_on_tools
 
 
-DEFAULT_OUTBOX_POLICY: dict[str, Any] = {
-    "quiet_hours": None,
-    "max_per_day": 2,
-    "max_per_hour": 1,
-    "dedupe_window_ms": 24 * 3600 * 1000,
-    "default_batch_key": "daily-digest",
-}
+DEFAULT_OUTBOX_POLICY: dict[str, Any] = host_merge_outbox_policy(None)
+
+
+class LeaseLostError(RuntimeError):
+    """The worker could not renew its lease mid-run, so another worker may now own the agent.
+
+    The run was stopped before its next effect; the wakeup is retried once the lease is free.
+    """
+
+
+class FlowSuspendedError(RuntimeError):
+    def __init__(
+        self,
+        *,
+        run_id: str,
+        suspension_id: str,
+        suspension_kind: Any,
+        step_key: str,
+        snapshot: Any,
+    ) -> None:
+        super().__init__(f"durable_flow step '{step_key}' suspended on '{suspension_id}'")
+        self.run_id = run_id
+        self.suspension_id = suspension_id
+        self.suspension_kind = suspension_kind
+        self.step_key = step_key
+        self.snapshot = snapshot
 
 
 class AlwaysOnWorker:
@@ -35,13 +60,19 @@ class AlwaysOnWorker:
         system_prompt: str = "You are an always-on assistant.",
         directives: list[str] | None = None,
         tools: list[ToolDef] | None = None,
+        skills: list[dict[str, Any]] | None = None,
         governance: dict[str, Any] | None = None,
         outbox_policy: dict[str, Any] | None = None,
         risk_classifier: Callable[[dict[str, Any]], Any] | None = None,
         risk_classifier_timeout_s: float = 5.0,
+        default_tool_timeout_s: float | None = None,
+        max_run_wall_s: float | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: asyncio.Event | None = None,
         should_wake: Callable[[dict[str, Any]], Any] | None = None,
         deliver: Callable[[dict[str, Any]], Any] | None = None,
         lease_ms: int = 30_000,
+        lease_renew_interval_s: float | None = None,
         poll_interval_s: float = 0.5,
         approval_channel: str = "approval_ui",
         now_fn: Callable[[], int] = now_ms,
@@ -55,13 +86,23 @@ class AlwaysOnWorker:
         self._system_prompt = system_prompt
         self._directives = directives or []
         self._tools = tools or []
+        self._skills = skills or []
         self._governance = governance
-        self._outbox_policy = outbox_policy or dict(DEFAULT_OUTBOX_POLICY)
+        self._outbox_policy = host_merge_outbox_policy(outbox_policy)
         self._risk_classifier = risk_classifier
         self._risk_classifier_timeout_s = risk_classifier_timeout_s
+        self._default_tool_timeout_s = default_tool_timeout_s
+        self._max_run_wall_s = max_run_wall_s
+        self._on_event = on_event
+        self._cancel_event = cancel_event
         self._should_wake = should_wake
         self._deliver = deliver
         self._lease_ms = lease_ms
+        self._lease_renew_interval_s = (
+            lease_renew_interval_s
+            if lease_renew_interval_s is not None
+            else max(1.0, (lease_ms / 1000.0) / 3.0)
+        )
         self._poll_interval_s = poll_interval_s
         self._approval_channel = approval_channel
         self._now_fn = now_fn
@@ -88,59 +129,83 @@ class AlwaysOnWorker:
         )
 
         if batch is not None:
-            woke = True
-            acked_ids = [batch["primary"]["id"], *(e["id"] for e in batch["coalesced_items"])]
-            lease = batch["lease"]
+            res = await self.execute_claimed_batch(batch, now_override=now_override)
+            woke = res["woke"]
+            outcome = res["outcome"]
 
-            async def _renew_loop() -> None:
-                nonlocal lease
-                interval = max(1.0, (self._lease_ms / 1000.0) / 3.0)
-                while True:
-                    await asyncio.sleep(interval)
-                    try:
-                        lease = await self._store.renew_lease(
-                            {"lease": lease, "extend_ms": self._lease_ms, "now_ms": clock()}
-                        )
-                    except Exception:
-                        return
+        delivered_outbox = await self.drain_outbox(now_override=now_override)
+        return {"woke": woke, "outcome": outcome, "delivered_outbox": delivered_outbox}
 
-            renew_task = asyncio.create_task(_renew_loop())
-            try:
-                allow_wake = True
-                if self._should_wake is not None:
-                    res = self._should_wake(batch)
-                    allow_wake = await res if inspect.isawaitable(res) else bool(res)
+    async def execute_claimed_batch(
+        self, batch: dict[str, Any], now_override: int | None = None
+    ) -> dict[str, Any]:
+        clock = (lambda: now_override) if now_override is not None else self._now_fn
+        acked_ids = [batch["primary"]["id"], *(e["id"] for e in batch["coalesced_items"])]
+        lease = batch["lease"]
+        lease_lost: list[LeaseLostError] = []
 
-                if not allow_wake:
-                    await self._store.ack_wakeup(
+        async def _renew_loop() -> None:
+            nonlocal lease
+            while True:
+                await asyncio.sleep(self._lease_renew_interval_s)
+                try:
+                    lease = await self._store.renew_lease(
+                        {"lease": lease, "extend_ms": self._lease_ms, "now_ms": clock()}
+                    )
+                except Exception as err:
+                    # Another worker may own this agent now: stop the run before its next effect.
+                    lost = LeaseLostError(f"lost the lease on agent '{self._agent_id}': {err}")
+                    lost.__cause__ = err
+                    lease_lost.append(lost)
+                    return
+
+        def ensure_lease_held() -> None:
+            if lease_lost:
+                raise lease_lost[0]
+
+        renew_task = asyncio.create_task(_renew_loop())
+        outcome: dict[str, Any] | None = None
+        try:
+            allow_wake = True
+            if self._should_wake is not None:
+                res = self._should_wake(batch)
+                allow_wake = await res if inspect.isawaitable(res) else bool(res)
+
+            if not allow_wake:
+                await self._store.ack_wakeup(
+                    {
+                        "lease": lease,
+                        "event_ids": acked_ids,
+                        "release_lease": True,
+                        "now_ms": clock(),
+                    }
+                )
+            else:
+                outcome = await self._execute_wakeup(batch, acked_ids, clock, ensure_lease_held)
+                if outcome["status"] != "suspended":
+                    usage = outcome.get("usage") or {}
+                    await self._store.complete_run(
                         {
+                            "tenant_id": self._tenant_id,
+                            "run_id": outcome["run_id"],
+                            "status": outcome["status"],
+                            "output_json": {
+                                "output": outcome.get("output", ""),
+                                "reason": outcome.get("reason"),
+                            },
+                            "tokens_used": int(usage.get("total_tokens", 0)),
+                            "cost_used_usd": 0.0,
                             "lease": lease,
-                            "event_ids": acked_ids,
-                            "release_lease": True,
+                            "acked_inbox_ids": acked_ids,
                             "now_ms": clock(),
                         }
                     )
-                else:
-                    outcome = await self._execute_wakeup(batch, acked_ids, clock)
-                    if outcome["status"] != "suspended":
-                        usage = outcome.get("usage") or {}
-                        await self._store.complete_run(
-                            {
-                                "tenant_id": self._tenant_id,
-                                "run_id": outcome["run_id"],
-                                "status": outcome["status"],
-                                "output_json": {
-                                    "output": outcome.get("output", ""),
-                                    "reason": outcome.get("reason"),
-                                },
-                                "tokens_used": int(usage.get("total_tokens", 0)),
-                                "cost_used_usd": 0.0,
-                                "lease": lease,
-                                "acked_inbox_ids": acked_ids,
-                                "now_ms": clock(),
-                            }
-                        )
-            except Exception as err:
+            return {"woke": True, "outcome": outcome}
+        except Exception as err:
+            # Best effort: after a lost lease the nack is fenced off, and its error must not
+            # hide why the run stopped. An event that is not nacked is retried once its lease
+            # expires.
+            try:
                 await self._store.nack_wakeup(
                     {
                         "lease": lease,
@@ -151,143 +216,129 @@ class AlwaysOnWorker:
                         "now_ms": clock(),
                     }
                 )
-                raise
-            finally:
-                renew_task.cancel()
+            except Exception:
+                pass
+            raise
+        finally:
+            renew_task.cancel()
 
+    async def drain_outbox(self, now_override: int | None = None) -> int:
+        if self._deliver is None:
+            return 0
+        clock = (lambda: now_override) if now_override is not None else self._now_fn
         delivered_outbox = 0
-        if self._deliver is not None:
-            due = await self._store.poll_due_outbox(clock(), 20)
-            for msg in due:
-                try:
-                    dres = self._deliver(msg)
-                    if inspect.isawaitable(dres):
-                        await dres
-                    await self._store.mark_outbox_delivered(
-                        {"tenant_id": self._tenant_id, "message_id": msg["id"], "now_ms": clock()}
-                    )
-                    delivered_outbox += 1
-                except Exception:
-                    await self._store.mark_outbox_failed(
-                        {
-                            "tenant_id": self._tenant_id,
-                            "message_id": msg["id"],
-                            "retry_after_ms": 60_000,
-                            "now_ms": clock(),
-                        }
-                    )
-
-        return {"woke": woke, "outcome": outcome, "delivered_outbox": delivered_outbox}
+        due = await self._store.claim_due_outbox(
+            {
+                "tenant_id": self._tenant_id,
+                "agent_id": self._agent_id,
+                "now_ms": clock(),
+                "limit": 20,
+            }
+        )
+        for msg in due:
+            try:
+                dres = self._deliver(msg)
+                if inspect.isawaitable(dres):
+                    await dres
+                await self._store.mark_outbox_delivered(
+                    {"tenant_id": self._tenant_id, "message_id": msg["id"], "now_ms": clock()}
+                )
+                delivered_outbox += 1
+            except Exception:
+                await self._store.mark_outbox_failed(
+                    {
+                        "tenant_id": self._tenant_id,
+                        "message_id": msg["id"],
+                        "retry_after_ms": 60_000,
+                        "now_ms": clock(),
+                    }
+                )
+        return delivered_outbox
 
     async def _execute_wakeup(
-        self, batch: dict[str, Any], acked_ids: list[str], now_fn: Callable[[], int]
+        self,
+        batch: dict[str, Any],
+        acked_ids: list[str],
+        now_fn: Callable[[], int],
+        ensure_active: Callable[[], None],
     ) -> dict[str, Any]:
         primary = batch["primary"]
-        is_resume = primary["kind"] == "suspension_resolved"
-        run_id = (
-            str(primary["payload_json"].get("run_id"))
-            if is_resume and primary["payload_json"].get("run_id")
-            else f"run-{uuid.uuid4().hex}"
-        )
-        always_on_tools = create_always_on_tools(
-            self._store, self._tenant_id, self._agent_id, run_id, self._outbox_policy, now_fn=now_fn
-        )
-        registry = ToolRegistry([*self._tools, *always_on_tools])
-        untrusted = primary["source"] in ("webhook", "email")
+        # Every attempt at this wakeup drives the same run. If an earlier attempt was interrupted
+        # after checkpointing, continue from there: its calls keep their ids, so the effect
+        # journal recognises the ones that already started.
+        derived_run_id = host_derive_wakeup_run_id(batch)
+        checkpoint = await self._store.load_run_checkpoint(self._tenant_id, derived_run_id)
 
-        if is_resume:
+        loaded: dict[str, Any] | None = None
+        if primary["kind"] == "suspension_resolved" and checkpoint is None:
             susp_id = str(primary["payload_json"].get("suspension_id", ""))
             loaded = await self._store.load_suspension(self._tenant_id, susp_id)
             if loaded is None:
                 raise RuntimeError(f"Suspended run not found for suspension_id='{susp_id}'")
-            p = primary["payload_json"]
-            if p.get("timed_out"):
-                resolution: dict[str, Any] = {"kind": "timed_out", "reason": "suspension expired"}
-            elif isinstance(p.get("decisions"), list):
-                resolution = {
-                    "kind": "approval",
-                    "decisions": p["decisions"],
-                    "abort_turn_on_deny": bool(p.get("abort_turn_on_deny", False)),
-                }
-            elif p.get("external_tool_result"):
-                resolution = {"kind": "external_tool_result", "result": p["external_tool_result"]}
-            else:
-                raise RuntimeError(f"Unsupported suspension_resolved payload for '{susp_id}'")
 
-            return await drive_run(
-                DriveRunContext(
-                    tenant_id=self._tenant_id,
-                    agent_id=self._agent_id,
-                    run_id=loaded["run_id"],
-                    provider=self._provider,
-                    tools=registry,
-                    store=self._store,
-                    blob_store=self._blob_store,
-                    risk_classifier=self._risk_classifier,
-                    risk_classifier_timeout_s=self._risk_classifier_timeout_s,
-                    trigger_trust="untrusted_external" if untrusted else "trusted",
-                    tainted=bool(loaded.get("tainted")),
-                    lease=batch["lease"],
-                    acked_inbox_ids=acked_ids,
-                    approval_channel=self._approval_channel,
-                    now_fn=now_fn,
-                ),
-                snapshot=loaded["snapshot"],
-                resume_input={"type": "suspension_resolved", "suspension_id": susp_id, "resolution": resolution},
-            )
+        run_id = loaded["run_id"] if loaded is not None else derived_run_id
+        always_on_tools = create_always_on_tools(
+            self._store, self._tenant_id, self._agent_id, run_id, self._outbox_policy, now_fn=now_fn
+        )
+        registry = ToolRegistry([*self._tools, *always_on_tools])
 
-        memory_index = await self._store.list_memory_index(self._tenant_id, self._agent_id)
-        skills = await self._store.list_skill_catalog(self._tenant_id, self._agent_id)
-        payload = primary["payload_json"]
-        goal = payload["goal"] if isinstance(payload.get("goal"), str) else _format_wakeup_goal(batch)
+        # Only a run that starts from scratch needs memory and skills for its prompt.
+        fresh = checkpoint is None and loaded is None
+        memory_index = await self._store.list_memory_index(self._tenant_id, self._agent_id) if fresh else []
+        store_skills = await self._store.list_skill_catalog(self._tenant_id, self._agent_id) if fresh else []
+        skills = store_skills if store_skills else self._skills
 
-        await self._store.create_run(
+        plan = host_plan_wakeup(
             {
                 "tenant_id": self._tenant_id,
-                "run_id": run_id,
                 "agent_id": self._agent_id,
-                "group_id": None,
-                "parent_run_id": None,
-                "spawn_depth": 0,
-                "thread_id": None,
-                "step_memo_key": None,
-                "input_digest": None,
-                "tainted": untrusted,
+                "batch": batch,
+                "suspension": loaded,
+                "checkpoint": checkpoint,
+                "system_prompt": self._system_prompt,
+                "directives": self._directives,
+                "memory_index": memory_index,
+                "skills": skills,
+                "tools": registry.schemas(),
+                "governance": self._governance or {},
                 "now_ms": now_fn(),
             }
         )
 
-        config: dict[str, Any] = {
-            "run_id": run_id,
-            "goal": goal,
-            "system_prompt": self._system_prompt,
-            "directives": self._directives,
-            "memory_index": memory_index,
-            "memory_writes_enabled": True,
-            "skills": skills,
-            "tools": registry.schemas(),
-        }
-        if self._governance is not None:
-            config["governance"] = self._governance
+        mode: dict[str, Any]
+        if plan["mode"] == "start":
+            # Idempotent: a retry after a failure before any checkpoint starts the run over.
+            await self._store.create_run(plan["create_run_cmd"])
+            mode = {"config": plan["config"]}
+        elif plan["mode"] == "resume":
+            mode = {"snapshot": plan["snapshot"], "resume_input": plan["input"]}
+        else:
+            mode = {"checkpoint": plan["snapshot"]}
+
         return await drive_run(
             DriveRunContext(
                 tenant_id=self._tenant_id,
                 agent_id=self._agent_id,
-                run_id=run_id,
+                run_id=plan["run_id"],
                 provider=self._provider,
                 tools=registry,
                 store=self._store,
                 blob_store=self._blob_store,
                 risk_classifier=self._risk_classifier,
                 risk_classifier_timeout_s=self._risk_classifier_timeout_s,
-                trigger_trust="untrusted_external" if untrusted else "trusted",
-                tainted=untrusted,
+                default_tool_timeout_s=self._default_tool_timeout_s,
+                max_run_wall_s=self._max_run_wall_s,
+                on_event=self._on_event,
+                trigger_trust=plan["trigger_trust"],
+                tainted=bool(plan["tainted"]),
                 lease=batch["lease"],
                 acked_inbox_ids=acked_ids,
                 approval_channel=self._approval_channel,
                 now_fn=now_fn,
+                ensure_active=ensure_active,
+                cancel_event=self._cancel_event,
             ),
-            config=config,
+            **mode,
         )
 
     def start(self) -> None:
@@ -310,16 +361,6 @@ class AlwaysOnWorker:
         if self._task is not None:
             self._task.cancel()
             self._task = None
-
-
-def _format_wakeup_goal(batch: dict[str, Any]) -> str:
-    p = batch["primary"]
-    cnt = batch["coalesced_count"]
-    header = f"[WAKEUP source={p['source']} kind={p['kind']} coalesced={cnt}]"
-    if cnt <= 1:
-        return f"{header}\n{json.dumps(p['payload_json'])}"
-    items = [p["payload_json"], *(e["payload_json"] for e in batch["coalesced_items"])]
-    return f"{header}\nBatch payloads ({len(items)} events):\n{json.dumps(items)}"
 
 
 class DurableFlowContext:
@@ -354,9 +395,18 @@ class DurableFlowContext:
         governance: dict[str, Any] | None = None,
         tainted: bool = False,
     ) -> dict[str, Any]:
-        digest = hashlib.sha256(
-            json.dumps({"step_key": step_key, "prompt": prompt, "system_prompt": system_prompt}, sort_keys=True).encode("utf-8")
-        ).hexdigest()
+        registry = ToolRegistry(tools or [])
+        model_id = getattr(self._provider, "model_id", None) or getattr(self._provider, "model", None) or ""
+        digest = host_compute_step_digest(
+            {
+                "step_key": step_key,
+                "prompt": prompt,
+                "system_prompt": system_prompt,
+                "tools": registry.schemas(),
+                "governance": governance or {},
+                "model_id": str(model_id),
+            }
+        )
         run_id = f"{self._group_id}:{step_key}:{uuid.uuid4().hex[:6]}"
 
         async with self._sem:
@@ -377,7 +427,6 @@ class DurableFlowContext:
             if "MemoHit" in slot:
                 return {"output": slot["MemoHit"]["output_json"].get("output", ""), "memo_hit": True}
 
-            registry = ToolRegistry(tools or [])
             outcome = await drive_run(
                 DriveRunContext(
                     tenant_id=self._tenant_id,
@@ -398,13 +447,21 @@ class DurableFlowContext:
                     **({"governance": governance} if governance is not None else {}),
                 },
             )
+            if outcome["status"] == "suspended":
+                raise FlowSuspendedError(
+                    run_id=run_id,
+                    suspension_id=str(outcome.get("suspension_id", "")),
+                    suspension_kind=outcome.get("suspension_kind"),
+                    step_key=step_key,
+                    snapshot=outcome.get("snapshot"),
+                )
             out_text = outcome.get("output", "")
             usage = outcome.get("usage") or {}
             await self._store.complete_run(
                 {
                     "tenant_id": self._tenant_id,
                     "run_id": run_id,
-                    "status": "completed" if outcome["status"] == "completed" else "failed",
+                    "status": "completed" if outcome["status"] == "completed" else ("cancelled" if outcome["status"] == "cancelled" else "failed"),
                     "output_json": {"output": out_text},
                     "tokens_used": int(usage.get("total_tokens", 0)),
                     "cost_used_usd": 0.0,

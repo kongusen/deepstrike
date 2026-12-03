@@ -8,6 +8,10 @@ license = "MIT"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["cl100k"]
+cl100k = ["ds-kernel/cl100k"]
+
 [dependencies]
-ds-kernel = { path = "../ds-kernel" }
+ds-kernel = { path = "../ds-kernel", default-features = false }
 serde_json.workspace = true

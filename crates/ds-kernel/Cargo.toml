@@ -5,8 +5,12 @@ version.workspace = true
 edition.workspace = true
 license = "MIT"
 
+[features]
+default = ["cl100k"]
+cl100k = ["ds-tokenizer/cl100k"]
+
 [dependencies]
-ds-tokenizer.workspace = true
+ds-tokenizer = { path = "../ds-tokenizer", version = "0.3.0", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 compact_str.workspace = true

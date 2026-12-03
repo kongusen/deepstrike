@@ -17,6 +17,20 @@ pub enum SdkError {
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
 
+    /// The worker could not renew its lease mid-run; the run stopped before its next effect.
+    #[error("lease lost: {0}")]
+    LeaseLost(String),
+
+    /// A durable_flow step suspended awaiting human approval or external continuation.
+    #[error("durable_flow step '{step_key}' suspended on '{suspension_id}'")]
+    Suspended {
+        run_id: String,
+        suspension_id: String,
+        suspension_kind: ds_kernel::SuspensionKind,
+        step_key: String,
+        snapshot: Box<ds_kernel::KernelSnapshot>,
+    },
+
     #[error("{0}")]
     Other(String),
 }

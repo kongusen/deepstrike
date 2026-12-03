@@ -905,3 +905,292 @@ fn constraint_rate_limit_and_cancel_invariants() {
         Err(KernelFault::AlreadyTerminal)
     ));
 }
+
+/// Runs one deferred-approval turn whose provider reports real usage above the micro-compaction
+/// threshold, then returns the kernel parked on the approval together with its suspension id.
+fn suspend_after_reported_usage() -> (RunKernel, ds_kernel::SuspensionId) {
+    let mut cfg = base_config();
+    cfg.memory_index.clear();
+    cfg.skills.clear();
+    cfg.context.max_tokens = 4_000;
+    cfg.context.preserve_recent_units = 1;
+    cfg.context.preserved_tool_results = 0;
+
+    let (mut k, o1) = RunKernel::start(cfg, 1_000).unwrap();
+    let o2 = k
+        .step(
+            KernelInput::ProviderTurn {
+                effect_id: first_provider_effect_id(&o1),
+                turn: ProviderTurnResult {
+                    content: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "c_search".into(),
+                        name: "search".into(),
+                        arguments: json!({ "x": "logs" }),
+                    }],
+                    usage: None,
+                    replay_envelope: None,
+                },
+            },
+            1_010,
+        )
+        .unwrap();
+    let o3 = k
+        .step(
+            KernelInput::ToolResults {
+                effect_id: o2.effects[0].effect_id.clone(),
+                results: vec![ToolResultEnvelope::Inline {
+                    call_id: "c_search".into(),
+                    content: "log line ".repeat(300),
+                    is_error: false,
+                    error_kind: None,
+                }],
+            },
+            1_020,
+        )
+        .unwrap();
+    // The local estimate is far below the threshold; only the provider-reported 3000/4000
+    // (0.75 > micro 0.70) says the old search result must be compacted.
+    let o4 = k
+        .step(
+            KernelInput::ProviderTurn {
+                effect_id: first_provider_effect_id(&o3),
+                turn: ProviderTurnResult {
+                    content: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "c_mail".into(),
+                        name: "send_email".into(),
+                        arguments: json!({ "x": "ops" }),
+                    }],
+                    usage: Some(TokenUsage {
+                        input_tokens: 3_000,
+                        output_tokens: 10,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                    }),
+                    replay_envelope: None,
+                },
+            },
+            1_030,
+        )
+        .unwrap();
+    let susp_id = match &o4.effects[0].effect {
+        KernelEffect::Suspend(s) => s.suspension_id.clone(),
+        other => panic!("expected Suspend, got {other:?}"),
+    };
+    (k, susp_id)
+}
+
+fn approve_and_finish_tools(k: &mut RunKernel, susp_id: ds_kernel::SuspensionId) -> StepOutput {
+    let exec = k
+        .step(
+            KernelInput::SuspensionResolved {
+                suspension_id: susp_id,
+                resolution: SuspensionResolution::Approval {
+                    decisions: vec![ApprovalDecision {
+                        call_id: "c_mail".into(),
+                        approved: true,
+                        responder: "alice".into(),
+                        reason: None,
+                    }],
+                    abort_turn_on_deny: false,
+                },
+            },
+            2_000,
+        )
+        .unwrap();
+    k.step(
+        KernelInput::ToolResults {
+            effect_id: exec.effects[0].effect_id.clone(),
+            results: vec![ToolResultEnvelope::Inline {
+                call_id: "c_mail".into(),
+                content: "sent".into(),
+                is_error: false,
+                error_kind: None,
+            }],
+        },
+        2_010,
+    )
+    .unwrap()
+}
+
+fn provider_turns(out: &StepOutput) -> Vec<TurnMessage> {
+    out.effects
+        .iter()
+        .find_map(|e| match &e.effect {
+            KernelEffect::CallProvider(req) => Some(req.turns.clone()),
+            _ => None,
+        })
+        .expect("expected CallProvider effect")
+}
+
+#[test]
+fn suspend_restore_keeps_provider_reported_usage_for_compaction() {
+    let (mut k_a, susp_id) = suspend_after_reported_usage();
+    let snap_bytes = serde_json::to_vec(&k_a.snapshot()).unwrap();
+    let mut k_b = RunKernel::restore(serde_json::from_slice(&snap_bytes).unwrap()).unwrap();
+
+    let final_a = approve_and_finish_tools(&mut k_a, susp_id.clone());
+    let final_b = approve_and_finish_tools(&mut k_b, susp_id);
+
+    let turns_a = provider_turns(&final_a);
+    let compacted = turns_a.iter().any(|m| match m {
+        TurnMessage::Tool { call_id, content, .. } => {
+            call_id == "c_search" && !content.starts_with("log line")
+        }
+        _ => false,
+    });
+    assert!(compacted, "reported usage should have compacted the old search result");
+    assert_eq!(final_a, final_b, "restored run must render the same request as the uninterrupted one");
+}
+
+#[test]
+fn snapshot_without_observed_usage_field_still_restores() {
+    let (k, _) = suspend_after_reported_usage();
+    let mut value = serde_json::to_value(k.snapshot()).unwrap();
+    assert_eq!(value["last_observed_input_tokens"], json!(3_000));
+    value.as_object_mut().unwrap().remove("last_observed_input_tokens");
+
+    let legacy: KernelSnapshot = serde_json::from_value(value).unwrap();
+    assert_eq!(legacy.last_observed_input_tokens, None);
+    RunKernel::restore(legacy).expect("a v1 snapshot from before the field must still restore");
+}
+
+/// A turn whose dispatch mixes resource ops, a risk-checked call and a plain host call.
+fn dispatch_mixed_turn() -> (RunKernel, StepOutput) {
+    let mut cfg = base_config();
+    cfg.governance.rules.push(PermissionRule {
+        tool_pattern: "search".into(),
+        action: PermissionAction::AutoOrDefer,
+    });
+    let (mut k, o1) = RunKernel::start(cfg, 1_000).unwrap();
+    let out = k
+        .step(
+            KernelInput::ProviderTurn {
+                effect_id: first_provider_effect_id(&o1),
+                turn: ProviderTurnResult {
+                    content: "Working".into(),
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "toolu_skill".into(),
+                            name: "skill".into(),
+                            arguments: json!({ "name": "review" }),
+                        },
+                        ToolCall {
+                            id: "toolu_search".into(),
+                            name: "search".into(),
+                            arguments: json!({ "x": "r17" }),
+                        },
+                        ToolCall {
+                            id: "toolu_ticket".into(),
+                            name: "read_ticket".into(),
+                            arguments: json!({ "x": "T-1" }),
+                        },
+                    ],
+                    usage: None,
+                    replay_envelope: None,
+                },
+            },
+            1_010,
+        )
+        .unwrap();
+    (k, out)
+}
+
+fn settle_mixed_turn(k: &mut RunKernel, dispatched: &StepOutput) -> StepOutput {
+    let mut last = None;
+    for env in &dispatched.effects {
+        let input = match &env.effect {
+            KernelEffect::ResourceOp(ResourceOpRequest::ReadSkillBody { call_id, skill_name }) => {
+                KernelInput::ResourceResult {
+                    effect_id: env.effect_id.clone(),
+                    result: ResourceOpResult::SkillBody {
+                        call_id: call_id.clone(),
+                        skill_name: skill_name.clone(),
+                        body: "Checklist: verify IDs.".into(),
+                    },
+                }
+            }
+            KernelEffect::ExecuteTools { calls } => KernelInput::ToolResults {
+                effect_id: env.effect_id.clone(),
+                results: calls
+                    .iter()
+                    .map(|c| ToolResultEnvelope::Inline {
+                        call_id: c.call.id.clone(),
+                        content: format!("{} done", c.call.name),
+                        is_error: false,
+                        error_kind: None,
+                    })
+                    .collect(),
+            },
+            other => panic!("unexpected effect: {other:?}"),
+        };
+        last = Some(k.step(input, 1_020).unwrap());
+    }
+    last.expect("at least one effect")
+}
+
+#[test]
+fn checkpoint_before_dispatch_reissues_the_same_effects_and_continues_identically() {
+    let (mut uninterrupted, dispatched) = dispatch_mixed_turn();
+    assert_eq!(dispatched.effects.len(), 2, "one resource op and one ExecuteTools");
+    match &dispatched.effects[1].effect {
+        KernelEffect::ExecuteTools { calls } => {
+            let flags: Vec<(&str, bool)> = calls
+                .iter()
+                .map(|c| (c.call.id.as_str(), c.requires_risk_check))
+                .collect();
+            assert_eq!(flags, vec![("toolu_search", true), ("toolu_ticket", false)]);
+        }
+        other => panic!("expected ExecuteTools, got {other:?}"),
+    }
+
+    // Checkpoint taken after the effects were emitted but before any of them ran; a host
+    // that crashed mid-dispatch restores it in another process.
+    let json = serde_json::to_string(&uninterrupted.snapshot()).unwrap();
+    let mut restored = RunKernel::restore(serde_json::from_str(&json).unwrap()).unwrap();
+    let reissued = restored.outstanding_effects().unwrap();
+    assert_eq!(reissued.phase, RunPhase::AwaitingHost);
+    assert_eq!(reissued.effects, dispatched.effects, "same effect ids, call ids and risk flags");
+
+    let next_a = settle_mixed_turn(&mut uninterrupted, &dispatched);
+    let next_b = settle_mixed_turn(&mut restored, &reissued);
+    assert_eq!(
+        serde_json::to_value(&next_a.effects).unwrap(),
+        serde_json::to_value(&next_b.effects).unwrap(),
+        "the restored run must render the same next provider request"
+    );
+    assert_eq!(
+        serde_json::to_value(uninterrupted.snapshot()).unwrap(),
+        serde_json::to_value(restored.snapshot()).unwrap()
+    );
+}
+
+#[test]
+fn outstanding_effects_only_reissues_host_effects() {
+    let (mut k, _) = RunKernel::start(base_config(), 1_000).unwrap();
+    match k.outstanding_effects() {
+        Err(KernelFault::UnexpectedInput { phase, .. }) => assert_eq!(phase, "awaiting_provider"),
+        other => panic!("a pending provider call cannot be re-issued, got {other:?}"),
+    }
+
+    let (mut k, dispatched) = dispatch_mixed_turn();
+    settle_mixed_turn(&mut k, &dispatched);
+    assert!(
+        k.outstanding_effects().is_err(),
+        "once the tools settled the kernel waits on the provider again"
+    );
+}
+
+#[test]
+fn snapshot_without_risk_check_ids_still_restores() {
+    let (k, _) = dispatch_mixed_turn();
+    let mut snap = serde_json::to_value(k.snapshot()).unwrap();
+    let pending = snap["turn_settlement"]["pending_effects"].as_object_mut().unwrap();
+    for kind in pending.values_mut() {
+        kind.as_object_mut().unwrap().remove("risk_check_call_ids");
+    }
+    let mut restored = RunKernel::restore(serde_json::from_value(snap).unwrap()).unwrap();
+    let reissued = restored.outstanding_effects().unwrap();
+    assert!(reissued.effects.iter().any(|e| matches!(e.effect, KernelEffect::ExecuteTools { .. })));
+}

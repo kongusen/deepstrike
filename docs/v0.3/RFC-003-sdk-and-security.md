@@ -22,23 +22,26 @@ sdks/{typescript,python}/
 ## 2. 核心驱动：300 行 `RunDriver` 与 `AlwaysOnWorker`
 
 ### 2.1 `RunDriver`
-- 接收 `RunConfig` 或 `(KernelSnapshot, KernelInput)`，循环执行 `step()`；
+- 接收 `RunConfig` 或 `(KernelSnapshot, KernelInput)`，通过 `ds_runtime::host_plan` 共享规划循环执行 `step()`；
+- 支持显式合作取消（`AbortSignal` / `asyncio.Event` / `CancelToken` → `KernelInput::Cancel`）、单工具超时 `timeoutMs`/`timeout_s`、运行总墙钟超时 `maxRunWallMs`、以及结构化事件流 `RunEvent`（`streamAgent` / `createOtelEventSink`）；
+- 对 `write_irreversible` 工具接入 `tool_effect_journal` 两阶段幂等日志（`beginToolEffect` / `finishToolEffect`），重放时遇未知在途态返回 `[EFFECT_OUTCOME_UNKNOWN]` 而非盲目重放副作用；
+- 持有租约的 run 在派发 `write_irreversible` 工具前保存检查点（`saveRunCheckpoint`）；Worker 重试同一唤醒时先查检查点，有则以 `driveRun(ctx, { mode: "checkpoint", snapshot })` 从派发点继续，调用保持原 id，日志才能识别（见 RFC-002 §2.11）；
 - 并行调度单轮内多个独立 `EffectEnvelope`（`ExecuteTools` + `ResourceOp`）；
 - 遇到 `StepOutput.phase == "Suspended"` 时，调用 `store.commitSuspension(...)` 原子落盘并立即退出进程周期（0 Token 等待）；
 - 超过内联阈值（默认 8KB）的工具输出先经 `store.putBlob()` 写入 `BlobStore`，只将 `External { blob_ref, sha256, byte_len, preview }` 送入内核。
 
-### 2.2 `AlwaysOnWorker`（守护进程 + Serverless `tickOnce` 双形态）
-1. **Inbox 消费者**：`claimNextWakeup` → 启动租约心跳（`leaseMs / 3`）→ 执行 **Pre-Wake 0-Token Filter**（如 ETag/Hash 未变则直接 ack 休眠）→ 决定恢复 `Suspension` 还是开新 Run（`fresh_per_wake` / `thread_scoped`）→ `driveRun` → `completeRun` 或由 `commitSuspension` 提交挂起。
-2. **Timer & Timeout 巡检器**：定期执行 `pollDueTimers` 与 `pollExpiredSuspensions`，将到期触发转化为标准 Inbox 事件。
-3. **Outbox 投递器**：定期拉取 `pollDueOutbox`，按通道发送后原子执行 `markOutboxDelivered`（回写 `comms_history`）。
+### 2.2 `AlwaysOnWorker` 与共享 `RuntimeScheduler`
+1. **单 Runtime 共享调度器**：`AgentRuntime.start()` 启动单一调度循环，统一执行全局 `pollDueTimers` 与 `pollExpiredSuspensions`、通过 `claimNextReadyWakeup` 跨已挂载 Agent 按并发上限领取唤醒，并在进程内 `inbox.push` / `resolveApproval` 时即时唤醒（零 500ms 轮询延迟）。
+2. **租约护栏与 `Pre-Wake`**：领取批次后启动租约心跳（`leaseMs / 3`，续约失败立即以 `LeaseLostError` 中止 Run）→ 执行 **Pre-Wake 0-Token Filter** → 经 `hostPlanWakeup` 生成确定性 `run_id = run:inbox:{event_id}` 与启动/恢复计划 → `driveRun` → `completeRun` 或 `commitSuspension`。
+3. **Outbox 投递器**：定期调用 `claimDueOutbox` 领取**本 agent** 的到期消息（领取后置为 `sending`，领取期内其他 worker 拿不到，超时未标记则可被重新领取），按通道发送后原子执行 `markOutboxDelivered`（回写 `comms_history`），失败则 `markOutboxFailed` 退回 `queued` 等待重试；部分配置通过 `hostMergeOutboxPolicy` 保留默认 Start-Quiet 配额。
 
 ---
 
 ## 3. 代码级 Durable Flow（~200 行，无镜像 DAG）
 
 宿主动态流程直接基于语言原生 `async/await` 与 `ds-runtime` 的 **`RunGroup` + `Step Memoization`**：
-- `ctx.agent(stepKey, prompt, opts)` 计算 `inputDigest = sha256(canonical({ prompt, model, toolsDigest, opts }))`；
-- 命中 `lookupStepMemo` 直接 0 Token 返回历史结果；
+- `ctx.agent(stepKey, prompt, opts)` 通过 `hostComputeStepDigest` 计算纳入 `step_key`、`prompt`、`system_prompt`、`tools`、`governance` 与 `model_id` 的规范 SHA-256 摘要；
+- 命中 `lookupStepMemo` 直接 0 Token 返回历史结果；遇到审批挂起抛出 `FlowSuspendedError` / `SdkError::Suspended`（不误标 `failed`）；
 - 未命中则申请 `RunGroup` 并发与预算槽位，执行 `driveRun` 后原子记录缓存；
 - 彻底消除 0.2.x 将 JS/Py 控制流镜像为 Rust DAG 引发的并发与恢复错位 Bug。
 

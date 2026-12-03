@@ -5,9 +5,14 @@ version.workspace = true
 edition.workspace = true
 license = "MIT"
 
+[features]
+default = ["sqlite"]
+sqlite = ["dep:ds-store-sqlite"]
+
 [dependencies]
 ds-kernel = { path = "../../crates/ds-kernel" }
 ds-runtime = { path = "../../crates/ds-runtime" }
+ds-store-sqlite = { path = "../../crates/ds-store-sqlite", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -16,3 +21,6 @@ async-trait.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 reqwest.workspace = true
+
+[dev-dependencies]
+ds-store-sqlite = { path = "../../crates/ds-store-sqlite" }

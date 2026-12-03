@@ -131,6 +131,7 @@ CREATE TABLE IF NOT EXISTS outbox_messages (
     sent_at            INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_due ON outbox_messages(status, not_before);
+CREATE INDEX IF NOT EXISTS idx_outbox_claim ON outbox_messages(tenant_id, agent_id, status, not_before);
 CREATE INDEX IF NOT EXISTS idx_outbox_dedupe ON outbox_messages(tenant_id, agent_id, dedupe_key, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS memory_documents (
@@ -182,4 +183,33 @@ CREATE TABLE IF NOT EXISTS audit_events (
     payload_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_agent_ts ON audit_events(tenant_id, agent_id, ts);
+
+CREATE TABLE IF NOT EXISTS tool_effect_journal (
+    tenant_id            TEXT NOT NULL DEFAULT 'default',
+    run_id               TEXT NOT NULL,
+    call_id              TEXT NOT NULL,
+    tool_name            TEXT NOT NULL,
+    args_sha256          TEXT NOT NULL,
+    side_effect          TEXT NOT NULL,
+    status               TEXT NOT NULL,
+    result_envelope_json TEXT,
+    claim_generation     INTEGER,
+    created_at           INTEGER NOT NULL,
+    updated_at           INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, run_id, call_id)
+);
+
+-- Kernel snapshot of a running run, saved before it dispatches irreversible effects.
+-- Deleted when the run completes or suspends.
+CREATE TABLE IF NOT EXISTS run_checkpoints (
+    tenant_id           TEXT NOT NULL DEFAULT 'default',
+    run_id              TEXT NOT NULL,
+    agent_id            TEXT NOT NULL,
+    tainted             INTEGER NOT NULL DEFAULT 0,
+    snapshot_schema_ver INTEGER NOT NULL,
+    snapshot_blob       BLOB NOT NULL,
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, run_id)
+);
 "#;

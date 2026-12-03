@@ -1,19 +1,50 @@
-import { createHash, randomUUID } from "node:crypto";
-import { driveRun } from "./driver.js";
-import type { AgentStore, BlobStore } from "./native.js";
+import { randomUUID } from "node:crypto";
+import { driveRun, type DriveRunMode } from "./driver.js";
+import type { RunEvent } from "./events.js";
+import {
+  hostComputeStepDigest,
+  hostDeriveWakeupRunId,
+  hostMergeOutboxPolicy,
+  hostPlanWakeup,
+  type AgentStore,
+  type BlobStore,
+} from "./native.js";
 import { createAlwaysOnTools, ToolRegistry } from "./tools.js";
 import type {
-  ApprovalDecision,
   GovernancePolicy,
   LLMProvider,
   OutboxMessageRecord,
   OutboxPolicy,
   RiskClassifier,
-  RunConfig,
   RunOutcome,
+  SkillMetadata,
   ToolDef,
   WakeupBatch,
 } from "./types.js";
+
+export class FlowSuspendedError extends Error {
+  readonly runId: string;
+  readonly suspensionId: string;
+  readonly suspensionKind: unknown;
+  readonly stepKey: string;
+  readonly snapshot: unknown;
+
+  constructor(opts: {
+    runId: string;
+    suspensionId: string;
+    suspensionKind: unknown;
+    stepKey: string;
+    snapshot: unknown;
+  }) {
+    super(`durableFlow step '${opts.stepKey}' suspended on '${opts.suspensionId}'`);
+    this.name = "FlowSuspendedError";
+    this.runId = opts.runId;
+    this.suspensionId = opts.suspensionId;
+    this.suspensionKind = opts.suspensionKind;
+    this.stepKey = opts.stepKey;
+    this.snapshot = opts.snapshot;
+  }
+}
 
 export interface AlwaysOnWorkerOptions {
   tenantId?: string;
@@ -25,18 +56,36 @@ export interface AlwaysOnWorkerOptions {
   systemPrompt?: string;
   directives?: string[];
   tools?: ToolDef[];
+  skills?: SkillMetadata[];
   governance?: GovernancePolicy;
-  outboxPolicy?: OutboxPolicy;
+  outboxPolicy?: Partial<OutboxPolicy>;
   riskClassifier?: RiskClassifier;
   riskClassifierTimeoutMs?: number;
+  defaultToolTimeoutMs?: number;
+  maxRunWallMs?: number;
+  onEvent?: (event: RunEvent) => void;
+  cancelSignal?: AbortSignal;
   /** Optional 0-token Pre-Wake filter: return false to ack and stay asleep without invoking LLM. */
   shouldWake?: (batch: WakeupBatch) => Promise<boolean> | boolean;
   /** Optional outbound delivery hook for Outbox messages. */
   deliver?: (msg: OutboxMessageRecord) => Promise<void>;
   leaseMs?: number;
+  /** How often a running wakeup renews its lease. Default: a third of `leaseMs`, at least 1 s. */
+  leaseRenewIntervalMs?: number;
   pollIntervalMs?: number;
   approvalChannel?: string;
   now?: () => number;
+}
+
+/**
+ * The worker could not renew its lease mid-run, so another worker may now own the agent.
+ * The run was stopped before its next effect; the wakeup is retried once the lease is free.
+ */
+export class LeaseLostError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "LeaseLostError";
+  }
 }
 
 export class AlwaysOnWorker {
@@ -50,12 +99,7 @@ export class AlwaysOnWorker {
   constructor(private readonly opts: AlwaysOnWorkerOptions) {
     this.tenantId = opts.tenantId ?? "default";
     this.workerId = opts.workerId ?? `worker-${randomUUID().slice(0, 8)}`;
-    this.outboxPolicy = opts.outboxPolicy ?? {
-      dedupe_window_ms: 24 * 3600 * 1000,
-      max_per_day: 2,
-      max_per_hour: 1,
-      default_batch_key: "daily-digest",
-    };
+    this.outboxPolicy = hostMergeOutboxPolicy(opts.outboxPolicy);
     this.leaseMs = opts.leaseMs ?? 30_000;
   }
 
@@ -79,94 +123,140 @@ export class AlwaysOnWorker {
     });
 
     if (batch) {
-      woke = true;
-      const ackedIds = [batch.primary.id, ...batch.coalesced_items.map((e) => e.id)];
-      let lease = batch.lease;
-      const renewTimer = setInterval(() => {
-        this.opts.store
-          .renewLease({ lease, extend_ms: this.leaseMs, now_ms: clock() })
-          .then((next) => {
-            lease = next;
-          })
-          .catch(() => {});
-      }, Math.max(1_000, Math.floor(this.leaseMs / 3)));
+      const execRes = await this.executeClaimedBatch(batch, nowOverride);
+      woke = execRes.woke;
+      outcome = execRes.outcome;
+    }
 
-      try {
-        const allowWake = this.opts.shouldWake ? await this.opts.shouldWake(batch) : true;
-        if (!allowWake) {
-          await this.opts.store.ackWakeup({
+    const deliveredOutbox = await this.drainOutbox(nowOverride);
+    return { woke, outcome, deliveredOutbox };
+  }
+
+  /** Execute a batch that has already been claimed (used by `tickOnce` and shared `RuntimeScheduler`). */
+  async executeClaimedBatch(
+    batch: WakeupBatch,
+    nowOverride?: number,
+  ): Promise<{ woke: boolean; outcome?: RunOutcome }> {
+    const clock = nowOverride !== undefined ? () => nowOverride : (this.opts.now ?? Date.now);
+    const ackedIds = [batch.primary.id, ...batch.coalesced_items.map((e) => e.id)];
+    let lease = batch.lease;
+    const leaseGuard = new AbortController();
+    const renewTimer = setInterval(() => {
+      this.opts.store
+        .renewLease({ lease, extend_ms: this.leaseMs, now_ms: clock() })
+        .then((next) => {
+          lease = next;
+        })
+        .catch((err) => {
+          // Another worker may own this agent now: stop the run before it dispatches more effects.
+          clearInterval(renewTimer);
+          const reason = err instanceof Error ? err.message : String(err);
+          leaseGuard.abort(
+            new LeaseLostError(`lost the lease on agent '${this.opts.agentId}': ${reason}`, { cause: err }),
+          );
+        });
+    }, this.opts.leaseRenewIntervalMs ?? Math.max(1_000, Math.floor(this.leaseMs / 3)));
+
+    let outcome: RunOutcome | undefined;
+    try {
+      const allowWake = this.opts.shouldWake ? await this.opts.shouldWake(batch) : true;
+      if (!allowWake) {
+        await this.opts.store.ackWakeup({
+          lease,
+          event_ids: ackedIds,
+          release_lease: true,
+          now_ms: clock(),
+        });
+      } else {
+        outcome = await this.executeWakeupBatch(batch, ackedIds, clock, leaseGuard.signal);
+        if (outcome.status !== "suspended") {
+          await this.opts.store.completeRun({
+            tenant_id: this.tenantId,
+            run_id: outcome.runId,
+            status: outcome.status,
+            output_json: { output: outcome.output ?? "", reason: outcome.reason },
+            tokens_used: Number((outcome.usage as { total_tokens?: number })?.total_tokens ?? 0),
+            cost_used_usd: 0,
             lease,
-            event_ids: ackedIds,
-            release_lease: true,
+            acked_inbox_ids: ackedIds,
             now_ms: clock(),
           });
-        } else {
-          outcome = await this.executeWakeupBatch(batch, ackedIds, clock);
-          if (outcome.status !== "suspended") {
-            await this.opts.store.completeRun({
-              tenant_id: this.tenantId,
-              run_id: outcome.runId,
-              status: outcome.status,
-              output_json: { output: outcome.output ?? "", reason: outcome.reason },
-              tokens_used: Number((outcome.usage as { total_tokens?: number })?.total_tokens ?? 0),
-              cost_used_usd: 0,
-              lease,
-              acked_inbox_ids: ackedIds,
-              now_ms: clock(),
-            });
-          }
         }
-      } catch (err) {
-        await this.opts.store.nackWakeup({
+      }
+      return { woke: true, outcome };
+    } catch (err) {
+      // Best effort: after a lost lease the nack is fenced off, and its error must not hide
+      // why the run stopped. An event that is not nacked is retried once its lease expires.
+      await this.opts.store
+        .nackWakeup({
           lease,
           event_ids: ackedIds,
           error: err instanceof Error ? err.message : String(err),
           retry_after_ms: 5_000,
           release_lease: true,
           now_ms: clock(),
-        });
-        throw err;
-      } finally {
-        clearInterval(renewTimer);
-      }
+        })
+        .catch(() => {});
+      throw err;
+    } finally {
+      clearInterval(renewTimer);
     }
+  }
 
+  /** Claim and deliver due outbox messages for this agent. */
+  async drainOutbox(nowOverride?: number): Promise<number> {
+    if (!this.opts.deliver) return 0;
+    const clock = nowOverride !== undefined ? () => nowOverride : (this.opts.now ?? Date.now);
     let deliveredOutbox = 0;
-    if (this.opts.deliver) {
-      const due = await this.opts.store.pollDueOutbox(clock(), 20);
-      for (const msg of due) {
-        try {
-          await this.opts.deliver(msg);
-          await this.opts.store.markOutboxDelivered({
-            tenant_id: this.tenantId,
-            message_id: msg.id,
-            now_ms: clock(),
-          });
-          deliveredOutbox += 1;
-        } catch {
-          await this.opts.store.markOutboxFailed({
-            tenant_id: this.tenantId,
-            message_id: msg.id,
-            retry_after_ms: 60_000,
-            now_ms: clock(),
-          });
-        }
+    const due = await this.opts.store.claimDueOutbox({
+      tenant_id: this.tenantId,
+      agent_id: this.opts.agentId,
+      now_ms: clock(),
+      limit: 20,
+    });
+    for (const msg of due) {
+      try {
+        await this.opts.deliver(msg);
+        await this.opts.store.markOutboxDelivered({
+          tenant_id: this.tenantId,
+          message_id: msg.id,
+          now_ms: clock(),
+        });
+        deliveredOutbox += 1;
+      } catch {
+        await this.opts.store.markOutboxFailed({
+          tenant_id: this.tenantId,
+          message_id: msg.id,
+          retry_after_ms: 60_000,
+          now_ms: clock(),
+        });
       }
     }
-
-    return { woke, outcome, deliveredOutbox };
+    return deliveredOutbox;
   }
 
   private async executeWakeupBatch(
     batch: WakeupBatch,
     ackedIds: string[],
     nowFn: () => number,
+    signal: AbortSignal,
   ): Promise<RunOutcome> {
-    const isSuspensionResume = batch.primary.kind === "suspension_resolved";
-    const runId = isSuspensionResume
-      ? String(batch.primary.payload_json.run_id ?? `run-${randomUUID()}`)
-      : `run-${randomUUID()}`;
+    // Every attempt at this wakeup drives the same run. If an earlier attempt was interrupted
+    // after checkpointing, continue from there: its calls keep their ids, so the effect journal
+    // recognises the ones that already started.
+    const derivedRunId = hostDeriveWakeupRunId(batch);
+    const checkpoint = await this.opts.store.loadRunCheckpoint(this.tenantId, derivedRunId);
 
+    let loaded: Awaited<ReturnType<AgentStore["loadSuspension"]>> = null;
+    if (batch.primary.kind === "suspension_resolved" && !checkpoint) {
+      const suspId = String(batch.primary.payload_json.suspension_id ?? "");
+      loaded = await this.opts.store.loadSuspension(this.tenantId, suspId);
+      if (!loaded) {
+        throw new Error(`Suspended run not found for suspension_id='${suspId}'`);
+      }
+    }
+
+    const runId = loaded?.run_id ?? derivedRunId;
     const alwaysOnTools = createAlwaysOnTools(this.opts.store, {
       tenantId: this.tenantId,
       agentId: this.opts.agentId,
@@ -175,102 +265,63 @@ export class AlwaysOnWorker {
       now: nowFn,
     });
     const registry = new ToolRegistry([...(this.opts.tools ?? []), ...alwaysOnTools]);
-    const untrusted = batch.primary.source === "webhook" || batch.primary.source === "email";
 
-    if (isSuspensionResume) {
-      const suspId = String(batch.primary.payload_json.suspension_id ?? "");
-      const loaded = await this.opts.store.loadSuspension(this.tenantId, suspId);
-      if (!loaded) throw new Error(`Suspended run not found for suspension_id='${suspId}'`);
+    // Only a run that starts from scratch needs memory and skills for its prompt.
+    const fresh = !checkpoint && !loaded;
+    const memoryIndex = fresh ? await this.opts.store.listMemoryIndex(this.tenantId, this.opts.agentId) : [];
+    const storeSkills = fresh ? await this.opts.store.listSkillCatalog(this.tenantId, this.opts.agentId) : [];
+    const skills = storeSkills.length > 0 ? storeSkills : (this.opts.skills ?? []);
 
-      const p = batch.primary.payload_json;
-      let resolution: unknown;
-      if (p.timed_out) {
-        resolution = { kind: "timed_out", reason: "suspension expired" };
-      } else if (Array.isArray(p.decisions)) {
-        resolution = {
-          kind: "approval",
-          decisions: p.decisions as ApprovalDecision[],
-          abort_turn_on_deny: Boolean(p.abort_turn_on_deny),
-        };
-      } else if (p.external_tool_result) {
-        resolution = { kind: "external_tool_result", result: p.external_tool_result };
-      } else {
-        throw new Error(`Unsupported suspension_resolved payload for '${suspId}'`);
-      }
-
-      return driveRun(
-        {
-          tenantId: this.tenantId,
-          agentId: this.opts.agentId,
-          runId: loaded.run_id,
-          provider: this.opts.provider,
-          tools: registry,
-          store: this.opts.store,
-          blobStore: this.opts.blobStore,
-          riskClassifier: this.opts.riskClassifier,
-          riskClassifierTimeoutMs: this.opts.riskClassifierTimeoutMs,
-          triggerTrust: untrusted ? "untrusted_external" : "trusted",
-          tainted: loaded.tainted,
-          lease: batch.lease,
-          ackedInboxIds: ackedIds,
-          approvalChannel: this.opts.approvalChannel,
-          now: nowFn,
-        },
-        {
-          mode: "resume",
-          snapshot: loaded.snapshot,
-          input: { type: "suspension_resolved", suspension_id: suspId, resolution },
-        },
-      );
-    }
-
-    const memoryIndex = await this.opts.store.listMemoryIndex(this.tenantId, this.opts.agentId);
-    const skills = await this.opts.store.listSkillCatalog(this.tenantId, this.opts.agentId);
-    const goal =
-      typeof batch.primary.payload_json.goal === "string"
-        ? batch.primary.payload_json.goal
-        : formatWakeupGoal(batch);
-
-    await this.opts.store.createRun({
+    const plan = hostPlanWakeup({
       tenant_id: this.tenantId,
-      run_id: runId,
       agent_id: this.opts.agentId,
-      spawn_depth: 0,
-      tainted: untrusted,
-      now_ms: nowFn(),
-    });
-
-    const config: RunConfig = {
-      run_id: runId,
-      goal,
+      batch,
+      suspension: loaded ?? undefined,
+      checkpoint,
       system_prompt: this.opts.systemPrompt ?? "You are an always-on assistant.",
       directives: this.opts.directives ?? [],
       memory_index: memoryIndex,
-      memory_writes_enabled: true,
       skills,
       tools: registry.schemas(),
-      governance: this.opts.governance,
-    };
+      governance: this.opts.governance ?? {},
+      now_ms: nowFn(),
+    });
+
+    let mode: DriveRunMode;
+    if (plan.mode === "start") {
+      // Idempotent: a retry after a failure before any checkpoint starts the run over.
+      await this.opts.store.createRun(plan.create_run_cmd);
+      mode = { mode: "start", config: plan.config };
+    } else if (plan.mode === "resume") {
+      mode = { mode: "resume", snapshot: plan.snapshot, input: plan.input };
+    } else {
+      mode = { mode: "checkpoint", snapshot: plan.snapshot };
+    }
 
     return driveRun(
       {
         tenantId: this.tenantId,
         agentId: this.opts.agentId,
-        runId,
+        runId: plan.run_id,
         provider: this.opts.provider,
         tools: registry,
         store: this.opts.store,
         blobStore: this.opts.blobStore,
         riskClassifier: this.opts.riskClassifier,
         riskClassifierTimeoutMs: this.opts.riskClassifierTimeoutMs,
-        triggerTrust: untrusted ? "untrusted_external" : "trusted",
-        tainted: untrusted,
+        defaultToolTimeoutMs: this.opts.defaultToolTimeoutMs,
+        maxRunWallMs: this.opts.maxRunWallMs,
+        onEvent: this.opts.onEvent,
+        triggerTrust: plan.trigger_trust,
+        tainted: plan.tainted,
         lease: batch.lease,
         ackedInboxIds: ackedIds,
         approvalChannel: this.opts.approvalChannel,
         now: nowFn,
+        signal,
+        cancelSignal: this.opts.cancelSignal,
       },
-      { mode: "start", config },
+      mode,
     );
   }
 
@@ -379,9 +430,19 @@ export async function durableFlow<R>(
 
   const ctx: DurableFlowContext = {
     async agent(stepKey, prompt, stepOpts) {
-      const digest = createHash("sha256")
-        .update(JSON.stringify({ stepKey, prompt, systemPrompt: stepOpts?.systemPrompt ?? "" }))
-        .digest("hex");
+      const registry = new ToolRegistry(stepOpts?.tools ?? []);
+      const modelId =
+        (opts.provider as { modelId?: string; model?: string }).modelId ??
+        (opts.provider as { modelId?: string; model?: string }).model ??
+        "";
+      const digest = hostComputeStepDigest({
+        step_key: stepKey,
+        prompt,
+        system_prompt: stepOpts?.systemPrompt ?? "You are a focused task agent.",
+        tools: registry.schemas(),
+        governance: stepOpts?.governance ?? {},
+        model_id: modelId,
+      });
       const runId = `${opts.groupId}:${stepKey}:${randomUUID().slice(0, 6)}`;
 
       return withSemaphore(async () => {
@@ -403,7 +464,6 @@ export async function durableFlow<R>(
           return { output: hit?.output ?? "", memoHit: true };
         }
 
-        const registry = new ToolRegistry(stepOpts?.tools ?? []);
         const outcome = await driveRun(
           {
             tenantId,
@@ -429,10 +489,19 @@ export async function durableFlow<R>(
         );
 
         const outText = outcome.output ?? "";
+        if (outcome.status === "suspended") {
+          throw new FlowSuspendedError({
+            runId,
+            suspensionId: outcome.suspensionId ?? "",
+            suspensionKind: outcome.suspensionKind,
+            stepKey,
+            snapshot: outcome.snapshot,
+          });
+        }
         await opts.store.completeRun({
           tenant_id: tenantId,
           run_id: runId,
-          status: outcome.status === "completed" ? "completed" : "failed",
+          status: outcome.status === "completed" ? "completed" : outcome.status === "cancelled" ? "cancelled" : "failed",
           output_json: { output: outText },
           tokens_used: Number((outcome.usage as { total_tokens?: number })?.total_tokens ?? 0),
           cost_used_usd: 0,

@@ -107,6 +107,55 @@ test("WASM AutoOrDefer timeout fail-closed -> snapshot -> brand-new WasmKernelRu
   assert.equal(executed, 1);
 });
 
+test("WASM run without a suspensionStore returns a snapshot that resume() continues", async () => {
+  let executed = 0;
+  const tool = {
+    schema: { name: "publish_pkg", description: "Publish", parameters: { type: "object", properties: {} } },
+    trustTier: "host_trusted",
+    sideEffect: "write_irreversible",
+    execute: async () => {
+      executed += 1;
+      return "published";
+    },
+  };
+  const governance = { rules: [{ tool_pattern: "publish_pkg", action: "defer" }] };
+
+  const agent1 = createWasmAgent({
+    runtime: await loadWasmRuntime(wasmBytes),
+    model: new ReplayProvider([
+      { content: "", tool_calls: [{ id: "wp1", name: "publish_pkg", arguments: {} }] },
+    ]),
+    tools: [tool],
+    governance,
+  });
+  const susp = await agent1.run("Publish package");
+  assert.equal(susp.status, "suspended");
+  assert.ok(susp.snapshot, "a storeless suspension must return its snapshot");
+  assert.equal(executed, 0);
+
+  // Host-owned persistence, then a brand-new runtime (isolate eviction).
+  const persisted = JSON.parse(JSON.stringify(susp.snapshot));
+  const agent2 = createWasmAgent({
+    runtime: await loadWasmRuntime(wasmBytes),
+    model: new ReplayProvider([{ content: "Published.", tool_calls: [] }]),
+    tools: [tool],
+    governance,
+  });
+  const done = await agent2.resume({
+    runId: susp.runId,
+    snapshot: persisted,
+    suspensionId: susp.suspensionId,
+    resolution: {
+      kind: "approval",
+      decisions: [{ call_id: "wp1", approved: true, responder: "release-eng" }],
+      abort_turn_on_deny: false,
+    },
+  });
+  assert.equal(done.status, "completed");
+  assert.equal(done.output, "Published.");
+  assert.equal(executed, 1);
+});
+
 test("Cross-Target Native vs WASM differential invariance produces byte-identical PreparedRequest & KernelSnapshot", async () => {
   const rt = await loadWasmRuntime(wasmBytes);
   const now = 1_767_800_000_000;
@@ -164,4 +213,111 @@ test("WASM SDK matches shared provider_protocol_cases.json normalization fixture
       assert.equal(out.content, c.expected_content, c.name);
     }
   }
+});
+
+test("WASM lite build is < 1.5 MB, uses heuristic tokenizer, and emits TokenizerMismatch on cross-restore", async () => {
+  const litePath = resolve(here, "../native/ds_bindings_wasm_lite.wasm");
+  const liteBytes = readFileSync(litePath);
+  assert.ok(liteBytes.byteLength < 1_500_000, `expected lite wasm < 1.5 MB, got ${liteBytes.byteLength}`);
+
+  const fullRt = await loadWasmRuntime(wasmBytes);
+  const liteRt = await loadWasmRuntime(liteBytes);
+  const cfg = {
+    run_id: "tok-run-1",
+    goal: "Check tokenizer metadata",
+    system_prompt: "Test",
+    tools: [{ name: "deploy", description: "Deploy", parameters: { type: "object", properties: {} } }],
+    governance: { rules: [{ tool_pattern: "deploy", action: "defer" }] },
+  };
+
+  // Start run with full cl100k WASM and suspend before resume in lite WASM
+  const { kernel: fk, initialStep: fInit } = WasmRunKernelHandle.start(fullRt, cfg, 1_767_800_000_000);
+  const fSnapFull = fk.snapshot();
+  assert.equal(fSnapFull.tokenizer_id, "cl100k");
+  const suspStep = fk.step(
+    {
+      type: "provider_turn",
+      effect_id: fInit.effects[0].effect_id,
+      turn: { content: "", tool_calls: [{ id: "c1", name: "deploy", arguments: {} }] },
+    },
+    1_767_800_000_010,
+  );
+  assert.equal(suspStep.phase, "suspended");
+  const suspSpec = suspStep.effects.find((e) => e.effect.type === "suspend").effect;
+  const fullSnap = fk.snapshot();
+  fk.free();
+
+  // Start fresh run in lite WASM to verify heuristic tokenizer_id
+  const { kernel: lkCheck } = WasmRunKernelHandle.start(liteRt, cfg, 1_767_800_000_000);
+  assert.equal(lkCheck.snapshot().tokenizer_id, "heuristic");
+  lkCheck.free();
+
+  // Restore cl100k snapshot in lite WASM and step once -> must emit TokenizerMismatch observation
+  const lk = WasmRunKernelHandle.restore(liteRt, fullSnap);
+  const resStep = lk.step(
+    {
+      type: "suspension_resolved",
+      suspension_id: suspSpec.suspension_id,
+      resolution: {
+        kind: "approval",
+        decisions: [{ call_id: "c1", approved: true, responder: "ops" }],
+        abort_turn_on_deny: false,
+      },
+    },
+    1_767_800_000_020,
+  );
+  lk.free();
+  assert.ok(
+    (resStep.observations ?? []).some(
+      (o) =>
+        o.kind === "tokenizer_mismatch" &&
+        o.snapshot_tokenizer === "cl100k" &&
+        o.runtime_tokenizer === "heuristic",
+    ),
+    `expected tokenizer_mismatch observation, got ${JSON.stringify(resStep.observations)}`,
+  );
+});
+
+test("WASM cancelSignal transitions to cancelled and tool timeoutMs returns recoverable error", async () => {
+  const rt = await loadWasmRuntime(wasmBytes);
+  const ctrl = new AbortController();
+  setTimeout(() => ctrl.abort("user_requested"), 25);
+  const cancelAgent = createWasmAgent({
+    runtime: rt,
+    model: {
+      async complete() {
+        await new Promise((r) => setTimeout(r, 400));
+        return { content: "late", tool_calls: [] };
+      },
+    },
+  });
+  const cancelled = await cancelAgent.run("Cancel me", "wasm-cancel-1", { cancelSignal: ctrl.signal });
+  assert.equal(cancelled.status, "cancelled");
+
+  const slowTool = {
+    schema: { name: "slow_op", description: "Slow", parameters: { type: "object", properties: {} } },
+    trustTier: "host_trusted",
+    sideEffect: "read_only",
+    timeoutMs: 40,
+    execute: async () => {
+      await new Promise((r) => setTimeout(r, 350));
+      return "ok";
+    },
+  };
+  const timeoutAgent = createWasmAgent({
+    runtime: rt,
+    model: new ReplayProvider([
+      { content: "", tool_calls: [{ id: "wt1", name: "slow_op", arguments: {} }] },
+      (req) => {
+        const lastTool = req.turns.filter((m) => m.role === "tool").pop();
+        assert.equal(lastTool?.is_error, true);
+        assert.ok(lastTool?.content.includes("timed out"));
+        return { content: "recovered", tool_calls: [] };
+      },
+    ]),
+    tools: [slowTool],
+  });
+  const timedRes = await timeoutAgent.run("Test tool timeout", "wasm-timeout-1");
+  assert.equal(timedRes.status, "completed");
+  assert.equal(timedRes.output, "recovered");
 });

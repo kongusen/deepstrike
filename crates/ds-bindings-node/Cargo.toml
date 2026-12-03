@@ -8,11 +8,16 @@ license = "MIT"
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+default = ["sqlite"]
+sqlite = ["dep:ds-store-sqlite"]
+
 [dependencies]
 napi = { version = "2", default-features = false, features = ["napi6"] }
 napi-derive = "2"
 ds-kernel = { path = "../ds-kernel" }
 ds-runtime = { path = "../ds-runtime" }
+ds-store-sqlite = { path = "../ds-store-sqlite", optional = true }
 serde_json.workspace = true
 
 [build-dependencies]

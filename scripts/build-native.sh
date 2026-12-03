@@ -34,5 +34,9 @@ cargo build -p ds-bindings-wasm --target wasm32-unknown-unknown --release --offl
 mkdir -p sdks/wasm/native
 cp target/wasm32-unknown-unknown/release/ds_bindings_wasm.wasm sdks/wasm/native/ds_bindings_wasm.wasm
 
+echo "Building ds-bindings-wasm lite (heuristic tokenizer)..."
+cargo build -p ds-bindings-wasm --no-default-features --target wasm32-unknown-unknown --release --offline
+cp target/wasm32-unknown-unknown/release/ds_bindings_wasm.wasm sdks/wasm/native/ds_bindings_wasm_lite.wasm
+
 echo "Native & WASM bindings staged:"
-ls -lh sdks/typescript/native/ds_native.node sdks/python/deepstrike/_native.so sdks/wasm/native/ds_bindings_wasm.wasm
+ls -lh sdks/typescript/native/ds_native.node sdks/python/deepstrike/_native.so sdks/wasm/native/ds_bindings_wasm.wasm sdks/wasm/native/ds_bindings_wasm_lite.wasm

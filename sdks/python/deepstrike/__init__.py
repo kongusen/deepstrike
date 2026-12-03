@@ -1,13 +1,18 @@
 from .driver import DriveRunContext, drive_run
+from .events import create_otel_event_sink
 from .facade import (
     AgentRuntime,
     AgentSpec,
     LocalStorage,
     MountedAgentHandle,
+    approval_resolution,
+    build_approval_decisions,
     create_runtime,
     define_agent,
     open_local_storage,
+    resume_agent,
     run_agent,
+    stream_agent,
 )
 from .native import (
     AgentStore,
@@ -15,6 +20,11 @@ from .native import (
     LocalFsBlobStore,
     RunKernelHandle,
     SqliteAgentStore,
+    host_compute_step_digest,
+    host_derive_wakeup_run_id,
+    host_merge_outbox_policy,
+    host_plan_approval,
+    host_plan_wakeup,
     now_ms,
 )
 from .providers import AnthropicProvider, LLMProvider, OpenAIProvider, ReplayProvider
@@ -30,7 +40,13 @@ from .security import (
     create_sandboxed_exec_tool,
 )
 from .tools import ToolDef, ToolRegistry, create_always_on_tools, tool
-from .worker import AlwaysOnWorker, DurableFlowContext, durable_flow
+from .worker import (
+    AlwaysOnWorker,
+    DurableFlowContext,
+    FlowSuspendedError,
+    LeaseLostError,
+    durable_flow,
+)
 
 __all__ = [
     "AgentRuntime",
@@ -43,8 +59,10 @@ __all__ = [
     "DurableFlowContext",
     "EgressCredentialBinding",
     "EgressPolicyEngine",
+    "FlowSuspendedError",
     "InMemoryCredentialVault",
     "LLMProvider",
+    "LeaseLostError",
     "LocalFsBlobStore",
     "LocalStorage",
     "McpStdioClient",
@@ -55,18 +73,28 @@ __all__ = [
     "SqliteAgentStore",
     "ToolDef",
     "ToolRegistry",
+    "approval_resolution",
+    "build_approval_decisions",
     "build_isolated_env",
     "create_always_on_tools",
     "create_composite_risk_classifier",
     "create_llm_risk_classifier",
+    "create_otel_event_sink",
     "create_rule_risk_classifier",
     "create_runtime",
     "create_sandboxed_exec_tool",
     "define_agent",
     "drive_run",
     "durable_flow",
+    "host_compute_step_digest",
+    "host_derive_wakeup_run_id",
+    "host_merge_outbox_policy",
+    "host_plan_approval",
+    "host_plan_wakeup",
     "now_ms",
     "open_local_storage",
+    "resume_agent",
     "run_agent",
+    "stream_agent",
     "tool",
 ]

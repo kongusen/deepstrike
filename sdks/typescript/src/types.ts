@@ -112,6 +112,13 @@ export interface ApprovalDecision {
   reason?: string;
 }
 
+/** How the host resolves a suspension; mirrors `ds_kernel::SuspensionResolution`. */
+export type SuspensionResolution =
+  | { kind: "approval"; decisions: ApprovalDecision[]; abort_turn_on_deny?: boolean }
+  | { kind: "external_tool_result"; result: ToolResultEnvelope }
+  | { kind: "child_runs_result"; call_id: string; output: string; is_error?: boolean }
+  | { kind: "timed_out"; reason: string };
+
 export interface EffectEnvelope {
   effect_id: string;
   effect: KernelEffect;
@@ -168,7 +175,12 @@ export interface ToolDef {
   schema: ToolSchema;
   trustTier: TrustTier;
   sideEffect: SideEffect;
-  execute(args: Record<string, unknown>, ctx: { runId: string; callId: string }): Promise<unknown>;
+  timeoutMs?: number;
+  /** `ctx.signal` aborts when the run must stop (for example, the worker lost its lease or cancelled). */
+  execute(
+    args: Record<string, unknown>,
+    ctx: { runId: string; callId: string; signal?: AbortSignal },
+  ): Promise<unknown>;
 }
 
 export interface LLMProvider {
@@ -263,5 +275,10 @@ export interface RunOutcome {
   reason?: string;
   suspensionId?: string;
   suspensionKind?: SuspensionKind;
+  /**
+   * Present when `status === "suspended"`: the kernel snapshot needed to resume the run.
+   * When the run had no `store`, this is the only copy — keep it and pass it to `resumeAgent`.
+   */
+  snapshot?: unknown;
   usage?: Record<string, unknown>;
 }
