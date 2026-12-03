@@ -92,6 +92,12 @@ test: cover milestone wake recovery
 
 ## Releases
 
+> **Not usable for 0.3.0 yet.** The v0.3 restructure removed the four `release-*` workflows,
+> `_verify-version.yml`, `scripts/sync-release-version.mjs` and
+> `scripts/check-boundary-contracts.mjs` that the steps below rely on. A tag pushed now publishes
+> nothing, and a tag is never moved. Restore the release pipeline for the new layout (`sdks/`,
+> `crates/`, `packages/`) and update this section before tagging `v0.3.0`.
+
 The canonical version is the `VERSION` file; every other manifest is derived from it. A release is
 cut from `main` only, in this order:
 
