@@ -1,18 +1,22 @@
 [package]
-name = "ds-sdk"
+name = "deepstrike-sdk"
 description = "DeepStrike v0.3 thin idiomatic Rust SDK over ds-kernel and ds-runtime"
 version.workspace = true
 edition.workspace = true
-license = "MIT"
+license-file.workspace = true
+repository.workspace = true
+
+[lib]
+name = "ds_sdk"
 
 [features]
 default = ["sqlite"]
 sqlite = ["dep:ds-store-sqlite"]
 
 [dependencies]
-ds-kernel = { path = "../../crates/ds-kernel" }
-ds-runtime = { path = "../../crates/ds-runtime" }
-ds-store-sqlite = { path = "../../crates/ds-store-sqlite", optional = true }
+ds-kernel = { package = "deepstrike-kernel", path = "../../crates/ds-kernel", version = "0.3.0" }
+ds-runtime = { package = "deepstrike-runtime", path = "../../crates/ds-runtime", version = "0.3.0" }
+ds-store-sqlite = { package = "deepstrike-store-sqlite", path = "../../crates/ds-store-sqlite", version = "0.3.0", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -23,4 +27,4 @@ uuid.workspace = true
 reqwest.workspace = true
 
 [dev-dependencies]
-ds-store-sqlite = { path = "../../crates/ds-store-sqlite" }
+ds-store-sqlite = { package = "deepstrike-store-sqlite", path = "../../crates/ds-store-sqlite", version = "0.3.0" }

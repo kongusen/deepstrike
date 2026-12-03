@@ -109,7 +109,7 @@ console.log(outcome.output);
 | :--- | :--- | :--- |
 | **TypeScript SDK** | `@deepstrike/sdk` | `napi-rs v2` (`ds_native.node`)，`defineAgent` / `AgentRuntime` (`createRuntime`) · [sdks/typescript/README.md](./sdks/typescript/README.md) |
 | **Python SDK** | `deepstrike` | `PyO3 abi3-py310` (`_native.so`)，异步 `@tool`、`define_agent` 与 `AgentRuntime` · [sdks/python/README.md](./sdks/python/README.md) |
-| **Rust SDK** | `ds-sdk` | 直连 `ds-kernel` + `ds-runtime` 原生 Tokio 异步 SDK（`AgentSpec`、`AgentRuntime`）· [sdks/rust/README.md](./sdks/rust/README.md) |
+| **Rust SDK** | `deepstrike-sdk` (`use ds_sdk`) | 直连 `ds-kernel` + `ds-runtime` 原生 Tokio 异步 SDK（`AgentSpec`、`AgentRuntime`）· [sdks/rust/README.md](./sdks/rust/README.md) |
 | **WebAssembly SDK** | `@deepstrike/wasm` | 零依赖标准 C-ABI (`3.9 MB` `.wasm`)，`driveWasmRun`，浏览器与边缘可用 · [sdks/wasm/README.md](./sdks/wasm/README.md) |
 | **Egress Proxy** | `@deepstrike/egress-proxy` | 沙箱外 Vault 密钥注入、`403` 走私阻断、响应明文脱敏 · [packages/egress-proxy](./packages/egress-proxy/) |
 | **Postgres & S3 Store** | `@deepstrike/store-postgres` | 9 表 PG DDL、`FOR UPDATE SKIP LOCKED`、AES-GCM S3 加密与 HTTP RPC · [packages/store-postgres](./packages/store-postgres/) |

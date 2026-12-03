@@ -109,7 +109,7 @@ For Always-On durable scheduling, `Pre-Wake` filtering, overnight approvals, and
 | :--- | :--- | :--- |
 | **TypeScript SDK** | `@deepstrike/sdk` | `napi-rs v2` (`ds_native.node`), `defineAgent` & `AgentRuntime` (`createRuntime`) · [sdks/typescript/README.md](./sdks/typescript/README.md) |
 | **Python SDK** | `deepstrike` | `PyO3 abi3-py310` (`_native.so`), async `@tool`, `define_agent` & `AgentRuntime` · [sdks/python/README.md](./sdks/python/README.md) |
-| **Rust SDK** | `ds-sdk` | Direct async `ds-kernel` + `ds-runtime` Tokio facade (`AgentSpec`, `AgentRuntime`) · [sdks/rust/README.md](./sdks/rust/README.md) |
+| **Rust SDK** | `deepstrike-sdk` (`use ds_sdk`) | Direct async `ds-kernel` + `ds-runtime` Tokio facade (`AgentSpec`, `AgentRuntime`) · [sdks/rust/README.md](./sdks/rust/README.md) |
 | **WebAssembly SDK** | `@deepstrike/wasm` | Zero-dependency C-ABI (`3.9 MB` `.wasm`), `driveWasmRun`, browser/edge ready · [sdks/wasm/README.md](./sdks/wasm/README.md) |
 | **Egress Proxy** | `@deepstrike/egress-proxy` | Out-of-sandbox vault secret injection, `403` smuggling blocks, reflection scrubbing · [packages/egress-proxy](./packages/egress-proxy/) |
 | **Postgres & S3 Store** | `@deepstrike/store-postgres` | 9-table PG DDL, `FOR UPDATE SKIP LOCKED`, AES-GCM S3 codec, HTTP RPC · [packages/store-postgres](./packages/store-postgres/) |

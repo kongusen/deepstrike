@@ -1,13 +1,23 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
 
 [project]
 name = "deepstrike"
 version = "0.3.0"
 description = "DeepStrike v0.3 ultra-thin Python SDK over ds-kernel and ds-runtime"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+readme = "README.md"
+license = { file = "LICENSE" }
+
+[project.urls]
+Repository = "https://github.com/kongusen/deepstrike"
+
+[tool.maturin]
+# The extension is crates/ds-bindings-py (library `_native`, abi3-py310); it lands at deepstrike/_native.
+manifest-path = "../../crates/ds-bindings-py/Cargo.toml"
+module-name = "deepstrike._native"
+python-source = "."
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -1,0 +1,208 @@
+name: Release Node.js SDK
+
+# Publishes @deepstrike/sdk and its native addon, one npm package per platform
+# (@deepstrike/core-<platform>, installed as an optional dependency of the SDK).
+#
+# - push of a v* tag on main: build, smoke-test and publish;
+# - workflow_dispatch on a v* tag with `publish`: the same, to finish an interrupted release;
+# - workflow_dispatch otherwise, or a pull request that changes the release machinery:
+#   build and smoke-test only.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish to npm (only when run on a v* tag)"
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - ".github/workflows/release-node.yml"
+      - ".github/workflows/_verify-version.yml"
+      - ".github/workflows/_gate-ci.yml"
+      - "scripts/sync-release-version.mjs"
+      - "scripts/add-native-optional-deps.mjs"
+      - "scripts/publish-npm-package.mjs"
+      - "scripts/smoke/node-sdk.mjs"
+      - "sdks/typescript/package.json"
+      - "sdks/typescript/npm/**"
+      - "crates/ds-bindings-node/**"
+      - "crates/ds-store-sqlite/Cargo.toml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-node-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    uses: ./.github/workflows/_verify-version.yml
+
+  gate:
+    # The reusable gate polls the Actions API; the default token cannot without this.
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/_gate-ci.yml
+
+  build-native:
+    needs: [verify, gate]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux builds use cargo-zigbuild: glibc builds target glibc 2.17, so they load on
+          # old distributions too, and arm64 needs no cross toolchain.
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, zig: x86_64-unknown-linux-gnu.2.17, pkg: linux-x64-gnu }
+          - { os: ubuntu-latest, target: aarch64-unknown-linux-gnu, zig: aarch64-unknown-linux-gnu.2.17, pkg: linux-arm64-gnu }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, zig: x86_64-unknown-linux-musl, pkg: linux-x64-musl }
+          - { os: ubuntu-latest, target: aarch64-unknown-linux-musl, zig: aarch64-unknown-linux-musl, pkg: linux-arm64-musl }
+          - { os: macos-latest, target: aarch64-apple-darwin, pkg: darwin-arm64 }
+          - { os: macos-latest, target: x86_64-apple-darwin, pkg: darwin-x64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, pkg: win32-x64-msvc }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: node-${{ matrix.target }}
+
+      # cargo-zigbuild from PyPI brings zig with it (the `ziglang` package). The runner's system
+      # Python refuses pip installs, hence setup-python.
+      - uses: actions/setup-python@v5
+        if: matrix.zig
+        with:
+          python-version: "3.12"
+      - name: Install cargo-zigbuild
+        if: matrix.zig
+        run: python -m pip install cargo-zigbuild
+
+      - name: Build the addon (Linux)
+        if: matrix.zig
+        env:
+          # Node loads the addon with dlopen, so a musl build must link musl dynamically.
+          RUSTFLAGS: ${{ contains(matrix.target, 'musl') && '-C target-feature=-crt-static' || '' }}
+        run: cargo zigbuild --release --locked -p ds-bindings-node --target ${{ matrix.zig }}
+
+      - name: Build the addon
+        if: ${{ !matrix.zig }}
+        run: cargo build --release --locked -p ds-bindings-node --target ${{ matrix.target }}
+
+      - name: Stage ds_native.node
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="target/${{ matrix.target }}/release"
+          for lib in libds_bindings_node.so libds_bindings_node.dylib ds_bindings_node.dll; do
+            if [ -f "$out/$lib" ]; then cp "$out/$lib" ds_native.node; fi
+          done
+          test -s ds_native.node
+
+      - name: Load the addon
+        # Only where the runner can execute the build.
+        if: matrix.pkg == 'linux-x64-gnu' || matrix.pkg == 'darwin-arm64' || matrix.pkg == 'win32-x64-msvc'
+        shell: bash
+        run: node -e "const b = require('./ds_native.node'); if (typeof b.NativeRunKernel?.start !== 'function') throw new Error('the addon did not load')"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: node-native-${{ matrix.pkg }}
+          path: ds_native.node
+          if-no-files-found: error
+
+  package:
+    needs: [build-native]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: node-native-*
+          path: native-artifacts
+
+      - name: Fill the platform packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          for dir in sdks/typescript/npm/*/; do
+            pkg="$(basename "$dir")"
+            cp "native-artifacts/node-native-$pkg/ds_native.node" "$dir/ds_native.node"
+            cp LICENSE "$dir/LICENSE"
+          done
+
+      - name: Build @deepstrike/sdk
+        run: |
+          npm ci --ignore-scripts
+          ./node_modules/.bin/tsc -p sdks/typescript/tsconfig.json
+          node scripts/add-native-optional-deps.mjs
+
+      - name: Pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p packs
+          npm pack ./sdks/typescript --pack-destination packs
+          for dir in sdks/typescript/npm/*/; do npm pack "$dir" --pack-destination packs; done
+          ls -l packs
+          # The SDK carries no addon of its own; each platform package carries exactly one.
+          if tar -tzf packs/deepstrike-sdk-*.tgz | grep -E '\.node$'; then
+            echo "::error::@deepstrike/sdk must not contain a native addon"; exit 1
+          fi
+          for tgz in packs/deepstrike-core-*.tgz; do
+            tar -tzf "$tgz" | grep -qx 'package/ds_native.node'
+          done
+
+      - name: Smoke-test the packed SDK (linux-x64-gnu)
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/smoke-node"
+          mkdir -p "$app" && cd "$app"
+          npm init -y >/dev/null
+          # The other platform packages are not published yet; npm skips them as optional.
+          npm install --no-audit --no-fund "$GITHUB_WORKSPACE"/packs/deepstrike-sdk-*.tgz \
+            "$GITHUB_WORKSPACE"/packs/deepstrike-core-linux-x64-gnu-*.tgz
+          cp "$GITHUB_WORKSPACE/scripts/smoke/node-sdk.mjs" .
+          node node-sdk.mjs
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-packs
+          path: packs/*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: [package]
+    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-packs
+          path: packs
+      # Platform packages first: the SDK's optional dependencies must exist when it appears.
+      - name: Publish the platform packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        shell: bash
+        run: for tgz in packs/deepstrike-core-*.tgz; do node scripts/publish-npm-package.mjs "$tgz"; done
+      - name: Publish @deepstrike/sdk
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        shell: bash
+        run: node scripts/publish-npm-package.mjs packs/deepstrike-sdk-*.tgz

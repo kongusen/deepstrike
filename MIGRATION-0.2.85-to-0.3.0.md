@@ -21,10 +21,10 @@ session logs and memory stores were removed, and 0.3.0 has no importer. Before y
 | 0.2.85 | 0.3.0 |
 | :--- | :--- |
 | `@deepstrike/sdk` (`node/`) | `@deepstrike/sdk` (`sdks/typescript/`) |
-| `@deepstrike/core` and `@deepstrike/core-<platform>` | removed: the native addon is part of the SDK (`ds_native.node`) |
+| `@deepstrike/core` and `@deepstrike/core-<platform>` | `@deepstrike/core` is gone: `@deepstrike/sdk` installs the matching `@deepstrike/core-<platform>` itself |
 | `deepstrike` on PyPI (`python/`) | `deepstrike` (`sdks/python/`) |
-| `deepstrike-sdk` crate (`rust/`) | `ds-sdk` (`sdks/rust/`) |
-| `deepstrike-core`, `deepstrike-tokenizer` | `ds-kernel`, `ds-runtime`, `ds-store-sqlite`, `ds-tokenizer` |
+| `deepstrike-sdk` crate (`rust/`) | `deepstrike-sdk` (`sdks/rust/`), library `ds_sdk` |
+| `deepstrike-core`, `deepstrike-tokenizer` | `deepstrike-kernel`, `deepstrike-runtime`, `deepstrike-store-sqlite`, `deepstrike-tokenizer` (libraries `ds_kernel`, `ds_runtime`, `ds_store_sqlite`, `ds_tokenizer`) |
 | `@deepstrike/wasm` | `@deepstrike/wasm` (`sdks/wasm/`), new API |
 | — | `@deepstrike/store-postgres`, `@deepstrike/egress-proxy`, `@deepstrike/workgraph`, `@deepstrike/evals` |
 
@@ -97,8 +97,8 @@ outcome = asyncio.run(run_agent(agent, "What is 17 + 28?"))
 print(outcome["status"], outcome["output"])
 ```
 
-Rust, 0.3.0. `RuntimeRunner`, `RuntimeOptions` and `LocalExecutionPlane` are replaced by
-`AgentSpec` and `run_agent`:
+Rust, 0.3.0. Depend on `deepstrike-sdk = "0.3"`; the library is `ds_sdk`. `RuntimeRunner`,
+`RuntimeOptions` and `LocalExecutionPlane` are replaced by `AgentSpec` and `run_agent`:
 
 ```rust
 use std::sync::Arc;
@@ -223,8 +223,9 @@ wrote one against a pre-release v0.3 build (the `v0.3` branch), it must also:
   and `loadRunCheckpoint`;
 - make `createRun` idempotent, and let `commitSuspension` insert a run that does not exist yet.
 
-In Rust, `SqliteAgentStore` moved from `ds_runtime::store` to the `ds-store-sqlite` crate
-(`ds_sdk::ds_store_sqlite` with the default `sqlite` feature).
+In Rust, `SqliteAgentStore` moved from `ds_runtime::store` to the `deepstrike-store-sqlite` crate
+(library `ds_store_sqlite`; re-exported as `ds_sdk::ds_store_sqlite` with the default `sqlite`
+feature).
 
 ## Removed with no replacement in 0.3.0
 

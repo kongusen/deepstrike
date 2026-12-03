@@ -92,20 +92,15 @@ test: cover milestone wake recovery
 
 ## Releases
 
-> **Not usable for 0.3.0 yet.** The v0.3 restructure removed the four `release-*` workflows,
-> `_verify-version.yml`, `scripts/sync-release-version.mjs` and
-> `scripts/check-boundary-contracts.mjs` that the steps below rely on. A tag pushed now publishes
-> nothing, and a tag is never moved. Restore the release pipeline for the new layout (`sdks/`,
-> `crates/`, `packages/`) and update this section before tagging `v0.3.0`.
-
 The canonical version is the `VERSION` file; every other manifest is derived from it. A release is
 cut from `main` only, in this order:
 
-1. On a branch (`feat/<version>` or `chore/release-<version>`), bump `VERSION`, then run
-   `node scripts/sync-release-version.mjs` (Cargo, npm and PyPI manifests, lockfiles),
-   `cargo update --workspace --offline` (workspace crates in `Cargo.lock`) and
-   `node scripts/check-boundary-contracts.mjs` (the `version` field of `contracts/manifests/*`).
-   Add the `CHANGELOG.md` entry. Commit as `chore: release v<version>`.
+1. On a branch (`feat/<version>` or `chore/release-<version>`), bump `VERSION` and run
+   `node scripts/sync-release-version.mjs`. It sets the version in the Cargo manifests and
+   `Cargo.lock`, every `package.json` (including the native platform packages under
+   `sdks/typescript/npm/`) and `package-lock.json`, `sdks/python/pyproject.toml`, and the version
+   the SDKs report to MCP servers. Add the `CHANGELOG.md` entry. Commit as
+   `chore: release v<version>`. CI runs the script with `--check` and fails on any drift.
 2. Open a PR to `main` and wait for CI to pass. Merge it.
 3. Tag the merge commit on `main`, never a branch commit:
 
@@ -115,14 +110,30 @@ cut from `main` only, in this order:
    git push origin v<version>
    ```
 
-   The four `release-*` workflows run on the tag. `_verify-version.yml` refuses a tag that does not
-   equal `v$(cat VERSION)` at the tagged commit.
+   Four workflows run on the tag. Each first runs `_verify-version.yml`, which refuses a tag that is
+   not `v$(cat VERSION)` or not on `main`, and `_gate-ci.yml`, which waits for CI to pass on the
+   tagged commit:
+
+   | Workflow | Publishes | Secret |
+   | :--- | :--- | :--- |
+   | `release-node.yml` | `@deepstrike/core-<platform>` (7 native addons), then `@deepstrike/sdk` | `NPM_TOKEN` |
+   | `release-wasm.yml` | `@deepstrike/wasm` with both `.wasm` modules | `NPM_TOKEN` |
+   | `release-python.yml` | `deepstrike` wheels (abi3, CPython ≥ 3.10) and sdist | trusted publishing, `pypi` environment |
+   | `release-rust.yml` | `deepstrike-tokenizer`, `-kernel`, `-runtime`, `-store-sqlite`, `-sdk` | `CARGO_REGISTRY_TOKEN` |
+
+   Every workflow smoke-tests what it built before it publishes: the packed npm packages and the
+   wheels run an agent with a tool call and a SQLite store, and the crates are packaged and
+   compiled as crates.io will see them.
 4. Confirm the four workflow runs succeed and the registries (npm, PyPI, crates.io) list the version.
 
-A tag is never moved, deleted or re-pushed: the registries are immutable, so a re-run of the same
-version is skipped or rejected. If a release missed a change, bump to the next patch version and
-release again. Do not tag from a feature branch to "try" the pipeline; a tag off `main` publishes
-a build that `main` does not contain.
+A tag is never moved, deleted or re-pushed: the registries are immutable. Publishing skips what is
+already published, so if a run fails partway (a registry timeout, say), re-run its failed jobs,
+or run the workflow by hand on the same tag with `publish` checked. If a release missed a change,
+bump to the next patch version and release again.
+
+To try the pipeline without publishing, run a workflow by hand on a branch (`publish` does nothing
+off a tag), or open a PR that changes the release workflows or scripts: those run as dry runs,
+building and smoke-testing everything and publishing nothing.
 
 ## Documentation Changes
 

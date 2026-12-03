@@ -1,9 +1,13 @@
 [package]
-name = "ds-tokenizer"
+name = "deepstrike-tokenizer"
 description = "Deterministic BPE token counting and UTF-8 safe truncation engine for DeepStrike v0.3"
 version.workspace = true
 edition.workspace = true
-license = "MIT"
+license-file.workspace = true
+repository.workspace = true
+
+[lib]
+name = "ds_tokenizer"
 
 [features]
 default = ["cl100k"]

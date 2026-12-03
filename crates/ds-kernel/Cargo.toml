@@ -1,16 +1,20 @@
 [package]
-name = "ds-kernel"
+name = "deepstrike-kernel"
 description = "DeepStrike v0.3 pure, zero-I/O run microkernel"
 version.workspace = true
 edition.workspace = true
-license = "MIT"
+license-file.workspace = true
+repository.workspace = true
+
+[lib]
+name = "ds_kernel"
 
 [features]
 default = ["cl100k"]
 cl100k = ["ds-tokenizer/cl100k"]
 
 [dependencies]
-ds-tokenizer = { path = "../ds-tokenizer", version = "0.3.0", default-features = false }
+ds-tokenizer = { package = "deepstrike-tokenizer", path = "../ds-tokenizer", version = "0.3.0", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 compact_str.workspace = true

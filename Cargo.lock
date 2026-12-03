@@ -210,6 +210,73 @@ dependencies = [
 ]
 
 [[package]]
+name = "deepstrike-kernel"
+version = "0.3.0"
+dependencies = [
+ "compact_str",
+ "deepstrike-tokenizer",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "deepstrike-runtime"
+version = "0.3.0"
+dependencies = [
+ "deepstrike-kernel",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "time",
+ "uuid",
+]
+
+[[package]]
+name = "deepstrike-sdk"
+version = "0.3.0"
+dependencies = [
+ "async-trait",
+ "deepstrike-kernel",
+ "deepstrike-runtime",
+ "deepstrike-store-sqlite",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "deepstrike-store-sqlite"
+version = "0.3.0"
+dependencies = [
+ "deepstrike-kernel",
+ "deepstrike-runtime",
+ "libsqlite3-sys",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "sha2",
+ "time",
+ "uuid",
+]
+
+[[package]]
+name = "deepstrike-tokenizer"
+version = "0.3.0"
+dependencies = [
+ "pretty_assertions",
+ "tiktoken-rs",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -246,9 +313,9 @@ dependencies = [
 name = "ds-bindings-node"
 version = "0.3.0"
 dependencies = [
- "ds-kernel",
- "ds-runtime",
- "ds-store-sqlite",
+ "deepstrike-kernel",
+ "deepstrike-runtime",
+ "deepstrike-store-sqlite",
  "napi",
  "napi-build",
  "napi-derive",
@@ -259,9 +326,9 @@ dependencies = [
 name = "ds-bindings-py"
 version = "0.3.0"
 dependencies = [
- "ds-kernel",
- "ds-runtime",
- "ds-store-sqlite",
+ "deepstrike-kernel",
+ "deepstrike-runtime",
+ "deepstrike-store-sqlite",
  "pyo3",
  "serde_json",
 ]
@@ -270,74 +337,8 @@ dependencies = [
 name = "ds-bindings-wasm"
 version = "0.3.0"
 dependencies = [
- "ds-kernel",
+ "deepstrike-kernel",
  "serde_json",
-]
-
-[[package]]
-name = "ds-kernel"
-version = "0.3.0"
-dependencies = [
- "compact_str",
- "ds-tokenizer",
- "pretty_assertions",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
-]
-
-[[package]]
-name = "ds-runtime"
-version = "0.3.0"
-dependencies = [
- "ds-kernel",
- "pretty_assertions",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "time",
- "uuid",
-]
-
-[[package]]
-name = "ds-sdk"
-version = "0.3.0"
-dependencies = [
- "async-trait",
- "ds-kernel",
- "ds-runtime",
- "ds-store-sqlite",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "ds-store-sqlite"
-version = "0.3.0"
-dependencies = [
- "ds-kernel",
- "ds-runtime",
- "pretty_assertions",
- "serde",
- "serde_json",
- "sha2",
- "time",
- "uuid",
-]
-
-[[package]]
-name = "ds-tokenizer"
-version = "0.3.0"
-dependencies = [
- "pretty_assertions",
- "tiktoken-rs",
 ]
 
 [[package]]
@@ -854,6 +855,17 @@ checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
 dependencies = [
  "cfg-if",
  "windows-link",
+]
+
+[[package]]
+name = "libsqlite3-sys"
+version = "0.40.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "vcpkg",
 ]
 
 [[package]]

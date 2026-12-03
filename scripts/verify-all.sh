@@ -17,12 +17,12 @@ echo "Compiling all TypeScript packages..."
 
 echo "Running Rust workspace tests..."
 cargo test --workspace --offline
-cargo test -p ds-tokenizer --features o200k --offline
-cargo test -p ds-tokenizer --no-default-features --offline
-cargo check -p ds-kernel --no-default-features --offline
+cargo test -p deepstrike-tokenizer --features o200k --offline
+cargo test -p deepstrike-tokenizer --no-default-features --offline
+cargo check -p deepstrike-kernel --no-default-features --offline
 cargo check -p ds-bindings-node --no-default-features --offline
 cargo check -p ds-bindings-py --no-default-features --offline
-cargo check -p ds-sdk --no-default-features --offline
+cargo check -p deepstrike-sdk --no-default-features --offline
 
 echo "Running Node, WASM, and extension package suites..."
 node --test \
