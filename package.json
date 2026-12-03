@@ -1,23 +1,28 @@
 {
   "name": "deepstrike-workspace",
-  "version": "0.2.60",
+  "version": "0.3.0",
   "private": true,
-  "description": "Agent OS microkernel for cross-language agent runtimes - workspace toolchain",
+  "description": "DeepStrike v0.3 Agent OS microkernel, durable runtime, 4-target SDKs, and evaluation suite",
+  "workspaces": [
+    "sdks/typescript",
+    "sdks/wasm",
+    "packages/*",
+    "benchmarks"
+  ],
   "scripts": {
-    "test:conformance": "node scripts/run-sdk-conformance.mjs",
-    "test:conformance:runner": "node --test scripts/run-sdk-conformance.test.mjs",
-    "contracts:check": "node scripts/check-boundary-contracts.mjs",
-    "contracts:session-events": "node scripts/gen-session-event-registry.mjs --check",
-    "contracts:verify": "node scripts/check-boundary-contracts.mjs --verify",
-    "docs:dev": "vitepress dev docs",
-    "docs:build": "vitepress build docs",
-    "docs:preview": "vitepress preview docs",
-    "docs:drift": "node scripts/check-docs-drift.mjs",
-    "docs:manifest": "node scripts/extract-symbol-manifest.mjs"
+    "build:native": "bash scripts/build-native.sh",
+    "build:ts": "./node_modules/.bin/tsc -p sdks/typescript/tsconfig.json && ./node_modules/.bin/tsc -p sdks/wasm/tsconfig.json && ./node_modules/.bin/tsc -p packages/egress-proxy/tsconfig.json && ./node_modules/.bin/tsc -p packages/evals/tsconfig.json && ./node_modules/.bin/tsc -p packages/store-postgres/tsconfig.json && ./node_modules/.bin/tsc -p packages/workgraph/tsconfig.json && ./node_modules/.bin/tsc -p benchmarks/tsconfig.json",
+    "test:rust": "cargo test --workspace --offline",
+    "test:node": "node --test sdks/typescript/tests/e2e_always_on.test.mjs sdks/typescript/tests/approval_resume.test.mjs sdks/typescript/tests/worker_safety.test.mjs sdks/typescript/tests/crash_recovery.test.mjs sdks/typescript/tests/host_scenarios.test.mjs sdks/wasm/tests/wasm_e2e.test.mjs packages/egress-proxy/tests/egress_proxy.test.mjs packages/evals/tests/evals_and_redteam.test.mjs packages/store-postgres/tests/store_postgres.test.mjs packages/workgraph/tests/workgraph.test.mjs benchmarks/tests/benchmarks.test.mjs",
+    "eval:dual-track": "node packages/evals/dist/cli.js",
+    "bench:all": "node benchmarks/dist/cli.js run all --tier standard",
+    "bench:system": "node benchmarks/dist/cli.js run system",
+    "bench:compare": "node benchmarks/dist/cli.js compare",
+    "test:python": "PYTHONPATH=sdks/python:sdks/python/.venv/lib/python3.11/site-packages python3.12 -m pytest sdks/python/tests/ -v",
+    "verify": "bash scripts/verify-all.sh"
   },
   "devDependencies": {
-    "typescript": "^5.9.3",
-    "vitepress": "^1.5.0",
-    "vue": "^3.4.21"
+    "@types/node": "^22.19.18",
+    "typescript": "^5.9.3"
   }
 }

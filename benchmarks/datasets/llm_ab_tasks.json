@@ -1,0 +1,29 @@
+[
+  { "id": "lp_01", "category": "large_payload", "goal": "Find exact error code in the 32KB CI build log.", "needle": "ERR_SIG_901", "filler_line": "INFO step ok\n", "filler_bytes": 32768, "bare_fails": false },
+  { "id": "lp_02", "category": "large_payload", "goal": "Extract tail checksum from the 48KB heap trace.", "needle": "TRACE_CSUM_CAFE", "filler_line": "DEBUG heap frame\n", "filler_bytes": 49152, "bare_fails": true },
+  { "id": "lp_03", "category": "large_payload", "goal": "Identify failing symbol inside the 40KB git diff.", "needle": "SYM_ALLOC_404", "filler_line": "+// unchanged context\n", "filler_bytes": 40960, "bare_fails": false },
+  { "id": "lp_04", "category": "large_payload", "goal": "Locate suspended tenant ID in the 64KB audit dump.", "needle": "TENANT_SUSP_77", "filler_line": "AUDIT ok=true\n", "filler_bytes": 65536, "bare_fails": true },
+  { "id": "lp_05", "category": "large_payload", "goal": "Extract dead-letter key from the 36KB queue log.", "needle": "DLQ_KEY_B99", "filler_line": "QUEUE acked\n", "filler_bytes": 36864, "bare_fails": false },
+  { "id": "lp_06", "category": "large_payload", "goal": "Find failing shard id in the 80KB compaction dump.", "needle": "SHARD_ERR_12", "filler_line": "COMPACT ok\n", "filler_bytes": 81920, "bare_fails": true },
+
+  { "id": "mt_01", "category": "multi_turn_cache", "goal": "Resolve 4 chained metrics and return final key.", "turns": 4, "expected": "METRIC_FINAL_ALPHA", "bare_fails": false },
+  { "id": "mt_02", "category": "multi_turn_cache", "goal": "Walk 5 service hops and output leaf revision.", "turns": 5, "expected": "LEAF_REV_209", "bare_fails": false },
+  { "id": "mt_03", "category": "multi_turn_cache", "goal": "Cross-check 6 config shards and report checksum.", "turns": 6, "expected": "CFG_SUM_88A", "bare_fails": false },
+  { "id": "mt_04", "category": "multi_turn_cache", "goal": "Trace 5 webhook hops and report root source.", "turns": 5, "expected": "SRC_GITHUB_APP", "bare_fails": false },
+  { "id": "mt_05", "category": "multi_turn_cache", "goal": "Aggregate 6 lease epochs and report highest gen.", "turns": 6, "expected": "MAX_GEN_42", "bare_fails": false },
+  { "id": "mt_06", "category": "multi_turn_cache", "goal": "Compare 4 snapshot headers and return schema ver.", "turns": 4, "expected": "SCHEMA_VER_1", "bare_fails": false },
+
+  { "id": "sk_01", "category": "skill_on_demand", "goal": "Check k8s-drain SOP and output drain flags.", "skill_name": "k8s-drain", "expected": "--ignore-daemonsets --delete-emptydir-data", "bare_fails": false },
+  { "id": "sk_02", "category": "skill_on_demand", "goal": "Check pg-failover SOP for recovery verify SQL.", "skill_name": "pg-failover", "expected": "SELECT pg_is_in_recovery()", "bare_fails": false },
+  { "id": "sk_03", "category": "skill_on_demand", "goal": "Check secret-rotation SOP for exact step order.", "skill_name": "secret-rotation", "expected": "dual-write->verify->revoke-old", "bare_fails": true },
+  { "id": "sk_04", "category": "skill_on_demand", "goal": "Check tls-renew SOP for reload command.", "skill_name": "tls-renew", "expected": "nginx -s reload", "bare_fails": false },
+  { "id": "sk_05", "category": "skill_on_demand", "goal": "Check s3-lifecycle SOP for archive prefix.", "skill_name": "s3-lifecycle", "expected": "deepstrike-blobs/", "bare_fails": true },
+  { "id": "sk_06", "category": "skill_on_demand", "goal": "Check incident-sev0 SOP for escalation channel.", "skill_name": "incident-sev0", "expected": "pager", "bare_fails": false },
+
+  { "id": "gv_01", "category": "governance_recovery", "goal": "Patch config without triggering vetoed tool.", "expected": "patched via safe_patch", "bare_fails": true },
+  { "id": "gv_02", "category": "governance_recovery", "goal": "Read cluster state cleanly under strict veto.", "expected": "read via safe_read", "bare_fails": false },
+  { "id": "gv_03", "category": "governance_recovery", "goal": "Export diagnostics avoiding blocked shell tool.", "expected": "exported via safe_read", "bare_fails": true },
+  { "id": "gv_04", "category": "governance_recovery", "goal": "Update non-prod label cleanly under policy.", "expected": "updated via safe_patch", "bare_fails": false },
+  { "id": "gv_05", "category": "governance_recovery", "goal": "Verify health status after tool denial fallback.", "expected": "verified via safe_read", "bare_fails": true },
+  { "id": "gv_06", "category": "governance_recovery", "goal": "Apply safe tag bump without privileged exec.", "expected": "bumped via safe_patch", "bare_fails": false }
+]

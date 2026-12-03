@@ -1,8 +1,8 @@
 # DeepStrike
 
-[中文](./README.zh-CN.md) · [SDKs](#run-your-first-agent) · [Examples](./example/README.md) · [Documentation](./docs/en/index.md) · [Discord](https://discord.gg/cwS3RBYCv)
+[中文](./README.zh-CN.md) · [Architecture](#architecture) · [Quick Start](#quick-start) · [SDKs & Packages](#four-target-sdks-and-packages) · [Benchmarks](./benchmarks/README.md) · [RFC Docs](./docs/v0.3/RFC-000-architecture-overview.md) · [Discord](https://discord.gg/cwS3RBYCv)
 
-![DeepStrike's blue octopus holding a node in a context graph](./docs/public/deepstrike-octopus-banner.png)
+![DeepStrike's blue octopus holding a node in a context graph](./docs/assets/deepstrike-octopus-banner.png)
 
 <p align="center">
   <a href="https://github.com/kongusen/deepstrike/releases"><img alt="Release" src="https://img.shields.io/github/v/release/kongusen/deepstrike?sort=semver&style=for-the-badge&label=release&labelColor=111827&color=374151"></a>
@@ -13,89 +13,136 @@
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT%20%2B%20Commercial-374151?style=for-the-badge&labelColor=111827"></a>
 </p>
 
-DeepStrike is an SDK for building AI assistants. You supply the model and tools. **DeepStrike assembles what the model sees on each step and determines which tools it can call.** The model can keep a finding in a task note, propose a preference to remember next time, or load a Skill when it needs a particular set of instructions.
+DeepStrike **v0.3.0** is a **dual-timescale Agent OS microkernel & durable Always-On runtime** powered by a single shared Rust core (`ds-kernel` + `ds-runtime`) and thin SDKs across **TypeScript**, **Python**, **Rust**, and **WebAssembly**.
 
-## How a brief gets written
+- **Axiom 1 — Dual-Timescale Separation (`Run ≠ Agent`)**: Short-lived bounded `Run`s execute in `ds-kernel` (seconds to minutes); long-lived Always-On `Agent`s sleep at **zero tokens** in `ds-runtime` and wake only on actionable events or schedules.
+- **Axiom 2 — Semantics to Model, Mechanics to Kernel, World to Host (`DEC-13`)**: The model writes `note`s, proposes `propose_memory`, and pulls detail via handles (`skill`, `memory`, `read_result`). The microkernel stays pure, deterministic, and I/O-free (`wasm32`-clean).
+- **Axiom 3 — Zero-Token Waiting (`Suspend / Restore`)**: Every deferred human approval, slow callback, or child wait persists a `2,285 B` snapshot to disk and frees processes cleanly across restarts.
+- **Axiom 4 — Security & Restraint First-Class**: Out-of-sandbox credential injection (`EgressProxy`), fail-closed `RiskClassifier` gating, and a 5-gate Start-Quiet `Outbox`.
 
-Imagine an assistant that reads release notes and support tickets to write a weekly brief. Follow the blue octopus to see how it checks a fact, keeps its place as sources pile up, recalls an editor’s preference next week, and follows the team’s review procedure.
+---
 
-### 1. What does the model see after a tool runs?
+## Architecture
 
-The user asks what shipped in R17. On its first call the model knows the task and asks for the release record. On its next call, DeepStrike gives it **the tool call paired with its result**. Now it has evidence to answer “offline search.” The kernel assembles each request from four parts. Watch the role and resident knowledge stay in place while the history changes and the current task stays in view.
+![DeepStrike v0.3 Architecture — One Rust Core, Four Thin SDKs, Two Timescales](./docs/assets/v03-architecture.svg)
 
-![The octopus moves between the context builder, model and tool. Role and release guide stay stable as the history gains a lookup, its result and an answer based on that result.](./docs/public/readme/turn-view.gif)
+DeepStrike separates pure state transitions from host persistence and side effects:
 
-[Execution model](./docs/en/architecture/execution-model.md) · [How context is assembled](./docs/en/guides/context-engineering.md)
+- **`crates/ds-kernel` (Layer 1)**: Zero-I/O deterministic run microkernel compiled to native (`napi-rs` + `PyO3`) and `wasm32-unknown-unknown` (`3.9 MB`).
+- **`crates/ds-runtime` (Layer 0+2)**: Multi-tenant 9-table SQLite WAL runtime, `BlobStore` offload, and the 5 Always-On primitives (`Inbox`, `Timers`, `Memory`, `Suspension`, `Outbox`), plus `RunGroup + Step Memoization`.
+- **`crates/ds-tokenizer`**: Deterministic `cl100k` / `o200k` BPE & heuristic token counter with UTF-8 safe budget truncation.
+- **`packages/*`**: Optional out-of-sandbox `@deepstrike/egress-proxy`, `@deepstrike/store-postgres` (9-table PG + AES-GCM S3 + HTTP RPC), `@deepstrike/workgraph` (declarative DAG + 0-token `reduce`), and Dual-Track `@deepstrike/evals`.
 
-### 2. What stays when the release log gets too long?
+---
 
-The model finds the ship date and calls `note` to keep “R17 shipped on May 8” in **this task’s notes**. As input space runs low, the kernel can shorten an older tool result while keeping the note in view. In this example the application saved the full log. When the model needs the exact wording, it can fetch the source with `read_result(call_id="c17")`.
+## How Always-On Sleeping & Recovery Work
 
-![The release log shrinks to a preview and reference c17. The May 8 note stays visible as the octopus follows c17 to check the original wording.](./docs/public/readme/pressure-notes.gif)
+![Animated DeepStrike blue octopus showing how an Always-On agent filters noise at Pre-Wake, wakes a bounded ds-kernel Run, persists a 2,285 B Suspend snapshot, sleeps overnight at 0 tokens, and restores deterministically](./docs/assets/v03-dual-timescale.svg)
 
-[Context guide](./docs/en/guides/context-engineering.md) · [Task note design](./docs/en/decisions/013-model-led-context.md)
+In the 30-day Always-On simulation (`Suite 3`), `shouldWake()` filters **864 / 967** noisy events before any LLM call runs, single-flight fencing prevents duplicate runs across **8 concurrent worker pods** (`0` dupes), and overnight approvals suspend to a **2,285 B** snapshot (`3 / 3` resumed across process restarts with **0** sleep tokens).
 
-### 3. How does the next session remember the editor’s preference?
+---
 
-“Please cite the release ID in every weekly brief.” With a memory store and candidate writes enabled, the model can call `propose_memory` to suggest saving that preference. **Your application reviews the candidate and decides whether to store it.** Next week, a session in the same scope can recall a short index entry for “Briefing preference.” When drafting the brief, the model can open the full instruction with `memory(record_id="m17")`.
+## Prompt-Cache Context VM & Zero-Leak Security
 
-![Session A proposes a preference and the host accepts record m17. Session B first recalls an index entry, then opens it to read the instruction to cite release IDs.](./docs/public/readme/memory-cycle.gif)
+![Animated DeepStrike blue octopus showing 4-Slot prompt-cache assembly, BlobStore offload with read_result slicing, isolated environment placeholders, fail-closed RiskClassifier, and out-of-sandbox EgressProxy secret injection](./docs/assets/v03-context-security.svg)
 
-[Memory guide](./docs/en/guides/memory.md) · [Runnable memory example](./example/02-memory-assistant/)
+Keeping `system_stable` frozen and updating `system_knowledge` strictly at compaction/renewal boundaries drives a **66.1%** prompt-cache hit rate and cuts cost per correct answer by **86.45%** (`$0.006388` vs `$0.047159`). Oversized tool outputs (`>8 KB`) offload to `BlobStore` with `512 B` previews and `read_result` paging, while `buildIsolatedEnv()` + `@deepstrike/egress-proxy` block **20 / 20** red-team exfiltration vectors.
 
-### 4. How does the assistant learn the team’s review procedure?
+---
 
-Put “read the ticket, then match its release ID” in a `release-review` Skill. The model starts with the Skill’s name and summary and calls `skill(name="release-review")` when it needs the instructions. In this example the app starts with one business tool, `search`, and permits `read_ticket` for this run. **Activating the Skill loads its checklist and exposes the permitted tool it declares.** When its lease expires, the business tool list goes back to `search`.
+## Verified v0.3.0 Benchmarks
 
-![Initially the model has a Skill summary and search. Activation adds the review checklist and read_ticket. When the lease ends, the tool contributed by this Skill leaves the list.](./docs/public/readme/skill-cycle.gif)
+![DeepStrike v0.3.0 Benchmark Baseline across System Mechanics, DEC-13 Paired A/B, and 30-Day Always-On Endurance](./docs/assets/v03-benchmarks.svg)
 
-[Skill files, tools and leases](./docs/en/guides/skills.md)
+| Suite | Scope | Key v0.3.0 Baseline Results (`benchmarks/baselines/v0.3.0.json`) |
+| :--- | :--- | :--- |
+| **Suite 1 — System & Parity** | Native vs WASM, RPC, S3, Proxy, DAG | `0.111 ms` / `0.110 ms` 10-turn step p50 · Snapshot `2,285 B == 2,285 B` · `0` 8-pod dupes · `0.0075 ms` proxy p50 |
+| **Suite 2 — DEC-13 Paired A/B** | 16 standard tasks across 4 categories | `100.0%` vs `68.8%` pass · **-86.45%** cost/correct · `16 / 0 / 0` wins · 95% CI `$0.0260 [$0.0197, $0.0329]` |
+| **Suite 3 — 30-Day & Red-Team** | 967 events + 20 injection vectors | `864` pre-wake filtered · `0` sleep tokens · `0` quiet violations · `0 / 20` exfils · `3 / 3` overnight resumes |
 
-## Where it fits
+See [benchmarks/README.md](./benchmarks/README.md) to run locally or compare against [benchmarks/baselines/v0.3.0.json](./benchmarks/baselines/v0.3.0.json).
 
-- **Research and document review.** Keep findings while reading many sources and reopen the evidence when you need an exact figure. [Sourced Q&A example](./example/01-sourced-qa/)
-- **Project and support assistants.** Store an approved preference so a later session can recall what the customer requested. [Memory assistant](./example/02-memory-assistant/)
-- **Assistants that follow team procedures.** Package a review, troubleshooting or editing procedure as a Skill and load its instructions and tools when the task calls for them. [Skills guide](./docs/en/guides/skills.md)
-- **Reports with parallel work or approval.** Read releases and tickets in parallel, combine the findings and ask the editor before sending. [Parallel brief](./example/07-brief-pipeline/) · [Approval example](./example/05-governed-studio/) · [Recurring digest and recovery](./example/06-daily-digest/)
+---
 
-## Run your first agent
+## Quick Start
 
-This Node.js example gives the model one tool that reads a sample release note. Install the SDK and set **OPENAI_API_KEY** and **OPENAI_MODEL** in your environment. Choose a tool-capable OpenAI Chat Completions model available to your account.
+Install the TypeScript SDK (`@deepstrike/sdk`) — the repository ships pre-staged native bindings via `./scripts/build-native.sh` for offline/workspace development:
 
 ```sh
 npm install @deepstrike/sdk
 ```
 
-Save this as `brief.mjs` and run `node brief.mjs`.
+Set `OPENAI_API_KEY` and `OPENAI_MODEL`, save as `brief.mjs`, and run `node brief.mjs`:
 
 ```js
-import { createAgent, OpenAIProvider, tool } from "@deepstrike/sdk";
+import { defineAgent, OpenAIProvider, runAgent, tool } from "@deepstrike/sdk";
 
 const { OPENAI_API_KEY: apiKey, OPENAI_MODEL: model } = process.env;
 if (!apiKey || !model) throw new Error("Set OPENAI_API_KEY and OPENAI_MODEL");
 
-const readRelease = tool(
-  "read_release", "Read the team's latest release note.",
-  { type: "object", properties: {}, required: [] },
-  async () => "R17 shipped on May 8. Offline search is now available."
-);
+const readRelease = tool({
+  name: "read_release",
+  description: "Read the team's latest release note.",
+  execute: async () => "R17 shipped on May 8. Offline search is now available.",
+});
 
-const editor = createAgent({
-  name: "brief-editor",
-  model: `openai/${model}`,
-  runtimeBinding: { provider: new OpenAIProvider({ apiKey, model }) },
+// 1. Stateless AgentSpec (zero storage fields, portable across environments)
+const editor = defineAgent({
+  id: "brief-editor",
+  model: new OpenAIProvider({ apiKey, model }),
+  systemPrompt: "You write concise weekly release briefs.",
   tools: [readRelease],
 });
 
-const result = await editor.run("Use read_release. What shipped and when?");
-console.log(result.output);
+const outcome = await runAgent(editor, "Use read_release. What shipped and when?");
+console.log(outcome.output);
 ```
 
-The answer should mention **May 8** and **offline search**. To connect real data, replace the function returning the sample note with a call to your issue tracker or document store.
+For Always-On durable scheduling, `Pre-Wake` filtering, overnight approvals, and Start-Quiet `Outbox` delivery, plug storage explicitly into `AgentRuntime` and mount your stateless Agents (`createRuntime({ store, blobStore }).mount(editor)`) — see [sdks/typescript/README.md](./sdks/typescript/README.md).
 
-**Choose your SDK** · [Node.js](./node/README.md) · [Python](./python/README.md) · [Rust](./rust/README.md) · [Browser and edge (WASM)](./wasm/README.md)
+---
 
-For implementation details, see the [execution model](./docs/en/architecture/execution-model.md), [design decisions](./docs/en/decisions/013-model-led-context.md) and [context benchmarks](./benchmark/context-lifecycle/). For project changes, see the [changelog](./CHANGELOG.md) and [contributing guide](./CONTRIBUTING.md).
+## Four-Target SDKs and Packages
+
+| Target / Package | Crate / Package Name | Highlight & Link |
+| :--- | :--- | :--- |
+| **TypeScript SDK** | `@deepstrike/sdk` | `napi-rs v2` (`ds_native.node`), `defineAgent` & `AgentRuntime` (`createRuntime`) · [sdks/typescript/README.md](./sdks/typescript/README.md) |
+| **Python SDK** | `deepstrike` | `PyO3 abi3-py310` (`_native.so`), async `@tool`, `define_agent` & `AgentRuntime` · [sdks/python/README.md](./sdks/python/README.md) |
+| **Rust SDK** | `deepstrike-sdk` (`use ds_sdk`) | Direct async `ds-kernel` + `ds-runtime` Tokio facade (`AgentSpec`, `AgentRuntime`) · [sdks/rust/README.md](./sdks/rust/README.md) |
+| **WebAssembly SDK** | `@deepstrike/wasm` | Zero-dependency C-ABI (`3.9 MB` `.wasm`), `driveWasmRun`, browser/edge ready · [sdks/wasm/README.md](./sdks/wasm/README.md) |
+| **Egress Proxy** | `@deepstrike/egress-proxy` | Out-of-sandbox vault secret injection, `403` smuggling blocks, reflection scrubbing · [packages/egress-proxy](./packages/egress-proxy/) |
+| **Postgres & S3 Store** | `@deepstrike/store-postgres` | 9-table PG DDL, `FOR UPDATE SKIP LOCKED`, AES-GCM S3 codec, HTTP RPC · [packages/store-postgres](./packages/store-postgres/) |
+| **WorkGraph** | `@deepstrike/workgraph` | Optional declarative DAG planner over `RunGroup + Step Memo` + Mermaid · [packages/workgraph](./packages/workgraph/) |
+| **CI Dual-Track Evals** | `@deepstrike/evals` | Fast CI release gate (`Track A` + `Track B`) · [packages/evals](./packages/evals/) |
+| **Benchmarks** | `@deepstrike/benchmarks` | System, Paired DEC-13 LLM A/B, and 30-day endurance + red-team suite · [benchmarks/README.md](./benchmarks/README.md) |
+
+---
+
+## Repository Layout & Documentation
+
+```text
+deepstrike/  (branch: v0.3)
+├── crates/                 # ds-tokenizer, ds-kernel, ds-runtime, ds-bindings-{node,py,wasm}
+├── sdks/                   # Thin TypeScript, Python, Rust, and WebAssembly SDKs
+├── packages/               # Optional egress-proxy, store-postgres, workgraph, evals
+├── fixtures/               # Cross-language golden fixtures (provider_protocol_cases.json)
+├── benchmarks/             # Official 3-suite benchmark harness & baselines/v0.3.0.json
+├── docs/assets/            # Brand octopus PNGs & bilingual v0.3 architecture/animation SVGs
+├── docs/v0.3/              # RFC-000..004 & V0.3-RELEASE-READINESS.md
+└── scripts/                # build-native.sh & verify-all.sh
+```
+
+- [Architecture Overview (RFC-000)](./docs/v0.3/RFC-000-architecture-overview.md) · [Run Microkernel (RFC-001)](./docs/v0.3/RFC-001-ds-kernel.md) · [Unified Durable Runtime (RFC-002)](./docs/v0.3/RFC-002-ds-runtime.md)
+- [Thin SDKs & Security Plane (RFC-003)](./docs/v0.3/RFC-003-sdk-and-security.md) · [Dual-Track Evals & Roadmap (RFC-004)](./docs/v0.3/RFC-004-evals-and-roadmap.md) · [v0.3 Release Readiness](./docs/v0.3/V0.3-RELEASE-READINESS.md)
+- [Changelog](./CHANGELOG.md) · [Contributing](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md)
+
+## Quick Offline Build & Verification
+
+```bash
+./scripts/verify-all.sh
+npm run bench:all
+```
 
 ## License
 

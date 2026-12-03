@@ -1,0 +1,664 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import inspect
+import json
+import time
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from .native import AgentStore, BlobStore, RunKernelHandle, now_ms
+from .providers import LLMProvider
+from .tools import ToolRegistry, format_tool_output_with_blob
+
+
+def _normalize_cancel_reason(reason: str | None) -> str | dict[str, str]:
+    if reason in ("user_requested", "timeout", "group_cancelled", "host_shutdown"):
+        return reason  # type: ignore[return-value]
+    if reason:
+        return {"other": reason}
+    return "user_requested"
+
+
+def _emit(ctx: DriveRunContext, event: dict[str, Any]) -> None:
+    if ctx.on_event is None:
+        return
+    try:
+        ctx.on_event(event)
+    except Exception:
+        pass
+
+
+@dataclass
+class DriveRunContext:
+    tenant_id: str
+    agent_id: str
+    run_id: str
+    provider: LLMProvider
+    tools: ToolRegistry
+    store: AgentStore | None = None
+    blob_store: BlobStore | None = None
+    risk_classifier: Callable[[dict[str, Any]], Any] | None = None
+    risk_classifier_timeout_s: float = 5.0
+    default_tool_timeout_s: float | None = None
+    max_run_wall_s: float | None = None
+    on_event: Callable[[dict[str, Any]], None] | None = None
+    trigger_trust: str = "trusted"
+    tainted: bool = False
+    lease: dict[str, Any] | None = None
+    acked_inbox_ids: list[str] | None = None
+    approval_channel: str = "approval_ui"
+    inline_limit_bytes: int = 8192
+    now_fn: Callable[[], int] = now_ms
+    # Called before every effect dispatch and tool execution; raising stops the run. The
+    # Always-On worker raises LeaseLostError here once it can no longer renew its lease.
+    ensure_active: Callable[[], None] | None = None
+    # Cooperative run cancellation trigger mapped to KernelInput::Cancel.
+    cancel_event: asyncio.Event | None = None
+    cancel_reason: str = "user_requested"
+
+
+def _needs_checkpoint(ctx: DriveRunContext, effects: list[dict[str, Any]]) -> bool:
+    """Whether to checkpoint the kernel before dispatching ``effects``.
+
+    A leased run is one the runtime retries if it is interrupted. Before such a run dispatches an
+    irreversible tool, the kernel is checkpointed so the retry re-issues the same calls instead of
+    asking the model again: the tool-effect journal only recognises a call by its id, and a model
+    asked again names its calls anew.
+    """
+    if ctx.store is None or ctx.lease is None:
+        return False
+    for env in effects:
+        eff = env["effect"]
+        if eff["type"] != "execute_tools":
+            continue
+        for c in eff["calls"]:
+            tool_def = ctx.tools.get(c["call"]["name"])
+            if tool_def is not None and tool_def.side_effect == "write_irreversible":
+                return True
+    return False
+
+
+async def drive_run(
+    ctx: DriveRunContext,
+    *,
+    config: dict[str, Any] | None = None,
+    snapshot: dict[str, Any] | None = None,
+    resume_input: dict[str, Any] | None = None,
+    checkpoint: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Drive a run to completion or suspension.
+
+    Pass ``config`` to start, ``snapshot`` with ``resume_input`` to resume a suspension, or
+    ``checkpoint`` (a kernel snapshot) to re-issue the effects an interrupted run was dispatching.
+    """
+    wall_deadline = (
+        time.monotonic() + max(0.001, ctx.max_run_wall_s)
+        if ctx.max_run_wall_s is not None
+        else None
+    )
+
+    if config is not None:
+        kernel, step = RunKernelHandle.start(config, ctx.now_fn())
+    elif snapshot is not None and resume_input is not None:
+        kernel = RunKernelHandle.restore(snapshot)
+        step = kernel.step(resume_input, ctx.now_fn())
+    elif checkpoint is not None:
+        kernel = RunKernelHandle.restore(checkpoint)
+        step = kernel.outstanding_effects()
+    else:
+        raise ValueError("must provide config, (snapshot + resume_input) or checkpoint")
+
+    _emit(
+        ctx,
+        {
+            "type": "run_started",
+            "tenant_id": ctx.tenant_id,
+            "agent_id": ctx.agent_id,
+            "run_id": ctx.run_id,
+            "ts_ms": ctx.now_fn(),
+        },
+    )
+
+    while True:
+        if ctx.ensure_active is not None:
+            ctx.ensure_active()
+        for obs in step.get("observations") or []:
+            _emit(
+                ctx,
+                {
+                    "type": "kernel_observation",
+                    "run_id": ctx.run_id,
+                    "observation": obs,
+                    "ts_ms": ctx.now_fn(),
+                },
+            )
+            if ctx.store is not None:
+                await ctx.store.append_audit(
+                    {
+                        "tenant_id": ctx.tenant_id,
+                        "agent_id": ctx.agent_id,
+                        "run_id": ctx.run_id,
+                        "group_id": None,
+                        "ts_ms": ctx.now_fn(),
+                        "category": "kernel",
+                        "kind": str(obs.get("kind", "observation")),
+                        "payload_json": obs,
+                    }
+                )
+
+        phase = step["phase"]
+        effects = step.get("effects") or []
+
+        if phase == "terminal":
+            done = next((e["effect"] for e in effects if e["effect"]["type"] == "complete"), None)
+            if done is None:
+                _emit(
+                    ctx,
+                    {
+                        "type": "run_finished",
+                        "run_id": ctx.run_id,
+                        "status": "failed",
+                        "reason": "missing complete effect",
+                        "ts_ms": ctx.now_fn(),
+                    },
+                )
+                return {"status": "failed", "run_id": ctx.run_id, "reason": "missing complete effect"}
+            reason = done["reason"]
+            status = "completed" if reason == "completed" else ("cancelled" if reason == "cancelled" else "failed")
+            _emit(
+                ctx,
+                {
+                    "type": "run_finished",
+                    "run_id": ctx.run_id,
+                    "status": status,
+                    "reason": reason,
+                    "ts_ms": ctx.now_fn(),
+                },
+            )
+            return {
+                "status": status,
+                "run_id": ctx.run_id,
+                "output": done.get("output", ""),
+                "reason": reason,
+                "usage": done.get("usage"),
+            }
+
+        if phase == "suspended":
+            susp_eff = next((e["effect"] for e in effects if e["effect"]["type"] == "suspend"), None)
+            if susp_eff is None:
+                raise RuntimeError("kernel entered suspended phase without Suspend effect")
+            snapshot = kernel.snapshot()
+            if ctx.store is not None:
+                await ctx.store.commit_suspension(
+                    {
+                        "tenant_id": ctx.tenant_id,
+                        "run_id": ctx.run_id,
+                        "agent_id": ctx.agent_id,
+                        "lease": ctx.lease,
+                        "suspension_id": susp_eff["suspension_id"],
+                        "kind": susp_eff["kind"],
+                        "expires_at_ms": susp_eff.get("expires_at_ms"),
+                        "snapshot": snapshot,
+                        "acked_inbox_ids": ctx.acked_inbox_ids or [],
+                        "approval_channel": ctx.approval_channel,
+                        "now_ms": ctx.now_fn(),
+                    }
+                )
+            _emit(
+                ctx,
+                {
+                    "type": "suspended",
+                    "run_id": ctx.run_id,
+                    "suspension_id": susp_eff["suspension_id"],
+                    "kind": susp_eff["kind"]["kind"],
+                    "ts_ms": ctx.now_fn(),
+                },
+            )
+            # Always hand the snapshot back: without a store it is the only way to resume.
+            return {
+                "status": "suspended",
+                "run_id": ctx.run_id,
+                "suspension_id": susp_eff["suspension_id"],
+                "suspension_kind": susp_eff["kind"],
+                "snapshot": snapshot,
+            }
+
+        if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+            step = kernel.step(
+                {"type": "cancel", "reason": _normalize_cancel_reason(ctx.cancel_reason)},
+                ctx.now_fn(),
+            )
+            continue
+        if wall_deadline is not None and time.monotonic() >= wall_deadline:
+            step = kernel.step({"type": "cancel", "reason": "timeout"}, ctx.now_fn())
+            continue
+
+        blocking = []
+        for env in effects:
+            eff = env["effect"]
+            if eff["type"] == "archive_context":
+                if ctx.blob_store is not None:
+                    await ctx.blob_store.put(ctx.tenant_id, json.dumps(eff).encode("utf-8"))
+            else:
+                blocking.append(env)
+
+        if _needs_checkpoint(ctx, blocking) and ctx.store is not None:
+            await ctx.store.save_run_checkpoint(
+                {
+                    "tenant_id": ctx.tenant_id,
+                    "run_id": ctx.run_id,
+                    "agent_id": ctx.agent_id,
+                    "tainted": bool(ctx.tainted),
+                    "snapshot": kernel.snapshot(),
+                    "lease": ctx.lease,
+                    "now_ms": ctx.now_fn(),
+                }
+            )
+
+        cancelled_reason, inputs = await _await_with_interrupts(
+            asyncio.gather(*(_dispatch_blocking(env["effect_id"], env["effect"], ctx) for env in blocking)),
+            ctx.cancel_event,
+            ctx.cancel_reason,
+            wall_deadline,
+        )
+        if ctx.ensure_active is not None:
+            ctx.ensure_active()
+        if cancelled_reason is not None:
+            step = kernel.step({"type": "cancel", "reason": cancelled_reason}, ctx.now_fn())
+            continue
+
+        for inp in inputs:
+            step = kernel.step(inp, ctx.now_fn())
+
+
+async def _await_with_interrupts(
+    coro: Any,
+    cancel_event: asyncio.Event | None,
+    cancel_reason: str,
+    wall_deadline: float | None,
+) -> tuple[str | dict[str, str] | None, list[dict[str, Any]]]:
+    if cancel_event is None and wall_deadline is None:
+        return None, list(await coro)
+
+    work_task = asyncio.ensure_future(coro)
+    waiters: list[asyncio.Task[Any]] = [work_task]
+    cancel_task: asyncio.Task[bool] | None = None
+    wall_task: asyncio.Task[None] | None = None
+
+    if cancel_event is not None:
+        cancel_task = asyncio.create_task(cancel_event.wait())
+        waiters.append(cancel_task)
+    if wall_deadline is not None:
+        remaining = max(0.0, wall_deadline - time.monotonic())
+        wall_task = asyncio.create_task(asyncio.sleep(remaining))
+        waiters.append(wall_task)
+
+    try:
+        done, pending = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        if work_task in done:
+            for p in pending:
+                p.cancel()
+            return None, list(await work_task)
+        for p in pending:
+            p.cancel()
+        if cancel_task is not None and cancel_task in done:
+            return _normalize_cancel_reason(cancel_reason), []
+        return "timeout", []
+    except BaseException:
+        for t in waiters:
+            if not t.done():
+                t.cancel()
+        raise
+
+
+async def _dispatch_blocking(effect_id: str, effect: dict[str, Any], ctx: DriveRunContext) -> dict[str, Any]:
+    etype = effect["type"]
+    if etype == "call_provider":
+        turn_num = int(effect.get("turn", 0))
+        _emit(
+            ctx,
+            {"type": "provider_called", "run_id": ctx.run_id, "turn": turn_num, "ts_ms": ctx.now_fn()},
+        )
+        turn = await ctx.provider.complete(effect)
+        usage = turn.get("usage") or {}
+        _emit(
+            ctx,
+            {
+                "type": "provider_result",
+                "run_id": ctx.run_id,
+                "turn": turn_num,
+                "tool_call_count": len(turn.get("tool_calls") or []),
+                "input_tokens": usage.get("input_tokens"),
+                "output_tokens": usage.get("output_tokens"),
+                "ts_ms": ctx.now_fn(),
+            },
+        )
+        return {"type": "provider_turn", "effect_id": effect_id, "turn": turn}
+    if etype == "execute_tools":
+        results = await asyncio.gather(*(_execute_call(c, ctx) for c in effect["calls"]))
+        return {"type": "tool_results", "effect_id": effect_id, "results": list(results)}
+    if etype == "resource_op":
+        res = await _execute_resource_op(effect, ctx)
+        return {"type": "resource_result", "effect_id": effect_id, "result": res}
+    raise RuntimeError(f"unexpected effect type: {etype}")
+
+
+async def _execute_call(auth_call: dict[str, Any], ctx: DriveRunContext) -> dict[str, Any]:
+    call = auth_call["call"]
+    cid = call["id"]
+    name = call["name"]
+    tool_def = ctx.tools.get(name)
+    if tool_def is None:
+        return {
+            "kind": "inline",
+            "call_id": cid,
+            "content": f"Tool '{name}' is not registered",
+            "is_error": True,
+            "error_kind": "recoverable",
+        }
+
+    if auth_call.get("requires_risk_check"):
+        if ctx.risk_classifier is None:
+            return {
+                "kind": "defer_requested",
+                "call_id": cid,
+                "reason": "auto_or_defer policy requires risk_classifier (fail-closed)",
+                "risk_hint": "missing_classifier",
+            }
+        try:
+            payload = {
+                "run_id": ctx.run_id,
+                "trigger_trust": ctx.trigger_trust,
+                "tainted": ctx.tainted,
+                "tool_name": name,
+                "arguments": call["arguments"],
+                "trust_tier": tool_def.trust_tier,
+                "side_effect": tool_def.side_effect,
+            }
+            if inspect.iscoroutinefunction(ctx.risk_classifier):
+                verdict = await asyncio.wait_for(
+                    ctx.risk_classifier(payload),
+                    timeout=ctx.risk_classifier_timeout_s,
+                )
+            else:
+                res = await asyncio.wait_for(
+                    asyncio.to_thread(ctx.risk_classifier, payload),
+                    timeout=ctx.risk_classifier_timeout_s,
+                )
+                if inspect.isawaitable(res):
+                    verdict = await asyncio.wait_for(res, timeout=ctx.risk_classifier_timeout_s)
+                else:
+                    verdict = res
+            if verdict.get("decision") != "allow":
+                return {
+                    "kind": "defer_requested",
+                    "call_id": cid,
+                    "reason": verdict.get("reason", "deferred by classifier"),
+                    "risk_hint": verdict.get("risk_hint"),
+                }
+        except asyncio.TimeoutError:
+            return {
+                "kind": "defer_requested",
+                "call_id": cid,
+                "reason": "risk classifier timeout (fail-closed)",
+                "risk_hint": "classifier_timeout",
+            }
+        except Exception as err:
+            return {
+                "kind": "defer_requested",
+                "call_id": cid,
+                "reason": f"risk classifier error (fail-closed): {err}",
+                "risk_hint": "classifier_error",
+            }
+
+    # Checked outside the try below: a stop must abort the run, not become a tool error result.
+    if ctx.ensure_active is not None:
+        ctx.ensure_active()
+
+    started_mono = time.monotonic()
+    _emit(
+        ctx,
+        {
+            "type": "tool_start",
+            "run_id": ctx.run_id,
+            "call_id": cid,
+            "tool_name": name,
+            "side_effect": tool_def.side_effect,
+            "ts_ms": ctx.now_fn(),
+        },
+    )
+
+    use_journal = ctx.store is not None and tool_def.side_effect == "write_irreversible"
+    if use_journal and ctx.store is not None:
+        args_sha256 = hashlib.sha256(
+            json.dumps(call.get("arguments") or {}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        outcome = await ctx.store.begin_tool_effect(
+            {
+                "tenant_id": ctx.tenant_id,
+                "run_id": ctx.run_id,
+                "call_id": cid,
+                "tool_name": name,
+                "args_sha256": args_sha256,
+                "side_effect": tool_def.side_effect,
+                "lease": ctx.lease,
+                "now_ms": ctx.now_fn(),
+            }
+        )
+        if outcome["status"] == "already_committed":
+            replayed = outcome["result_envelope_json"]
+            _emit(
+                ctx,
+                {
+                    "type": "tool_end",
+                    "run_id": ctx.run_id,
+                    "call_id": cid,
+                    "tool_name": name,
+                    "is_error": bool(replayed.get("is_error", False)),
+                    "duration_ms": int((time.monotonic() - started_mono) * 1000),
+                    "effect_outcome": "already_committed",
+                    "ts_ms": ctx.now_fn(),
+                },
+            )
+            return replayed
+        if outcome["status"] == "in_flight_unknown":
+            _emit(
+                ctx,
+                {
+                    "type": "tool_end",
+                    "run_id": ctx.run_id,
+                    "call_id": cid,
+                    "tool_name": name,
+                    "is_error": True,
+                    "duration_ms": int((time.monotonic() - started_mono) * 1000),
+                    "effect_outcome": "in_flight_unknown",
+                    "ts_ms": ctx.now_fn(),
+                },
+            )
+            return {
+                "kind": "inline",
+                "call_id": cid,
+                "content": (
+                    f"[EFFECT_OUTCOME_UNKNOWN] Tool '{outcome['tool_name']}' (call_id={cid}, "
+                    f"started_at_ms={outcome['started_at_ms']}) was already started before interruption/timeout. "
+                    "Do not retry irreversible side effects without verifying state first."
+                ),
+                "is_error": True,
+                "error_kind": "recoverable",
+            }
+
+    timeout_s = tool_def.timeout_s if tool_def.timeout_s is not None else ctx.default_tool_timeout_s
+    try:
+        coro = tool_def.fn(call["arguments"], {"run_id": ctx.run_id, "call_id": cid})
+        if timeout_s is not None:
+            raw = await asyncio.wait_for(coro, timeout=timeout_s)
+        else:
+            raw = await coro
+
+        if ctx.ensure_active is not None:
+            ctx.ensure_active()
+
+        if isinstance(raw, dict) and raw.get("__ds_async_pending"):
+            env: dict[str, Any] = {
+                "kind": "async_pending",
+                "call_id": cid,
+                "external_job_id": raw["external_job_id"],
+                "summary": raw["summary"],
+            }
+        else:
+            env = await format_tool_output_with_blob(
+                cid, raw, ctx.tenant_id, ctx.blob_store, ctx.inline_limit_bytes
+            )
+
+        if use_journal and ctx.store is not None:
+            await ctx.store.finish_tool_effect(
+                {
+                    "tenant_id": ctx.tenant_id,
+                    "run_id": ctx.run_id,
+                    "call_id": cid,
+                    "status": "committed",
+                    "result_envelope_json": env,
+                    "lease": ctx.lease,
+                    "now_ms": ctx.now_fn(),
+                }
+            )
+        _emit(
+            ctx,
+            {
+                "type": "tool_end",
+                "run_id": ctx.run_id,
+                "call_id": cid,
+                "tool_name": name,
+                "is_error": bool(env.get("is_error", False)),
+                "duration_ms": int((time.monotonic() - started_mono) * 1000),
+                "effect_outcome": "proceed" if use_journal else None,
+                "ts_ms": ctx.now_fn(),
+            },
+        )
+        return env
+    except asyncio.TimeoutError:
+        _emit(
+            ctx,
+            {
+                "type": "tool_end",
+                "run_id": ctx.run_id,
+                "call_id": cid,
+                "tool_name": name,
+                "is_error": True,
+                "duration_ms": int((time.monotonic() - started_mono) * 1000),
+                "effect_outcome": "in_flight_unknown" if use_journal else None,
+                "ts_ms": ctx.now_fn(),
+            },
+        )
+        return {
+            "kind": "inline",
+            "call_id": cid,
+            "content": (
+                f"[EFFECT_OUTCOME_UNKNOWN] Tool '{name}' timed out after {timeout_s}s; irreversible outcome is unknown."
+                if use_journal
+                else f"Tool '{name}' timed out after {timeout_s}s"
+            ),
+            "is_error": True,
+            "error_kind": "recoverable",
+        }
+    except asyncio.CancelledError:
+        raise
+    except Exception as err:
+        if use_journal and ctx.store is not None:
+            await ctx.store.finish_tool_effect(
+                {
+                    "tenant_id": ctx.tenant_id,
+                    "run_id": ctx.run_id,
+                    "call_id": cid,
+                    "status": "failed",
+                    "lease": ctx.lease,
+                    "now_ms": ctx.now_fn(),
+                }
+            )
+        _emit(
+            ctx,
+            {
+                "type": "tool_end",
+                "run_id": ctx.run_id,
+                "call_id": cid,
+                "tool_name": name,
+                "is_error": True,
+                "duration_ms": int((time.monotonic() - started_mono) * 1000),
+                "ts_ms": ctx.now_fn(),
+            },
+        )
+        return {
+            "kind": "inline",
+            "call_id": cid,
+            "content": str(err),
+            "is_error": True,
+            "error_kind": "recoverable",
+        }
+
+
+async def _execute_resource_op(op: dict[str, Any], ctx: DriveRunContext) -> dict[str, Any]:
+    cid = op["call_id"]
+    try:
+        kind = op["op"]
+        if kind == "read_payload_page":
+            if ctx.blob_store is None:
+                return {"op": "error", "call_id": cid, "message": "BlobStore not configured"}
+            page = await ctx.blob_store.read_range(op["blob_ref"], op["offset"], op["limit"])
+            return {
+                "op": "payload_page",
+                "call_id": cid,
+                "content": page["content"].decode("utf-8", errors="replace"),
+                "total_bytes": page["total_bytes"],
+                "has_more": page["has_more"],
+            }
+        if kind == "read_skill_body":
+            if ctx.store is None:
+                return {"op": "error", "call_id": cid, "message": "AgentStore not configured"}
+            doc = await ctx.store.get_skill_body(ctx.tenant_id, ctx.agent_id, op["skill_name"])
+            if doc is None:
+                return {"op": "error", "call_id": cid, "message": f"Skill '{op['skill_name']}' not found"}
+            return {"op": "skill_body", "call_id": cid, "skill_name": op["skill_name"], "body": doc["body_markdown"]}
+        if kind == "read_memory":
+            if ctx.store is None:
+                return {"op": "error", "call_id": cid, "message": "AgentStore not configured"}
+            if op.get("record_id"):
+                doc = await ctx.store.get_memory(ctx.tenant_id, ctx.agent_id, op["record_id"])
+                if doc is None:
+                    return {"op": "error", "call_id": cid, "message": f"Memory '{op['record_id']}' not found"}
+                return {
+                    "op": "memory_content",
+                    "call_id": cid,
+                    "content": f"[MEMORY id={doc['id']} name={doc['name']}]\n{doc['body_markdown']}",
+                }
+            hits = await ctx.store.search_memory(ctx.tenant_id, ctx.agent_id, op.get("query") or "", op["top_k"])
+            return {"op": "memory_content", "call_id": cid, "content": json.dumps(hits)}
+        if kind == "propose_memory":
+            if ctx.store is None:
+                return {"op": "error", "call_id": cid, "message": "AgentStore not configured"}
+            doc = await ctx.store.upsert_memory(
+                {
+                    "tenant_id": ctx.tenant_id,
+                    "agent_id": ctx.agent_id,
+                    "slot": op["slot"],
+                    "name": op["name"],
+                    "summary": op["summary"],
+                    "body_markdown": op["content"],
+                    "pinned": False,
+                    "source_run_id": ctx.run_id,
+                    "updated_by": "model",
+                    "expected_revision": None,
+                    "now_ms": ctx.now_fn(),
+                }
+            )
+            return {
+                "op": "memory_proposed",
+                "call_id": cid,
+                "record_id": doc["id"],
+                "accepted": True,
+                "message": "memory persisted",
+            }
+        return {"op": "error", "call_id": cid, "message": f"unknown resource_op '{kind}'"}
+    except Exception as err:
+        return {"op": "error", "call_id": cid, "message": str(err)}

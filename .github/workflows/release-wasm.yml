@@ -1,87 +1,120 @@
 name: Release WASM SDK
 
+# Publishes @deepstrike/wasm with both kernel modules (native/ds_bindings_wasm.wasm and the
+# heuristic-tokenizer native/ds_bindings_wasm_lite.wasm). Triggers as in release-node.yml.
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish to npm (only when run on a v* tag)"
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - ".github/workflows/release-wasm.yml"
+      - ".github/workflows/_verify-version.yml"
+      - ".github/workflows/_gate-ci.yml"
+      - "scripts/sync-release-version.mjs"
+      - "scripts/publish-npm-package.mjs"
+      - "scripts/smoke/wasm-sdk.mjs"
+      - "sdks/wasm/package.json"
+      - "crates/ds-bindings-wasm/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-wasm-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   verify:
     uses: ./.github/workflows/_verify-version.yml
 
   gate:
-    # Grant the reusable gate exactly what it needs to poll the Actions API.
-    # Without this, the repo's default token (actions: none) rejects the call.
     permissions:
       actions: read
       contents: read
     uses: ./.github/workflows/_gate-ci.yml
 
-  publish:
+  package:
     needs: [verify, gate]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: "24"
-          registry-url: "https://registry.npmjs.org"
-
+          node-version: "22"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm
 
-      - name: Install wasm-pack
-        shell: bash
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
-
-      - name: Build WASM kernel
-        shell: bash
-        working-directory: crates/deepstrike-wasm
-        run: wasm-pack build --release --target bundler --out-dir pkg
-
-      - name: Normalize wasm-kernel package metadata
-        run: node scripts/normalize-wasm-kernel-package.mjs "$(cat VERSION)" crates/deepstrike-wasm/pkg
-
-      - name: Build WASM SDK
-        shell: bash
-        working-directory: wasm
-        run: |
-          npm install --no-save --package-lock=false ../crates/deepstrike-wasm/pkg
-          npm run build
-          test -s dist/index.js
-          test -s dist/index.d.ts
-          npm test
-
-      - name: Smoke install packed WASM SDK
+      - name: Build the WASM modules
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p /tmp/wasm-smoke/packs /tmp/wasm-smoke/app
-          npm pack ./crates/deepstrike-wasm/pkg --pack-destination /tmp/wasm-smoke/packs
-          npm pack ./wasm --pack-destination /tmp/wasm-smoke/packs
-          cd /tmp/wasm-smoke/app
+          mkdir -p sdks/wasm/native
+          cargo build --release --locked -p ds-bindings-wasm --target wasm32-unknown-unknown
+          cp target/wasm32-unknown-unknown/release/ds_bindings_wasm.wasm sdks/wasm/native/ds_bindings_wasm.wasm
+          cargo build --release --locked -p ds-bindings-wasm --no-default-features --target wasm32-unknown-unknown
+          cp target/wasm32-unknown-unknown/release/ds_bindings_wasm.wasm sdks/wasm/native/ds_bindings_wasm_lite.wasm
+          ls -l sdks/wasm/native
+
+      - name: Build @deepstrike/wasm
+        run: |
+          npm ci --ignore-scripts
+          ./node_modules/.bin/tsc -p sdks/wasm/tsconfig.json
+
+      - name: Pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p packs
+          npm pack ./sdks/wasm --pack-destination packs
+          # List first: `tar | grep -q` fails under pipefail when grep exits early.
+          files="$(tar -tzf packs/deepstrike-wasm-*.tgz)"
+          for f in ds_bindings_wasm.wasm ds_bindings_wasm_lite.wasm; do
+            grep -qx "package/native/$f" <<<"$files"
+          done
+
+      - name: Smoke-test the packed package
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/smoke-wasm"
+          mkdir -p "$app" && cd "$app"
           npm init -y >/dev/null
-          npm install /tmp/wasm-smoke/packs/*.tgz
-          node -e "
-          const w = require('@deepstrike/wasm');
-          if (!w || typeof w !== 'object') throw new Error('wasm sdk did not load');
-          console.log('wasm smoke ok');
-          "
+          npm install --no-audit --no-fund "$GITHUB_WORKSPACE"/packs/deepstrike-wasm-*.tgz
+          cp "$GITHUB_WORKSPACE/scripts/smoke/wasm-sdk.mjs" .
+          node wasm-sdk.mjs
 
-      - name: Publish @deepstrike/wasm-kernel
-        shell: bash
-        working-directory: crates/deepstrike-wasm/pkg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm-pack
+          path: packs/*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: [package]
+    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - uses: actions/download-artifact@v4
+        with:
+          name: wasm-pack
+          path: packs
+      - name: Publish @deepstrike/wasm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: node ../../../scripts/publish-npm-package.mjs .
-
-      - name: Publish @deepstrike/wasm SDK
         shell: bash
-        working-directory: wasm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: node ../scripts/publish-npm-package.mjs .
+        run: node scripts/publish-npm-package.mjs packs/deepstrike-wasm-*.tgz

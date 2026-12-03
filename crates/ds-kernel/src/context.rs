@@ -1,0 +1,1117 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+
+use ds_tokenizer::{Tokenizer, TokenizerBackend};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::abi::{
+    ArchiveBatch, ContextConfig, ExternalHandle, KernelFault, MemoryIndexEntry, PrefixFingerprint,
+    PreparedRequest, PromptBudgetConfig, SkillMetadata, StoredToolResult, ToolCall, ToolSchema,
+    TurnMessage,
+};
+use crate::governance::GovernancePipeline;
+use crate::voice;
+
+static TOKENIZER: OnceLock<Tokenizer> = OnceLock::new();
+
+pub fn count_tokens(text: &str) -> u32 {
+    if text.is_empty() {
+        return 0;
+    }
+    TOKENIZER
+        .get_or_init(|| {
+            #[cfg(feature = "cl100k")]
+            {
+                Tokenizer::new(TokenizerBackend::Cl100k)
+            }
+            #[cfg(not(feature = "cl100k"))]
+            {
+                Tokenizer::new(TokenizerBackend::Heuristic)
+            }
+        })
+        .count(text)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+pub fn validate_context_config(cfg: &ContextConfig) -> Result<(), KernelFault> {
+    if cfg.max_tokens == 0 {
+        return Err(KernelFault::InvalidConfig(
+            "context.max_tokens must be > 0".into(),
+        ));
+    }
+    let ordered = cfg.target_after_compress > 0.0
+        && cfg.target_after_compress < cfg.micro_threshold
+        && cfg.micro_threshold < cfg.collapse_threshold
+        && cfg.collapse_threshold < cfg.auto_threshold
+        && cfg.auto_threshold < cfg.renewal_threshold
+        && cfg.renewal_threshold <= 1.0;
+    if !ordered {
+        return Err(KernelFault::InvalidConfig(
+            "context thresholds must satisfy 0 < target_after_compress < micro < collapse < auto < renewal <= 1.0".into(),
+        ));
+    }
+    Ok(())
+}
+
+// ── Authority & TaskState ───────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Authority {
+    Kernel,
+    Host,
+    Model,
+}
+
+impl Authority {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Kernel => "kernel",
+            Self::Host => "host",
+            Self::Model => "model",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskField {
+    Plan,
+    CurrentStep,
+    Directives,
+    PreservedRefs,
+}
+
+impl TaskField {
+    pub const ALL: [TaskField; 4] = [
+        Self::Plan,
+        Self::CurrentStep,
+        Self::Directives,
+        Self::PreservedRefs,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::CurrentStep => "current_step",
+            Self::Directives => "directives",
+            Self::PreservedRefs => "preserved_refs",
+        }
+    }
+
+    pub fn writable_by(self, writer: Authority) -> bool {
+        match writer {
+            Authority::Kernel | Authority::Host => true,
+            Authority::Model => matches!(self, Self::Plan | Self::CurrentStep),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskUpdateInput {
+    pub plan: Option<Vec<String>>,
+    pub current_step: Option<String>,
+    pub directives: Option<Vec<String>>,
+    pub preserved_refs: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskState {
+    pub goal: String,
+    pub directives: Vec<String>,
+    pub plan: Vec<String>,
+    pub current_step: Option<String>,
+    pub preserved_refs: BTreeSet<String>,
+}
+
+impl TaskState {
+    pub fn new(goal: String, directives: Vec<String>) -> Self {
+        Self {
+            goal,
+            directives,
+            plan: Vec::new(),
+            current_step: None,
+            preserved_refs: BTreeSet::new(),
+        }
+    }
+
+    pub fn apply_update(
+        &mut self,
+        update: TaskUpdateInput,
+        writer: Authority,
+    ) -> Result<(), String> {
+        let mut present = Vec::new();
+        if update.plan.is_some() {
+            present.push(TaskField::Plan);
+        }
+        if update.current_step.is_some() {
+            present.push(TaskField::CurrentStep);
+        }
+        if update.directives.is_some() {
+            present.push(TaskField::Directives);
+        }
+        if update.preserved_refs.is_some() {
+            present.push(TaskField::PreservedRefs);
+        }
+
+        let refused: Vec<&str> = present
+            .iter()
+            .filter(|f| !f.writable_by(writer))
+            .map(|f| f.label())
+            .collect();
+        if !refused.is_empty() {
+            let writable: Vec<&str> = TaskField::ALL
+                .iter()
+                .filter(|f| f.writable_by(writer))
+                .map(|f| f.label())
+                .collect();
+            return Err(voice::task_fields_refusal(
+                writer.label(),
+                &refused,
+                &writable,
+            ));
+        }
+
+        if let Some(plan) = update.plan {
+            self.plan = plan;
+        }
+        if let Some(step) = update.current_step {
+            self.current_step = Some(step);
+        }
+        if let Some(directives) = update.directives {
+            self.directives = directives;
+        }
+        if let Some(refs) = update.preserved_refs {
+            self.preserved_refs = refs.into_iter().collect();
+        }
+        Ok(())
+    }
+}
+
+// ── Notes (Model-Led Working Memory, Never Compacted) ───────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteEntry {
+    pub id: String,
+    pub kind: String,
+    pub content: String,
+    pub derived_from: Vec<String>,
+    pub tokens: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotesStore {
+    pub budget_tokens: u32,
+    pub notes: BTreeMap<String, NoteEntry>,
+}
+
+impl NotesStore {
+    pub fn new(budget_tokens: u32) -> Self {
+        Self {
+            budget_tokens,
+            notes: BTreeMap::new(),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.budget_tokens > 0
+    }
+
+    pub fn used_tokens(&self) -> u32 {
+        self.notes.values().map(|n| n.tokens).sum()
+    }
+
+    pub fn upsert(
+        &mut self,
+        id: String,
+        kind: String,
+        content: String,
+        derived_from: Vec<String>,
+    ) -> Result<String, String> {
+        let new_tokens = count_tokens(&format!("[{kind}:{id}] {content}")).max(1);
+        let old_tokens = self.notes.get(&id).map(|n| n.tokens).unwrap_or(0);
+        let projected = self
+            .used_tokens()
+            .saturating_sub(old_tokens)
+            .saturating_add(new_tokens);
+        if projected > self.budget_tokens {
+            return Err(voice::note_budget_refusal(
+                new_tokens,
+                projected,
+                self.budget_tokens,
+            ));
+        }
+        self.notes.insert(
+            id.clone(),
+            NoteEntry {
+                id: id.clone(),
+                kind,
+                content,
+                derived_from,
+                tokens: new_tokens,
+            },
+        );
+        Ok(format!(
+            "note '{id}' saved ({projected}/{} tokens used)",
+            self.budget_tokens
+        ))
+    }
+
+    pub fn delete(&mut self, id: &str) -> Result<String, String> {
+        if self.notes.remove(id).is_some() {
+            Ok(format!("note '{id}' retired"))
+        } else {
+            Err(format!("note '{id}' does not exist"))
+        }
+    }
+
+    pub fn render_items(&self) -> Vec<(String, String, String)> {
+        self.notes
+            .values()
+            .map(|n| (n.id.clone(), n.kind.clone(), n.content.clone()))
+            .collect()
+    }
+}
+
+// ── Knowledge Partition (K1 / K2 / K3) ──────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeEntry {
+    pub key: String,
+    pub content: String,
+    pub pinned: bool,
+    pub is_skill: bool,
+    pub inserted_seq: u64,
+    #[serde(default)]
+    pub pending_upsert: Option<String>,
+    #[serde(default)]
+    pub pending_pinned: Option<bool>,
+    #[serde(default)]
+    pub pending_remove: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveSkill {
+    pub name: String,
+    pub remaining_lease_turns: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillCatalog {
+    pub available: BTreeMap<String, SkillMetadata>,
+}
+
+impl SkillCatalog {
+    pub fn new(skills: Vec<SkillMetadata>) -> Self {
+        let mut available = BTreeMap::new();
+        for s in skills {
+            available.insert(s.name.clone(), s);
+        }
+        Self { available }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.available.is_empty()
+    }
+
+    pub fn get(&self, name: &str) -> Option<&SkillMetadata> {
+        self.available.get(name)
+    }
+
+    pub fn build_tool_schema(&self) -> Option<ToolSchema> {
+        if self.available.is_empty() {
+            return None;
+        }
+        let mut xml = String::from("<available_skills>\n");
+        for meta in self.available.values() {
+            xml.push_str(&format!(
+                "  <skill>\n    <name>{}</name>\n    <description>{}</description>\n",
+                meta.name, meta.description
+            ));
+            if let Some(ref w) = meta.when_to_use {
+                xml.push_str(&format!("    <when_to_use>{w}</when_to_use>\n"));
+            }
+            xml.push_str("  </skill>\n");
+        }
+        xml.push_str("</available_skills>");
+        Some(voice::skill_tool_schema(&xml))
+    }
+}
+
+// ── Atomic History TurnUnits ────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnUnit {
+    pub id: u64,
+    #[serde(default)]
+    pub user_message: Option<String>,
+    #[serde(default)]
+    pub assistant_content: String,
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default)]
+    pub replay_envelope: Option<serde_json::Value>,
+    #[serde(default)]
+    pub tool_results: Vec<StoredToolResult>,
+    #[serde(default)]
+    pub compacted_micro: bool,
+}
+
+impl TurnUnit {
+    pub fn to_messages(&self) -> Vec<TurnMessage> {
+        let mut msgs = Vec::new();
+        if let Some(ref u) = self.user_message {
+            msgs.push(TurnMessage::User { content: u.clone() });
+        }
+        if !self.assistant_content.is_empty()
+            || !self.tool_calls.is_empty()
+            || self.replay_envelope.is_some()
+        {
+            msgs.push(TurnMessage::Assistant {
+                content: self.assistant_content.clone(),
+                tool_calls: self.tool_calls.clone(),
+                replay_envelope: self.replay_envelope.clone(),
+            });
+        }
+        for r in &self.tool_results {
+            msgs.push(TurnMessage::Tool {
+                call_id: r.call_id.clone(),
+                tool_name: r.tool_name.clone(),
+                content: r.content.clone(),
+                is_error: r.is_error,
+            });
+        }
+        msgs
+    }
+
+    pub fn estimate_tokens(&self) -> u32 {
+        let mut t = 0u32;
+        if let Some(ref u) = self.user_message {
+            t = t.saturating_add(count_tokens(u)).saturating_add(4);
+        }
+        t = t
+            .saturating_add(count_tokens(&self.assistant_content))
+            .saturating_add(4);
+        for c in &self.tool_calls {
+            t = t
+                .saturating_add(count_tokens(&c.name))
+                .saturating_add(count_tokens(&c.arguments.to_string()))
+                .saturating_add(8);
+        }
+        for r in &self.tool_results {
+            t = t
+                .saturating_add(count_tokens(&r.content))
+                .saturating_add(6);
+        }
+        t
+    }
+
+    pub fn fingerprint(&self) -> String {
+        let bytes = serde_json::to_vec(&self.to_messages()).unwrap_or_default();
+        sha256_hex(&bytes)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextSnapshot {
+    pub system_stable: String,
+    pub knowledge: BTreeMap<String, KnowledgeEntry>,
+    pub next_knowledge_seq: u64,
+    pub next_turn_unit_id: u64,
+    pub turns: Vec<TurnUnit>,
+    pub task_state: TaskState,
+    pub notes: NotesStore,
+    pub handles: BTreeMap<String, ExternalHandle>,
+    pub read_result_offered: bool,
+    pub active_skills: BTreeMap<String, ActiveSkill>,
+    pub notices: Vec<String>,
+    pub compression_history: Vec<String>,
+    pub last_knowledge_budget_alert_gen: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CompactionReport {
+    pub archive_batch: Option<ArchiveBatch>,
+    pub tier: Option<&'static str>,
+    pub tokens_freed: u32,
+    pub knowledge_budget_exceeded: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextManager {
+    config: ContextConfig,
+    prompt_budget: PromptBudgetConfig,
+    system_stable: String,
+    knowledge: BTreeMap<String, KnowledgeEntry>,
+    next_knowledge_seq: u64,
+    next_turn_unit_id: u64,
+    turns: Vec<TurnUnit>,
+    task_state: TaskState,
+    notes: NotesStore,
+    handles: BTreeMap<String, ExternalHandle>,
+    read_result_offered: bool,
+    skill_catalog: SkillCatalog,
+    active_skills: BTreeMap<String, ActiveSkill>,
+    notices: Vec<String>,
+    compression_history: Vec<String>,
+    memory_writes_enabled: bool,
+    has_memory_store: bool,
+    last_knowledge_budget_alert_gen: Option<String>,
+}
+
+impl ContextManager {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        config: ContextConfig,
+        prompt_budget: PromptBudgetConfig,
+        system_prompt: String,
+        goal: String,
+        directives: Vec<String>,
+        initial_knowledge: Vec<crate::abi::InitialKnowledgeItem>,
+        memory_index: Vec<MemoryIndexEntry>,
+        memory_writes_enabled: bool,
+        skills: Vec<SkillMetadata>,
+    ) -> Self {
+        let mut mgr = Self {
+            notes: NotesStore::new(config.notes_budget_tokens),
+            config,
+            prompt_budget,
+            system_stable: system_prompt,
+            knowledge: BTreeMap::new(),
+            next_knowledge_seq: 1,
+            next_turn_unit_id: 1,
+            turns: Vec::new(),
+            task_state: TaskState::new(goal, directives),
+            handles: BTreeMap::new(),
+            read_result_offered: false,
+            skill_catalog: SkillCatalog::new(skills),
+            active_skills: BTreeMap::new(),
+            notices: Vec::new(),
+            compression_history: Vec::new(),
+            memory_writes_enabled,
+            has_memory_store: !memory_index.is_empty() || memory_writes_enabled,
+            last_knowledge_budget_alert_gen: None,
+        };
+
+        for item in initial_knowledge {
+            mgr.append_or_defer_knowledge(item.key, item.content, item.pinned, false);
+        }
+        for mem in memory_index {
+            let line = voice::memory_index_line(&mem.id, &mem.name, &mem.kind, &mem.summary);
+            mgr.append_or_defer_knowledge(format!("memory:{}", mem.id), line, false, false);
+        }
+        mgr
+    }
+
+    pub fn restore(
+        config: ContextConfig,
+        prompt_budget: PromptBudgetConfig,
+        memory_writes_enabled: bool,
+        has_memory_index: bool,
+        skills: Vec<SkillMetadata>,
+        snap: ContextSnapshot,
+    ) -> Self {
+        Self {
+            config,
+            prompt_budget,
+            system_stable: snap.system_stable,
+            knowledge: snap.knowledge,
+            next_knowledge_seq: snap.next_knowledge_seq,
+            next_turn_unit_id: snap.next_turn_unit_id,
+            turns: snap.turns,
+            task_state: snap.task_state,
+            notes: snap.notes,
+            handles: snap.handles,
+            read_result_offered: snap.read_result_offered,
+            skill_catalog: SkillCatalog::new(skills),
+            active_skills: snap.active_skills,
+            notices: snap.notices,
+            compression_history: snap.compression_history,
+            memory_writes_enabled,
+            has_memory_store: has_memory_index || memory_writes_enabled,
+            last_knowledge_budget_alert_gen: snap.last_knowledge_budget_alert_gen,
+        }
+    }
+
+    pub fn snapshot(&self) -> ContextSnapshot {
+        ContextSnapshot {
+            system_stable: self.system_stable.clone(),
+            knowledge: self.knowledge.clone(),
+            next_knowledge_seq: self.next_knowledge_seq,
+            next_turn_unit_id: self.next_turn_unit_id,
+            turns: self.turns.clone(),
+            task_state: self.task_state.clone(),
+            notes: self.notes.clone(),
+            handles: self.handles.clone(),
+            read_result_offered: self.read_result_offered,
+            active_skills: self.active_skills.clone(),
+            notices: self.notices.clone(),
+            compression_history: self.compression_history.clone(),
+            last_knowledge_budget_alert_gen: self.last_knowledge_budget_alert_gen.clone(),
+        }
+    }
+
+    pub fn notes_enabled(&self) -> bool {
+        self.notes.is_enabled()
+    }
+
+    pub fn upsert_note(
+        &mut self,
+        id: String,
+        kind: String,
+        content: String,
+        derived_from: Vec<String>,
+    ) -> Result<String, String> {
+        self.notes.upsert(id, kind, content, derived_from)
+    }
+
+    pub fn delete_note(&mut self, id: &str) -> Result<String, String> {
+        self.notes.delete(id)
+    }
+
+    pub fn apply_task_update(
+        &mut self,
+        update: TaskUpdateInput,
+        writer: Authority,
+    ) -> Result<(), String> {
+        self.task_state.apply_update(update, writer)
+    }
+
+    pub fn push_notice(&mut self, text: String) {
+        self.notices.push(text);
+    }
+
+    pub fn drain_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
+    }
+
+    pub fn register_handle(&mut self, call_id: String, handle: ExternalHandle) {
+        self.handles.insert(call_id, handle);
+        self.read_result_offered = true;
+    }
+
+    pub fn get_handle(&self, call_id_or_ref: &str) -> Option<&ExternalHandle> {
+        self.handles.get(call_id_or_ref).or_else(|| {
+            self.handles
+                .values()
+                .find(|h| h.blob_ref == call_id_or_ref)
+        })
+    }
+
+    pub fn skill_catalog(&self) -> &SkillCatalog {
+        &self.skill_catalog
+    }
+
+    pub fn activate_skill(&mut self, name: &str, body: String) -> Option<u32> {
+        let meta = self.skill_catalog.get(name)?.clone();
+        let key = format!("skill:{name}");
+        self.append_or_defer_knowledge(key, body, false, true);
+        self.active_skills.insert(
+            name.to_string(),
+            ActiveSkill {
+                name: name.to_string(),
+                remaining_lease_turns: meta.lease_turns,
+            },
+        );
+        meta.lease_turns
+    }
+
+    pub fn deactivate_skill(&mut self, name: &str) -> bool {
+        let removed = self.active_skills.remove(name).is_some();
+        if removed {
+            self.remove_knowledge(&format!("skill:{name}"));
+        }
+        removed
+    }
+
+    /// K3: decrement active skill leases on each turn boundary; expired skills are marked
+    /// for K1 boundary removal and immediately drop their temporary tools.
+    pub fn sweep_expired_skill_leases(&mut self) -> Vec<String> {
+        let mut expired = Vec::new();
+        for (name, active) in &mut self.active_skills {
+            if let Some(ref mut rem) = active.remaining_lease_turns {
+                if *rem <= 1 {
+                    expired.push(name.clone());
+                } else {
+                    *rem -= 1;
+                }
+            }
+        }
+        for name in &expired {
+            self.active_skills.remove(name);
+            self.remove_knowledge(&format!("skill:{name}"));
+        }
+        expired
+    }
+
+    /// K1: Appends on new keys take effect immediately (extending prefix without breaking cache).
+    /// Updates on an existing key are deferred until the next compaction/renewal boundary.
+    pub fn append_or_defer_knowledge(
+        &mut self,
+        key: String,
+        content: String,
+        pinned: bool,
+        is_skill: bool,
+    ) {
+        if let Some(existing) = self.knowledge.get_mut(&key) {
+            if existing.content == content && existing.pinned == pinned && !existing.pending_remove {
+                return;
+            }
+            existing.pending_upsert = Some(content);
+            existing.pending_pinned = Some(pinned);
+            existing.pending_remove = false;
+            existing.is_skill = existing.is_skill || is_skill;
+        } else {
+            let seq = self.next_knowledge_seq;
+            self.next_knowledge_seq += 1;
+            self.knowledge.insert(
+                key.clone(),
+                KnowledgeEntry {
+                    key,
+                    content,
+                    pinned,
+                    is_skill,
+                    inserted_seq: seq,
+                    pending_upsert: None,
+                    pending_pinned: None,
+                    pending_remove: false,
+                },
+            );
+        }
+    }
+
+    /// K1: Removals are deferred until the next compaction/renewal boundary.
+    pub fn remove_knowledge(&mut self, key: &str) -> bool {
+        if let Some(entry) = self.knowledge.get_mut(key) {
+            entry.pending_remove = true;
+            entry.pending_upsert = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Apply K1 deferred upserts/removals and K2 budget eviction at a boundary.
+    pub fn apply_boundary_sweeps(&mut self) -> Option<(u32, u32)> {
+        let remove_keys: Vec<String> = self
+            .knowledge
+            .iter()
+            .filter(|(_, e)| e.pending_remove)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in remove_keys {
+            self.knowledge.remove(&k);
+        }
+
+        for entry in self.knowledge.values_mut() {
+            if let Some(new_content) = entry.pending_upsert.take() {
+                entry.content = new_content;
+            }
+            if let Some(new_pinned) = entry.pending_pinned.take() {
+                entry.pinned = new_pinned;
+            }
+        }
+
+        if self.config.knowledge_budget_ratio <= 0.0 {
+            return None;
+        }
+        let budget = (self.config.max_tokens as f64 * self.config.knowledge_budget_ratio) as u32;
+        let used = count_tokens(&self.render_system_knowledge());
+        if used <= budget {
+            return None;
+        }
+
+        let alert = if self.last_knowledge_budget_alert_gen.as_deref()
+            != Some(&sha256_hex(self.render_system_knowledge().as_bytes()))
+        {
+            Some((used, budget))
+        } else {
+            None
+        };
+
+        // K2: evict oldest unpinned, non-skill entries until within budget.
+        let mut candidates: Vec<(u64, String)> = self
+            .knowledge
+            .values()
+            .filter(|e| !e.pinned && !e.is_skill)
+            .map(|e| (e.inserted_seq, e.key.clone()))
+            .collect();
+        candidates.sort_by_key(|(seq, _)| *seq);
+
+        for (_, key) in candidates {
+            if count_tokens(&self.render_system_knowledge()) <= budget {
+                break;
+            }
+            self.knowledge.remove(&key);
+        }
+
+        self.last_knowledge_budget_alert_gen =
+            Some(sha256_hex(self.render_system_knowledge().as_bytes()));
+        alert
+    }
+
+    pub fn push_turn_unit(
+        &mut self,
+        user_message: Option<String>,
+        assistant_content: String,
+        tool_calls: Vec<ToolCall>,
+        replay_envelope: Option<serde_json::Value>,
+        tool_results: Vec<StoredToolResult>,
+    ) {
+        let id = self.next_turn_unit_id;
+        self.next_turn_unit_id += 1;
+        self.turns.push(TurnUnit {
+            id,
+            user_message,
+            assistant_content,
+            tool_calls,
+            replay_envelope,
+            tool_results,
+            compacted_micro: false,
+        });
+    }
+
+    pub fn append_final_assistant_only(&mut self, content: String) {
+        let id = self.next_turn_unit_id;
+        self.next_turn_unit_id += 1;
+        self.turns.push(TurnUnit {
+            id,
+            user_message: None,
+            assistant_content: content,
+            tool_calls: Vec::new(),
+            replay_envelope: None,
+            tool_results: Vec::new(),
+            compacted_micro: false,
+        });
+    }
+
+    pub fn exposed_tools(
+        &self,
+        base_tools: &[ToolSchema],
+        exposure_baseline: Option<&[String]>,
+        governance: &GovernancePipeline,
+        allow_tools: bool,
+    ) -> Vec<ToolSchema> {
+        if !allow_tools {
+            return Vec::new();
+        }
+        let mut allowed_by_skill: BTreeSet<String> = BTreeSet::new();
+        for active_name in self.active_skills.keys() {
+            if let Some(meta) = self.skill_catalog.get(active_name) {
+                for t in &meta.allowed_tools {
+                    allowed_by_skill.insert(t.clone());
+                }
+            }
+        }
+        let baseline_set: Option<BTreeSet<&str>> = exposure_baseline
+            .map(|list| list.iter().map(String::as_str).collect());
+
+        // Exposed = ((Baseline or Ceiling) ∪ ActiveSkillAllowed) ∩ Ceiling \ StaticDeniedOrVetoed ∪ KernelMetaTools
+        let mut out: BTreeMap<String, ToolSchema> = BTreeMap::new();
+        for tool in base_tools {
+            if governance.hide_denied_tools && governance.denies_tool(&tool.name) {
+                continue;
+            }
+            if let Some(ref baseline) = baseline_set {
+                if !baseline.contains(tool.name.as_str()) && !allowed_by_skill.contains(&tool.name) {
+                    continue;
+                }
+            }
+            out.insert(tool.name.clone(), tool.clone());
+        }
+
+        // Kernel meta-tools
+        if self.notes.is_enabled() {
+            let s = voice::note_tool_schema(self.memory_writes_enabled);
+            out.entry(s.name.clone()).or_insert(s);
+        }
+        let plan_schema = voice::update_plan_tool_schema();
+        out.entry(plan_schema.name.clone()).or_insert(plan_schema);
+
+        if self.read_result_offered {
+            let s = voice::read_result_tool_schema();
+            out.entry(s.name.clone()).or_insert(s);
+        }
+        if let Some(skill_schema) = self.skill_catalog.build_tool_schema() {
+            out.entry(skill_schema.name.clone()).or_insert(skill_schema);
+        }
+        if self.has_memory_store {
+            let s = voice::memory_read_tool_schema();
+            out.entry(s.name.clone()).or_insert(s);
+        }
+        if self.memory_writes_enabled {
+            let s = voice::propose_memory_tool_schema();
+            out.entry(s.name.clone()).or_insert(s);
+        }
+
+        out.into_values().collect()
+    }
+
+    pub fn render_system_knowledge(&self) -> String {
+        let mut entries: Vec<&KnowledgeEntry> = self.knowledge.values().collect();
+        entries.sort_by_key(|e| e.inserted_seq);
+        entries
+            .into_iter()
+            .map(|e| format!("[knowledge:{}]\n{}", e.key, e.content))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    pub fn render_state_turn(&self) -> String {
+        voice::render_state_turn(
+            &self.task_state.goal,
+            &self.task_state.directives,
+            &self.task_state.plan,
+            self.task_state.current_step.as_deref(),
+            &self.notes.render_items(),
+            &self.notices,
+            &self.compression_history,
+        )
+    }
+
+    pub fn render_request(
+        &self,
+        turn: u32,
+        base_tools: &[ToolSchema],
+        exposure_baseline: Option<&[String]>,
+        governance: &GovernancePipeline,
+        allow_tools: bool,
+    ) -> PreparedRequest {
+        let system_stable = self.system_stable.clone();
+        let system_knowledge = self.render_system_knowledge();
+        let state_turn = self.render_state_turn();
+        let tools = self.exposed_tools(base_tools, exposure_baseline, governance, allow_tools);
+
+        let mut turns = Vec::new();
+        let mut turn_unit_hashes = Vec::with_capacity(self.turns.len());
+        for unit in &self.turns {
+            turns.extend(unit.to_messages());
+            turn_unit_hashes.push(unit.fingerprint());
+        }
+
+        let estimated_tokens = self.estimate_total_tokens(&system_stable, &system_knowledge, &state_turn, &tools);
+        let kernel_text_tokens = count_tokens(&state_turn);
+
+        let fingerprint = PrefixFingerprint {
+            system_stable_hash: sha256_hex(system_stable.as_bytes()),
+            system_knowledge_hash: sha256_hex(system_knowledge.as_bytes()),
+            turn_unit_hashes,
+        };
+
+        PreparedRequest {
+            turn,
+            system_stable,
+            system_knowledge,
+            turns,
+            state_turn,
+            tools,
+            fingerprint,
+            estimated_tokens,
+            kernel_text_tokens,
+            allow_tools,
+        }
+    }
+
+    fn estimate_total_tokens(
+        &self,
+        system_stable: &str,
+        system_knowledge: &str,
+        state_turn: &str,
+        tools: &[ToolSchema],
+    ) -> u32 {
+        let mut total = count_tokens(system_stable)
+            .saturating_add(count_tokens(system_knowledge))
+            .saturating_add(count_tokens(state_turn))
+            .saturating_add(self.prompt_budget.reserved_tokens());
+        for t in tools {
+            total = total
+                .saturating_add(count_tokens(&t.name))
+                .saturating_add(count_tokens(&t.description))
+                .saturating_add(count_tokens(&t.parameters.to_string()));
+        }
+        for unit in &self.turns {
+            total = total.saturating_add(unit.estimate_tokens());
+        }
+        total
+    }
+
+    fn estimate_rendered_tokens(&self, tools: &[ToolSchema]) -> u32 {
+        self.estimate_total_tokens(
+            &self.system_stable,
+            &self.render_system_knowledge(),
+            &self.render_state_turn(),
+            tools,
+        )
+    }
+
+    pub fn compact_if_needed(
+        &mut self,
+        observed_input_tokens: Option<u32>,
+        base_tools: &[ToolSchema],
+        exposure_baseline: Option<&[String]>,
+        governance: &GovernancePipeline,
+    ) -> CompactionReport {
+        let mut report = CompactionReport::default();
+        let tools = self.exposed_tools(base_tools, exposure_baseline, governance, true);
+
+        let initial_est = self.estimate_rendered_tokens(&tools);
+        let effective = initial_est.max(observed_input_tokens.unwrap_or(0));
+        let rho = effective as f64 / self.config.max_tokens as f64;
+        if rho < self.config.micro_threshold {
+            return report;
+        }
+
+        let target = (self.config.max_tokens as f64 * self.config.target_after_compress) as u32;
+        let snip_cap = ((self.config.max_tokens as f64 * self.config.snip_per_msg_ratio) as u32).max(50);
+
+        // Tier 1: Micro-compact older tool results outside preserve_recent_units & preserved_tool_results
+        if !self.config.delegate_tool_result_clearing && rho >= self.config.micro_threshold {
+            let preserve_units = self.config.preserve_recent_units.min(self.turns.len());
+            let cutoff_unit_idx = self.turns.len().saturating_sub(preserve_units);
+            let mut remaining_preserved_results = self.config.preserved_tool_results;
+
+            for unit in self.turns[..cutoff_unit_idx].iter_mut().rev() {
+                if unit.compacted_micro {
+                    continue;
+                }
+                let mut touched = false;
+                for res in unit.tool_results.iter_mut().rev() {
+                    if remaining_preserved_results > 0 {
+                        remaining_preserved_results -= 1;
+                        continue;
+                    }
+                    if self.task_state.preserved_refs.contains(&res.call_id) {
+                        continue;
+                    }
+                    let tok = count_tokens(&res.content);
+                    if tok > snip_cap {
+                        res.content = voice::micro_excerpt_marker(&res.tool_name, &res.call_id, tok);
+                        touched = true;
+                    }
+                }
+                if touched {
+                    unit.compacted_micro = true;
+                }
+            }
+            let after_micro = self.estimate_rendered_tokens(&tools);
+            if after_micro < initial_est {
+                report.tier = Some("micro");
+                report.tokens_freed = initial_est - after_micro;
+            }
+        }
+
+        // Recompute pressure after micro-compaction
+        let after_micro_est = self.estimate_rendered_tokens(&tools);
+        let effective_after_micro = after_micro_est.max(
+            observed_input_tokens
+                .unwrap_or(0)
+                .saturating_sub(report.tokens_freed),
+        );
+        let rho2 = effective_after_micro as f64 / self.config.max_tokens as f64;
+
+        // Tier 2/3: Collapse / Auto archival (preserving newest `preserve_recent_units` whole units)
+        if !self.config.delegate_compaction && rho2 >= self.config.collapse_threshold {
+            let preserve_units = self.config.preserve_recent_units.min(self.turns.len());
+            let removable_limit = self.turns.len().saturating_sub(preserve_units);
+            let mut removed = Vec::new();
+
+            while removed.len() < removable_limit && self.estimate_rendered_tokens(&tools) > target {
+                let unit = self.turns.remove(0);
+                removed.push(unit);
+            }
+
+            if !removed.is_empty() {
+                let mut tools_used = BTreeSet::new();
+                let mut approx_tokens = 0u32;
+                let mut archived_msgs = Vec::new();
+                for u in &removed {
+                    approx_tokens = approx_tokens.saturating_add(u.estimate_tokens());
+                    for c in &u.tool_calls {
+                        tools_used.insert(c.name.clone());
+                    }
+                    archived_msgs.extend(u.to_messages());
+                }
+                let tool_vec: Vec<String> = tools_used.into_iter().collect();
+                let summary_line =
+                    voice::compression_summary_line(removed.len(), approx_tokens, &tool_vec);
+                self.compression_history.push(summary_line.clone());
+
+                report.tier = Some(if rho2 >= self.config.auto_threshold {
+                    "auto"
+                } else {
+                    "collapse"
+                });
+                report.tokens_freed = report.tokens_freed.saturating_add(approx_tokens);
+                report.archive_batch = Some(ArchiveBatch {
+                    archived_units: removed.len(),
+                    approx_tokens,
+                    summary_line,
+                    messages: archived_msgs,
+                });
+            }
+
+            if let Some(alert) = self.apply_boundary_sweeps() {
+                report.knowledge_budget_exceeded = Some(alert);
+            }
+        }
+
+        // Tier 4: Renewal safety net (never delegated)
+        let rho3 = self.estimate_rendered_tokens(&tools) as f64 / self.config.max_tokens as f64;
+        if rho3 >= self.config.renewal_threshold && self.turns.len() > 1 {
+            let carryover_budget =
+                ((self.config.max_tokens as f64 * self.config.carryover_ratio) as u32).max(100);
+            let mut kept = Vec::new();
+            let mut kept_tokens = 0u32;
+            while let Some(unit) = self.turns.pop() {
+                let ut = unit.estimate_tokens();
+                if kept.is_empty() || kept_tokens.saturating_add(ut) <= carryover_budget {
+                    kept_tokens = kept_tokens.saturating_add(ut);
+                    kept.push(unit);
+                } else {
+                    self.turns.push(unit);
+                    break;
+                }
+            }
+            kept.reverse();
+            let dropped = std::mem::replace(&mut self.turns, kept);
+            if !dropped.is_empty() {
+                let mut approx_tokens = 0u32;
+                let mut tools_used = BTreeSet::new();
+                let mut archived_msgs = Vec::new();
+                for u in &dropped {
+                    approx_tokens = approx_tokens.saturating_add(u.estimate_tokens());
+                    for c in &u.tool_calls {
+                        tools_used.insert(c.name.clone());
+                    }
+                    archived_msgs.extend(u.to_messages());
+                }
+                let tool_vec: Vec<String> = tools_used.into_iter().collect();
+                let summary_line =
+                    voice::compression_summary_line(dropped.len(), approx_tokens, &tool_vec);
+                self.compression_history.push(summary_line.clone());
+                report.tier = Some("renewal");
+                report.tokens_freed = report.tokens_freed.saturating_add(approx_tokens);
+                report.archive_batch = Some(ArchiveBatch {
+                    archived_units: dropped.len(),
+                    approx_tokens,
+                    summary_line,
+                    messages: archived_msgs,
+                });
+            }
+            if let Some(alert) = self.apply_boundary_sweeps() {
+                report.knowledge_budget_exceeded = Some(alert);
+            }
+        }
+
+        report
+    }
+}

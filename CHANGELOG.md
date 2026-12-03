@@ -4,6 +4,113 @@ All notable changes to DeepStrike are documented here.
 
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.0] - 2026-12-03
+
+A rewrite. DeepStrike is now a pure run microkernel (`ds-kernel`) and a durable Always-On runtime
+(`ds-runtime`), shared by thin TypeScript, Python, Rust and WebAssembly SDKs. An agent definition
+(`AgentSpec`) holds no storage: storage is passed to a run, or to an `AgentRuntime` that keeps
+agents asleep at zero tokens and wakes them on inbox events and timers. **Nothing in 0.2.85 is
+source- or state-compatible with this release**: the public API, the package layout and the stored
+formats all change, and 0.3.0 cannot read 0.2.x checkpoints, session logs or memory stores. See
+[`MIGRATION-0.2.85-to-0.3.0.md`](./MIGRATION-0.2.85-to-0.3.0.md). Design: `docs/v0.3/RFC-000`
+to `RFC-004`.
+
+### Added
+
+- **`ds-kernel`**: a deterministic, I/O-free run state machine (`start`, `restore`, `step`,
+  `snapshot`) built for native and `wasm32-unknown-unknown`. The host performs every effect the
+  kernel asks for (provider call, tool batch, resource operation) and feeds back the result.
+  Snapshots are versioned (v1) and record `last_observed_input_tokens` and `tokenizer_id`. A
+  restored run whose tokenizer differs reports a `kernel_observation`.
+- **`ds-runtime`** and the **`AgentStore`** contract: inbox with dedupe, coalescing and priority;
+  timers; leases with a fencing generation; suspensions; run groups with step memoization;
+  Start-Quiet outbox; memory and skill documents; audit log; a `BlobStore` that offloads tool
+  output over 8 KB, read back in pages with `read_result`. `host_plan` holds the wakeup, approval
+  and outbox decisions so that every SDK makes them the same way.
+- **Stores**: `deepstrike-store-sqlite` (SQLite WAL; optional `sqlite` feature, on by default, in
+  the Rust SDK and the native bindings) and `@deepstrike/store-postgres` (PostgreSQL with
+  `FOR UPDATE SKIP LOCKED`, an S3 blob store with an AES-GCM codec, and an HTTP RPC store that
+  authorizes every method against the caller's tenant).
+- **SDKs**: `defineAgent` / `define_agent` / `AgentSpec::new`; `runAgent`, `resumeAgent`,
+  `streamAgent` (lifecycle `RunEvent`s); `createRuntime({ store }).mount(agent)` with `inbox.push`,
+  `resolveApproval`, `tickOnce`, `start` and `stop`; `AlwaysOnWorker`; `durableFlow`;
+  `createOtelEventSink`. Providers: `OpenAIProvider`, `AnthropicProvider`, `ReplayProvider`.
+- **Approvals**: a deferred tool call suspends the run. `resolveApproval(suspensionId,
+  { approved, perCall })` (Python: `resolve_approval(..., per_call=...)`) answers every pending
+  call at once; `perCall` overrides single calls by `call_id`. Rust's
+  `MountedAgent::resolve_approval` approves or denies them all. A run without a store returns its
+  snapshot in the suspended outcome; resume it with `resumeAgent` / `resume_agent` (Rust:
+  `RunOutcome::Suspended { snapshot, .. }`).
+- **Crash safety for irreversible tools**: every `write_irreversible` call is recorded in
+  `tool_effect_journal` before it runs. A leased run saves a checkpoint (`run_checkpoints`) before
+  it dispatches such a call. When a worker dies and another retries the wakeup, the retry restores
+  the checkpoint and re-issues the same calls with the same call ids
+  (`RunKernel::outstanding_effects`): a committed call is replayed from the journal; a call that
+  may or may not have run returns `[EFFECT_OUTCOME_UNKNOWN]` to the model instead of running
+  again. The checkpoint is removed when the run suspends or completes.
+- **Leases**: a worker renews its lease while a run executes (`leaseRenewIntervalMs` /
+  `lease_renew_interval_s` / `lease_renew_interval`). A run that loses its lease is aborted
+  (`LeaseLostError`, `SdkError::LeaseLost`); its store writes are fenced.
+- **Security**: fail-closed `RiskClassifier` gating (rule, LLM and composite classifiers, with a
+  timeout), `buildIsolatedEnv`, `createSandboxedExecTool`, `McpStdioClient`, and
+  `@deepstrike/egress-proxy`, which injects credentials outside the sandbox.
+- **Packages**: `@deepstrike/workgraph` (declarative DAG over run groups and step memoization),
+  `@deepstrike/evals` (dual-track release gate, run by CI), `@deepstrike/benchmarks` (baselines in
+  `benchmarks/baselines/v0.3.0.json`).
+- **WASM**: `@deepstrike/wasm` runs the same kernel (`driveWasmRun`); a lite build uses the
+  heuristic tokenizer (about 1.0 MB instead of 3.9 MB).
+- Cross-language fixtures (`fixtures/provider_protocol_cases.json`,
+  `host_scenario_cases.json`) and `scripts/verify-all.sh`, which builds every target and runs every
+  suite.
+
+### Changed
+
+- The repository layout: `crates/` (kernel, runtime, stores, bindings, tokenizer), `sdks/`
+  (`typescript`, `python`, `rust`, `wasm`), `packages/`, `benchmarks/`, `fixtures/`, `docs/v0.3/`.
+- Packages. Crates: `deepstrike-sdk` and `deepstrike-tokenizer` keep their names, and
+  `deepstrike-core` is succeeded by `deepstrike-kernel`, `deepstrike-runtime` and
+  `deepstrike-store-sqlite`. Their library names are `ds_sdk`, `ds_tokenizer`, `ds_kernel`,
+  `ds_runtime` and `ds_store_sqlite` (`use ds_sdk::…`). npm: `@deepstrike/sdk` installs its
+  native addon from `@deepstrike/core-<platform>` (Linux x64 and arm64 with glibc ≥ 2.17 or musl,
+  macOS x64 and arm64, Windows x64). `deepstrike` (PyPI, abi3 wheels for CPython ≥ 3.10) and
+  `@deepstrike/wasm` keep their names.
+- The SQLite store compiles SQLite in (`libsqlite3-sys`, feature `bundled`, on by default): the
+  native addon, the wheels and the crate need no system `libsqlite3`.
+- A wakeup's run id is derived from the event (`run:inbox:{event_id}`, or the suspended run's id
+  for an approval), so a retried wakeup continues the same run. `createRun` is idempotent.
+- The outbox is claimed, not polled: `claimDueOutbox` moves messages to `sending` so that two
+  workers cannot deliver the same message.
+- `commitSuspension` inserts the run when it does not exist yet (SQLite and PostgreSQL), so a run
+  started with `runAgent` and a store can suspend and be resumed.
+
+### Removed
+
+- The 0.2.x SDK surface: `createAgent` / `create_agent` and `agent.run`, sessions
+  (`session_id`, `AgentSession`), `createWorkflow`, dynamic workflows (`ctx.agent`,
+  `ctx.parallel`), `run_fanout`, `evaluate`, `createProvider` and the backend-specific providers
+  (DeepSeek, Kimi, Qwen, GLM, Gemini, Ollama, MiniMax, OpenAI Responses), `streamingTool`,
+  `safeTool`, guardrails, handoffs, knowledge sources, and the subpaths `@deepstrike/sdk/providers`,
+  `/workflow`, `/planes`, `/memory`, `/harness` and `/os`. Rust: `RuntimeRunner`, `Agent`,
+  `RuntimeOptions`, `LocalExecutionPlane`.
+- `@deepstrike/core`: the SDK depends on the platform packages itself. `deepstrike-lab`.
+- The 0.2.x documentation site (`docs/en`, `docs/guides`, …), `example/`, `contracts/` and the
+  0.2.x benchmarks.
+- The documentation workflows (`deploy-docs`, `docs-check`, `sync-wiki`) and
+  `scripts/check-boundary-contracts.mjs`. The release workflows are rebuilt for the new layout;
+  see CONTRIBUTING's Releases section.
+
+### Known limitations
+
+- An `[EFFECT_OUTCOME_UNKNOWN]` call has no reconciliation API: nothing marks it committed or
+  failed after the fact.
+- A tool that throws is journaled as `failed`, so a retry runs it again.
+- A checkpoint is taken before irreversible tool calls only. A worker that dies while a provider
+  call is pending starts that turn over, and the provider call is made again.
+- A tokenizer change between snapshot and restore is reported, not refused.
+- A suspension created through `runAgent` is stored as untainted, whatever the trust of the input.
+- The runtime scheduler loop swallows errors from a tick.
+- CI does not run the PostgreSQL store against a real database; its tests use a mock pool.
+
 ## [0.2.85] - 2026-11-22
 
 Dynamic workflow fixes: `parallel()` over `agent()` now runs its agents concurrently in every SDK,
