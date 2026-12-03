@@ -24,6 +24,8 @@ jobs:
         run: |
           npm ci --ignore-scripts
           python -m pip install pytest pytest-asyncio
+          # build-native.sh builds with --offline; fill the crate cache first.
+          cargo fetch --locked
       - name: Build native & WASM bindings
         env:
           PYO3_PYTHON: python3
