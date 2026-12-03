@@ -1,0 +1,24 @@
+{
+  "name": "@deepstrike/core-linux-arm64-gnu",
+  "version": "0.3.0",
+  "description": "DeepStrike native addon for Linux arm64 (glibc). Installed by @deepstrike/sdk; do not depend on it directly.",
+  "main": "ds_native.node",
+  "files": [
+    "ds_native.node"
+  ],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kongusen/deepstrike.git",
+    "directory": "sdks/typescript/npm/linux-arm64-gnu"
+  }
+}

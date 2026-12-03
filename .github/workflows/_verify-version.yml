@@ -1,30 +1,39 @@
 name: Verify Release Version
 
+# Reusable check run by every release workflow before it builds anything:
+# - every manifest carries the version in VERSION (scripts/sync-release-version.mjs --check);
+# - on a tag: the tag is v$(cat VERSION), and the tagged commit is on main.
 on:
   workflow_call:
-    inputs:
-      tag:
-        description: 'Release tag override for workflow_dispatch (e.g. v0.1.12)'
-        type: string
-        required: false
-        default: ''
+
+permissions:
+  contents: read
 
 jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with: { node-version: "24" }
-      - name: Verify release version
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check the manifests, the tag and the branch
         shell: bash
         run: |
+          set -euo pipefail
           VERSION="$(cat VERSION)"
-          if [ "${{ github.event_name }}" = "push" ]; then
-            test "v$VERSION" = "$GITHUB_REF_NAME" || \
-              { echo "::error::Tag $GITHUB_REF_NAME does not match VERSION=$VERSION"; exit 1; }
-          elif [ -n "${{ inputs.tag }}" ]; then
-            test "v$VERSION" = "${{ inputs.tag }}" || \
-              { echo "::error::Input tag ${{ inputs.tag }} does not match VERSION=$VERSION"; exit 1; }
-          fi
           node scripts/sync-release-version.mjs --check
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            if [[ "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match VERSION=$VERSION"
+              exit 1
+            fi
+            git fetch --no-tags origin main
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main. Tag the merge commit of the release PR on main."
+              exit 1
+            fi
+          fi
+          echo "Release version $VERSION verified for $GITHUB_REF"

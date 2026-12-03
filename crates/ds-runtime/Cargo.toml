@@ -1,0 +1,22 @@
+[package]
+name = "deepstrike-runtime"
+description = "DeepStrike v0.3 unified durable persistence and Always-On runtime"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[lib]
+name = "ds_runtime"
+
+[dependencies]
+ds-kernel = { package = "deepstrike-kernel", path = "../ds-kernel", version = "0.3.0" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+pretty_assertions = "1"

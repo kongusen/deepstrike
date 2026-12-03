@@ -2,7 +2,8 @@ name: Gate on CI
 
 # Reusable gate: block release publish until the tagged commit's CI workflow
 # has completed successfully. Avoids the race where `git push main && git push v*`
-# starts registry publishes before main CI finishes.
+# starts registry publishes before main CI finishes. A pull request that changes the
+# release machinery runs the release workflows as a dry run; its own CI is the gate there.
 on:
   workflow_call:
 
@@ -23,6 +24,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            echo "Pull request dry run: nothing is published, so there is nothing to gate."
+            exit 0
+          fi
           DEADLINE=$((SECONDS + 3600))
           POLL=30
           SEEN_RUN=0

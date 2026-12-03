@@ -1,25 +1,23 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/deepstrike-core",
-    "crates/deepstrike-tokenizer",
-    "crates/deepstrike-lab",
-    "crates/deepstrike-py",
-    "crates/deepstrike-node",
-    "crates/deepstrike-wasm",
-    "rust",
-    "tests/rust",
+    "crates/ds-tokenizer",
+    "crates/ds-kernel",
+    "crates/ds-runtime",
+    "crates/ds-store-sqlite",
+    "crates/ds-bindings-node",
+    "crates/ds-bindings-py",
+    "crates/ds-bindings-wasm",
+    "sdks/rust",
 ]
 
 [workspace.package]
-version = "0.2.85"
+version = "0.3.0"
 edition = "2024"
 repository = "https://github.com/kongusen/deepstrike"
+license-file = "LICENSE"
 
 [workspace.dependencies]
-deepstrike-core = { path = "crates/deepstrike-core", version = "0.2.85" }
-deepstrike-tokenizer = { path = "crates/deepstrike-tokenizer", version = "0.2.85" }
-notify = "6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -28,12 +26,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 async-trait = "0.1"
-futures = "0.3"
-async-stream = "0.3"
-bytes = "1"
 sha2 = "0.10"
 time = { version = "0.3", features = ["parsing", "formatting"] }
-ed25519-dalek = "2"
 
 [profile.release]
 lto = "fat"

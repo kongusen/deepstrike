@@ -1,0 +1,80 @@
+{
+  "scenarios": [
+    {
+      "name": "basic_tool_call",
+      "kind": "tool_roundtrip",
+      "goal": "Check system status",
+      "tool": { "name": "read_status", "side_effect": "read_only", "result": "healthy" },
+      "call_id": "call_basic_1",
+      "arguments": { "service": "api" },
+      "final_output": "All systems healthy.",
+      "expected_status": "completed",
+      "expected_tool_exec_count": 1,
+      "expected_events": ["run_started", "provider_called", "provider_result", "tool_start", "tool_end", "run_finished"]
+    },
+    {
+      "name": "approval_defer_and_resume",
+      "kind": "defer_resume",
+      "goal": "Deploy release 0.3.0",
+      "tool": { "name": "deploy_release", "side_effect": "write_irreversible", "result": "deployed:0.3.0" },
+      "call_id": "call_deploy_1",
+      "arguments": { "tag": "0.3.0" },
+      "final_output": "Deployed ok.",
+      "expected_initial_status": "suspended",
+      "expected_status": "completed",
+      "expected_tool_exec_count": 1
+    },
+    {
+      "name": "irreversible_crash_unknown",
+      "kind": "journal_preseeded",
+      "preseed_status": "intent",
+      "run_id": "run-scen-unknown",
+      "goal": "Charge customer once",
+      "tool": { "name": "charge_card", "side_effect": "write_irreversible", "result": "should-not-run" },
+      "call_id": "call_irrev_1",
+      "arguments": { "amount_cents": 500 },
+      "expected_tool_is_error": true,
+      "expected_tool_contains": "[EFFECT_OUTCOME_UNKNOWN]",
+      "final_output": "Escalated to operator.",
+      "expected_status": "completed",
+      "expected_tool_exec_count": 0
+    },
+    {
+      "name": "irreversible_replay_committed",
+      "kind": "journal_preseeded",
+      "preseed_status": "committed",
+      "preseed_envelope_content": "receipt:rx_99",
+      "run_id": "run-scen-replay",
+      "goal": "Charge customer idempotently",
+      "tool": { "name": "charge_card", "side_effect": "write_irreversible", "result": "should-not-run" },
+      "call_id": "call_replay_1",
+      "arguments": { "amount_cents": 500 },
+      "expected_tool_is_error": false,
+      "expected_tool_contains": "receipt:rx_99",
+      "final_output": "Replayed receipt:rx_99.",
+      "expected_status": "completed",
+      "expected_tool_exec_count": 0
+    },
+    {
+      "name": "explicit_cancel",
+      "kind": "cancel_mid_provider",
+      "goal": "Slow task cancelled by caller",
+      "provider_delay_ms": 500,
+      "cancel_after_ms": 30,
+      "expected_status": "cancelled",
+      "expected_tool_exec_count": 0
+    },
+    {
+      "name": "tool_timeout_recoverable",
+      "kind": "tool_timeout",
+      "goal": "Fetch slow data with tight timeout",
+      "tool": { "name": "slow_lookup", "side_effect": "read_only", "delay_ms": 400, "timeout_ms": 45 },
+      "call_id": "call_to_1",
+      "arguments": { "key": "k" },
+      "expected_tool_is_error": true,
+      "expected_tool_contains": "timed out",
+      "final_output": "Handled timeout gracefully.",
+      "expected_status": "completed"
+    }
+  ]
+}

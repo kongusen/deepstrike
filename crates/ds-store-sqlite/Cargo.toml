@@ -1,0 +1,29 @@
+[package]
+name = "deepstrike-store-sqlite"
+description = "Optional SQLite WAL storage backend for DeepStrike ds-runtime"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[lib]
+name = "ds_store_sqlite"
+
+[features]
+default = ["bundled"]
+# Compile SQLite into the crate, so no system libsqlite3 is needed at build or run time.
+# Without it, libsqlite3-sys links the system library.
+bundled = ["libsqlite3-sys/bundled"]
+
+[dependencies]
+libsqlite3-sys = "0.40"
+ds-kernel = { package = "deepstrike-kernel", path = "../ds-kernel", version = "0.3.0" }
+ds-runtime = { package = "deepstrike-runtime", path = "../ds-runtime", version = "0.3.0" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+time.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+pretty_assertions = "1"

@@ -1,0 +1,23 @@
+[package]
+name = "ds-bindings-py"
+description = "Python PyO3 bindings for DeepStrike v0.3 kernel and runtime"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[features]
+default = ["sqlite"]
+sqlite = ["dep:ds-store-sqlite"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310", "generate-import-lib"] }
+ds-kernel = { package = "deepstrike-kernel", path = "../ds-kernel", version = "0.3.0" }
+ds-runtime = { package = "deepstrike-runtime", path = "../ds-runtime", version = "0.3.0" }
+ds-store-sqlite = { package = "deepstrike-store-sqlite", path = "../ds-store-sqlite", version = "0.3.0", optional = true }
+serde_json.workspace = true

@@ -2,14 +2,17 @@
 target/
 target-*/
 *.node
+*.wasm
 
 # Node.js
 node_modules/
 dist/
 *.tgz
+
 # Runtime payload artifacts
-node/.spool/
 .payloads/
+.deepstrike/
+benchmarks/.runs/
 
 # Python
 __pycache__/
@@ -19,13 +22,7 @@ __pycache__/
 *.pyd
 .pytest_cache/
 .venv/
-python/.stability-runs/
-dist/
 *.egg-info/
-
-# WASM
-pkg/
-pkg-node/
 
 # IDE
 .DS_Store
@@ -33,13 +30,3 @@ pkg-node/
 .vscode/
 .env
 .claude
-node/examples/.gating-runs/
-node/examples/.stability-runs/
-
-# Benchmark run outputs
-benchmark/.runs/
-
-# Docs
-.wiki-sync/
-docs/.vitepress/cache/
-docs/.vitepress/dist/

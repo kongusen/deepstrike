@@ -1,0 +1,27 @@
+{
+  "name": "@deepstrike/wasm",
+  "version": "0.3.0",
+  "description": "DeepStrike v0.3 Web-standard WASM SDK (Browser / Edge / Node)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./native/*": "./native/*"
+  },
+  "files": [
+    "dist",
+    "native/ds_bindings_wasm.wasm",
+    "native/ds_bindings_wasm_lite.wasm",
+    "README.md"
+  ],
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kongusen/deepstrike.git",
+    "directory": "sdks/wasm"
+  }
+}
