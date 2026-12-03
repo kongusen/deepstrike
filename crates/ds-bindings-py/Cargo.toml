@@ -9,8 +9,13 @@ license = "MIT"
 name = "_native"
 crate-type = ["cdylib"]
 
+[features]
+default = ["sqlite"]
+sqlite = ["dep:ds-store-sqlite"]
+
 [dependencies]
 pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310", "generate-import-lib"] }
 ds-kernel = { path = "../ds-kernel" }
 ds-runtime = { path = "../ds-runtime" }
+ds-store-sqlite = { path = "../ds-store-sqlite", optional = true }
 serde_json.workspace = true

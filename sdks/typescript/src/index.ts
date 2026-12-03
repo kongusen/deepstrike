@@ -1,4 +1,5 @@
 export * from "./types.js";
+export * from "./events.js";
 export * from "./native.js";
 export * from "./providers.js";
 export * from "./tools.js";

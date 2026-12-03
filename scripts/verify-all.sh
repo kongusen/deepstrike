@@ -19,10 +19,18 @@ echo "Running Rust workspace tests..."
 cargo test --workspace --offline
 cargo test -p ds-tokenizer --features o200k --offline
 cargo test -p ds-tokenizer --no-default-features --offline
+cargo check -p ds-kernel --no-default-features --offline
+cargo check -p ds-bindings-node --no-default-features --offline
+cargo check -p ds-bindings-py --no-default-features --offline
+cargo check -p ds-sdk --no-default-features --offline
 
 echo "Running Node, WASM, and extension package suites..."
 node --test \
   sdks/typescript/tests/e2e_always_on.test.mjs \
+  sdks/typescript/tests/approval_resume.test.mjs \
+  sdks/typescript/tests/worker_safety.test.mjs \
+  sdks/typescript/tests/crash_recovery.test.mjs \
+  sdks/typescript/tests/host_scenarios.test.mjs \
   sdks/wasm/tests/wasm_e2e.test.mjs \
   packages/egress-proxy/tests/egress_proxy.test.mjs \
   packages/evals/tests/evals_and_redteam.test.mjs \

@@ -7,6 +7,7 @@ use crate::abi::{
     ProviderTurnResult, ResourceOpRequest, ResourceOpResult, RunConfig, RunPhase, RunTerminal,
     StepOutput, StoredToolResult, SuspensionId, SuspensionKind, SuspensionResolution,
     SuspensionSpec, TerminationReason, ToolCall, ToolResultEnvelope, TurnSettlementSnapshot,
+    compiled_tokenizer_id,
 };
 use crate::context::{
     Authority, ContextManager, TaskUpdateInput, validate_context_config,
@@ -124,6 +125,7 @@ pub struct RunKernel {
     turn_settlement: Option<TurnSettlement>,
     final_report_turn: bool,
     terminal: Option<RunTerminal>,
+    pending_observations: Vec<KernelObservation>,
 }
 
 impl RunKernel {
@@ -172,6 +174,7 @@ impl RunKernel {
             turn_settlement: None,
             final_report_turn: false,
             terminal: None,
+            pending_observations: Vec::new(),
         };
 
         let mut observations = vec![KernelObservation::RunStarted {
@@ -202,6 +205,14 @@ impl RunKernel {
             snapshot.context,
         );
         let repeat_fuse = RepeatFuseState::restore(snapshot.config.repeat_fuse, snapshot.repeat_fuse);
+        let runtime_tok = compiled_tokenizer_id();
+        let mut pending_observations = Vec::new();
+        if snapshot.tokenizer_id != runtime_tok {
+            pending_observations.push(KernelObservation::TokenizerMismatch {
+                snapshot_tokenizer: snapshot.tokenizer_id,
+                runtime_tokenizer: runtime_tok.to_string(),
+            });
+        }
 
         Ok(Self {
             config: snapshot.config,
@@ -210,7 +221,7 @@ impl RunKernel {
             next_effect_seq: snapshot.next_effect_seq,
             next_suspension_seq: snapshot.next_suspension_seq,
             last_now_ms: snapshot.last_now_ms,
-            last_observed_input_tokens: None,
+            last_observed_input_tokens: snapshot.last_observed_input_tokens,
             ctx,
             governance,
             repeat_fuse,
@@ -221,6 +232,7 @@ impl RunKernel {
                 .map(TurnSettlement::from_snapshot),
             final_report_turn: snapshot.final_report_turn,
             terminal: snapshot.terminal,
+            pending_observations,
         })
     }
 
@@ -233,6 +245,8 @@ impl RunKernel {
             next_effect_seq: self.next_effect_seq,
             next_suspension_seq: self.next_suspension_seq,
             last_now_ms: self.last_now_ms,
+            last_observed_input_tokens: self.last_observed_input_tokens,
+            tokenizer_id: compiled_tokenizer_id().to_string(),
             context: self.ctx.snapshot(),
             turn_settlement: self.turn_settlement.as_ref().map(TurnSettlement::to_snapshot),
             budget_used: self.budget_used,
@@ -253,6 +267,86 @@ impl RunKernel {
         self.turn
     }
 
+    /// Re-issues the effects a restored kernel is still waiting on, under their original
+    /// effect ids and call ids.
+    ///
+    /// A host that snapshots the kernel after an effect is emitted but before it has run (a
+    /// checkpoint) calls this after `restore` to finish the interrupted step. Because the
+    /// call ids do not change, the host's tool-effect journal recognises calls that already
+    /// started. Only tool and resource effects can be re-issued; a pending provider call
+    /// cannot, so the kernel must be awaiting the host.
+    pub fn outstanding_effects(&mut self) -> Result<StepOutput, KernelFault> {
+        if self.phase != RunPhase::AwaitingHost || self.pending_provider_effect.is_some() {
+            let phase = if self.pending_provider_effect.is_some() {
+                "awaiting_provider"
+            } else {
+                self.phase_label()
+            };
+            return Err(KernelFault::UnexpectedInput {
+                input: "outstanding_effects".into(),
+                phase: phase.into(),
+            });
+        }
+        let settlement = self.turn_settlement.as_ref().ok_or_else(|| {
+            KernelFault::CorruptSnapshot("awaiting host without a turn settlement".into())
+        })?;
+        let lookup = |call_id: &str| {
+            settlement.call_map.get(call_id).ok_or_else(|| {
+                KernelFault::CorruptSnapshot(format!("pending call '{call_id}' is not in the turn"))
+            })
+        };
+
+        let mut pending: Vec<(&EffectId, &PendingEffectKind)> =
+            settlement.pending_effects.iter().collect();
+        // Effect ids are "eff-<seq>": re-issue in allocation order, not string order.
+        pending.sort_by_key(|(id, _)| {
+            id.0.rsplit('-').next().and_then(|n| n.parse::<u64>().ok()).unwrap_or(u64::MAX)
+        });
+
+        let mut effects = Vec::with_capacity(pending.len());
+        for (effect_id, kind) in pending {
+            let effect = match kind {
+                PendingEffectKind::ResourceOp { call_id } => {
+                    let req = self.prepare_resource_op(lookup(call_id)?).map_err(|e| {
+                        KernelFault::CorruptSnapshot(format!(
+                            "cannot re-issue resource op '{call_id}': {e}"
+                        ))
+                    })?;
+                    KernelEffect::ResourceOp(req)
+                }
+                PendingEffectKind::ExecuteTools {
+                    call_ids,
+                    risk_check_call_ids,
+                } => {
+                    let calls = call_ids
+                        .iter()
+                        .map(|id| {
+                            Ok(AuthorizedToolCall {
+                                call: lookup(id)?.clone(),
+                                requires_risk_check: risk_check_call_ids.contains(id),
+                            })
+                        })
+                        .collect::<Result<Vec<_>, KernelFault>>()?;
+                    KernelEffect::ExecuteTools { calls }
+                }
+            };
+            effects.push(EffectEnvelope {
+                effect_id: effect_id.clone(),
+                effect,
+            });
+        }
+        if effects.is_empty() {
+            return Err(KernelFault::CorruptSnapshot(
+                "awaiting host with no pending effects".into(),
+            ));
+        }
+        Ok(StepOutput {
+            phase: self.phase,
+            effects,
+            observations: std::mem::take(&mut self.pending_observations),
+        })
+    }
+
     pub fn step(&mut self, input: KernelInput, now_ms: u64) -> Result<StepOutput, KernelFault> {
         if self.phase == RunPhase::Terminal {
             return Err(KernelFault::AlreadyTerminal);
@@ -260,7 +354,7 @@ impl RunKernel {
         self.last_now_ms = now_ms;
         self.budget_used.elapsed_ms = now_ms.saturating_sub(self.budget_used.started_at_ms);
 
-        match input {
+        let mut out = match input {
             KernelInput::Cancel { reason } => Ok(self.finish_cancelled(reason)),
             KernelInput::HostControl(cmd) => self.handle_host_control(cmd),
             KernelInput::ProviderTurn { effect_id, turn } => {
@@ -276,7 +370,13 @@ impl RunKernel {
                 suspension_id,
                 resolution,
             } => self.handle_suspension_resolved(suspension_id, resolution),
+        }?;
+        if !self.pending_observations.is_empty() {
+            let mut prefix = std::mem::take(&mut self.pending_observations);
+            prefix.extend(out.observations);
+            out.observations = prefix;
         }
+        Ok(out)
     }
 
     fn alloc_effect_id(&mut self) -> EffectId {
@@ -668,9 +768,18 @@ impl RunKernel {
         if !host_calls.is_empty() {
             let eff_id = self.alloc_effect_id();
             let call_ids = host_calls.iter().map(|c| c.call.id.clone()).collect();
-            settlement
-                .pending_effects
-                .insert(eff_id.clone(), PendingEffectKind::ExecuteTools { call_ids });
+            let risk_check_call_ids = host_calls
+                .iter()
+                .filter(|c| c.requires_risk_check)
+                .map(|c| c.call.id.clone())
+                .collect();
+            settlement.pending_effects.insert(
+                eff_id.clone(),
+                PendingEffectKind::ExecuteTools {
+                    call_ids,
+                    risk_check_call_ids,
+                },
+            );
             effects.push(EffectEnvelope {
                 effect_id: eff_id,
                 effect: KernelEffect::ExecuteTools { calls: host_calls },
@@ -745,7 +854,7 @@ impl RunKernel {
             .ok_or_else(|| KernelFault::UnknownEffectId(effect_id.0.clone()))?;
 
         let expected_ids = match settlement.pending_effects.remove(&effect_id) {
-            Some(PendingEffectKind::ExecuteTools { call_ids }) => call_ids,
+            Some(PendingEffectKind::ExecuteTools { call_ids, .. }) => call_ids,
             Some(PendingEffectKind::ResourceOp { .. }) => {
                 self.turn_settlement = Some(settlement);
                 return Err(KernelFault::EffectKindMismatch {

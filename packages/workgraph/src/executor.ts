@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
+  buildApprovalDecisions,
   driveRun,
   ToolRegistry,
   type AgentStore,
+  type ApprovalInput,
   type ApprovalDecision,
   type BlobStore,
   type LLMProvider,
@@ -118,13 +120,7 @@ export class WorkGraphExecutor {
   async resumeApproval(
     spec: WorkGraphSpec,
     suspensionId: string,
-    decision: {
-      approved: boolean;
-      responder: string;
-      reason?: string;
-      callId?: string;
-      abortTurnOnDeny?: boolean;
-    },
+    decision: ApprovalInput,
   ): Promise<WorkGraphRunResult> {
     validateWorkGraph(spec);
     const tenantId = spec.tenantId ?? this.defaultTenantId;
@@ -153,14 +149,7 @@ export class WorkGraphExecutor {
       throw new Error(`Suspension '${suspensionId}' is '${loaded.kind.kind}', expected 'approval'`);
     }
 
-    const decisions: ApprovalDecision[] = loaded.kind.requests
-      .filter((r) => !decision.callId || r.call_id === decision.callId)
-      .map((r) => ({
-        call_id: r.call_id,
-        approved: decision.approved,
-        responder: decision.responder,
-        reason: decision.reason,
-      }));
+    const decisions: ApprovalDecision[] = buildApprovalDecisions(loaded.kind.requests, decision);
 
     nodeEntry.status = "running";
     await this.saveSnapshot(snapshot);

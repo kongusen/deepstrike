@@ -18,12 +18,15 @@ use ds_runtime::markdown::{
 };
 use ds_runtime::store::AgentStore;
 use ds_runtime::{
-    AckWakeupCmd, AcquireGroupSlotCmd, ClaimWakeupCmd, CommitSuspensionCmd, CompleteRunCmd,
-    CreateRunGroupCmd, DEFAULT_TENANT_ID, EnqueueOutboxCmd, GroupSlotOutcome,
-    MarkOutboxDeliveredCmd, MemorySlot, MissedPolicy, NackWakeupCmd, OutboxPolicy, OutboxPriority,
-    PushInboxCmd, QuietHoursConfig, RenewLeaseCmd, RuntimeError, SqliteAgentStore, TimerKind,
-    UpsertMemoryCmd, UpsertTimerCmd,
+    AckWakeupCmd, AcquireGroupSlotCmd, BeginToolEffectCmd, BeginToolEffectOutcome, ClaimOutboxCmd,
+    ClaimReadyWakeupCmd, ClaimWakeupCmd, CommitSuspensionCmd, CompleteRunCmd,
+    CreateRunCmd, CreateRunGroupCmd, DEFAULT_TENANT_ID, EnqueueOutboxCmd, FinishToolEffectCmd,
+    GroupSlotOutcome, LeaseToken, MarkOutboxDeliveredCmd, MarkOutboxFailedCmd, MemorySlot, MissedPolicy,
+    NackWakeupCmd, OutboxPolicy, OutboxPriority, PushInboxCmd, QuietHoursConfig, RenewLeaseCmd,
+    RuntimeError, SaveRunCheckpointCmd, TimerKind, ToolEffectStatus, UpsertMemoryCmd,
+    UpsertTimerCmd,
 };
+use ds_store_sqlite::SqliteAgentStore;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 
@@ -719,7 +722,15 @@ fn outbox_start_quiet_five_gates_digest_and_comms_history_feedback() {
     assert_eq!(r4.not_before_ms, night_2300 + 180_000);
 
     // Only critical message is due at night
-    let due_night = store.poll_due_outbox(night_2300 + 200_000, 10).unwrap();
+    let due_night = store
+        .claim_due_outbox(ClaimOutboxCmd {
+            tenant_id: DEFAULT_TENANT_ID.into(),
+            agent_id: "a1".into(),
+            now_ms: night_2300 + 200_000,
+            limit: 10,
+            claim_ttl_ms: 60_000,
+        })
+        .unwrap();
     assert_eq!(due_night.len(), 1);
     assert_eq!(due_night[0].id, r4.message_id);
 
@@ -986,4 +997,476 @@ fn blob_store_range_read_and_markdown_memory_skill_sync() {
     assert_eq!(catalog[0].name, "triage");
     assert_eq!(catalog[0].allowed_tools, vec!["read_issue", "label_issue"]);
     assert_eq!(catalog[0].lease_turns, Some(6));
+}
+
+fn enqueue_simple(store: &SqliteAgentStore, tenant: &str, agent: &str, subject: &str, now_ms: u64) -> String {
+    store
+        .enqueue_outbox(EnqueueOutboxCmd {
+            tenant_id: tenant.into(),
+            agent_id: agent.into(),
+            run_id: None,
+            channel: "email".into(),
+            priority: OutboxPriority::High,
+            dedupe_key: Some(format!("dk-{subject}")),
+            batch_key: None,
+            subject: subject.into(),
+            body: "body".into(),
+            metadata_json: None,
+            policy: OutboxPolicy {
+                quiet_hours: None,
+                max_per_day: None,
+                max_per_hour: None,
+                dedupe_window_ms: 3_600_000,
+                default_batch_key: "digest".into(),
+            },
+            now_ms,
+        })
+        .unwrap()
+        .message_id
+}
+
+fn claim(store: &SqliteAgentStore, tenant: &str, agent: &str, now_ms: u64) -> Vec<String> {
+    store
+        .claim_due_outbox(ClaimOutboxCmd {
+            tenant_id: tenant.into(),
+            agent_id: agent.into(),
+            now_ms,
+            limit: 10,
+            claim_ttl_ms: 60_000,
+        })
+        .unwrap()
+        .into_iter()
+        .map(|m| {
+            assert_eq!(m.status, "sending");
+            assert_eq!(m.not_before_ms, now_ms + 60_000);
+            m.subject
+        })
+        .collect()
+}
+
+#[test]
+fn outbox_claim_is_scoped_to_one_agent_and_exclusive_until_marked_or_expired() {
+    let store = SqliteAgentStore::open_in_memory().unwrap();
+    let t0 = 1_000_000u64;
+    enqueue_simple(&store, "t1", "ops", "ops-1", t0);
+    let sales_id = enqueue_simple(&store, "t1", "sales", "sales-1", t0);
+    enqueue_simple(&store, "t2", "ops", "other-tenant-ops", t0);
+
+    // Each agent only ever sees its own tenant's messages.
+    assert_eq!(claim(&store, "t1", "ops", t0 + 10), vec!["ops-1".to_string()]);
+    assert_eq!(claim(&store, "t1", "sales", t0 + 10), vec!["sales-1".to_string()]);
+    assert_eq!(claim(&store, "t2", "ops", t0 + 10), vec!["other-tenant-ops".to_string()]);
+
+    // A claimed message is not handed to a second deliverer while the claim holds.
+    assert!(claim(&store, "t1", "sales", t0 + 20).is_empty());
+
+    // In-flight messages still count for dedupe: the same dedupe key is suppressed.
+    let dup = store
+        .enqueue_outbox(EnqueueOutboxCmd {
+            tenant_id: "t1".into(),
+            agent_id: "sales".into(),
+            run_id: None,
+            channel: "email".into(),
+            priority: OutboxPriority::High,
+            dedupe_key: Some("dk-sales-1".into()),
+            batch_key: None,
+            subject: "sales-1 again".into(),
+            body: "body".into(),
+            metadata_json: None,
+            policy: OutboxPolicy {
+                quiet_hours: None,
+                max_per_day: None,
+                max_per_hour: None,
+                dedupe_window_ms: 3_600_000,
+                default_batch_key: "digest".into(),
+            },
+            now_ms: t0 + 30,
+        })
+        .unwrap();
+    assert_eq!(dup.status, "suppressed");
+
+    // A failed delivery goes back to `queued` and is claimable after its retry delay.
+    store
+        .mark_outbox_failed(MarkOutboxFailedCmd {
+            tenant_id: "t1".into(),
+            message_id: sales_id.clone(),
+            retry_after_ms: 5_000,
+            now_ms: t0 + 40,
+        })
+        .unwrap();
+    assert!(claim(&store, "t1", "sales", t0 + 1_000).is_empty());
+    assert_eq!(claim(&store, "t1", "sales", t0 + 5_040), vec!["sales-1".to_string()]);
+
+    // A claim nobody marked (the deliverer crashed) expires and the message is claimable again.
+    assert!(claim(&store, "t1", "ops", t0 + 30_000).is_empty());
+    assert_eq!(claim(&store, "t1", "ops", t0 + 60_010), vec!["ops-1".to_string()]);
+
+    // Once delivered it is never claimed again, even after the claim would have expired.
+    store
+        .mark_outbox_delivered(MarkOutboxDeliveredCmd {
+            tenant_id: "t1".into(),
+            message_id: sales_id.clone(),
+            now_ms: t0 + 5_050,
+        })
+        .unwrap();
+    assert!(claim(&store, "t1", "sales", t0 + 500_000).is_empty());
+    store
+        .mark_outbox_failed(MarkOutboxFailedCmd {
+            tenant_id: "t1".into(),
+            message_id: sales_id,
+            retry_after_ms: 0,
+            now_ms: t0 + 500_000,
+        })
+        .unwrap();
+    assert!(
+        claim(&store, "t1", "sales", t0 + 600_000).is_empty(),
+        "a late failure report must not resurrect a sent message"
+    );
+}
+
+#[test]
+fn tool_effect_journal_prevents_double_exec_and_replays_committed() {
+    let store = SqliteAgentStore::open_in_memory().unwrap();
+    let t0 = 1_700_000_000_000u64;
+
+    // 1. Crash mid-flight after Intent -> retry sees InFlightUnknown (must NOT re-execute)
+    let b1 = store
+        .begin_tool_effect(BeginToolEffectCmd {
+            tenant_id: "default".into(),
+            run_id: "run:inbox:e1".into(),
+            call_id: "call_deploy".into(),
+            tool_name: "deploy_prod".into(),
+            args_sha256: "abc".into(),
+            side_effect: "write_irreversible".into(),
+            lease: None,
+            now_ms: t0,
+        })
+        .unwrap();
+    assert_eq!(b1, BeginToolEffectOutcome::Proceed);
+
+    let b2 = store
+        .begin_tool_effect(BeginToolEffectCmd {
+            tenant_id: "default".into(),
+            run_id: "run:inbox:e1".into(),
+            call_id: "call_deploy".into(),
+            tool_name: "deploy_prod".into(),
+            args_sha256: "abc".into(),
+            side_effect: "write_irreversible".into(),
+            lease: None,
+            now_ms: t0 + 5_000,
+        })
+        .unwrap();
+    assert_eq!(
+        b2,
+        BeginToolEffectOutcome::InFlightUnknown {
+            tool_name: "deploy_prod".into(),
+            started_at_ms: t0,
+        }
+    );
+
+    // 2. Clean commit -> subsequent begin sees AlreadyCommitted with exact cached envelope
+    let b3 = store
+        .begin_tool_effect(BeginToolEffectCmd {
+            tenant_id: "default".into(),
+            run_id: "run:inbox:e2".into(),
+            call_id: "call_notify".into(),
+            tool_name: "send_email".into(),
+            args_sha256: "def".into(),
+            side_effect: "write_irreversible".into(),
+            lease: None,
+            now_ms: t0,
+        })
+        .unwrap();
+    assert_eq!(b3, BeginToolEffectOutcome::Proceed);
+    let env = json!({ "kind": "inline", "call_id": "call_notify", "content": "sent-ok", "is_error": false });
+    store
+        .finish_tool_effect(FinishToolEffectCmd {
+            tenant_id: "default".into(),
+            run_id: "run:inbox:e2".into(),
+            call_id: "call_notify".into(),
+            status: ToolEffectStatus::Committed,
+            result_envelope_json: Some(env.clone()),
+            lease: None,
+            now_ms: t0 + 50,
+        })
+        .unwrap();
+    let b4 = store
+        .begin_tool_effect(BeginToolEffectCmd {
+            tenant_id: "default".into(),
+            run_id: "run:inbox:e2".into(),
+            call_id: "call_notify".into(),
+            tool_name: "send_email".into(),
+            args_sha256: "def".into(),
+            side_effect: "write_irreversible".into(),
+            lease: None,
+            now_ms: t0 + 100,
+        })
+        .unwrap();
+    assert_eq!(
+        b4,
+        BeginToolEffectOutcome::AlreadyCommitted {
+            result_envelope_json: env
+        }
+    );
+}
+
+#[test]
+fn claim_next_ready_wakeup_picks_highest_priority_unleased_agent() {
+    let store = SqliteAgentStore::open_in_memory().unwrap();
+    let t0 = 1_700_000_000_000u64;
+    store
+        .push_inbox(PushInboxCmd {
+            tenant_id: "default".into(),
+            agent_id: "ops".into(),
+            source: "user".into(),
+            kind: "event".into(),
+            dedupe_key: None,
+            coalesce_key: None,
+            priority: 10,
+            payload_json: json!({ "goal": "low prio" }),
+            max_attempts: 5,
+            available_at_ms: t0,
+            now_ms: t0,
+        })
+        .unwrap();
+    store
+        .push_inbox(PushInboxCmd {
+            tenant_id: "default".into(),
+            agent_id: "sales".into(),
+            source: "user".into(),
+            kind: "event".into(),
+            dedupe_key: None,
+            coalesce_key: None,
+            priority: 90,
+            payload_json: json!({ "goal": "high prio" }),
+            max_attempts: 5,
+            available_at_ms: t0,
+            now_ms: t0,
+        })
+        .unwrap();
+
+    let agents = vec!["ops".into(), "sales".into()];
+    let w1 = store
+        .claim_next_ready_wakeup(ClaimReadyWakeupCmd {
+            tenant_id: "default".into(),
+            agent_ids: agents.clone(),
+            worker_id: "sched-1".into(),
+            lease_ms: 10_000,
+            now_ms: t0,
+        })
+        .unwrap()
+        .expect("sales first");
+    assert_eq!(w1.primary.agent_id, "sales");
+
+    // While sales is leased, next claim picks ops instead of stalling!
+    let w2 = store
+        .claim_next_ready_wakeup(ClaimReadyWakeupCmd {
+            tenant_id: "default".into(),
+            agent_ids: agents.clone(),
+            worker_id: "sched-1".into(),
+            lease_ms: 10_000,
+            now_ms: t0 + 100,
+        })
+        .unwrap()
+        .expect("ops second");
+    assert_eq!(w2.primary.agent_id, "ops");
+
+    assert!(
+        store
+            .claim_next_ready_wakeup(ClaimReadyWakeupCmd {
+                tenant_id: "default".into(),
+                agent_ids: agents,
+                worker_id: "sched-1".into(),
+                lease_ms: 10_000,
+                now_ms: t0 + 200,
+            })
+            .unwrap()
+            .is_none()
+    );
+}
+
+fn create_run_cmd(run_id: &str, now_ms: u64) -> CreateRunCmd {
+    CreateRunCmd {
+        tenant_id: DEFAULT_TENANT_ID.into(),
+        run_id: run_id.into(),
+        agent_id: "ops".into(),
+        group_id: None,
+        parent_run_id: None,
+        spawn_depth: 0,
+        thread_id: None,
+        step_memo_key: None,
+        input_digest: None,
+        tainted: false,
+        now_ms,
+    }
+}
+
+/// A kernel that dispatched an irreversible call and has not received its result.
+fn kernel_awaiting_charge(run_id: &str) -> (RunKernel, Vec<ds_kernel::EffectEnvelope>) {
+    let cfg = RunConfig {
+        run_id: run_id.into(),
+        goal: "Charge the customer once".into(),
+        system_prompt: "You are a billing agent.".into(),
+        directives: vec![],
+        initial_knowledge: vec![],
+        memory_index: vec![],
+        memory_writes_enabled: false,
+        skills: vec![],
+        tools: vec![ToolSchema {
+            name: "charge".into(),
+            description: "Charge a card".into(),
+            parameters: json!({"type": "object"}),
+        }],
+        exposure_baseline: None,
+        governance: GovernancePolicy::default(),
+        repeat_fuse: Default::default(),
+        budget: Default::default(),
+        context: Default::default(),
+        prompt_budget: Default::default(),
+    };
+    let (mut kernel, out1) = RunKernel::start(cfg, 1_000).unwrap();
+    let out2 = kernel
+        .step(
+            KernelInput::ProviderTurn {
+                effect_id: out1.effects[0].effect_id.clone(),
+                turn: ProviderTurnResult {
+                    content: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "toolu_01charge".into(),
+                        name: "charge".into(),
+                        arguments: json!({"amount_cents": 500}),
+                    }],
+                    usage: None,
+                    replay_envelope: None,
+                },
+            },
+            1_010,
+        )
+        .unwrap();
+    assert!(matches!(out2.effects[0].effect, KernelEffect::ExecuteTools { .. }));
+    (kernel, out2.effects)
+}
+
+#[test]
+fn create_run_is_idempotent_so_a_retried_wakeup_can_start_again() {
+    let store = SqliteAgentStore::open_in_memory().unwrap();
+    store.create_run(create_run_cmd("run:inbox:evt-1", 1_000)).unwrap();
+    store
+        .create_run(create_run_cmd("run:inbox:evt-1", 2_000))
+        .expect("the retry of a wakeup re-creates the same deterministic run id");
+}
+
+#[test]
+fn run_checkpoint_round_trips_is_fenced_and_is_cleared_when_the_run_settles() {
+    let store = SqliteAgentStore::open_in_memory()
+        .unwrap()
+        .with_codec(Arc::new(XorCodec(0x33)));
+    store
+        .push_inbox(PushInboxCmd {
+            tenant_id: DEFAULT_TENANT_ID.into(),
+            agent_id: "ops".into(),
+            source: "webhook".into(),
+            kind: "event".into(),
+            dedupe_key: None,
+            coalesce_key: None,
+            priority: 50,
+            payload_json: json!({"goal": "charge"}),
+            max_attempts: 5,
+            available_at_ms: 1_000,
+            now_ms: 1_000,
+        })
+        .unwrap();
+    let claim = |worker: &str, now_ms: u64| {
+        store
+            .claim_next_wakeup(ClaimWakeupCmd {
+                tenant_id: DEFAULT_TENANT_ID.into(),
+                agent_id: "ops".into(),
+                worker_id: worker.into(),
+                lease_ms: 30_000,
+                now_ms,
+            })
+            .unwrap()
+            .expect("wakeup")
+    };
+    let first = claim("w1", 2_000);
+    let run_id = "run:inbox:evt";
+    store.create_run(create_run_cmd(run_id, 2_000)).unwrap();
+
+    let (kernel, dispatched) = kernel_awaiting_charge(run_id);
+    let save = |lease: &LeaseToken, now_ms: u64| {
+        store.save_run_checkpoint(SaveRunCheckpointCmd {
+            tenant_id: DEFAULT_TENANT_ID.into(),
+            run_id: run_id.into(),
+            agent_id: "ops".into(),
+            tainted: true,
+            snapshot: kernel.snapshot(),
+            lease: Some(lease.clone()),
+            now_ms,
+        })
+    };
+    save(&first.lease, 2_100).unwrap();
+
+    let cp = store
+        .load_run_checkpoint(DEFAULT_TENANT_ID, run_id)
+        .unwrap()
+        .expect("checkpoint");
+    assert_eq!(cp.agent_id, "ops");
+    assert!(cp.tainted);
+    assert_eq!(cp.saved_at_ms, 2_100);
+    assert_eq!(cp.snapshot, kernel.snapshot(), "decoded through the codec unchanged");
+    assert!(store.load_run_checkpoint("other-tenant", run_id).unwrap().is_none());
+
+    // Restored in another process, the kernel re-issues the very same call.
+    let mut restored = RunKernel::restore(cp.snapshot).unwrap();
+    assert_eq!(restored.outstanding_effects().unwrap().effects, dispatched);
+
+    // Once another worker owns the agent, the old worker can no longer move the checkpoint.
+    let second = claim("w2", 40_000);
+    assert!(save(&first.lease, 40_100).is_err(), "a stale lease must be fenced off");
+    save(&second.lease, 40_200).unwrap();
+
+    store
+        .complete_run(CompleteRunCmd {
+            tenant_id: DEFAULT_TENANT_ID.into(),
+            run_id: run_id.into(),
+            status: "completed".into(),
+            output_json: json!({"output": "charged"}),
+            tokens_used: 0,
+            cost_used_usd: 0.0,
+            lease: Some(second.lease.clone()),
+            acked_inbox_ids: vec![second.primary.id.clone()],
+            now_ms: 40_300,
+        })
+        .unwrap();
+    assert!(store.load_run_checkpoint(DEFAULT_TENANT_ID, run_id).unwrap().is_none());
+
+    // Suspending also clears it: a resumed run must not fall back to an older checkpoint.
+    let (kernel_b, _) = kernel_awaiting_charge("run-b");
+    store
+        .save_run_checkpoint(SaveRunCheckpointCmd {
+            tenant_id: DEFAULT_TENANT_ID.into(),
+            run_id: "run-b".into(),
+            agent_id: "ops".into(),
+            tainted: false,
+            snapshot: kernel_b.snapshot(),
+            lease: None,
+            now_ms: 50_000,
+        })
+        .unwrap();
+    store
+        .commit_suspension(CommitSuspensionCmd {
+            tenant_id: DEFAULT_TENANT_ID.into(),
+            run_id: "run-b".into(),
+            agent_id: "ops".into(),
+            lease: None,
+            suspension_id: "run-b-susp-1".into(),
+            kind: ds_kernel::SuspensionKind::Approval { requests: vec![] },
+            expires_at_ms: None,
+            snapshot: kernel_b.snapshot(),
+            acked_inbox_ids: vec![],
+            approval_channel: None,
+            now_ms: 50_100,
+        })
+        .unwrap();
+    assert!(store.load_run_checkpoint(DEFAULT_TENANT_ID, "run-b").unwrap().is_none());
 }

@@ -34,10 +34,11 @@ DeepStrike `0.2.x`（截至 `v0.2.85`）积累了一套极强的底层执行确�
 deepstrike/  (branch: v0.3)
 ├── crates/
 │   ├── ds-tokenizer/          # [复用] BPE 分词与计数引擎
-│   ├── ds-kernel/             # [Layer 1] 纯计算、零 I/O 微内核（目标 ≤ 1.8 万行，兼容 WASM）
-│   ├── ds-runtime/            # [Layer 0+2] 统一持久化底座与 Always-On 五原语（Rust 共享）
-│   ├── ds-bindings-node/      # napi-rs 绑定 (ds-kernel + ds-runtime -> TypeScript)
-│   └── ds-bindings-py/        # PyO3 绑定 (ds-kernel + ds-runtime -> Python)
+│   ├── ds-kernel/             # [Layer 1] 纯计算、零 I/O 微内核（目标 ≤ 1.8 万行，兼容 WASM；支持 cl100k / heuristic 轻量模式）
+│   ├── ds-runtime/            # [Layer 0+2] 统一持久化底座接口、host_plan 共享决策与 Always-On 原语（零 SQLite 依赖）
+│   ├── ds-store-sqlite/       # [Layer 0 可选存储] SQLite WAL AgentStore 实现（按 sqlite feature 启用）
+│   ├── ds-bindings-node/      # napi-rs 绑定 (AsyncTask 非阻塞 SQLite/Blob + host_plan -> TypeScript)
+│   └── ds-bindings-py/        # PyO3 绑定 (allow_threads 非阻塞 SQLite/Blob + host_plan -> Python)
 │
 ├── sdks/
 │   ├── typescript/            # [主力 SDK 1, ≤ 4,000 行] Provider 流式适配、工具、Worker、渐进 API

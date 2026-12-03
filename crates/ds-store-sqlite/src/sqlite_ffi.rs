@@ -4,7 +4,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
 use std::time::Duration;
 
-use crate::types::RuntimeError;
+use ds_runtime::types::RuntimeError;
 
 #[repr(C)]
 struct sqlite3 {
@@ -131,7 +131,7 @@ impl SqliteConn {
         }
 
         let conn = Self { raw };
-        unsafe { sqlite3_busy_timeout(conn.raw, 10_000) };
+        unsafe { sqlite3_busy_timeout(conn.raw, 2_500) };
         conn.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
         )?;

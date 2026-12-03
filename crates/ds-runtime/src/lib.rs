@@ -1,12 +1,13 @@
-//! # DeepStrike v0.3 Unified Durable Runtime (`ds-runtime`)
+//! # DeepStrike v0.3 Unified Durable Runtime Core (`ds-runtime`)
 //!
-//! Multi-tenant durable store (`AgentStore`), Always-On primitives (Event Inbox, Timers,
-//! Logical Markdown Memory & Skills, Suspension Ledger, Start-Quiet Outbox),
-//! `RunGroup` + `Step Memoization`, and content-addressed `BlobStore`.
+//! Pure storage-agnostic Always-On core: `AgentStore` trait, `BlobStore` contract,
+//! cron/outbox engines, codecs, markdown memory/skill sync, and deterministic `host_plan`.
+//! Concrete SQLite persistence lives separately in `ds-store-sqlite`.
 
 pub mod blob;
 pub mod codec;
 pub mod cron;
+pub mod host_plan;
 pub mod markdown;
 pub mod outbox;
 pub mod store;
@@ -14,6 +15,10 @@ pub mod types;
 
 pub use blob::{BlobPutResult, BlobRangePage, BlobStore, InMemoryBlobStore, LocalFsBlobStore};
 pub use codec::{NoopCodec, StorageCodec};
+pub use host_plan::{
+    PartialOutboxPolicy, PlanApprovalInput, PlanWakeupInput, StepDigestInput, WakeupPlan,
+    compute_step_digest, derive_wakeup_run_id, format_effect_unknown_envelope, format_wakeup_goal,
+    merge_outbox_policy, plan_approval_resolution, plan_wakeup,
+};
 pub use store::AgentStore;
-pub use store::sqlite::SqliteAgentStore;
 pub use types::*;

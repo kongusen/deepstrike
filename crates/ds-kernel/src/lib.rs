@@ -18,6 +18,6 @@ pub use abi::{
     ResourceOpRequest, ResourceOpResult, RunConfig, RunPhase, RunTerminal, SkillMetadata,
     StepOutput, SuspensionId, SuspensionKind, SuspensionResolution, SuspensionSpec,
     TerminationReason, TokenUsage, ToolCall, ToolErrorKind, ToolResultEnvelope, ToolSchema,
-    TurnMessage, WaitMode,
+    TurnMessage, WaitMode, compiled_tokenizer_id,
 };
 pub use state_machine::RunKernel;

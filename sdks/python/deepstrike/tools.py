@@ -14,6 +14,7 @@ class ToolDef:
     trust_tier: str
     side_effect: str
     fn: Callable[[dict[str, Any], dict[str, str]], Any]
+    timeout_s: float | None = None
 
 
 def tool(
@@ -22,6 +23,7 @@ def tool(
     parameters: dict[str, Any] | None = None,
     trust_tier: str = "host_trusted",
     side_effect: str = "read_only",
+    timeout_s: float | None = None,
 ) -> Callable[[Callable[..., Any]], ToolDef]:
     def decorator(fn: Callable[..., Any]) -> ToolDef:
         async def _invoke(args: dict[str, Any], ctx: dict[str, str]) -> Any:
@@ -43,6 +45,7 @@ def tool(
             trust_tier=trust_tier,
             side_effect=side_effect,
             fn=_invoke,
+            timeout_s=timeout_s,
         )
 
     return decorator

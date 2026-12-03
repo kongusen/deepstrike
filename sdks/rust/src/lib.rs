@@ -2,18 +2,27 @@
 
 pub mod driver;
 pub mod error;
+pub mod events;
 pub mod facade;
 pub mod provider;
 pub mod security;
 pub mod tool;
 pub mod worker;
 
-pub use driver::{DriveMode, DriveRunContext, NowFn, RunOutcome, drive_run};
+pub use driver::{
+    CancelToken, DriveMode, DriveRunContext, LeaseGuard, NowFn, RunOutcome, default_now_fn,
+    drive_run,
+};
 pub use ds_kernel;
 pub use ds_runtime;
+#[cfg(feature = "sqlite")]
+pub use ds_store_sqlite;
 pub use error::SdkError;
+pub use events::{EventCallback, RunEvent};
+#[cfg(feature = "sqlite")]
+pub use facade::{LocalStorage, open_local_storage};
 pub use facade::{
-    AgentRuntime, AgentSpec, LocalStorage, MountedAgent, RunAgentOptions, open_local_storage,
+    AgentRuntime, AgentScheduleSpec, AgentSpec, MountedAgent, RunAgentOptions, resume_agent,
     run_agent,
 };
 pub use provider::{

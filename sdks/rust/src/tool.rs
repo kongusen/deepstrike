@@ -9,16 +9,19 @@ use ds_runtime::{
     AgentStore, BlobStore, EnqueueOutboxCmd, MissedPolicy, OutboxPolicy, OutboxPriority,
     TimerKind, UpsertTimerCmd,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TrustTier {
     HostTrusted,
     Sandboxed,
     McpExternal,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SideEffect {
     ReadOnly,
     WriteReversible,
@@ -42,7 +45,15 @@ pub struct ToolDef {
     pub schema: ToolSchema,
     pub trust_tier: TrustTier,
     pub side_effect: SideEffect,
+    pub timeout_ms: Option<u64>,
     pub exec: ToolExecFn,
+}
+
+impl ToolDef {
+    pub fn with_timeout(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = Some(timeout_ms);
+        self
+    }
 }
 
 pub fn fn_tool<F, Fut>(
@@ -65,6 +76,7 @@ where
         },
         trust_tier,
         side_effect,
+        timeout_ms: None,
         exec: Arc::new(move |args, ctx| Box::pin(func(args, ctx))),
     }
 }

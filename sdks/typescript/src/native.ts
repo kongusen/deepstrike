@@ -2,6 +2,8 @@ import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
+  ApprovalDecision,
+  GovernancePolicy,
   InboxEventRecord,
   LeaseToken,
   MemoryIndexEntry,
@@ -13,6 +15,7 @@ import type {
   SkillMetadata,
   StepOutput,
   SuspensionKind,
+  ToolSchema,
   WakeupBatch,
 } from "./types.js";
 
@@ -30,58 +33,73 @@ interface NativeBinding {
   NativeBlobStore: {
     open(rootDir: string): NativeBlobStoreRaw;
   };
+  hostDeriveWakeupRunId(batchJson: string): string;
+  hostPlanWakeup(inputJson: string): string;
+  hostPlanApproval(inputJson: string): string;
+  hostMergeOutboxPolicy(partialJson: string | null): string;
+  hostComputeStepDigest(inputJson: string): string;
 }
 
 interface NativeRunKernelRaw {
   takeInitialStepJson(): string | null;
   step(inputJson: string, nowMs: number): string;
   snapshotJson(): string;
+  outstandingEffectsJson(): string;
   phase(): string;
   turn(): number;
 }
 
 interface NativeRuntimeStoreRaw {
-  pushInbox(cmdJson: string): string;
-  claimNextWakeup(cmdJson: string): string | null;
-  renewLease(cmdJson: string): string;
-  ackWakeup(cmdJson: string): void;
-  nackWakeup(cmdJson: string): void;
-  upsertTimer(cmdJson: string): string;
-  cancelTimer(tenantId: string, agentId: string, name: string, nowMs: number): boolean;
-  listTimers(tenantId: string, agentId: string): string;
-  pollDueTimers(nowMs: number): string;
-  createRunGroup(cmdJson: string): string;
-  getRunGroup(tenantId: string, groupId: string): string | null;
-  acquireGroupSlot(cmdJson: string): string;
-  cancelRunGroup(tenantId: string, groupId: string, reason: string, nowMs: number): number;
-  createRun(cmdJson: string): void;
-  commitSuspension(cmdJson: string): void;
-  loadSuspension(tenantId: string, suspensionId: string): string | null;
-  pollExpiredSuspensions(nowMs: number): string;
-  completeRun(cmdJson: string): void;
-  enqueueOutbox(cmdJson: string): string;
-  pollDueOutbox(nowMs: number, limit: number): string;
-  markOutboxDelivered(cmdJson: string): void;
-  markOutboxFailed(cmdJson: string): void;
-  listOutbox(tenantId: string, agentId: string): string;
-  upsertMemory(cmdJson: string): string;
-  getMemory(tenantId: string, agentId: string, recordId: string): string | null;
-  listMemoryIndex(tenantId: string, agentId: string): string;
-  searchMemory(tenantId: string, agentId: string, query: string, topK: number): string;
-  listMemoryDocuments(tenantId: string, agentId: string, slot?: string): string;
-  upsertSkill(cmdJson: string): string;
-  listSkillCatalog(tenantId: string, agentId: string): string;
-  getSkillBody(tenantId: string, agentId: string, skillName: string): string | null;
-  appendAudit(eventJson: string): number;
-  listAudit(tenantId: string, agentId: string, sinceSeq: number, limit: number): string;
-  syncMemoryDir(tenantId: string, agentId: string, dirPath: string, nowMs: number): number;
-  loadSkillsDir(tenantId: string, scopeId: string, dirPath: string, nowMs: number): number;
+  pushInbox(cmdJson: string): Promise<string>;
+  claimNextWakeup(cmdJson: string): Promise<string | null>;
+  claimNextReadyWakeup(cmdJson: string): Promise<string | null>;
+  renewLease(cmdJson: string): Promise<string>;
+  ackWakeup(cmdJson: string): Promise<void>;
+  nackWakeup(cmdJson: string): Promise<void>;
+  upsertTimer(cmdJson: string): Promise<string>;
+  cancelTimer(tenantId: string, agentId: string, name: string, nowMs: number): Promise<boolean>;
+  listTimers(tenantId: string, agentId: string): Promise<string>;
+  pollDueTimers(nowMs: number): Promise<string>;
+  createRunGroup(cmdJson: string): Promise<string>;
+  getRunGroup(tenantId: string, groupId: string): Promise<string | null>;
+  acquireGroupSlot(cmdJson: string): Promise<string>;
+  cancelRunGroup(tenantId: string, groupId: string, reason: string, nowMs: number): Promise<number>;
+  createRun(cmdJson: string): Promise<void>;
+  commitSuspension(cmdJson: string): Promise<void>;
+  loadSuspension(tenantId: string, suspensionId: string): Promise<string | null>;
+  pollExpiredSuspensions(nowMs: number): Promise<string>;
+  completeRun(cmdJson: string): Promise<void>;
+  saveRunCheckpoint(cmdJson: string): Promise<void>;
+  loadRunCheckpoint(tenantId: string, runId: string): Promise<string | null>;
+  beginToolEffect(cmdJson: string): Promise<string>;
+  finishToolEffect(cmdJson: string): Promise<void>;
+  enqueueOutbox(cmdJson: string): Promise<string>;
+  claimDueOutbox(cmdJson: string): Promise<string>;
+  markOutboxDelivered(cmdJson: string): Promise<void>;
+  markOutboxFailed(cmdJson: string): Promise<void>;
+  listOutbox(tenantId: string, agentId: string): Promise<string>;
+  upsertMemory(cmdJson: string): Promise<string>;
+  getMemory(tenantId: string, agentId: string, recordId: string): Promise<string | null>;
+  listMemoryIndex(tenantId: string, agentId: string): Promise<string>;
+  searchMemory(tenantId: string, agentId: string, query: string, topK: number): Promise<string>;
+  listMemoryDocuments(tenantId: string, agentId: string, slot?: string): Promise<string>;
+  upsertSkill(cmdJson: string): Promise<string>;
+  listSkillCatalog(tenantId: string, agentId: string): Promise<string>;
+  getSkillBody(tenantId: string, agentId: string, skillName: string): Promise<string | null>;
+  appendAudit(eventJson: string): Promise<number>;
+  listAudit(tenantId: string, agentId: string, sinceSeq: number, limit: number): Promise<string>;
+  syncMemoryDir(tenantId: string, agentId: string, dirPath: string, nowMs: number): Promise<number>;
+  loadSkillsDir(tenantId: string, scopeId: string, dirPath: string, nowMs: number): Promise<number>;
 }
 
 interface NativeBlobStoreRaw {
-  put(tenantId: string, data: Buffer): { blobRef: string; sha256: string; byteLen: number };
-  readRange(blobRef: string, offset: number, limit: number): { content: Buffer; totalBytes: number; hasMore: boolean };
-  delete(blobRef: string): boolean;
+  put(tenantId: string, data: Buffer): Promise<{ blobRef: string; sha256: string; byteLen: number }>;
+  readRange(
+    blobRef: string,
+    offset: number,
+    limit: number,
+  ): Promise<{ content: Buffer; totalBytes: number; hasMore: boolean }>;
+  delete(blobRef: string): Promise<boolean>;
 }
 
 let cachedBinding: NativeBinding | null = null;
@@ -128,6 +146,11 @@ export class RunKernelHandle {
     return JSON.parse(this.raw.snapshotJson());
   }
 
+  /** Re-issues the effects a restored checkpoint is still waiting on, with the same call ids. */
+  outstandingEffects(): StepOutput {
+    return JSON.parse(this.raw.outstandingEffectsJson()) as StepOutput;
+  }
+
   phase(): string {
     return this.raw.phase();
   }
@@ -135,6 +158,108 @@ export class RunKernelHandle {
   turn(): number {
     return this.raw.turn();
   }
+}
+
+export type WakeupPlan =
+  | {
+      mode: "start";
+      run_id: string;
+      trigger_trust: "trusted" | "untrusted_external";
+      tainted: boolean;
+      create_run_cmd: Record<string, unknown>;
+      config: RunConfig;
+    }
+  | {
+      mode: "resume";
+      run_id: string;
+      suspension_id: string;
+      trigger_trust: "trusted" | "untrusted_external";
+      tainted: boolean;
+      snapshot: unknown;
+      input: unknown;
+    }
+  | {
+      /** An earlier attempt was interrupted: restore and re-issue its outstanding effects. */
+      mode: "checkpoint";
+      run_id: string;
+      trigger_trust: "trusted" | "untrusted_external";
+      tainted: boolean;
+      snapshot: unknown;
+    };
+
+/** The run a wakeup drives: stable across retries of the same inbox event. */
+export function hostDeriveWakeupRunId(batch: WakeupBatch): string {
+  return loadNative().hostDeriveWakeupRunId(JSON.stringify(batch));
+}
+
+export function hostPlanWakeup(input: {
+  tenant_id: string;
+  agent_id: string;
+  batch: WakeupBatch;
+  suspension?: unknown;
+  checkpoint?: RunCheckpoint | null;
+  system_prompt?: string;
+  directives?: string[];
+  memory_index?: MemoryIndexEntry[];
+  skills?: SkillMetadata[];
+  tools?: ToolSchema[];
+  governance?: GovernancePolicy;
+  now_ms: number;
+}): WakeupPlan {
+  return JSON.parse(loadNative().hostPlanWakeup(JSON.stringify(input))) as WakeupPlan;
+}
+
+export function hostPlanApproval(input: {
+  suspension: {
+    tenant_id: string;
+    run_id: string;
+    agent_id: string;
+    suspension_id: string;
+    kind: SuspensionKind;
+    expires_at_ms?: number;
+    snapshot: unknown;
+    tainted: boolean;
+  };
+  approved: boolean;
+  responder: string;
+  reason?: string;
+  call_id?: string;
+  abort_turn_on_deny?: boolean;
+  now_ms: number;
+}): {
+  tenant_id: string;
+  agent_id: string;
+  source: string;
+  kind: string;
+  dedupe_key?: string;
+  priority: number;
+  payload_json: {
+    suspension_id: string;
+    run_id: string;
+    decisions: ApprovalDecision[];
+    abort_turn_on_deny: boolean;
+  };
+  available_at_ms: number;
+  now_ms: number;
+} {
+  return JSON.parse(loadNative().hostPlanApproval(JSON.stringify(input)));
+}
+
+export function hostMergeOutboxPolicy(partial?: Partial<OutboxPolicy> | null): OutboxPolicy {
+  return JSON.parse(
+    loadNative().hostMergeOutboxPolicy(partial ? JSON.stringify(partial) : null),
+  ) as OutboxPolicy;
+}
+
+export function hostComputeStepDigest(input: {
+  step_key: string;
+  prompt: string;
+  system_prompt?: string;
+  tools?: ToolSchema[];
+  governance?: GovernancePolicy;
+  model_id?: string;
+}): string {
+  return loadNative().hostComputeStepDigest(JSON.stringify(input));
 }
 
 export interface BlobStore {
@@ -149,17 +274,50 @@ export class LocalFsBlobStore implements BlobStore {
     this.raw = loadNative().NativeBlobStore.open(rootDir);
   }
   async put(tenantId: string, bytes: Buffer) {
-    const r = this.raw.put(tenantId, bytes);
+    const r = await this.raw.put(tenantId, bytes);
     return { blob_ref: r.blobRef, sha256: r.sha256, byte_len: r.byteLen };
   }
   async readRange(blobRef: string, offset: number, limit: number) {
-    const r = this.raw.readRange(blobRef, offset, limit);
+    const r = await this.raw.readRange(blobRef, offset, limit);
     return { content: r.content, total_bytes: r.totalBytes, has_more: r.hasMore };
   }
   async delete(blobRef: string) {
     return this.raw.delete(blobRef);
   }
 }
+
+export interface SaveRunCheckpointCmd {
+  tenant_id: string;
+  run_id: string;
+  agent_id: string;
+  /** Whether the run handles untrusted input; a run resumed from the checkpoint stays tainted. */
+  tainted: boolean;
+  snapshot: unknown;
+  lease: LeaseToken | null;
+  now_ms: number;
+}
+
+export interface RunCheckpoint {
+  tenant_id: string;
+  run_id: string;
+  agent_id: string;
+  tainted: boolean;
+  snapshot: unknown;
+  saved_at_ms: number;
+}
+
+export interface ClaimOutboxCmd {
+  tenant_id: string;
+  agent_id: string;
+  now_ms: number;
+  limit: number;
+  claim_ttl_ms?: number;
+}
+
+export type BeginToolEffectOutcome =
+  | { status: "proceed" }
+  | { status: "already_committed"; result_envelope_json: unknown }
+  | { status: "in_flight_unknown"; tool_name: string; started_at_ms: number };
 
 export interface AgentStore {
   pushInbox(cmd: {
@@ -178,6 +336,13 @@ export interface AgentStore {
   claimNextWakeup(cmd: {
     tenant_id: string;
     agent_id: string;
+    worker_id: string;
+    lease_ms: number;
+    now_ms: number;
+  }): Promise<WakeupBatch | null>;
+  claimNextReadyWakeup(cmd: {
+    tenant_id: string;
+    agent_ids: string[];
     worker_id: string;
     lease_ms: number;
     now_ms: number;
@@ -236,6 +401,32 @@ export interface AgentStore {
     acked_inbox_ids: string[];
     now_ms: number;
   }): Promise<void>;
+  /**
+   * Saves (replaces) the run's kernel checkpoint, fenced by `lease` when given. Drivers save
+   * one before dispatching irreversible tools, so a retried wakeup resumes with the same call
+   * ids. `completeRun` and `commitSuspension` must delete it.
+   */
+  saveRunCheckpoint(cmd: SaveRunCheckpointCmd): Promise<void>;
+  loadRunCheckpoint(tenantId: string, runId: string): Promise<RunCheckpoint | null>;
+  beginToolEffect(cmd: {
+    tenant_id: string;
+    run_id: string;
+    call_id: string;
+    tool_name: string;
+    args_sha256: string;
+    side_effect: string;
+    lease: LeaseToken | null;
+    now_ms: number;
+  }): Promise<BeginToolEffectOutcome>;
+  finishToolEffect(cmd: {
+    tenant_id: string;
+    run_id: string;
+    call_id: string;
+    status: "committed" | "failed";
+    result_envelope_json?: unknown;
+    lease: LeaseToken | null;
+    now_ms: number;
+  }): Promise<void>;
   enqueueOutbox(cmd: {
     tenant_id: string;
     agent_id: string;
@@ -250,7 +441,12 @@ export interface AgentStore {
     policy: OutboxPolicy;
     now_ms: number;
   }): Promise<{ message_id: string; status: string; suppression_reason?: string; not_before_ms: number }>;
-  pollDueOutbox(nowMs: number, limit: number): Promise<OutboxMessageRecord[]>;
+  /**
+   * Claims this agent's due outbox messages for delivery. Each one moves to `sending` until
+   * `now_ms + claim_ttl_ms` (default 60 s); mark it delivered or failed. A claim left unmarked
+   * expires and the message becomes claimable again.
+   */
+  claimDueOutbox(cmd: ClaimOutboxCmd): Promise<OutboxMessageRecord[]>;
   markOutboxDelivered(cmd: { tenant_id: string; message_id: string; now_ms: number }): Promise<void>;
   markOutboxFailed(cmd: { tenant_id: string; message_id: string; retry_after_ms: number; now_ms: number }): Promise<void>;
   listOutbox(tenantId: string, agentId: string): Promise<OutboxMessageRecord[]>;
@@ -281,108 +477,125 @@ export class SqliteAgentStore implements AgentStore {
   }
 
   async pushInbox(cmd: Parameters<AgentStore["pushInbox"]>[0]) {
-    return JSON.parse(this.raw.pushInbox(JSON.stringify(cmd)));
+    return JSON.parse(await this.raw.pushInbox(JSON.stringify(cmd)));
   }
   async claimNextWakeup(cmd: Parameters<AgentStore["claimNextWakeup"]>[0]) {
-    const res = this.raw.claimNextWakeup(JSON.stringify(cmd));
+    const res = await this.raw.claimNextWakeup(JSON.stringify(cmd));
+    return res ? (JSON.parse(res) as WakeupBatch) : null;
+  }
+  async claimNextReadyWakeup(cmd: Parameters<AgentStore["claimNextReadyWakeup"]>[0]) {
+    const res = await this.raw.claimNextReadyWakeup(JSON.stringify(cmd));
     return res ? (JSON.parse(res) as WakeupBatch) : null;
   }
   async renewLease(cmd: Parameters<AgentStore["renewLease"]>[0]) {
-    return JSON.parse(this.raw.renewLease(JSON.stringify(cmd)));
+    return JSON.parse(await this.raw.renewLease(JSON.stringify(cmd)));
   }
   async ackWakeup(cmd: Parameters<AgentStore["ackWakeup"]>[0]) {
-    this.raw.ackWakeup(JSON.stringify(cmd));
+    await this.raw.ackWakeup(JSON.stringify(cmd));
   }
   async nackWakeup(cmd: Parameters<AgentStore["nackWakeup"]>[0]) {
-    this.raw.nackWakeup(JSON.stringify(cmd));
+    await this.raw.nackWakeup(JSON.stringify(cmd));
   }
   async upsertTimer(cmd: Record<string, unknown>) {
-    return JSON.parse(this.raw.upsertTimer(JSON.stringify(cmd)));
+    return JSON.parse(await this.raw.upsertTimer(JSON.stringify(cmd)));
   }
   async cancelTimer(tenantId: string, agentId: string, name: string, nowMs: number) {
     return this.raw.cancelTimer(tenantId, agentId, name, nowMs);
   }
   async listTimers(tenantId: string, agentId: string) {
-    return JSON.parse(this.raw.listTimers(tenantId, agentId));
+    return JSON.parse(await this.raw.listTimers(tenantId, agentId));
   }
   async pollDueTimers(nowMs: number) {
-    return JSON.parse(this.raw.pollDueTimers(nowMs));
+    return JSON.parse(await this.raw.pollDueTimers(nowMs));
   }
   async createRunGroup(cmd: Record<string, unknown>) {
-    return JSON.parse(this.raw.createRunGroup(JSON.stringify(cmd)));
+    return JSON.parse(await this.raw.createRunGroup(JSON.stringify(cmd)));
   }
   async getRunGroup(tenantId: string, groupId: string) {
-    const r = this.raw.getRunGroup(tenantId, groupId);
+    const r = await this.raw.getRunGroup(tenantId, groupId);
     return r ? JSON.parse(r) : null;
   }
   async acquireGroupSlot(cmd: Record<string, unknown>) {
-    return JSON.parse(this.raw.acquireGroupSlot(JSON.stringify(cmd)));
+    return JSON.parse(await this.raw.acquireGroupSlot(JSON.stringify(cmd)));
   }
   async cancelRunGroup(tenantId: string, groupId: string, reason: string, nowMs: number) {
     return this.raw.cancelRunGroup(tenantId, groupId, reason, nowMs);
   }
   async createRun(cmd: Record<string, unknown>) {
-    this.raw.createRun(JSON.stringify(cmd));
+    await this.raw.createRun(JSON.stringify(cmd));
   }
   async commitSuspension(cmd: Parameters<AgentStore["commitSuspension"]>[0]) {
-    this.raw.commitSuspension(JSON.stringify(cmd));
+    await this.raw.commitSuspension(JSON.stringify(cmd));
   }
   async loadSuspension(tenantId: string, suspensionId: string) {
-    const r = this.raw.loadSuspension(tenantId, suspensionId);
+    const r = await this.raw.loadSuspension(tenantId, suspensionId);
     return r ? JSON.parse(r) : null;
   }
   async pollExpiredSuspensions(nowMs: number) {
-    return JSON.parse(this.raw.pollExpiredSuspensions(nowMs));
+    return JSON.parse(await this.raw.pollExpiredSuspensions(nowMs));
+  }
+  async saveRunCheckpoint(cmd: SaveRunCheckpointCmd) {
+    await this.raw.saveRunCheckpoint(JSON.stringify(cmd));
+  }
+  async loadRunCheckpoint(tenantId: string, runId: string): Promise<RunCheckpoint | null> {
+    const r = await this.raw.loadRunCheckpoint(tenantId, runId);
+    return r ? (JSON.parse(r) as RunCheckpoint) : null;
   }
   async completeRun(cmd: Parameters<AgentStore["completeRun"]>[0]) {
-    this.raw.completeRun(JSON.stringify(cmd));
+    await this.raw.completeRun(JSON.stringify(cmd));
+  }
+  async beginToolEffect(cmd: Parameters<AgentStore["beginToolEffect"]>[0]) {
+    return JSON.parse(await this.raw.beginToolEffect(JSON.stringify(cmd))) as BeginToolEffectOutcome;
+  }
+  async finishToolEffect(cmd: Parameters<AgentStore["finishToolEffect"]>[0]) {
+    await this.raw.finishToolEffect(JSON.stringify(cmd));
   }
   async enqueueOutbox(cmd: Parameters<AgentStore["enqueueOutbox"]>[0]) {
-    return JSON.parse(this.raw.enqueueOutbox(JSON.stringify(cmd)));
+    return JSON.parse(await this.raw.enqueueOutbox(JSON.stringify(cmd)));
   }
-  async pollDueOutbox(nowMs: number, limit: number) {
-    return JSON.parse(this.raw.pollDueOutbox(nowMs, limit));
+  async claimDueOutbox(cmd: ClaimOutboxCmd) {
+    return JSON.parse(await this.raw.claimDueOutbox(JSON.stringify(cmd)));
   }
   async markOutboxDelivered(cmd: Parameters<AgentStore["markOutboxDelivered"]>[0]) {
-    this.raw.markOutboxDelivered(JSON.stringify(cmd));
+    await this.raw.markOutboxDelivered(JSON.stringify(cmd));
   }
   async markOutboxFailed(cmd: Parameters<AgentStore["markOutboxFailed"]>[0]) {
-    this.raw.markOutboxFailed(JSON.stringify(cmd));
+    await this.raw.markOutboxFailed(JSON.stringify(cmd));
   }
   async listOutbox(tenantId: string, agentId: string) {
-    return JSON.parse(this.raw.listOutbox(tenantId, agentId));
+    return JSON.parse(await this.raw.listOutbox(tenantId, agentId));
   }
   async upsertMemory(cmd: Record<string, unknown>) {
-    return JSON.parse(this.raw.upsertMemory(JSON.stringify(cmd)));
+    return JSON.parse(await this.raw.upsertMemory(JSON.stringify(cmd)));
   }
   async getMemory(tenantId: string, agentId: string, recordId: string) {
-    const r = this.raw.getMemory(tenantId, agentId, recordId);
+    const r = await this.raw.getMemory(tenantId, agentId, recordId);
     return r ? JSON.parse(r) : null;
   }
   async listMemoryIndex(tenantId: string, agentId: string) {
-    return JSON.parse(this.raw.listMemoryIndex(tenantId, agentId));
+    return JSON.parse(await this.raw.listMemoryIndex(tenantId, agentId));
   }
   async searchMemory(tenantId: string, agentId: string, query: string, topK: number) {
-    return JSON.parse(this.raw.searchMemory(tenantId, agentId, query, topK));
+    return JSON.parse(await this.raw.searchMemory(tenantId, agentId, query, topK));
   }
   async listMemoryDocuments(tenantId: string, agentId: string, slot?: MemorySlot) {
-    return JSON.parse(this.raw.listMemoryDocuments(tenantId, agentId, slot));
+    return JSON.parse(await this.raw.listMemoryDocuments(tenantId, agentId, slot));
   }
   async upsertSkill(cmd: Record<string, unknown>) {
-    return JSON.parse(this.raw.upsertSkill(JSON.stringify(cmd)));
+    return JSON.parse(await this.raw.upsertSkill(JSON.stringify(cmd)));
   }
   async listSkillCatalog(tenantId: string, agentId: string) {
-    return JSON.parse(this.raw.listSkillCatalog(tenantId, agentId));
+    return JSON.parse(await this.raw.listSkillCatalog(tenantId, agentId));
   }
   async getSkillBody(tenantId: string, agentId: string, skillName: string) {
-    const r = this.raw.getSkillBody(tenantId, agentId, skillName);
+    const r = await this.raw.getSkillBody(tenantId, agentId, skillName);
     return r ? JSON.parse(r) : null;
   }
   async appendAudit(event: Record<string, unknown>) {
     return this.raw.appendAudit(JSON.stringify(event));
   }
   async listAudit(tenantId: string, agentId: string, sinceSeq: number, limit: number) {
-    return JSON.parse(this.raw.listAudit(tenantId, agentId, sinceSeq, limit));
+    return JSON.parse(await this.raw.listAudit(tenantId, agentId, sinceSeq, limit));
   }
   async syncMemoryDir(tenantId: string, agentId: string, dirPath: string, nowMs: number) {
     return this.raw.syncMemoryDir(tenantId, agentId, dirPath, nowMs);

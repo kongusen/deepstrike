@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import type { RunEvent } from "./events.js";
 import type { AgentStore, BlobStore } from "./native.js";
 import { RunKernelHandle } from "./native.js";
 import { formatToolOutputWithBlob, ToolRegistry } from "./tools.js";
@@ -25,6 +27,9 @@ export interface DriveRunContext {
   blobStore?: BlobStore;
   riskClassifier?: RiskClassifier;
   riskClassifierTimeoutMs?: number;
+  defaultToolTimeoutMs?: number;
+  maxRunWallMs?: number;
+  onEvent?: (event: RunEvent) => void;
   triggerTrust?: "trusted" | "untrusted_external";
   tainted?: boolean;
   lease?: LeaseToken | null;
@@ -32,15 +37,116 @@ export interface DriveRunContext {
   approvalChannel?: string;
   inlineLimitBytes?: number;
   now?: () => number;
+  /**
+   * Once aborted, the run stops before its next effect or tool execution and rejects with the
+   * signal's reason. The Always-On worker aborts it when it loses its lease, so a run another
+   * worker now owns does not keep executing tools.
+   */
+  signal?: AbortSignal;
+  /** Cooperative run cancellation signal mapped to `KernelInput::Cancel`. */
+  cancelSignal?: AbortSignal;
 }
 
-export async function driveRun(
-  ctx: DriveRunContext,
-  startOrResume:
-    | { mode: "start"; config: RunConfig }
-    | { mode: "resume"; snapshot: unknown; input: unknown },
-): Promise<RunOutcome> {
+export type DriveRunMode =
+  | { mode: "start"; config: RunConfig }
+  | { mode: "resume"; snapshot: unknown; input: unknown }
+  /** Restore a checkpoint and re-issue the effects it was about to dispatch. */
+  | { mode: "checkpoint"; snapshot: unknown };
+
+/**
+ * A leased run is one the runtime retries if it is interrupted. Before such a run dispatches an
+ * irreversible tool, the kernel is checkpointed so the retry re-issues the same calls instead of
+ * asking the model again: the tool-effect journal only recognises a call by its id, and a model
+ * asked again names its calls anew.
+ */
+function needsCheckpoint(ctx: DriveRunContext, effects: StepOutput["effects"]): boolean {
+  if (!ctx.store || !ctx.lease) return false;
+  return effects.some(
+    (env) =>
+      env.effect.type === "execute_tools" &&
+      env.effect.calls.some((c) => ctx.tools.get(c.call.name)?.sideEffect === "write_irreversible"),
+  );
+}
+
+type KernelCancelReason =
+  | "user_requested"
+  | "timeout"
+  | "group_cancelled"
+  | "host_shutdown"
+  | { other: string };
+
+function normalizeCancelReason(reason: unknown): KernelCancelReason {
+  if (
+    reason === "user_requested" ||
+    reason === "timeout" ||
+    reason === "group_cancelled" ||
+    reason === "host_shutdown"
+  ) {
+    return reason;
+  }
+  if (typeof reason === "string" && reason.length > 0) return { other: reason };
+  if (reason instanceof Error && reason.name !== "AbortError" && reason.message) {
+    return { other: reason.message };
+  }
+  return "user_requested";
+}
+
+function canonicalJsonValue(val: unknown): unknown {
+  if (Array.isArray(val)) return val.map(canonicalJsonValue);
+  if (val && typeof val === "object") {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(val as Record<string, unknown>).sort()) {
+      const child = (val as Record<string, unknown>)[k];
+      if (child !== undefined) out[k] = canonicalJsonValue(child);
+    }
+    return out;
+  }
+  return val;
+}
+
+function sha256Canonical(val: unknown): string {
+  return createHash("sha256")
+    .update(JSON.stringify(canonicalJsonValue(val ?? {})))
+    .digest("hex");
+}
+
+function createCombinedSignal(signals: Array<AbortSignal | undefined>): {
+  signal: AbortSignal | undefined;
+  dispose: () => void;
+} {
+  const active = signals.filter((s): s is AbortSignal => Boolean(s));
+  if (active.length === 0) return { signal: undefined, dispose: () => {} };
+  const ctrl = new AbortController();
+  const cleanups: Array<() => void> = [];
+  for (const src of active) {
+    if (src.aborted) {
+      ctrl.abort(src.reason);
+      break;
+    }
+    const handler = () => ctrl.abort(src.reason);
+    src.addEventListener("abort", handler, { once: true });
+    cleanups.push(() => src.removeEventListener("abort", handler));
+  }
+  return {
+    signal: ctrl.signal,
+    dispose: () => {
+      for (const fn of cleanups) fn();
+    },
+  };
+}
+
+function emit(ctx: DriveRunContext, event: RunEvent): void {
+  try {
+    ctx.onEvent?.(event);
+  } catch {
+    // Telemetry listeners must not crash agent runs.
+  }
+}
+
+export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode): Promise<RunOutcome> {
   const nowFn = ctx.now ?? Date.now;
+  const wallDeadline =
+    ctx.maxRunWallMs !== undefined ? Date.now() + Math.max(1, ctx.maxRunWallMs) : undefined;
   let kernel: RunKernelHandle;
   let step: StepOutput;
 
@@ -48,30 +154,68 @@ export async function driveRun(
     const started = RunKernelHandle.start(startOrResume.config, nowFn());
     kernel = started.kernel;
     step = started.initialStep;
-  } else {
+  } else if (startOrResume.mode === "resume") {
     kernel = RunKernelHandle.restore(startOrResume.snapshot);
     step = kernel.step(startOrResume.input, nowFn());
+  } else {
+    kernel = RunKernelHandle.restore(startOrResume.snapshot);
+    step = kernel.outstandingEffects();
   }
 
+  emit(ctx, {
+    type: "run_started",
+    tenantId: ctx.tenantId,
+    agentId: ctx.agentId,
+    runId: ctx.runId,
+    tsMs: nowFn(),
+  });
+
+  const maybeCancelReason = (): KernelCancelReason | null => {
+    if (ctx.cancelSignal?.aborted) return normalizeCancelReason(ctx.cancelSignal.reason);
+    if (wallDeadline !== undefined && Date.now() >= wallDeadline) return "timeout";
+    return null;
+  };
+
   for (;;) {
-    if (ctx.store && step.observations.length > 0) {
+    ctx.signal?.throwIfAborted();
+    if (step.observations.length > 0) {
       for (const obs of step.observations) {
-        await ctx.store.appendAudit({
-          tenant_id: ctx.tenantId,
-          agent_id: ctx.agentId,
-          run_id: ctx.runId,
-          ts_ms: nowFn(),
-          category: "kernel",
-          kind: String(obs.kind ?? "observation"),
-          payload_json: obs,
+        emit(ctx, {
+          type: "kernel_observation",
+          runId: ctx.runId,
+          observation: obs,
+          tsMs: nowFn(),
         });
+        if (ctx.store) {
+          await ctx.store.appendAudit({
+            tenant_id: ctx.tenantId,
+            agent_id: ctx.agentId,
+            run_id: ctx.runId,
+            ts_ms: nowFn(),
+            category: "kernel",
+            kind: String(obs.kind ?? "observation"),
+            payload_json: obs,
+          });
+        }
       }
     }
 
     if (step.phase === "terminal") {
       const done = step.effects.find((e) => e.effect.type === "complete");
       if (!done || done.effect.type !== "complete") {
-        return { status: "failed", runId: ctx.runId, reason: "missing complete effect" };
+        const failedOutcome: RunOutcome = {
+          status: "failed",
+          runId: ctx.runId,
+          reason: "missing complete effect",
+        };
+        emit(ctx, {
+          type: "run_finished",
+          runId: ctx.runId,
+          status: "failed",
+          reason: failedOutcome.reason,
+          tsMs: nowFn(),
+        });
+        return failedOutcome;
       }
       const term = done.effect;
       const status =
@@ -80,6 +224,13 @@ export async function driveRun(
           : term.reason === "cancelled"
             ? "cancelled"
             : "failed";
+      emit(ctx, {
+        type: "run_finished",
+        runId: ctx.runId,
+        status,
+        reason: term.reason,
+        tsMs: nowFn(),
+      });
       return {
         status,
         runId: ctx.runId,
@@ -95,6 +246,7 @@ export async function driveRun(
         throw new Error("kernel entered suspended phase without Suspend effect");
       }
       const spec = suspEff.effect as { type: "suspend" } & SuspensionSpec;
+      const snapshot = kernel.snapshot();
       if (ctx.store) {
         await ctx.store.commitSuspension({
           tenant_id: ctx.tenantId,
@@ -104,18 +256,33 @@ export async function driveRun(
           suspension_id: spec.suspension_id,
           kind: spec.kind,
           expires_at_ms: spec.expires_at_ms ?? null,
-          snapshot: kernel.snapshot(),
+          snapshot,
           acked_inbox_ids: ctx.ackedInboxIds ?? [],
           approval_channel: ctx.approvalChannel ?? "approval_ui",
           now_ms: nowFn(),
         });
       }
+      emit(ctx, {
+        type: "suspended",
+        runId: ctx.runId,
+        suspensionId: spec.suspension_id,
+        kind: spec.kind.kind,
+        tsMs: nowFn(),
+      });
+      // Always hand the snapshot back: without a store it is the only way to resume.
       return {
         status: "suspended",
         runId: ctx.runId,
         suspensionId: spec.suspension_id,
         suspensionKind: spec.kind,
+        snapshot,
       };
+    }
+
+    const immediateCancel = maybeCancelReason();
+    if (immediateCancel) {
+      step = kernel.step({ type: "cancel", reason: immediateCancel }, nowFn());
+      continue;
     }
 
     // Dispatch independent effects in this step concurrently; skip non-blocking ArchiveContext
@@ -126,13 +293,85 @@ export async function driveRun(
       }
     }
 
-    const inputs = await Promise.all(
-      blocking.map((env) => dispatchBlockingEffect(env.effect_id, env.effect, ctx, nowFn)),
-    );
+    if (needsCheckpoint(ctx, blocking) && ctx.store) {
+      await ctx.store.saveRunCheckpoint({
+        tenant_id: ctx.tenantId,
+        run_id: ctx.runId,
+        agent_id: ctx.agentId,
+        tainted: Boolean(ctx.tainted),
+        snapshot: kernel.snapshot(),
+        lease: ctx.lease ?? null,
+        now_ms: nowFn(),
+      });
+    }
 
-    for (const input of inputs) {
+    const raced = await raceWithInterrupts(
+      Promise.all(blocking.map((env) => dispatchBlockingEffect(env.effect_id, env.effect, ctx, nowFn))),
+      ctx.signal,
+      ctx.cancelSignal,
+      wallDeadline,
+    );
+    ctx.signal?.throwIfAborted();
+
+    if (raced.kind === "cancelled") {
+      step = kernel.step({ type: "cancel", reason: raced.reason }, nowFn());
+      continue;
+    }
+
+    for (const input of raced.inputs) {
       step = kernel.step(input, nowFn());
     }
+  }
+}
+
+async function raceWithInterrupts<T>(
+  work: Promise<T>,
+  leaseSignal: AbortSignal | undefined,
+  cancelSignal: AbortSignal | undefined,
+  wallDeadline: number | undefined,
+): Promise<{ kind: "ok"; inputs: T } | { kind: "cancelled"; reason: KernelCancelReason }> {
+  if (!leaseSignal && !cancelSignal && wallDeadline === undefined) {
+    return { kind: "ok", inputs: await work };
+  }
+
+  let wallTimer: ReturnType<typeof setTimeout> | undefined;
+  let onLease: (() => void) | undefined;
+  let onCancel: (() => void) | undefined;
+
+  const interrupt = new Promise<{ kind: "cancelled"; reason: KernelCancelReason }>((resolve, reject) => {
+    if (leaseSignal) {
+      if (leaseSignal.aborted) {
+        reject(leaseSignal.reason);
+        return;
+      }
+      onLease = () => reject(leaseSignal.reason);
+      leaseSignal.addEventListener("abort", onLease, { once: true });
+    }
+    if (cancelSignal) {
+      if (cancelSignal.aborted) {
+        resolve({ kind: "cancelled", reason: normalizeCancelReason(cancelSignal.reason) });
+        return;
+      }
+      onCancel = () => resolve({ kind: "cancelled", reason: normalizeCancelReason(cancelSignal.reason) });
+      cancelSignal.addEventListener("abort", onCancel, { once: true });
+    }
+    if (wallDeadline !== undefined) {
+      const remaining = Math.max(0, wallDeadline - Date.now());
+      wallTimer = setTimeout(() => resolve({ kind: "cancelled", reason: "timeout" }), remaining);
+    }
+  });
+
+  try {
+    return await Promise.race([
+      work.then((inputs) => ({ kind: "ok" as const, inputs })),
+      interrupt,
+    ]);
+  } finally {
+    if (wallTimer !== undefined) clearTimeout(wallTimer);
+    if (leaseSignal && onLease) leaseSignal.removeEventListener("abort", onLease);
+    if (cancelSignal && onCancel) cancelSignal.removeEventListener("abort", onCancel);
+    // Avoid unhandled rejection if interrupt wins before work settles.
+    work.catch(() => {});
   }
 }
 
@@ -143,12 +382,22 @@ async function dispatchBlockingEffect(
   nowFn: () => number,
 ): Promise<unknown> {
   if (effect.type === "call_provider") {
+    emit(ctx, { type: "provider_called", runId: ctx.runId, turn: effect.turn, tsMs: nowFn() });
     const turn = await ctx.provider.complete(effect);
+    emit(ctx, {
+      type: "provider_result",
+      runId: ctx.runId,
+      turn: effect.turn,
+      toolCallCount: turn.tool_calls?.length ?? 0,
+      inputTokens: turn.usage?.input_tokens,
+      outputTokens: turn.usage?.output_tokens,
+      tsMs: nowFn(),
+    });
     return { type: "provider_turn", effect_id: effectId, turn };
   }
 
   if (effect.type === "execute_tools") {
-    const results = await Promise.all(effect.calls.map((c) => executeAuthorizedCall(c, ctx)));
+    const results = await Promise.all(effect.calls.map((c) => executeAuthorizedCall(c, ctx, nowFn)));
     return { type: "tool_results", effect_id: effectId, results };
   }
 
@@ -163,6 +412,7 @@ async function dispatchBlockingEffect(
 async function executeAuthorizedCall(
   authCall: AuthorizedToolCall,
   ctx: DriveRunContext,
+  nowFn: () => number,
 ): Promise<ToolResultEnvelope> {
   const { call, requires_risk_check } = authCall;
 
@@ -236,29 +486,180 @@ async function executeAuthorizedCall(
     }
   }
 
-  try {
-    const raw = await def.execute(call.arguments, { runId: ctx.runId, callId: call.id });
-    if (
-      typeof raw === "object" &&
-      raw !== null &&
-      "__ds_async_pending" in raw
-    ) {
-      const pending = raw as unknown as { external_job_id: string; summary: string };
+  // Checked outside the try below: a lease stop must abort the run, not become a tool error result.
+  ctx.signal?.throwIfAborted();
+
+  const startedAt = Date.now();
+  emit(ctx, {
+    type: "tool_start",
+    runId: ctx.runId,
+    callId: call.id,
+    toolName: call.name,
+    sideEffect: def.sideEffect,
+    tsMs: nowFn(),
+  });
+
+  const useJournal = Boolean(ctx.store && def.sideEffect === "write_irreversible");
+  if (useJournal && ctx.store) {
+    const journalOutcome = await ctx.store.beginToolEffect({
+      tenant_id: ctx.tenantId,
+      run_id: ctx.runId,
+      call_id: call.id,
+      tool_name: call.name,
+      args_sha256: sha256Canonical(call.arguments),
+      side_effect: def.sideEffect,
+      lease: ctx.lease ?? null,
+      now_ms: nowFn(),
+    });
+    if (journalOutcome.status === "already_committed") {
+      const replayed = journalOutcome.result_envelope_json as ToolResultEnvelope;
+      const isErr = "is_error" in replayed ? Boolean(replayed.is_error) : false;
+      emit(ctx, {
+        type: "tool_end",
+        runId: ctx.runId,
+        callId: call.id,
+        toolName: call.name,
+        isError: isErr,
+        durationMs: Date.now() - startedAt,
+        effectOutcome: "already_committed",
+        tsMs: nowFn(),
+      });
+      return replayed;
+    }
+    if (journalOutcome.status === "in_flight_unknown") {
+      emit(ctx, {
+        type: "tool_end",
+        runId: ctx.runId,
+        callId: call.id,
+        toolName: call.name,
+        isError: true,
+        durationMs: Date.now() - startedAt,
+        effectOutcome: "in_flight_unknown",
+        tsMs: nowFn(),
+      });
       return {
+        kind: "inline",
+        call_id: call.id,
+        content: `[EFFECT_OUTCOME_UNKNOWN] Tool '${journalOutcome.tool_name}' (call_id=${call.id}, started_at_ms=${journalOutcome.started_at_ms}) was already started in an earlier attempt that crashed or timed out before recording completion. Do not retry irreversible actions without verifying external state first.`,
+        is_error: true,
+        error_kind: "recoverable",
+      };
+    }
+  }
+
+  const toolTimeoutMs = def.timeoutMs ?? ctx.defaultToolTimeoutMs;
+  const timeoutCtrl = toolTimeoutMs !== undefined ? new AbortController() : undefined;
+  const merged = createCombinedSignal([ctx.signal, ctx.cancelSignal, timeoutCtrl?.signal]);
+  let toolTimer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+
+  try {
+    const execPromise = Promise.resolve(
+      def.execute(call.arguments, { runId: ctx.runId, callId: call.id, signal: merged.signal }),
+    );
+    const raw =
+      toolTimeoutMs !== undefined
+        ? await Promise.race([
+            execPromise,
+            new Promise<never>((_, reject) => {
+              toolTimer = setTimeout(() => {
+                timedOut = true;
+                timeoutCtrl?.abort(new Error(`Tool '${call.name}' timed out after ${toolTimeoutMs}ms`));
+                reject(new Error("__ds_tool_timeout__"));
+              }, toolTimeoutMs);
+            }),
+          ])
+        : await execPromise;
+
+    ctx.signal?.throwIfAborted();
+
+    let env: ToolResultEnvelope;
+    if (typeof raw === "object" && raw !== null && "__ds_async_pending" in raw) {
+      const pending = raw as unknown as { external_job_id: string; summary: string };
+      env = {
         kind: "async_pending",
         call_id: call.id,
         external_job_id: pending.external_job_id,
         summary: pending.summary,
       };
+    } else {
+      env = await formatToolOutputWithBlob(
+        call.id,
+        raw,
+        ctx.tenantId,
+        ctx.blobStore,
+        ctx.inlineLimitBytes ?? 8192,
+      );
     }
-    return await formatToolOutputWithBlob(
-      call.id,
-      raw,
-      ctx.tenantId,
-      ctx.blobStore,
-      ctx.inlineLimitBytes ?? 8192,
-    );
+
+    if (useJournal && ctx.store) {
+      await ctx.store.finishToolEffect({
+        tenant_id: ctx.tenantId,
+        run_id: ctx.runId,
+        call_id: call.id,
+        status: "committed",
+        result_envelope_json: env,
+        lease: ctx.lease ?? null,
+        now_ms: nowFn(),
+      });
+    }
+
+    const isErr = "is_error" in env ? Boolean(env.is_error) : false;
+    emit(ctx, {
+      type: "tool_end",
+      runId: ctx.runId,
+      callId: call.id,
+      toolName: call.name,
+      isError: isErr,
+      durationMs: Date.now() - startedAt,
+      effectOutcome: useJournal ? "proceed" : undefined,
+      tsMs: nowFn(),
+    });
+    return env;
   } catch (err) {
+    if (ctx.signal?.aborted) {
+      throw err;
+    }
+    if (timedOut) {
+      emit(ctx, {
+        type: "tool_end",
+        runId: ctx.runId,
+        callId: call.id,
+        toolName: call.name,
+        isError: true,
+        durationMs: Date.now() - startedAt,
+        effectOutcome: useJournal ? "in_flight_unknown" : undefined,
+        tsMs: nowFn(),
+      });
+      return {
+        kind: "inline",
+        call_id: call.id,
+        content: useJournal
+          ? `[EFFECT_OUTCOME_UNKNOWN] Tool '${call.name}' timed out after ${toolTimeoutMs}ms; irreversible outcome is unknown.`
+          : `Tool '${call.name}' timed out after ${toolTimeoutMs}ms`,
+        is_error: true,
+        error_kind: "recoverable",
+      };
+    }
+    if (useJournal && ctx.store && !ctx.cancelSignal?.aborted) {
+      await ctx.store.finishToolEffect({
+        tenant_id: ctx.tenantId,
+        run_id: ctx.runId,
+        call_id: call.id,
+        status: "failed",
+        lease: ctx.lease ?? null,
+        now_ms: nowFn(),
+      });
+    }
+    emit(ctx, {
+      type: "tool_end",
+      runId: ctx.runId,
+      callId: call.id,
+      toolName: call.name,
+      isError: true,
+      durationMs: Date.now() - startedAt,
+      tsMs: nowFn(),
+    });
     return {
       kind: "inline",
       call_id: call.id,
@@ -266,6 +667,9 @@ async function executeAuthorizedCall(
       is_error: true,
       error_kind: "recoverable",
     };
+  } finally {
+    if (toolTimer !== undefined) clearTimeout(toolTimer);
+    merged.dispose();
   }
 }
 

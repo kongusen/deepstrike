@@ -362,6 +362,35 @@ pub struct CompleteRunCmd {
     pub now_ms: u64,
 }
 
+/// Saves the kernel snapshot of a running run before it dispatches irreversible effects.
+///
+/// If the run is interrupted (crash, lost lease), the retry of the same wakeup resumes from
+/// this checkpoint instead of starting over: the outstanding effects are re-issued with the
+/// same call ids, so the tool-effect journal recognises calls that already started.
+/// `complete_run` and `commit_suspension` delete the checkpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SaveRunCheckpointCmd {
+    pub tenant_id: String,
+    pub run_id: String,
+    pub agent_id: String,
+    /// Whether the run handles untrusted input; a resumed run must stay tainted.
+    pub tainted: bool,
+    pub snapshot: KernelSnapshot,
+    #[serde(default)]
+    pub lease: Option<LeaseToken>,
+    pub now_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunCheckpoint {
+    pub tenant_id: String,
+    pub run_id: String,
+    pub agent_id: String,
+    pub tainted: bool,
+    pub snapshot: KernelSnapshot,
+    pub saved_at_ms: u64,
+}
+
 // ── Outbox (Start Quiet) ────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,6 +497,27 @@ pub struct OutboxMessageRecord {
     pub attempts: u32,
     pub created_at_ms: u64,
     pub sent_at_ms: Option<u64>,
+}
+
+/// Claims due outbox messages of one agent for delivery.
+///
+/// Claimed messages move to `sending` until `now_ms + claim_ttl_ms`; nobody else can claim them
+/// before then. Mark each one delivered or failed; a claim left unmarked (the worker crashed)
+/// expires and the message becomes claimable again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimOutboxCmd {
+    pub tenant_id: String,
+    pub agent_id: String,
+    pub now_ms: u64,
+    pub limit: usize,
+    #[serde(default = "default_outbox_claim_ttl_ms")]
+    pub claim_ttl_ms: u64,
+}
+
+pub const DEFAULT_OUTBOX_CLAIM_TTL_MS: u64 = 60_000;
+
+fn default_outbox_claim_ttl_ms() -> u64 {
+    DEFAULT_OUTBOX_CLAIM_TTL_MS
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -643,3 +693,82 @@ pub struct AuditEventRecord {
 // ── Helper re-export for RunConfig ──────────────────────────────────────────
 
 pub type KernelToolSchema = ToolSchema;
+
+// ── Multi-Agent Scheduler Claim & Irreversible Tool Effect Journal ───────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimReadyWakeupCmd {
+    pub tenant_id: String,
+    pub agent_ids: Vec<String>,
+    pub worker_id: String,
+    pub lease_ms: u64,
+    pub now_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolEffectStatus {
+    Intent,
+    Committed,
+    Failed,
+}
+
+impl ToolEffectStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Intent => "intent",
+            Self::Committed => "committed",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Result<Self, RuntimeError> {
+        match s {
+            "intent" => Ok(Self::Intent),
+            "committed" => Ok(Self::Committed),
+            "failed" => Ok(Self::Failed),
+            other => Err(RuntimeError::InvalidInput(format!(
+                "invalid tool effect status '{other}'"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeginToolEffectCmd {
+    pub tenant_id: String,
+    pub run_id: String,
+    pub call_id: String,
+    pub tool_name: String,
+    pub args_sha256: String,
+    pub side_effect: String,
+    #[serde(default)]
+    pub lease: Option<LeaseToken>,
+    pub now_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BeginToolEffectOutcome {
+    Proceed,
+    AlreadyCommitted {
+        result_envelope_json: serde_json::Value,
+    },
+    InFlightUnknown {
+        tool_name: String,
+        started_at_ms: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FinishToolEffectCmd {
+    pub tenant_id: String,
+    pub run_id: String,
+    pub call_id: String,
+    pub status: ToolEffectStatus,
+    #[serde(default)]
+    pub result_envelope_json: Option<serde_json::Value>,
+    #[serde(default)]
+    pub lease: Option<LeaseToken>,
+    pub now_ms: u64,
+}

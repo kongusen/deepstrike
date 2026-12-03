@@ -6,6 +6,19 @@ use thiserror::Error;
 /// Explicit schema version for portable logical `KernelSnapshot` DTOs.
 pub const KERNEL_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 
+/// Identifies the tokenizer engine compiled into `ds-kernel` (`"cl100k"` or `"heuristic"`).
+pub fn compiled_tokenizer_id() -> &'static str {
+    if cfg!(feature = "cl100k") {
+        "cl100k"
+    } else {
+        "heuristic"
+    }
+}
+
+fn default_tokenizer_id() -> String {
+    "cl100k".to_string()
+}
+
 /// Deterministic identifier for an emitted kernel effect within a run.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct EffectId(pub String);
@@ -517,6 +530,10 @@ pub enum KernelObservation {
         reason: TerminationReason,
         total_tokens: u64,
     },
+    TokenizerMismatch {
+        snapshot_tokenizer: String,
+        runtime_tokenizer: String,
+    },
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -821,6 +838,13 @@ pub struct KernelSnapshot {
     pub next_effect_seq: u64,
     pub next_suspension_seq: u64,
     pub last_now_ms: u64,
+    /// Input tokens the provider last reported. Compaction uses it, so it must survive a
+    /// restore for the resumed run to render the same prompt as an uninterrupted one.
+    #[serde(default)]
+    pub last_observed_input_tokens: Option<u32>,
+    /// Tokenizer engine active when this snapshot was created (`"cl100k"` or `"heuristic"`).
+    #[serde(default = "default_tokenizer_id")]
+    pub tokenizer_id: String,
     pub context: crate::context::ContextSnapshot,
     pub turn_settlement: Option<TurnSettlementSnapshot>,
     pub budget_used: BudgetUsage,
@@ -845,7 +869,13 @@ pub struct StoredToolResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PendingEffectKind {
-    ExecuteTools { call_ids: Vec<String> },
+    ExecuteTools {
+        call_ids: Vec<String>,
+        /// Calls the host must risk-check before running. Kept so `outstanding_effects` can
+        /// re-issue the effect exactly after a restore.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        risk_check_call_ids: Vec<String>,
+    },
     ResourceOp { call_id: String },
 }
 

@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   AlwaysOnWorker,
   ReplayProvider,
+  RunKernelHandle,
   SqliteAgentStore,
 } from "../../../sdks/typescript/dist/index.js";
 import {
@@ -141,8 +142,8 @@ test("Postgres DDL contains all 9 tables and PostgresAgentStore uses transaction
           if (sql.includes("SELECT generation FROM agent_leases")) {
             return { rows: [{ generation: leaseGen }], rowCount: 1 };
           }
-          if (sql.includes("UPDATE runs_and_suspensions") && sql.includes("snapshot_blob =")) {
-            storedSnapshotBlob = params[6];
+          if (sql.includes("INSERT INTO runs_and_suspensions") && sql.includes("snapshot_blob")) {
+            storedSnapshotBlob = params[7];
             return { rows: [], rowCount: 1 };
           }
           return { rows: [], rowCount: 1 };
@@ -341,4 +342,152 @@ test("8 concurrent Worker Pods over Database-Service RPC: single-flight, zero du
       }),
     (err) => err instanceof RpcClientError && err.status === 409 && err.code === "stale_lease",
   );
+});
+
+test("claimDueOutbox claims one agent's rows with SKIP LOCKED and is tenant-checked over RPC", async () => {
+  const queries = [];
+  const row = (id, createdAt) => ({
+    id,
+    tenant_id: "t1",
+    agent_id: "a1",
+    channel: "email",
+    priority: "high",
+    subject: id,
+    body: "b",
+    status: "sending",
+    not_before: 70_000,
+    attempts: 0,
+    created_at: createdAt,
+  });
+  const pool = {
+    async query(sql, params = []) {
+      queries.push({ sql, params });
+      return { rows: [row("m2", 20), row("m1", 10)], rowCount: 2 };
+    },
+    async connect() {
+      throw new Error("claimDueOutbox must not need a transaction client");
+    },
+  };
+  const pg = new PostgresAgentStore(pool);
+
+  const claimed = await pg.claimDueOutbox({ tenant_id: "t1", agent_id: "a1", now_ms: 10_000, limit: 5 });
+  assert.deepEqual(claimed.map((m) => m.id), ["m1", "m2"], "RETURNING order is not guaranteed: sort by creation");
+  const { sql, params } = queries.at(-1);
+  assert.match(sql, /SET status = 'sending', not_before = \$4/);
+  assert.match(sql, /WHERE tenant_id = \$1 AND agent_id = \$2/);
+  assert.match(sql, /status IN \('queued', 'sending'\)/);
+  assert.match(sql, /FOR UPDATE SKIP LOCKED/);
+  assert.deepEqual(params, ["t1", "a1", 10_000, 70_000, 5]);
+
+  // Over RPC the claim is authorized per tenant, like every other tenant-scoped call.
+  const handler = new DatabaseServiceHandler({
+    store: SqliteAgentStore.openInMemory(),
+    authorizeTenant: (bearer, tenantId) => bearer === `tok-${tenantId}`,
+  });
+  const storeA = new RemoteRpcAgentStore({ transport: async (req) => handler.handleRpc(req), bearerToken: "tok-tenant-a" });
+  await assert.rejects(
+    () => storeA.claimDueOutbox({ tenant_id: "tenant-b", agent_id: "x", now_ms: 1, limit: 5 }),
+    (err) => err instanceof RpcClientError && err.status === 403,
+  );
+  assert.deepEqual(await storeA.claimDueOutbox({ tenant_id: "tenant-a", agent_id: "x", now_ms: 1, limit: 5 }), []);
+});
+
+test("run checkpoints: Postgres upserts, decodes and clears them; suspending inserts a missing run; RPC checks the tenant", async () => {
+  const { kernel } = RunKernelHandle.start({ run_id: "run:inbox:e1", goal: "Charge once", system_prompt: "s", tools: [] }, 1_000);
+  const snapshot = kernel.snapshot();
+  const queries = [];
+  const client = {
+    async query(sql, params = []) {
+      queries.push({ sql, params });
+      return { rows: [{ group_id: null }], rowCount: 1 };
+    },
+    release() {},
+  };
+  const pool = {
+    async query(sql, params = []) {
+      queries.push({ sql, params });
+      return {
+        rows: [{ agent_id: "a1", tainted: true, snapshot_blob: Buffer.from(JSON.stringify(snapshot)), updated_at: "5000" }],
+        rowCount: 1,
+      };
+    },
+    async connect() {
+      return client;
+    },
+  };
+  const pg = new PostgresAgentStore(pool);
+  assert.match(getPgInitSql(), /CREATE TABLE IF NOT EXISTS run_checkpoints/);
+
+  await pg.saveRunCheckpoint({
+    tenant_id: "t1",
+    run_id: "run:inbox:e1",
+    agent_id: "a1",
+    tainted: true,
+    snapshot,
+    lease: null,
+    now_ms: 5_000,
+  });
+  const save = queries.find((q) => q.sql.includes("INSERT INTO run_checkpoints"));
+  assert.match(save.sql, /ON CONFLICT \(tenant_id, run_id\) DO UPDATE/);
+  assert.deepEqual(save.params.slice(0, 4), ["t1", "run:inbox:e1", "a1", true]);
+  assert.deepEqual(JSON.parse(save.params[4].toString("utf8")), snapshot, "stored through the codec");
+
+  const loaded = await pg.loadRunCheckpoint("t1", "run:inbox:e1");
+  assert.deepEqual(loaded, {
+    tenant_id: "t1",
+    run_id: "run:inbox:e1",
+    agent_id: "a1",
+    tainted: true,
+    snapshot,
+    saved_at_ms: 5_000,
+  });
+
+  // Completing or suspending the run deletes its checkpoint in the same transaction.
+  queries.length = 0;
+  await pg.completeRun({
+    tenant_id: "t1",
+    run_id: "run:inbox:e1",
+    status: "completed",
+    output_json: {},
+    tokens_used: 0,
+    cost_used_usd: 0,
+    lease: null,
+    acked_inbox_ids: [],
+    now_ms: 6_000,
+  });
+  await pg.commitSuspension({
+    tenant_id: "t1",
+    run_id: "run:inbox:e2",
+    agent_id: "a1",
+    lease: null,
+    suspension_id: "s1",
+    kind: { kind: "external_tool", call_id: "c", tool_name: "t", external_job_id: "j", summary: "s" },
+    snapshot,
+    acked_inbox_ids: [],
+    now_ms: 6_000,
+  });
+  // `runAgent` never creates a run row: suspending must insert it, not only update it.
+  const suspend = queries.find((q) => q.sql.includes("INSERT INTO runs_and_suspensions"));
+  assert.match(suspend.sql, /ON CONFLICT \(tenant_id, run_id\) DO UPDATE SET\s+status = 'suspended'/);
+  assert.deepEqual(suspend.params.slice(0, 4), ["t1", "run:inbox:e2", "a1", "s1"]);
+  const deletes = queries.filter((q) => q.sql.includes("DELETE FROM run_checkpoints"));
+  assert.deepEqual(deletes.map((q) => q.params), [["t1", "run:inbox:e1"], ["t1", "run:inbox:e2"]]);
+  const sqls = queries.map((q) => q.sql);
+  assert.ok(sqls.indexOf("COMMIT") > sqls.findIndex((q) => q.includes("DELETE FROM run_checkpoints")));
+
+  // Over RPC both calls are authorized per tenant.
+  const handler = new DatabaseServiceHandler({
+    store: SqliteAgentStore.openInMemory(),
+    authorizeTenant: (bearer, tenantId) => bearer === `tok-${tenantId}`,
+  });
+  const storeA = new RemoteRpcAgentStore({ transport: async (req) => handler.handleRpc(req), bearerToken: "tok-tenant-a" });
+  const cmd = { tenant_id: "tenant-a", run_id: "r1", agent_id: "a1", tainted: false, snapshot, lease: null, now_ms: 1 };
+  await storeA.saveRunCheckpoint(cmd);
+  assert.deepEqual((await storeA.loadRunCheckpoint("tenant-a", "r1"))?.snapshot, snapshot);
+  for (const call of [
+    () => storeA.loadRunCheckpoint("tenant-b", "r1"),
+    () => storeA.saveRunCheckpoint({ ...cmd, tenant_id: "tenant-b" }),
+  ]) {
+    await assert.rejects(call, (err) => err instanceof RpcClientError && err.status === 403);
+  }
 });

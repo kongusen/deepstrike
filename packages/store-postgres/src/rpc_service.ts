@@ -3,8 +3,11 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type {
   AgentStore,
   BlobStore,
+  ClaimOutboxCmd,
   MemorySlot,
   OutboxMessageRecord,
+  RunCheckpoint,
+  SaveRunCheckpointCmd,
 } from "../../../sdks/typescript/dist/index.js";
 import { S3BlobStore } from "./s3_blob_store.js";
 
@@ -150,7 +153,7 @@ export class DatabaseServiceHandler {
           return "default";
         };
 
-        const noTenantScopedPoll = method === "pollDueTimers" || method === "pollExpiredSuspensions" || method === "pollDueOutbox";
+        const noTenantScopedPoll = method === "pollDueTimers" || method === "pollExpiredSuspensions";
         if (!noTenantScopedPoll) {
           const denied = this.checkTenant(token, tenantFromBody());
           if (denied) return denied;
@@ -159,6 +162,7 @@ export class DatabaseServiceHandler {
         switch (method) {
           case "pushInbox": response = ok(await s.pushInbox(body as Parameters<AgentStore["pushInbox"]>[0])); break;
           case "claimNextWakeup": response = ok(await s.claimNextWakeup(body as Parameters<AgentStore["claimNextWakeup"]>[0])); break;
+          case "claimNextReadyWakeup": response = ok(await s.claimNextReadyWakeup(body as Parameters<AgentStore["claimNextReadyWakeup"]>[0])); break;
           case "renewLease": response = ok(await s.renewLease(body as Parameters<AgentStore["renewLease"]>[0])); break;
           case "ackWakeup": await s.ackWakeup(body as Parameters<AgentStore["ackWakeup"]>[0]); response = ok(null); break;
           case "nackWakeup": await s.nackWakeup(body as Parameters<AgentStore["nackWakeup"]>[0]); response = ok(null); break;
@@ -191,16 +195,12 @@ export class DatabaseServiceHandler {
             break;
           }
           case "completeRun": await s.completeRun(body as Parameters<AgentStore["completeRun"]>[0]); response = ok(null); break;
+          case "saveRunCheckpoint": await s.saveRunCheckpoint(body as unknown as SaveRunCheckpointCmd); response = ok(null); break;
+          case "loadRunCheckpoint": response = ok(await s.loadRunCheckpoint(String(body.tenantId), String(body.runId))); break;
+          case "beginToolEffect": response = ok(await s.beginToolEffect(body as Parameters<AgentStore["beginToolEffect"]>[0])); break;
+          case "finishToolEffect": await s.finishToolEffect(body as Parameters<AgentStore["finishToolEffect"]>[0]); response = ok(null); break;
           case "enqueueOutbox": response = ok(await s.enqueueOutbox(body as Parameters<AgentStore["enqueueOutbox"]>[0])); break;
-          case "pollDueOutbox": {
-            const rows = await s.pollDueOutbox(Number(body.nowMs), Number(body.limit));
-            response = ok(
-              this.opts.authorizeTenant
-                ? rows.filter((r) => this.opts.authorizeTenant!(token, r.tenant_id))
-                : rows,
-            );
-            break;
-          }
+          case "claimDueOutbox": response = ok(await s.claimDueOutbox(body as unknown as ClaimOutboxCmd)); break;
           case "markOutboxDelivered": await s.markOutboxDelivered(body as Parameters<AgentStore["markOutboxDelivered"]>[0]); response = ok(null); break;
           case "markOutboxFailed": await s.markOutboxFailed(body as Parameters<AgentStore["markOutboxFailed"]>[0]); response = ok(null); break;
           case "listOutbox": response = ok(await s.listOutbox(String(body.tenantId), String(body.agentId))); break;
@@ -372,6 +372,7 @@ export class RemoteRpcAgentStore implements AgentStore {
 
   pushInbox(cmd: Parameters<AgentStore["pushInbox"]>[0]) { return this.rpc<{ event_id: string; deduplicated: boolean }>("pushInbox", cmd as unknown as Record<string, unknown>); }
   claimNextWakeup(cmd: Parameters<AgentStore["claimNextWakeup"]>[0]) { return this.rpc<ReturnType<AgentStore["claimNextWakeup"]> extends Promise<infer R> ? R : never>("claimNextWakeup", cmd as unknown as Record<string, unknown>); }
+  claimNextReadyWakeup(cmd: Parameters<AgentStore["claimNextReadyWakeup"]>[0]) { return this.rpc<ReturnType<AgentStore["claimNextReadyWakeup"]> extends Promise<infer R> ? R : never>("claimNextReadyWakeup", cmd as unknown as Record<string, unknown>); }
   renewLease(cmd: Parameters<AgentStore["renewLease"]>[0]) { return this.rpc<ReturnType<AgentStore["renewLease"]> extends Promise<infer R> ? R : never>("renewLease", cmd as unknown as Record<string, unknown>); }
   ackWakeup(cmd: Parameters<AgentStore["ackWakeup"]>[0]) { return this.rpc<void>("ackWakeup", cmd as unknown as Record<string, unknown>); }
   nackWakeup(cmd: Parameters<AgentStore["nackWakeup"]>[0]) { return this.rpc<void>("nackWakeup", cmd as unknown as Record<string, unknown>); }
@@ -388,8 +389,12 @@ export class RemoteRpcAgentStore implements AgentStore {
   loadSuspension(tenantId: string, suspensionId: string) { return this.rpc<ReturnType<AgentStore["loadSuspension"]> extends Promise<infer R> ? R : never>("loadSuspension", { tenantId, suspensionId }); }
   pollExpiredSuspensions(nowMs: number) { return this.rpc<Array<Record<string, unknown>>>("pollExpiredSuspensions", { nowMs }); }
   completeRun(cmd: Parameters<AgentStore["completeRun"]>[0]) { return this.rpc<void>("completeRun", cmd as unknown as Record<string, unknown>); }
+  saveRunCheckpoint(cmd: SaveRunCheckpointCmd) { return this.rpc<void>("saveRunCheckpoint", cmd as unknown as Record<string, unknown>); }
+  loadRunCheckpoint(tenantId: string, runId: string) { return this.rpc<RunCheckpoint | null>("loadRunCheckpoint", { tenantId, runId }); }
+  beginToolEffect(cmd: Parameters<AgentStore["beginToolEffect"]>[0]) { return this.rpc<ReturnType<AgentStore["beginToolEffect"]> extends Promise<infer R> ? R : never>("beginToolEffect", cmd as unknown as Record<string, unknown>); }
+  finishToolEffect(cmd: Parameters<AgentStore["finishToolEffect"]>[0]) { return this.rpc<void>("finishToolEffect", cmd as unknown as Record<string, unknown>); }
   enqueueOutbox(cmd: Parameters<AgentStore["enqueueOutbox"]>[0]) { return this.rpc<ReturnType<AgentStore["enqueueOutbox"]> extends Promise<infer R> ? R : never>("enqueueOutbox", cmd as unknown as Record<string, unknown>); }
-  pollDueOutbox(nowMs: number, limit: number) { return this.rpc<OutboxMessageRecord[]>("pollDueOutbox", { nowMs, limit }); }
+  claimDueOutbox(cmd: ClaimOutboxCmd) { return this.rpc<OutboxMessageRecord[]>("claimDueOutbox", cmd as unknown as Record<string, unknown>); }
   markOutboxDelivered(cmd: Parameters<AgentStore["markOutboxDelivered"]>[0]) { return this.rpc<void>("markOutboxDelivered", cmd as unknown as Record<string, unknown>); }
   markOutboxFailed(cmd: Parameters<AgentStore["markOutboxFailed"]>[0]) { return this.rpc<void>("markOutboxFailed", cmd as unknown as Record<string, unknown>); }
   listOutbox(tenantId: string, agentId: string) { return this.rpc<OutboxMessageRecord[]>("listOutbox", { tenantId, agentId }); }

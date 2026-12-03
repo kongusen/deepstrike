@@ -20,7 +20,16 @@ pub fn count_tokens(text: &str) -> u32 {
         return 0;
     }
     TOKENIZER
-        .get_or_init(|| Tokenizer::new(TokenizerBackend::Cl100k))
+        .get_or_init(|| {
+            #[cfg(feature = "cl100k")]
+            {
+                Tokenizer::new(TokenizerBackend::Cl100k)
+            }
+            #[cfg(not(feature = "cl100k"))]
+            {
+                Tokenizer::new(TokenizerBackend::Heuristic)
+            }
+        })
         .count(text)
 }
 

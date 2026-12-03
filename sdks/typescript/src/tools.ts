@@ -7,7 +7,11 @@ export function tool(opts: {
   parameters?: Record<string, unknown>;
   trustTier?: TrustTier;
   sideEffect?: SideEffect;
-  execute: (args: Record<string, unknown>, ctx: { runId: string; callId: string }) => Promise<unknown> | unknown;
+  timeoutMs?: number;
+  execute: (
+    args: Record<string, unknown>,
+    ctx: { runId: string; callId: string; signal?: AbortSignal },
+  ) => Promise<unknown> | unknown;
 }): ToolDef {
   return {
     schema: {
@@ -17,6 +21,7 @@ export function tool(opts: {
     },
     trustTier: opts.trustTier ?? "host_trusted",
     sideEffect: opts.sideEffect ?? "read_only",
+    timeoutMs: opts.timeoutMs,
     execute: async (args, ctx) => opts.execute(args, ctx),
   };
 }

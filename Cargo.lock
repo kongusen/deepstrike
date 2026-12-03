@@ -248,6 +248,7 @@ version = "0.3.0"
 dependencies = [
  "ds-kernel",
  "ds-runtime",
+ "ds-store-sqlite",
  "napi",
  "napi-build",
  "napi-derive",
@@ -260,6 +261,7 @@ version = "0.3.0"
 dependencies = [
  "ds-kernel",
  "ds-runtime",
+ "ds-store-sqlite",
  "pyo3",
  "serde_json",
 ]
@@ -306,12 +308,27 @@ dependencies = [
  "async-trait",
  "ds-kernel",
  "ds-runtime",
+ "ds-store-sqlite",
  "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
  "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "ds-store-sqlite"
+version = "0.3.0"
+dependencies = [
+ "ds-kernel",
+ "ds-runtime",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "sha2",
+ "time",
  "uuid",
 ]
 

@@ -1,10 +1,10 @@
 # RFC-002: DeepStrike v0.3.0 — `ds-runtime` 统一持久化底座与服务端存储设计
 
-> **状态**: Accepted · **Crate**: `crates/ds-runtime` · **对应里程碑**: M1
+> **状态**: Accepted · **Crates**: `crates/ds-runtime`（接口/类型/cron/outbox/`host_plan`） + `crates/ds-store-sqlite`（可选 SQLite 后端） · **对应里程碑**: M1
 
 ## 1. 目标与核心原则
 
-`ds-runtime` 是 DeepStrike 的 **Layer 0（统一存储） + Layer 2（Always-On 五原语与 RunGroup 协调）**，在 Rust 中实现一次，通过 `napi-rs` 与 `PyO3` 共享给 TypeScript 和 Python SDK。
+`ds-runtime` 是 DeepStrike 的 **Layer 0（统一存储契约） + Layer 2（Always-On 五原语、`host_plan` 共享宿主规划与 RunGroup 协调）**，SQLite 实现拆至可选的 `ds-store-sqlite` crate；原生绑定（`napi-rs` AsyncTask 与 `PyO3` `allow_threads`）按 `sqlite` feature 按需编译并在后台线程执行 SQLite I/O，避免阻塞 JS 事件循环或持锁 Python GIL。
 
 核心原则：
 1. **单机零配置持久化，云端无痛切换**：本地默认 SQLite（WAL）+ Blob 目录；通过粗粒度原子 `AgentStore` 契约无缝适配 **Cloud Postgres + S3** 与 **独立 Database-Service（HTTP/gRPC）**。
@@ -14,7 +14,7 @@
 
 ---
 
-## 2. 统一存储架构（9 张逻辑表 + 1 个 BlobStore）
+## 2. 统一存储架构（10 张逻辑表 + 1 个 BlobStore）
 
 ### 2.1 `agent_leases`（Single-Flight 互斥锁）
 ```sql
@@ -208,6 +208,46 @@ CREATE TABLE audit_events (
     payload_json TEXT NOT NULL
 );
 ```
+
+### 2.10 `tool_effect_journal`（`write_irreversible` 幂等与未知态日志）
+```sql
+CREATE TABLE tool_effect_journal (
+    tenant_id            TEXT NOT NULL DEFAULT 'default',
+    run_id               TEXT NOT NULL,
+    call_id              TEXT NOT NULL,
+    tool_name            TEXT NOT NULL,
+    args_sha256          TEXT NOT NULL,
+    side_effect          TEXT NOT NULL,
+    status               TEXT NOT NULL, -- intent | committed | failed
+    result_envelope_json TEXT,
+    claim_generation     INTEGER,
+    created_at           INTEGER NOT NULL,
+    updated_at           INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, run_id, call_id)
+);
+```
+`begin_tool_effect` 在不可逆工具执行前原子落盘 `'intent'`，重放遇 `'committed'` 直接回放已提交信封、遇 `'intent'` 返回 `[EFFECT_OUTCOME_UNKNOWN]` 阻止盲目二次执行；`claim_next_ready_wakeup` 供单 Runtime 共享调度器跨 Agent 统一领取就绪唤醒。
+
+日志按 `call_id` 识别调用，而 `call_id` 由模型生成：重新问一次模型，同一个动作会换一个新 id。因此仅靠确定性 `run_id = run:inbox:{event_id}` 不足以让崩溃重试命中日志，还需要下面的检查点。
+
+### 2.11 `run_checkpoints`（崩溃重试从派发点继续）
+```sql
+CREATE TABLE run_checkpoints (
+    tenant_id           TEXT NOT NULL DEFAULT 'default',
+    run_id              TEXT NOT NULL,
+    agent_id            TEXT NOT NULL,
+    tainted             INTEGER NOT NULL DEFAULT 0,
+    snapshot_schema_ver INTEGER NOT NULL,
+    snapshot_blob       BLOB NOT NULL,
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, run_id)
+);
+```
+- 持有租约的 run 在派发 `write_irreversible` 工具**之前**，用 `save_run_checkpoint` 保存内核快照（受 Fencing 校验，经 `StorageCodec` 编码）。
+- 同一唤醒重试时，`plan_wakeup` 发现检查点即返回 `mode = "checkpoint"`，优先于新建和恢复挂起；驱动器 `RunKernel::restore` 后调用 `outstanding_effects()`，以**原 effect id 和 call id** 重新派发未完成的副作用，日志随之命中。
+- `complete_run` 与 `commit_suspension` 在同一事务删除检查点，所以存在的检查点总比最近一次挂起新。
+- `create_run` 对同一 `run_id` 幂等（`ON CONFLICT DO NOTHING`）：检查点之前就失败的唤醒，重试时从头开始。
 
 ---
 

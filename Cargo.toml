@@ -4,6 +4,7 @@ members = [
     "crates/ds-tokenizer",
     "crates/ds-kernel",
     "crates/ds-runtime",
+    "crates/ds-store-sqlite",
     "crates/ds-bindings-node",
     "crates/ds-bindings-py",
     "crates/ds-bindings-wasm",
