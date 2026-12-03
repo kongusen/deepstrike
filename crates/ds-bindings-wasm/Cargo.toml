@@ -3,7 +3,9 @@ name = "ds-bindings-wasm"
 description = "Pure standard-ABI WebAssembly bindings for ds-kernel"
 version.workspace = true
 edition.workspace = true
-license = "MIT"
+license-file.workspace = true
+repository.workspace = true
+publish = false
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -13,5 +15,5 @@ default = ["cl100k"]
 cl100k = ["ds-kernel/cl100k"]
 
 [dependencies]
-ds-kernel = { path = "../ds-kernel", default-features = false }
+ds-kernel = { package = "deepstrike-kernel", path = "../ds-kernel", version = "0.3.0", default-features = false }
 serde_json.workspace = true

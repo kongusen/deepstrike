@@ -1,4 +1,4 @@
-# DeepStrike Rust SDK (`ds-sdk`)
+# DeepStrike Rust SDK (`deepstrike-sdk`)
 
 [Root README](../../README.md) · [中文说明](../../README.zh-CN.md) · [Architecture (RFC-000)](../../docs/v0.3/RFC-000-architecture-overview.md) · [Microkernel Spec (RFC-001)](../../docs/v0.3/RFC-001-ds-kernel.md)
 
@@ -12,7 +12,7 @@
   <a href="../../LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT%20%2B%20Commercial-374151?style=for-the-badge&labelColor=111827"></a>
 </p>
 
-`ds-sdk` is the native async Rust SDK directly wrapping `ds-kernel` and `ds-runtime` on Tokio.
+`deepstrike-sdk` (imported as `ds_sdk`) is the native async Rust SDK directly wrapping `ds-kernel` and `ds-runtime` on Tokio.
 
 ![Prompt-Cache Context VM and Out-of-Sandbox Security](../../docs/assets/v03-context-security.svg)
 

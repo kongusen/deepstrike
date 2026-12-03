@@ -27,8 +27,8 @@ to `RFC-004`.
   Start-Quiet outbox; memory and skill documents; audit log; a `BlobStore` that offloads tool
   output over 8 KB, read back in pages with `read_result`. `host_plan` holds the wakeup, approval
   and outbox decisions so that every SDK makes them the same way.
-- **Stores**: `ds-store-sqlite` (SQLite WAL; optional `sqlite` feature, on by default, in the Rust
-  SDK and the native bindings) and `@deepstrike/store-postgres` (PostgreSQL with
+- **Stores**: `deepstrike-store-sqlite` (SQLite WAL; optional `sqlite` feature, on by default, in
+  the Rust SDK and the native bindings) and `@deepstrike/store-postgres` (PostgreSQL with
   `FOR UPDATE SKIP LOCKED`, an S3 blob store with an AES-GCM codec, and an HTTP RPC store that
   authorizes every method against the caller's tenant).
 - **SDKs**: `defineAgent` / `define_agent` / `AgentSpec::new`; `runAgent`, `resumeAgent`,
@@ -67,11 +67,15 @@ to `RFC-004`.
 
 - The repository layout: `crates/` (kernel, runtime, stores, bindings, tokenizer), `sdks/`
   (`typescript`, `python`, `rust`, `wasm`), `packages/`, `benchmarks/`, `fixtures/`, `docs/v0.3/`.
-- Package names: the Rust SDK crate is `ds-sdk` (was `deepstrike-sdk`); the core crates are
-  `ds-kernel`, `ds-runtime`, `ds-store-sqlite`, `ds-tokenizer` and `ds-bindings-{node,py,wasm}`
-  (were `deepstrike-core`, `deepstrike-tokenizer`, `deepstrike-node`, `deepstrike-py`,
-  `deepstrike-wasm`). `@deepstrike/sdk`, `deepstrike` (PyPI) and `@deepstrike/wasm` keep their
-  names.
+- Packages. Crates: `deepstrike-sdk` and `deepstrike-tokenizer` keep their names, and
+  `deepstrike-core` is succeeded by `deepstrike-kernel`, `deepstrike-runtime` and
+  `deepstrike-store-sqlite`. Their library names are `ds_sdk`, `ds_tokenizer`, `ds_kernel`,
+  `ds_runtime` and `ds_store_sqlite` (`use ds_sdk::…`). npm: `@deepstrike/sdk` installs its
+  native addon from `@deepstrike/core-<platform>` (Linux x64 and arm64 with glibc ≥ 2.17 or musl,
+  macOS x64 and arm64, Windows x64). `deepstrike` (PyPI, abi3 wheels for CPython ≥ 3.10) and
+  `@deepstrike/wasm` keep their names.
+- The SQLite store compiles SQLite in (`libsqlite3-sys`, feature `bundled`, on by default): the
+  native addon, the wheels and the crate need no system `libsqlite3`.
 - A wakeup's run id is derived from the event (`run:inbox:{event_id}`, or the suspended run's id
   for an approval), so a retried wakeup continues the same run. `createRun` is idempotent.
 - The outbox is claimed, not polled: `claimDueOutbox` moves messages to `sending` so that two
@@ -88,12 +92,12 @@ to `RFC-004`.
   `safeTool`, guardrails, handoffs, knowledge sources, and the subpaths `@deepstrike/sdk/providers`,
   `/workflow`, `/planes`, `/memory`, `/harness` and `/os`. Rust: `RuntimeRunner`, `Agent`,
   `RuntimeOptions`, `LocalExecutionPlane`.
-- `@deepstrike/core` and its platform packages; `deepstrike-lab`.
+- `@deepstrike/core`: the SDK depends on the platform packages itself. `deepstrike-lab`.
 - The 0.2.x documentation site (`docs/en`, `docs/guides`, …), `example/`, `contracts/` and the
   0.2.x benchmarks.
-- The release workflows (`release-node`, `release-python`, `release-rust`, `release-wasm`,
-  `_verify-version`), the docs workflows, `scripts/sync-release-version.mjs` and
-  `scripts/check-boundary-contracts.mjs`. CI (`ci.yml`) remains.
+- The documentation workflows (`deploy-docs`, `docs-check`, `sync-wiki`) and
+  `scripts/check-boundary-contracts.mjs`. The release workflows are rebuilt for the new layout;
+  see CONTRIBUTING's Releases section.
 
 ### Known limitations
 

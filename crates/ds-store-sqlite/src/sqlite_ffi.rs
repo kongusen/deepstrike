@@ -1,4 +1,4 @@
-//! Safe minimal RAII wrapper around system `libsqlite3` (zero external crate deps).
+//! Safe minimal RAII wrapper around the SQLite C API, linked through `libsqlite3-sys`.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
@@ -29,7 +29,10 @@ const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
 const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
 const SQLITE_OPEN_FULLMUTEX: c_int = 0x0001_0000;
 
-#[link(name = "sqlite3")]
+// The symbols come from libsqlite3-sys: bundled SQLite, or the system library without the
+// `bundled` feature.
+use libsqlite3_sys as _;
+
 unsafe extern "C" {
     fn sqlite3_open_v2(
         filename: *const c_char,

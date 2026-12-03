@@ -1,0 +1,21 @@
+{
+  "name": "@deepstrike/core-darwin-arm64",
+  "version": "0.3.0",
+  "description": "DeepStrike native addon for macOS arm64. Installed by @deepstrike/sdk; do not depend on it directly.",
+  "main": "ds_native.node",
+  "files": [
+    "ds_native.node"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kongusen/deepstrike.git",
+    "directory": "sdks/typescript/npm/darwin-arm64"
+  }
+}

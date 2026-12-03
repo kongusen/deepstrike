@@ -125,7 +125,7 @@ parked_calls     = Vec<ToolCall>
 
 ## 7. M0 验收门禁
 
-`cargo test -p ds-kernel --offline` 必须 100% 通过：
+`cargo test -p deepstrike-kernel --offline` 必须 100% 通过：
 1. 混合回合保序与多 Effect 并发收齐测试（含 `note` + `skill` + `propose_memory` + 宿主工具）。
 2. 未暴露工具软错误与 `RepeatFuse` 两级升级（`deny_after` → 最终汇报轮 → `NoProgress`）。
 3. 审批挂起保护同轮未执行调用、跨 `snapshot -> JSON -> restore` 完整恢复（Approved & Denied 两条路径）。

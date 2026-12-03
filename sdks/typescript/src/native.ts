@@ -104,23 +104,55 @@ interface NativeBlobStoreRaw {
 
 let cachedBinding: NativeBinding | null = null;
 
+/**
+ * The npm package that carries the native addon for this platform, as published by
+ * `.github/workflows/release-node.yml`, or `null` when no build exists for it.
+ */
+export function nativePackageName(
+  platform: string = process.platform,
+  arch: string = process.arch,
+  musl: boolean = platform === "linux" && isMusl(),
+): string | null {
+  const key =
+    platform === "darwin" && (arch === "arm64" || arch === "x64")
+      ? `darwin-${arch}`
+      : platform === "linux" && (arch === "arm64" || arch === "x64")
+        ? `linux-${arch}-${musl ? "musl" : "gnu"}`
+        : platform === "win32" && arch === "x64"
+          ? "win32-x64-msvc"
+          : null;
+  return key ? `@deepstrike/core-${key}` : null;
+}
+
+function isMusl(): boolean {
+  const report = process.report?.getReport() as { header?: { glibcVersionRuntime?: string } } | undefined;
+  return !report?.header?.glibcVersionRuntime;
+}
+
 export function loadNative(): NativeBinding {
   if (cachedBinding) return cachedBinding;
   const here = dirname(fileURLToPath(import.meta.url));
+  // A checkout first (scripts/build-native.sh stages the addon next to the SDK), then the
+  // platform package npm installed as an optional dependency of @deepstrike/sdk.
   const candidates = [
     resolve(here, "../native/ds_native.node"),
     resolve(here, "../../native/ds_native.node"),
   ];
-  let lastErr: unknown;
+  const pkg = nativePackageName();
+  if (pkg) candidates.push(pkg);
+  const errors: string[] = [];
   for (const p of candidates) {
     try {
       cachedBinding = require(p) as NativeBinding;
       return cachedBinding;
     } catch (err) {
-      lastErr = err;
+      errors.push(`${p}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  throw new Error(`Failed to load ds_native.node: ${String(lastErr)}`);
+  const hint = pkg
+    ? `Install ${pkg} (an optional dependency of @deepstrike/sdk; it is skipped when optional dependencies are omitted).`
+    : `No prebuilt addon exists for ${process.platform}-${process.arch}; build one with scripts/build-native.sh.`;
+  throw new Error(`Failed to load the DeepStrike native addon. ${hint}\n${errors.join("\n")}`);
 }
 
 export class RunKernelHandle {

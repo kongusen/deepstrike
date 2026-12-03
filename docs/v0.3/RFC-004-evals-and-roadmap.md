@@ -46,7 +46,7 @@
 
 | 阶段 | 核心交付物 | 关键验收里程碑 |
 | :--- | :--- | :--- |
-| **M0（当前）** | 在干净 `v0.3` 分支落地 `RFC-000~004`，完成 `crates/ds-kernel`（6×6 ABI + 3 阶段 `TurnSettlement` + `Suspend/Resume` + Context VM + Governance + `voice`） | `cargo test -p ds-kernel --offline` 全量不变量测试通过、0 警告、代码 ≤ 1.8 万行 |
+| **M0（当前）** | 在干净 `v0.3` 分支落地 `RFC-000~004`，完成 `crates/ds-kernel`（6×6 ABI + 3 阶段 `TurnSettlement` + `Suspend/Resume` + Context VM + Governance + `voice`） | `cargo test -p deepstrike-kernel --offline` 全量不变量测试通过、0 警告、代码 ≤ 1.8 万行 |
 | **M1** | 实现 `crates/ds-runtime`（9 张多租户表 + `BlobStore` + `SqliteStore` + `Inbox/Timers/Memory/Outbox/Suspension` + `RunGroup/StepMemo`） | 8 并发抢锁 Fencing 测试、72h 停机 Cron 防雪崩、故障注入事务原子性、Outbox 5 闸门全通过 |
 | **M2** | 打通 `ds-bindings-node` / `ds-bindings-py` 与 TS/Python 薄 SDK（Providers、`RunDriver`、`AlwaysOnWorker`、`durableFlow`、L0–L2 API） | TS 与 Python 双端通过“Webhook → Defer 审批 → SIGKILL 杀进程 → 恢复 → Outbox 送达”端到端冒烟 |
 | **M3** | 安全平面（`packages/egress-proxy`、Auto-Mode `RiskClassifier`、MCP 零 env 透传）与双轨 `packages/evals` | 红队渗透测试 0 逃逸；轨道 A 持平/优于 0.2.85 基线；轨道 B 7 天回放门禁全绿 |
