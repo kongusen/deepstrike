@@ -22,6 +22,7 @@
     "verify": "bash scripts/verify-all.sh"
   },
   "devDependencies": {
+    "@types/node": "^22.19.18",
     "typescript": "^5.9.3"
   }
 }
