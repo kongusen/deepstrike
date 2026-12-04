@@ -95,7 +95,9 @@ pub extern "C" fn ds_kernel_start(cfg_ptr: *const u8, cfg_len: usize, now_ms: f6
     };
     let cfg: RunConfig = match serde_json::from_str(&json_str) {
         Ok(c) => c,
-        Err(e) => return STATE.with(|s| s.borrow_mut().set_error(format!("invalid RunConfig: {e}"))),
+        Err(e) => {
+            return STATE.with(|s| s.borrow_mut().set_error(format!("invalid RunConfig: {e}")));
+        }
     };
     let (kernel, step) = match RunKernel::start(cfg, now_ms.max(0.0) as u64) {
         Ok(pair) => pair,
@@ -123,7 +125,12 @@ pub extern "C" fn ds_kernel_restore(snap_ptr: *const u8, snap_len: usize) -> u32
     };
     let snap: KernelSnapshot = match serde_json::from_str(&json_str) {
         Ok(c) => c,
-        Err(e) => return STATE.with(|s| s.borrow_mut().set_error(format!("invalid KernelSnapshot: {e}"))),
+        Err(e) => {
+            return STATE.with(|s| {
+                s.borrow_mut()
+                    .set_error(format!("invalid KernelSnapshot: {e}"))
+            });
+        }
     };
     let kernel = match RunKernel::restore(snap) {
         Ok(k) => k,
@@ -140,14 +147,24 @@ pub extern "C" fn ds_kernel_restore(snap_ptr: *const u8, snap_len: usize) -> u32
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn ds_kernel_step(handle: u32, in_ptr: *const u8, in_len: usize, now_ms: f64) -> u32 {
+pub extern "C" fn ds_kernel_step(
+    handle: u32,
+    in_ptr: *const u8,
+    in_len: usize,
+    now_ms: f64,
+) -> u32 {
     let json_str = match unsafe { read_utf8(in_ptr, in_len) } {
         Ok(s) => s,
         Err(e) => return STATE.with(|s| s.borrow_mut().set_error(e)),
     };
     let input: KernelInput = match serde_json::from_str(&json_str) {
         Ok(i) => i,
-        Err(e) => return STATE.with(|s| s.borrow_mut().set_error(format!("invalid KernelInput: {e}"))),
+        Err(e) => {
+            return STATE.with(|s| {
+                s.borrow_mut()
+                    .set_error(format!("invalid KernelInput: {e}"))
+            });
+        }
     };
     STATE.with(|s| {
         let mut st = s.borrow_mut();

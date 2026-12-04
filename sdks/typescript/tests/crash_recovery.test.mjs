@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
-import { AlwaysOnWorker, hostPlanApproval, SqliteAgentStore, tool } from "../dist/index.js";
+import {
+  AlwaysOnWorker,
+  hostPlanApproval,
+  listUnresolvedToolEffects,
+  resolveToolEffect,
+  SqliteAgentStore,
+  tool,
+  ToolError,
+} from "../dist/index.js";
 
 const LEASE_MS = 30_000;
 
@@ -166,4 +174,88 @@ test("a crash later in a resumed run repeats neither the approved call nor the i
   notify.release();
   await assert.rejects(crashed);
   assert.deepEqual(counts, { deploy: 1, notify: 1 });
+});
+
+test("a failed irreversible call is replayed, not run again, when another worker retries", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  let now = 1_000_000;
+  let charges = 0;
+  const charge = tool({
+    name: "charge",
+    description: "Charge the card",
+    sideEffect: "write_irreversible",
+    execute: async () => {
+      charges += 1;
+      throw new ToolError("card declined", { code: "card_declined", hint: "ask for another card" });
+    },
+  });
+  // The model call after the failed charge never returns on the first worker: the process dies
+  // after the failure was recorded but before the run moved on.
+  const model = modelFollowing(["charge"]);
+  let stuckRelease;
+  const stuck = new Promise((resolve) => {
+    stuckRelease = resolve;
+  });
+  const provider = {
+    calls: 0,
+    async complete(req) {
+      provider.calls += 1;
+      if (provider.calls === 2) await stuck;
+      return model.complete(req);
+    },
+  };
+  const worker = (workerId) =>
+    new AlwaysOnWorker({ agentId: "ops", workerId, store, provider, tools: [charge], leaseMs: LEASE_MS, now: () => now });
+  await pushEvent(store, now);
+
+  const crashed = worker("w-a").tickOnce();
+  await until(() => provider.calls === 2);
+  assert.equal(charges, 1);
+
+  now += 5 * 60_000;
+  const retried = await worker("w-b").tickOnce();
+  assert.equal(retried.outcome?.status, "completed");
+  assert.equal(charges, 1, "the failed charge must not run again under the same call id");
+  const reported = JSON.parse(retried.outcome?.output ?? "{}");
+  assert.deepEqual(reported, { message: "card declined", code: "card_declined", hint: "ask for another card" });
+
+  stuckRelease();
+  await assert.rejects(crashed);
+  assert.equal(charges, 1);
+});
+
+test("resolveToolEffect records an unknown outcome, and the retry replays it", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  let now = 1_000_000;
+  const counts = {};
+  const charge = crashOnFirstRun("charge", counts);
+  const provider = modelFollowing(["charge"]);
+  const worker = (workerId) =>
+    new AlwaysOnWorker({ agentId: "ops", workerId, store, provider, tools: [charge.def], leaseMs: LEASE_MS, now: () => now });
+  await pushEvent(store, now);
+
+  const crashed = worker("w-a").tickOnce();
+  await until(() => counts.charge === 1);
+
+  // An operator finds the call, checks the payment system, and records what happened.
+  const [unknown, ...rest] = await listUnresolvedToolEffects(store);
+  assert.equal(rest.length, 0);
+  assert.equal(unknown.tool_name, "charge");
+  assert.equal(unknown.status, "intent");
+  await resolveToolEffect(store, {
+    runId: unknown.run_id,
+    callId: unknown.call_id,
+    outcome: "committed",
+    content: "charged $5 (verified with the payment provider)",
+  });
+  assert.deepEqual(await listUnresolvedToolEffects(store), []);
+
+  now += 5 * 60_000;
+  const retried = await worker("w-b").tickOnce();
+  assert.equal(retried.outcome?.status, "completed");
+  assert.equal(retried.outcome?.output, "charged $5 (verified with the payment provider)");
+  assert.equal(counts.charge, 1);
+
+  charge.release();
+  await assert.rejects(crashed);
 });

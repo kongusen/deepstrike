@@ -4,6 +4,13 @@ use thiserror::Error;
 
 pub const DEFAULT_TENANT_ID: &str = "default";
 
+/// Default per-wakeup cap on coalesced inbox events (including the primary event).
+pub const DEFAULT_MAX_COALESCED_EVENTS: usize = 64;
+/// Default per-wakeup cap on combined UTF-8 payload JSON bytes across primary + coalesced events.
+pub const DEFAULT_MAX_COALESCED_BYTES: usize = 65_536;
+/// Default per-wakeup cap on combined payload tokens across primary + coalesced events.
+pub const DEFAULT_MAX_COALESCED_TOKENS: usize = 16_384;
+
 #[derive(Debug, Error)]
 pub enum RuntimeError {
     #[error("sqlite error: {0}")]
@@ -45,6 +52,8 @@ pub struct PushInboxCmd {
     pub agent_id: String,
     pub source: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_trust: Option<String>,
     #[serde(default)]
     pub dedupe_key: Option<String>,
     #[serde(default)]
@@ -78,6 +87,12 @@ pub struct ClaimWakeupCmd {
     pub worker_id: String,
     pub lease_ms: u64,
     pub now_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_coalesced_events: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_coalesced_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_coalesced_tokens: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,6 +102,8 @@ pub struct InboxEventRecord {
     pub agent_id: String,
     pub source: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_trust: Option<String>,
     pub dedupe_key: Option<String>,
     pub coalesce_key: Option<String>,
     pub priority: i32,
@@ -325,6 +342,12 @@ pub struct CommitSuspensionCmd {
     pub acked_inbox_ids: Vec<String>,
     /// Optional outbox channel for automatic approval notifications (defaults to "approval_ui").
     pub approval_channel: Option<String>,
+    /// Inbox events inserted atomically in the same store transaction as the suspension.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follow_up_inbox_events: Vec<PushInboxCmd>,
+    /// Monotonic run taint flag persisted on suspension (`false -> true` latch, INV-11).
+    #[serde(default)]
+    pub tainted: bool,
     pub now_ms: u64,
 }
 
@@ -359,6 +382,9 @@ pub struct CompleteRunCmd {
     pub cost_used_usd: f64,
     pub lease: Option<LeaseToken>,
     pub acked_inbox_ids: Vec<String>,
+    /// Inbox events inserted atomically in the same store transaction as run completion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follow_up_inbox_events: Vec<PushInboxCmd>,
     pub now_ms: u64,
 }
 
@@ -590,6 +616,9 @@ pub struct UpsertMemoryCmd {
     pub source_run_id: Option<String>,
     pub updated_by: String, // "human" | "model" | "outbox" | "system"
     pub expected_revision: Option<u64>,
+    /// Optional active lease token for fencing model-originated memory writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<LeaseToken>,
     pub now_ms: u64,
 }
 
@@ -703,6 +732,12 @@ pub struct ClaimReadyWakeupCmd {
     pub worker_id: String,
     pub lease_ms: u64,
     pub now_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_coalesced_events: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_coalesced_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_coalesced_tokens: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -758,6 +793,39 @@ pub enum BeginToolEffectOutcome {
         tool_name: String,
         started_at_ms: u64,
     },
+}
+
+/// Lists entries of the irreversible tool-effect journal, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListToolEffectsCmd {
+    pub tenant_id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// Only entries with this status. `intent` lists the calls whose outcome no attempt recorded:
+    /// a worker died or the tool timed out while it ran.
+    #[serde(default)]
+    pub status: Option<ToolEffectStatus>,
+    #[serde(default = "default_tool_effect_list_limit")]
+    pub limit: usize,
+}
+
+fn default_tool_effect_list_limit() -> usize {
+    100
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolEffectRecord {
+    pub tenant_id: String,
+    pub run_id: String,
+    pub call_id: String,
+    pub tool_name: String,
+    pub args_sha256: String,
+    pub side_effect: String,
+    pub status: ToolEffectStatus,
+    /// The recorded tool result: set for `committed`, and for `failed` since 0.3.1.
+    pub result_envelope_json: Option<serde_json::Value>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

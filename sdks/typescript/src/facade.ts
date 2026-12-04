@@ -1,29 +1,43 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { childRunsPending, offloadPayloadAttachments } from "./attachments.js";
 import { driveRun } from "./driver.js";
 import type { DriveRunContext } from "./driver.js";
 import type { RunEvent } from "./events.js";
 import { hostMergeOutboxPolicy, LocalFsBlobStore, SqliteAgentStore } from "./native.js";
-import type { AgentStore, BlobStore } from "./native.js";
-import { ToolRegistry } from "./tools.js";
+import type { AgentStore, BlobStore, ToolEffectRecord } from "./native.js";
+import { createSubagentTools, SubagentCoordinator } from "./subagents.js";
+import { approvalResolution, buildApprovalDecisions, childRunsResolution, tool, ToolRegistry } from "./tools.js";
 import type {
   ApprovalDecision,
-  ApprovalRequestItem,
+  ApprovalInput,
+  Attachment,
+  ControlPoller,
+  DelegationPolicy,
   GovernancePolicy,
+  InitialKnowledgeItem,
   LLMProvider,
+  MemoryIndexEntry,
+  MemoryProposalHandler,
   OutboxMessageRecord,
   OutboxPolicy,
+  PreparedRequest,
   RiskClassifier,
   RunConfig,
+  RunLineage,
   RunOutcome,
   SkillMetadata,
-  SuspensionKind,
+  SubagentPolicy,
   SuspensionResolution,
   ToolDef,
+  TurnMessage,
   WakeupBatch,
 } from "./types.js";
-import { AlwaysOnWorker } from "./worker.js";
+import { AlwaysOnWorker, type BackgroundErrorInfo, reportBackgroundError } from "./worker.js";
+
+export { approvalResolution, buildApprovalDecisions, childRunsResolution };
+export type { ApprovalInput };
 
 export interface AgentScheduleSpec {
   name: string;
@@ -38,6 +52,8 @@ export interface AgentScheduleSpec {
  */
 export interface AgentSpec {
   id?: string;
+  /** Concise description shown to parent agents when used as a delegated sub-agent or peer. */
+  description?: string;
   model: LLMProvider;
   systemPrompt?: string;
   directives?: string[];
@@ -51,6 +67,16 @@ export interface AgentSpec {
   onEvent?: (event: RunEvent) => void;
   maxTurns?: number;
   inlineLimitBytes?: number;
+  pollControl?: ControlPoller;
+  onMemoryProposal?: MemoryProposalHandler;
+  /** Policy applied when this agent is invoked as a sub-agent. */
+  subagentPolicy?: SubagentPolicy;
+  /** Declarative sub-agent roster exposed via `spawn_agent` / `send_to_agent` / `wait_agents` / `cancel_agent`. */
+  subagents?: Array<AgentDefinition | AgentSpec>;
+  /** Budget, concurrency, approval bubbling, and shared memory settings for delegated sub-agents. */
+  delegation?: DelegationPolicy;
+  /** Optional host cost estimator for computing `cost_used_usd` from provider `usage`. */
+  estimateCostUsd?: (usage: Record<string, unknown>) => number;
   schedules?: AgentScheduleSpec[];
   outbox?: Partial<OutboxPolicy> & {
     deliver?: (msg: OutboxMessageRecord) => Promise<void>;
@@ -61,6 +87,19 @@ export interface AgentSpec {
 
 export interface RunAgentOptions {
   runId?: string;
+  /**
+   * The conversation so far, oldest first; the run continues from it. Keep the turns of earlier
+   * runs (for example the user's messages and the `output` of each outcome) and pass them here.
+   */
+  history?: TurnMessage[];
+  /** Attachments of the goal, such as images the user sent with it (see `attachment()`). */
+  attachments?: Attachment[];
+  /**
+   * Where the goal came from. `untrusted_external` (a web page, an email, another system's
+   * message) marks the run tainted: the risk classifier gets `triggerTrust` and `tainted`, and
+   * checkpoints record the taint. Default `trusted`. Pass the same value to `resumeAgent`.
+   */
+  triggerTrust?: "trusted" | "untrusted_external";
   tenantId?: string;
   nowMs?: number;
   store?: AgentStore;
@@ -69,6 +108,13 @@ export interface RunAgentOptions {
   defaultToolTimeoutMs?: number;
   maxRunWallMs?: number;
   onEvent?: (event: RunEvent) => void;
+  pollControl?: ControlPoller;
+  onMemoryProposal?: MemoryProposalHandler;
+  lineage?: RunLineage;
+  initialKnowledge?: InitialKnowledgeItem[];
+  memoryIndex?: MemoryIndexEntry[];
+  memoryWritesEnabled?: boolean;
+  onPreparedRequest?: (req: PreparedRequest) => void;
 }
 
 export interface AgentDefinition {
@@ -129,8 +175,14 @@ function runContext(
     defaultToolTimeoutMs: opts?.defaultToolTimeoutMs ?? spec.defaultToolTimeoutMs,
     maxRunWallMs: opts?.maxRunWallMs ?? spec.maxRunWallMs,
     onEvent,
+    triggerTrust: opts?.triggerTrust ?? "trusted",
+    tainted: opts?.triggerTrust === "untrusted_external",
     cancelSignal: opts?.signal,
     inlineLimitBytes: spec.inlineLimitBytes,
+    pollControl: opts?.pollControl ?? spec.pollControl,
+    onMemoryProposal: opts?.onMemoryProposal ?? spec.onMemoryProposal,
+    lineage: opts?.lineage,
+    onPreparedRequest: opts?.onPreparedRequest,
     now: nowMs !== undefined ? () => nowMs : Date.now,
   };
 }
@@ -148,19 +200,72 @@ export async function runAgent(
   opts?: RunAgentOptions,
 ): Promise<RunOutcome> {
   const { id, spec } = unwrapSpec(agent);
-  const registry = new ToolRegistry(spec.tools ?? []);
   const runId = opts?.runId ?? `run-${randomUUID()}`;
+  const baseTools = spec.tools ?? [];
+
+  let coordinator: SubagentCoordinator | undefined;
+  let tools = baseTools;
+  const baseCtx = runContext(id, spec, new ToolRegistry(baseTools), runId, opts);
+
+  if (spec.subagents?.length) {
+    coordinator = new SubagentCoordinator({
+      agents: spec.subagents,
+      parentRunId: runId,
+      parentAgentId: id,
+      tenantId: baseCtx.tenantId,
+      groupId: opts?.lineage?.groupId ?? `grp:${runId}`,
+      depth: opts?.lineage?.depth ?? 0,
+      tainted: baseCtx.tainted,
+      store: opts?.store,
+      blobStore: opts?.blobStore,
+      onEvent: baseCtx.onEvent,
+      parentSignal: opts?.signal,
+      delegation: spec.delegation,
+      now: baseCtx.now,
+    });
+    tools = [...baseTools, ...createSubagentTools(coordinator)];
+  }
+
+  const registry = new ToolRegistry(tools);
+  const userPoll = baseCtx.pollControl;
+  const userPrepared = baseCtx.onPreparedRequest;
+  const ctx: DriveRunContext = {
+    ...baseCtx,
+    tools: registry,
+    pollControl: coordinator
+      ? async (info) => {
+          const u = userPoll ? (await userPoll(info)) ?? [] : [];
+          return [...u, ...coordinator!.drainNotices()];
+        }
+      : userPoll,
+    onPreparedRequest: coordinator
+      ? (req) => {
+          coordinator!.recordParentRequest(req);
+          userPrepared?.(req);
+        }
+      : userPrepared,
+  };
+
   const config: RunConfig = {
     run_id: runId,
     goal,
+    ...(opts?.attachments?.length ? { goal_attachments: opts.attachments } : {}),
+    ...(opts?.history?.length ? { history: opts.history } : {}),
     system_prompt: spec.systemPrompt ?? "You are a helpful assistant.",
     directives: spec.directives ?? [],
+    ...(opts?.initialKnowledge?.length ? { initial_knowledge: opts.initialKnowledge } : {}),
+    ...(opts?.memoryIndex?.length ? { memory_index: opts.memoryIndex } : {}),
+    ...(opts?.memoryWritesEnabled !== undefined ? { memory_writes_enabled: opts.memoryWritesEnabled } : {}),
     skills: spec.skills ?? [],
     tools: registry.schemas(),
     governance: spec.governance,
     budget: spec.maxTurns ? { max_turns: spec.maxTurns } : undefined,
   };
-  return driveRun(runContext(id, spec, registry, runId, opts), { mode: "start", config });
+  try {
+    return await driveRun(ctx, { mode: "start", config });
+  } finally {
+    coordinator?.cancelAll("parent_finished");
+  }
 }
 
 /** Stream live `RunEvent` items while driving `runAgent`, returning the final `RunOutcome`. */
@@ -245,63 +350,53 @@ export async function resumeAgent(
   });
 }
 
-/** A human decision on an approval suspension. */
-export interface ApprovalInput {
-  /** Decision for every pending call that `perCall` does not name. */
-  approved: boolean;
-  responder: string;
-  reason?: string;
-  /** Per-call overrides, keyed by `call_id`; every key must be a call pending in this suspension. */
-  perCall?: Record<string, boolean | { approved: boolean; reason?: string }>;
-  abortTurnOnDeny?: boolean;
-}
-
-/**
- * Turn a decision into one `ApprovalDecision` per pending call.
- * Every pending call gets an explicit decision, so the kernel never denies one by omission.
- */
-export function buildApprovalDecisions(
-  requests: readonly ApprovalRequestItem[],
-  input: ApprovalInput,
-): ApprovalDecision[] {
-  const pending = new Set(requests.map((r) => r.call_id));
-  const unknown = Object.keys(input.perCall ?? {}).filter((callId) => !pending.has(callId));
-  if (unknown.length > 0) {
-    throw new Error(
-      `perCall names calls not pending in this suspension: ${unknown.join(", ")} ` +
-        `(pending: ${[...pending].join(", ")})`,
-    );
-  }
-  return requests.map((r) => {
-    const override = input.perCall?.[r.call_id];
-    if (override === undefined) {
-      return { call_id: r.call_id, approved: input.approved, responder: input.responder, reason: input.reason };
-    }
-    if (typeof override === "boolean") {
-      return { call_id: r.call_id, approved: override, responder: input.responder, reason: input.reason };
-    }
-    return {
-      call_id: r.call_id,
-      approved: override.approved,
-      responder: input.responder,
-      reason: override.reason ?? input.reason,
-    };
+/** A human decision on an approval suspension (moved to `types.ts` / `tools.ts`, re-exported above). */
+export async function listUnresolvedToolEffects(
+  store: AgentStore,
+  opts: { tenantId?: string; runId?: string; limit?: number } = {},
+): Promise<ToolEffectRecord[]> {
+  if (!store.listToolEffects) throw new Error("this AgentStore does not implement listToolEffects");
+  return store.listToolEffects({
+    tenant_id: opts.tenantId ?? "default",
+    run_id: opts.runId ?? null,
+    status: "intent",
+    limit: opts.limit ?? 100,
   });
 }
 
-/** Build the resolution for an approval suspension, for `resumeAgent`. */
-export function approvalResolution(
-  suspensionKind: SuspensionKind | undefined,
-  input: ApprovalInput,
-): SuspensionResolution {
-  if (suspensionKind?.kind !== "approval") {
-    throw new Error(`Expected an approval suspension, got '${suspensionKind?.kind ?? "none"}'`);
-  }
-  return {
-    kind: "approval",
-    decisions: buildApprovalDecisions(suspensionKind.requests, input),
-    abort_turn_on_deny: Boolean(input.abortTurnOnDeny),
-  };
+export interface ResolveToolEffectInput {
+  tenantId?: string;
+  runId: string;
+  callId: string;
+  /** What the call did, as found in the external system. */
+  outcome: "committed" | "failed";
+  /** The tool result the model gets when a retry replays this call. */
+  content: string;
+  nowMs?: number;
+}
+
+/**
+ * Records the outcome of an irreversible call that `listUnresolvedToolEffects` returned. A later
+ * retry of the call replays `content` (as an error when `outcome` is `failed`) instead of
+ * reporting an unknown outcome. Replaces any outcome already recorded for the call.
+ */
+export async function resolveToolEffect(store: AgentStore, input: ResolveToolEffectInput): Promise<void> {
+  const failed = input.outcome === "failed";
+  await store.finishToolEffect({
+    tenant_id: input.tenantId ?? "default",
+    run_id: input.runId,
+    call_id: input.callId,
+    status: input.outcome,
+    result_envelope_json: {
+      kind: "inline",
+      call_id: input.callId,
+      content: input.content,
+      is_error: failed,
+      ...(failed ? { error_kind: "recoverable" } : {}),
+    },
+    lease: null,
+    now_ms: input.nowMs ?? Date.now(),
+  });
 }
 
 export interface LocalStorageBundle {
@@ -332,7 +427,18 @@ export interface AgentRuntimeOptions {
   tenantId?: string;
   pollIntervalMs?: number;
   maxConcurrentRuns?: number;
+  maxCoalescedEvents?: number;
+  maxCoalescedBytes?: number;
+  maxCoalescedTokens?: number;
+  /** Optional shared read-only memory agent id mounted into all agents on this runtime. */
+  sharedMemoryAgentId?: string;
   now?: () => number;
+  /**
+   * Called when the scheduler (`start()`) or a mounted agent's loop fails: polling the store,
+   * running a wakeup, or delivering an outbox message. The scheduler keeps going either way.
+   * Without it these errors are not reported.
+   */
+  onError?: (err: unknown, info: BackgroundErrorInfo) => void;
 }
 
 export interface MountedAgentHandle {
@@ -343,6 +449,7 @@ export interface MountedAgentHandle {
     push(ev: {
       source: string;
       kind?: string;
+      triggerTrust?: "trusted" | "untrusted_external";
       dedupeKey?: string;
       coalesceKey?: string;
       priority?: number;
@@ -373,8 +480,14 @@ export class AgentRuntime {
   public readonly tenantId: string;
   private readonly pollIntervalMs: number;
   private readonly maxConcurrentRuns: number;
+  private readonly maxCoalescedEvents?: number;
+  private readonly maxCoalescedBytes?: number;
+  private readonly maxCoalescedTokens?: number;
+  private readonly sharedMemoryAgentId?: string;
   private readonly nowFn: () => number;
+  private readonly onError?: (err: unknown, info: BackgroundErrorInfo) => void;
   private readonly mounted = new Map<string, InternalMounted>();
+  private readonly agentDescriptions = new Map<string, string>();
   private readonly schedulerWorkerId = `runtime-${randomUUID()}`;
   private schedulerRunning = false;
   private schedulerLoopPromise: Promise<void> | null = null;
@@ -387,7 +500,12 @@ export class AgentRuntime {
     this.tenantId = opts.tenantId ?? "default";
     this.pollIntervalMs = opts.pollIntervalMs ?? 500;
     this.maxConcurrentRuns = Math.max(1, opts.maxConcurrentRuns ?? 4);
+    this.maxCoalescedEvents = opts.maxCoalescedEvents;
+    this.maxCoalescedBytes = opts.maxCoalescedBytes;
+    this.maxCoalescedTokens = opts.maxCoalescedTokens;
+    this.sharedMemoryAgentId = opts.sharedMemoryAgentId;
     this.nowFn = opts.now ?? Date.now;
+    this.onError = opts.onError;
   }
 
   /** Wake the runtime scheduler immediately when new work enters in-process. */
@@ -403,6 +521,7 @@ export class AgentRuntime {
     if (this.mounted.has(id)) {
       throw new Error(`Agent '${id}' is already mounted on this runtime`);
     }
+    this.agentDescriptions.set(id, spec.description ?? spec.systemPrompt?.slice(0, 120) ?? "Persistent peer agent");
 
     const { deliver: outboxDeliver, ...partialOutbox } = spec.outbox ?? {};
     const outboxPolicy = hostMergeOutboxPolicy(partialOutbox);
@@ -424,11 +543,29 @@ export class AgentRuntime {
       riskClassifierTimeoutMs: spec.riskClassifierTimeoutMs,
       defaultToolTimeoutMs: spec.defaultToolTimeoutMs,
       maxRunWallMs: spec.maxRunWallMs,
+      maxTurns: spec.maxTurns,
+      inlineLimitBytes: spec.inlineLimitBytes,
       onEvent: spec.onEvent,
+      pollControl: spec.pollControl,
+      onMemoryProposal: spec.onMemoryProposal,
+      subagents: spec.subagents,
+      delegation: spec.delegation,
+      estimateCostUsd: spec.estimateCostUsd ?? spec.delegation?.estimateCostUsd,
+      sharedMemoryAgentId: spec.delegation?.sharedMemoryAgentId ?? this.sharedMemoryAgentId,
+      onChildRunsSuspended: async () => {
+        this.notifyWakeup();
+      },
+      onWakeupComplete: async () => {
+        this.notifyWakeup();
+      },
       shouldWake: spec.shouldWake,
       deliver,
+      maxCoalescedEvents: this.maxCoalescedEvents,
+      maxCoalescedBytes: this.maxCoalescedBytes,
+      maxCoalescedTokens: this.maxCoalescedTokens,
       pollIntervalMs: this.pollIntervalMs,
       now: this.nowFn,
+      onError: this.onError,
     });
 
     let schedulesRegistered = false;
@@ -476,10 +613,11 @@ export class AgentRuntime {
             agent_id: id,
             source: ev.source,
             kind: ev.kind ?? "event",
+            ...(ev.triggerTrust !== undefined ? { trigger_trust: ev.triggerTrust } : {}),
             dedupe_key: ev.dedupeKey,
             coalesce_key: ev.coalesceKey,
             priority: ev.priority ?? 50,
-            payload_json: ev.payload,
+            payload_json: await offloadPayloadAttachments(ev.payload, this.tenantId, this.blobStore),
             available_at_ms: this.nowFn(),
             now_ms: this.nowFn(),
           });
@@ -488,8 +626,14 @@ export class AgentRuntime {
         },
       },
       resolveApproval: async (suspensionId, decision) => {
+        if (!decision.responder || !decision.responder.trim()) {
+          throw new Error("Approval responder must not be empty");
+        }
         const loaded = await this.store.loadSuspension(this.tenantId, suspensionId);
         if (!loaded) throw new Error(`No suspended run for '${suspensionId}'`);
+        if (loaded.agent_id !== id) {
+          throw new Error(`Suspension '${suspensionId}' belongs to agent '${loaded.agent_id}', not '${id}'`);
+        }
         if (loaded.kind.kind !== "approval") {
           throw new Error(`Suspension '${suspensionId}' is not an approval`);
         }
@@ -499,6 +643,7 @@ export class AgentRuntime {
           agent_id: id,
           source: "approval",
           kind: "suspension_resolved",
+          trigger_trust: "trusted",
           dedupe_key: `resolve:${suspensionId}`,
           priority: 90,
           payload_json: {
@@ -532,6 +677,135 @@ export class AgentRuntime {
 
   get(agentId: string): MountedAgentHandle | undefined {
     return this.mounted.get(agentId);
+  }
+
+  /** Push a `child_runs_result` suspension resolution into `agentId`'s inbox and wake scheduler. */
+  async resolveChildRuns(
+    agentId: string,
+    suspensionId: string,
+    callId: string,
+    output: string,
+    isError = false,
+    runId?: string,
+  ): Promise<unknown> {
+    const res = await this.store.pushInbox({
+      tenant_id: this.tenantId,
+      agent_id: agentId,
+      source: "agent",
+      kind: "suspension_resolved",
+      trigger_trust: "trusted",
+      dedupe_key: `child_res:${suspensionId}`,
+      priority: 90,
+      payload_json: {
+        suspension_id: suspensionId,
+        ...(runId ? { run_id: runId } : {}),
+        child_runs_result: {
+          call_id: callId,
+          output,
+          is_error: isError,
+        },
+      },
+      available_at_ms: this.nowFn(),
+      now_ms: this.nowFn(),
+    });
+    this.notifyWakeup();
+    return res;
+  }
+
+  /**
+   * Build persistent-team tools (`send_to_peer`, `ask_peer`) for `callerAgentId` to collaborate
+   * with peer `MountedAgent`s on this `AgentRuntime`. `ask_peer` suspends the caller (`child_runs`)
+   * and frees its lease until the peer finishes and wakes it cleanly.
+   */
+  createTeamTools(
+    callerAgentId: string,
+    opts?: { peers?: Array<{ id: string; description?: string }>; groupId?: string; tainted?: boolean },
+  ): ToolDef[] {
+    const peerDesc = (opts?.peers ?? [])
+      .map((p) => `- ${p.id}: ${p.description ?? this.agentDescriptions.get(p.id) ?? "Peer agent"}`)
+      .join("\n");
+
+    const sendToPeer = tool({
+      name: "send_to_peer",
+      description: `Send an asynchronous fire-and-forget message to a peer agent's Inbox.${peerDesc ? `\nPeers:\n${peerDesc}` : ""}`,
+      parameters: {
+        type: "object",
+        properties: {
+          agent_id: { type: "string" },
+          message: { type: "string" },
+        },
+        required: ["agent_id", "message"],
+      },
+      sideEffect: "write_irreversible",
+      execute: async (args, ctx) => {
+        const targetId = String(args.agent_id);
+        const effectiveTainted = Boolean(opts?.tainted) || Boolean(ctx.tainted);
+        const res = await this.store.pushInbox({
+          tenant_id: this.tenantId,
+          agent_id: targetId,
+          source: "agent",
+          kind: "peer_message",
+          trigger_trust: effectiveTainted ? "untrusted_external" : "trusted",
+          dedupe_key: `peer_msg:${callerAgentId}:${ctx.runId}:${ctx.callId}`,
+          priority: 60,
+          payload_json: {
+            goal: String(args.message),
+            from_agent_id: callerAgentId,
+            group_id: opts?.groupId ?? `team:${ctx.runId}`,
+            parent_run_id: ctx.runId,
+            tainted: effectiveTainted,
+          },
+          available_at_ms: this.nowFn(),
+          now_ms: this.nowFn(),
+        });
+        this.notifyWakeup();
+        return JSON.stringify({ status: "queued", target_agent_id: targetId, ...res });
+      },
+    });
+
+    const askPeer = tool({
+      name: "ask_peer",
+      description:
+        `Ask a persistent peer agent a question and suspend this run until the peer responds.${peerDesc ? `\nPeers:\n${peerDesc}` : ""}`,
+      parameters: {
+        type: "object",
+        properties: {
+          agent_id: { type: "string" },
+          question: { type: "string" },
+        },
+        required: ["agent_id", "question"],
+      },
+      sideEffect: "read_only",
+      execute: async (args, ctx) => {
+        const targetId = String(args.agent_id);
+        const tainted = Boolean(opts?.tainted);
+        return childRunsPending({
+          childRunIds: [`peer:${targetId}:${ctx.callId}`],
+          waitMode: "all",
+          metadata: {
+            peer_dispatch: {
+              target_agent_id: targetId,
+              dedupe_key: `peer_req:${callerAgentId}:${ctx.runId}:${ctx.callId}`,
+              priority: 70,
+              ...(tainted ? { trigger_trust: "untrusted_external" as const } : {}),
+              payload: {
+                goal: String(args.question),
+                from_agent_id: callerAgentId,
+                group_id: opts?.groupId ?? `team:${ctx.runId}`,
+                parent_run_id: ctx.runId,
+                spawn_depth: 1,
+                reply_to_agent_id: callerAgentId,
+                reply_to_run_id: ctx.runId,
+                reply_to_call_id: ctx.callId,
+                tainted,
+              },
+            },
+          },
+        });
+      },
+    });
+
+    return [sendToPeer, askPeer];
   }
 
   /** Execute a single bounded run of an AgentSpec against this runtime's store & blobStore. */
@@ -580,8 +854,8 @@ export class AgentRuntime {
       while (this.schedulerRunning) {
         try {
           const now = this.nowFn();
-          const timersFired = await this.store.pollDueTimers(now);
-          const expired = await this.store.pollExpiredSuspensions(now);
+          const timersFired = await this.store.pollDueTimers(now, this.tenantId);
+          const expired = await this.store.pollExpiredSuspensions(now, this.tenantId);
           if (timersFired.length > 0 || expired.length > 0) {
             this.notifyWakeup();
           }
@@ -594,6 +868,9 @@ export class AgentRuntime {
               worker_id: this.schedulerWorkerId,
               lease_ms: 30_000,
               now_ms: this.nowFn(),
+              ...(this.maxCoalescedEvents !== undefined ? { max_coalesced_events: this.maxCoalescedEvents } : {}),
+              ...(this.maxCoalescedBytes !== undefined ? { max_coalesced_bytes: this.maxCoalescedBytes } : {}),
+              ...(this.maxCoalescedTokens !== undefined ? { max_coalesced_tokens: this.maxCoalescedTokens } : {}),
             });
             if (!batch) break;
             const handle = this.mounted.get(batch.primary.agent_id);
@@ -612,8 +889,9 @@ export class AgentRuntime {
               try {
                 await handle.worker.executeClaimedBatch(batch);
                 await handle.worker.drainOutbox();
-              } catch {
-                // nack handled inside executeClaimedBatch
+              } catch (err) {
+                // executeClaimedBatch nacked the wakeup, so it will be retried.
+                reportBackgroundError(this.onError, err, { phase: "run", agentId: batch.primary.agent_id });
               }
             })();
             this.activeTasks.add(task);
@@ -626,8 +904,9 @@ export class AgentRuntime {
           for (const handle of this.mounted.values()) {
             await handle.worker.drainOutbox();
           }
-        } catch {
-          // keep scheduler alive
+        } catch (err) {
+          // The scheduler keeps running and tries again at the next poll.
+          reportBackgroundError(this.onError, err, { phase: "poll" });
         }
 
         if (!this.schedulerRunning) break;

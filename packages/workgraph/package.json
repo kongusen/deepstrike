@@ -1,6 +1,6 @@
 {
   "name": "@deepstrike/workgraph",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Optional declarative DAG scheduler built on DeepStrike v0.3 RunGroup and Step Memoization",
   "type": "module",
   "main": "./dist/index.js",
@@ -10,5 +10,18 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "@deepstrike/sdk": "^0.3.1"
+  },
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kongusen/deepstrike.git",
+    "directory": "packages/workgraph"
   }
 }

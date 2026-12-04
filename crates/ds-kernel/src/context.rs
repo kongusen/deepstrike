@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::abi::{
-    ArchiveBatch, ContextConfig, ExternalHandle, KernelFault, MemoryIndexEntry, PrefixFingerprint,
-    PreparedRequest, PromptBudgetConfig, SkillMetadata, StoredToolResult, ToolCall, ToolSchema,
-    TurnMessage,
+    ArchiveBatch, Attachment, ContextConfig, ExternalHandle, KernelFault, MemoryIndexEntry,
+    PrefixFingerprint, PreparedRequest, PromptBudgetConfig, SkillMetadata, StoredToolResult,
+    ToolCall, ToolSchema, TurnMessage, attachments_tokens,
 };
 use crate::governance::GovernancePipeline;
 use crate::voice;
@@ -127,6 +127,8 @@ pub struct TaskUpdateInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskState {
     pub goal: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub goal_attachments: Vec<Attachment>,
     pub directives: Vec<String>,
     pub plan: Vec<String>,
     pub current_step: Option<String>,
@@ -137,6 +139,7 @@ impl TaskState {
     pub fn new(goal: String, directives: Vec<String>) -> Self {
         Self {
             goal,
+            goal_attachments: Vec::new(),
             directives,
             plan: Vec::new(),
             current_step: None,
@@ -354,6 +357,8 @@ pub struct TurnUnit {
     pub id: u64,
     #[serde(default)]
     pub user_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_attachments: Vec<Attachment>,
     #[serde(default)]
     pub assistant_content: String,
     #[serde(default)]
@@ -370,7 +375,10 @@ impl TurnUnit {
     pub fn to_messages(&self) -> Vec<TurnMessage> {
         let mut msgs = Vec::new();
         if let Some(ref u) = self.user_message {
-            msgs.push(TurnMessage::User { content: u.clone() });
+            msgs.push(TurnMessage::User {
+                content: u.clone(),
+                attachments: self.user_attachments.clone(),
+            });
         }
         if !self.assistant_content.is_empty()
             || !self.tool_calls.is_empty()
@@ -388,6 +396,7 @@ impl TurnUnit {
                 tool_name: r.tool_name.clone(),
                 content: r.content.clone(),
                 is_error: r.is_error,
+                attachments: r.attachments.clone(),
             });
         }
         msgs
@@ -398,6 +407,7 @@ impl TurnUnit {
         if let Some(ref u) = self.user_message {
             t = t.saturating_add(count_tokens(u)).saturating_add(4);
         }
+        t = t.saturating_add(attachments_tokens(&self.user_attachments));
         t = t
             .saturating_add(count_tokens(&self.assistant_content))
             .saturating_add(4);
@@ -410,6 +420,7 @@ impl TurnUnit {
         for r in &self.tool_results {
             t = t
                 .saturating_add(count_tokens(&r.content))
+                .saturating_add(attachments_tokens(&r.attachments))
                 .saturating_add(6);
         }
         t
@@ -600,11 +611,9 @@ impl ContextManager {
     }
 
     pub fn get_handle(&self, call_id_or_ref: &str) -> Option<&ExternalHandle> {
-        self.handles.get(call_id_or_ref).or_else(|| {
-            self.handles
-                .values()
-                .find(|h| h.blob_ref == call_id_or_ref)
-        })
+        self.handles
+            .get(call_id_or_ref)
+            .or_else(|| self.handles.values().find(|h| h.blob_ref == call_id_or_ref))
     }
 
     pub fn skill_catalog(&self) -> &SkillCatalog {
@@ -663,7 +672,8 @@ impl ContextManager {
         is_skill: bool,
     ) {
         if let Some(existing) = self.knowledge.get_mut(&key) {
-            if existing.content == content && existing.pinned == pinned && !existing.pending_remove {
+            if existing.content == content && existing.pinned == pinned && !existing.pending_remove
+            {
                 return;
             }
             existing.pending_upsert = Some(content);
@@ -759,6 +769,126 @@ impl ContextManager {
         alert
     }
 
+    /// Attach the goal's attachments; providers send them with the state turn.
+    pub fn set_goal_attachments(&mut self, attachments: Vec<Attachment>) {
+        self.task_state.goal_attachments = attachments;
+    }
+
+    /// Seed earlier conversation as turn units ahead of the run's own turns.
+    ///
+    /// A user message opens a unit. An assistant message joins the open unit when that unit has no
+    /// assistant reply yet, and opens a new unit otherwise. A tool message must answer a tool call
+    /// of the open unit's assistant message, and each such call must be answered exactly once.
+    pub fn seed_history(&mut self, history: Vec<TurnMessage>) -> Result<(), String> {
+        let mut units: Vec<TurnUnit> = Vec::new();
+        let mut open: Option<TurnUnit> = None;
+        let new_unit = |id: u64| TurnUnit {
+            id,
+            user_message: None,
+            user_attachments: Vec::new(),
+            assistant_content: String::new(),
+            tool_calls: Vec::new(),
+            replay_envelope: None,
+            tool_results: Vec::new(),
+            compacted_micro: false,
+        };
+        let mut next_id = self.next_turn_unit_id;
+
+        for (idx, msg) in history.into_iter().enumerate() {
+            match msg {
+                TurnMessage::User {
+                    content,
+                    attachments,
+                } => {
+                    for a in &attachments {
+                        a.validate().map_err(|e| format!("history[{idx}]: {e}"))?;
+                    }
+                    if let Some(unit) = open.take() {
+                        units.push(unit);
+                    }
+                    let mut unit = new_unit(next_id);
+                    next_id += 1;
+                    unit.user_message = Some(content);
+                    unit.user_attachments = attachments;
+                    open = Some(unit);
+                }
+                TurnMessage::Assistant {
+                    content,
+                    tool_calls,
+                    replay_envelope,
+                } => {
+                    let joins_open = open.as_ref().is_some_and(|u| {
+                        u.user_message.is_some()
+                            && u.assistant_content.is_empty()
+                            && u.tool_calls.is_empty()
+                            && u.replay_envelope.is_none()
+                            && u.tool_results.is_empty()
+                    });
+                    if !joins_open {
+                        if let Some(unit) = open.take() {
+                            units.push(unit);
+                        }
+                        open = Some(new_unit(next_id));
+                        next_id += 1;
+                    }
+                    let unit = open.as_mut().expect("unit opened above");
+                    unit.assistant_content = content;
+                    unit.tool_calls = tool_calls;
+                    unit.replay_envelope = replay_envelope;
+                }
+                TurnMessage::Tool {
+                    call_id,
+                    tool_name,
+                    content,
+                    is_error,
+                    attachments,
+                } => {
+                    for a in &attachments {
+                        a.validate().map_err(|e| format!("history[{idx}]: {e}"))?;
+                    }
+                    let unit = open.as_mut().ok_or_else(|| {
+                        format!("history[{idx}]: tool message '{call_id}' has no assistant tool call before it")
+                    })?;
+                    if !unit.tool_calls.iter().any(|c| c.id == call_id) {
+                        return Err(format!(
+                            "history[{idx}]: tool message '{call_id}' answers no tool call of the assistant message before it"
+                        ));
+                    }
+                    if unit.tool_results.iter().any(|r| r.call_id == call_id) {
+                        return Err(format!(
+                            "history[{idx}]: tool call '{call_id}' is answered twice"
+                        ));
+                    }
+                    unit.tool_results.push(StoredToolResult {
+                        call_id,
+                        tool_name,
+                        content,
+                        is_error,
+                        external_handle: None,
+                        attachments,
+                    });
+                }
+            }
+        }
+        if let Some(unit) = open.take() {
+            units.push(unit);
+        }
+        for unit in &units {
+            for call in &unit.tool_calls {
+                if !unit.tool_results.iter().any(|r| r.call_id == call.id) {
+                    return Err(format!(
+                        "history: tool call '{}' has no tool message",
+                        call.id
+                    ));
+                }
+            }
+        }
+
+        self.next_turn_unit_id = next_id;
+        self.turns.extend(units);
+        Ok(())
+    }
+
     pub fn push_turn_unit(
         &mut self,
         user_message: Option<String>,
@@ -772,6 +902,7 @@ impl ContextManager {
         self.turns.push(TurnUnit {
             id,
             user_message,
+            user_attachments: Vec::new(),
             assistant_content,
             tool_calls,
             replay_envelope,
@@ -786,6 +917,7 @@ impl ContextManager {
         self.turns.push(TurnUnit {
             id,
             user_message: None,
+            user_attachments: Vec::new(),
             assistant_content: content,
             tool_calls: Vec::new(),
             replay_envelope: None,
@@ -812,8 +944,8 @@ impl ContextManager {
                 }
             }
         }
-        let baseline_set: Option<BTreeSet<&str>> = exposure_baseline
-            .map(|list| list.iter().map(String::as_str).collect());
+        let baseline_set: Option<BTreeSet<&str>> =
+            exposure_baseline.map(|list| list.iter().map(String::as_str).collect());
 
         // Exposed = ((Baseline or Ceiling) ∪ ActiveSkillAllowed) ∩ Ceiling \ StaticDeniedOrVetoed ∪ KernelMetaTools
         let mut out: BTreeMap<String, ToolSchema> = BTreeMap::new();
@@ -822,7 +954,8 @@ impl ContextManager {
                 continue;
             }
             if let Some(ref baseline) = baseline_set {
-                if !baseline.contains(tool.name.as_str()) && !allowed_by_skill.contains(&tool.name) {
+                if !baseline.contains(tool.name.as_str()) && !allowed_by_skill.contains(&tool.name)
+                {
                     continue;
                 }
             }
@@ -898,7 +1031,8 @@ impl ContextManager {
             turn_unit_hashes.push(unit.fingerprint());
         }
 
-        let estimated_tokens = self.estimate_total_tokens(&system_stable, &system_knowledge, &state_turn, &tools);
+        let estimated_tokens =
+            self.estimate_total_tokens(&system_stable, &system_knowledge, &state_turn, &tools);
         let kernel_text_tokens = count_tokens(&state_turn);
 
         let fingerprint = PrefixFingerprint {
@@ -913,6 +1047,7 @@ impl ContextManager {
             system_knowledge,
             turns,
             state_turn,
+            state_attachments: self.task_state.goal_attachments.clone(),
             tools,
             fingerprint,
             estimated_tokens,
@@ -931,6 +1066,7 @@ impl ContextManager {
         let mut total = count_tokens(system_stable)
             .saturating_add(count_tokens(system_knowledge))
             .saturating_add(count_tokens(state_turn))
+            .saturating_add(attachments_tokens(&self.task_state.goal_attachments))
             .saturating_add(self.prompt_budget.reserved_tokens());
         for t in tools {
             total = total
@@ -971,7 +1107,8 @@ impl ContextManager {
         }
 
         let target = (self.config.max_tokens as f64 * self.config.target_after_compress) as u32;
-        let snip_cap = ((self.config.max_tokens as f64 * self.config.snip_per_msg_ratio) as u32).max(50);
+        let snip_cap =
+            ((self.config.max_tokens as f64 * self.config.snip_per_msg_ratio) as u32).max(50);
 
         // Tier 1: Micro-compact older tool results outside preserve_recent_units & preserved_tool_results
         if !self.config.delegate_tool_result_clearing && rho >= self.config.micro_threshold {
@@ -994,7 +1131,14 @@ impl ContextManager {
                     }
                     let tok = count_tokens(&res.content);
                     if tok > snip_cap {
-                        res.content = voice::micro_excerpt_marker(&res.tool_name, &res.call_id, tok);
+                        res.content =
+                            voice::micro_excerpt_marker(&res.tool_name, &res.call_id, tok);
+                        touched = true;
+                    }
+                    if !res.attachments.is_empty() {
+                        let removed = std::mem::take(&mut res.attachments);
+                        res.content
+                            .push_str(&voice::attachments_removed_marker(removed.len()));
                         touched = true;
                     }
                 }
@@ -1024,7 +1168,8 @@ impl ContextManager {
             let removable_limit = self.turns.len().saturating_sub(preserve_units);
             let mut removed = Vec::new();
 
-            while removed.len() < removable_limit && self.estimate_rendered_tokens(&tools) > target {
+            while removed.len() < removable_limit && self.estimate_rendered_tokens(&tools) > target
+            {
                 let unit = self.turns.remove(0);
                 removed.push(unit);
             }

@@ -1,6 +1,6 @@
 {
   "name": "@deepstrike/core-win32-x64-msvc",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "DeepStrike native addon for Windows x64. Installed by @deepstrike/sdk; do not depend on it directly.",
   "main": "ds_native.node",
   "files": [

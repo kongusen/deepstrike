@@ -1,8 +1,11 @@
 import type {
+  AgentDefinition,
+  AgentSpec,
   GovernancePolicy,
   RiskClassifier,
+  RunEvent,
   ToolDef,
-} from "../../../sdks/typescript/dist/index.js";
+} from "@deepstrike/sdk";
 
 export type WorkNodeKind = "agent" | "reduce";
 export type WorkNodeStatus =
@@ -18,12 +21,15 @@ export interface WorkNodeSpec {
   title?: string;
   kind: WorkNodeKind;
   deps: string[];
+  /** Optional stateless `AgentSpec` / `AgentDefinition` executed by this node. */
+  agent?: AgentDefinition | AgentSpec;
   prompt?: string | ((depOutputs: Record<string, string>) => string);
   systemPrompt?: string;
   tools?: ToolDef[];
   governance?: GovernancePolicy;
   riskClassifier?: RiskClassifier;
   riskClassifierTimeoutMs?: number;
+  onEvent?: (event: RunEvent) => void;
   tainted?: boolean;
   reducer?: (depOutputs: Record<string, string>) => Promise<string> | string;
   estimatedWeight?: number;

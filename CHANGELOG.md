@@ -4,6 +4,337 @@ All notable changes to DeepStrike are documented here.
 
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.1] - 2026-12-04
+
+Closes the gaps that kept 0.2.85 applications from moving to 0.3:
+
+- a run can continue an earlier conversation;
+- a run can carry images and PDFs;
+- a run can stream the provider's output;
+- the OpenAI Responses and Gemini providers are back (TypeScript, Python and Rust);
+- `@deepstrike/store-postgres` and `@deepstrike/workgraph` are published to npm;
+- structured `ProviderError` with automatic retry before streaming, and structured `ToolError`;
+- reconciliation of unknown irreversible tool effects (`listUnresolvedToolEffects` /
+  `resolveToolEffect`), replay of failed irreversible tool calls, `triggerTrust` tainting on
+  `runAgent`, and `onError` callbacks for background loops;
+- `@deepstrike/store-postgres` parity with SQLite via shared Rust cron/outbox/markdown helpers,
+  plus real PostgreSQL conformance tests in CI.
+
+Stored formats stay compatible: 0.3.1 reads everything 0.3.0 wrote, and the snapshot schema stays
+at v1. Some Rust code needs small edits; see "Changed".
+
+### Added
+
+- **Conversation history.** `runAgent(agent, goal, { history })` starts a run from earlier user,
+  assistant and tool messages, oldest first. The other SDKs take the same history:
+  - Python: `history=`;
+  - Rust: `RunAgentOptions::history`;
+  - WASM: `run(goal, runId, { history })`.
+
+  The kernel places the messages as turns before the goal, so they are compacted like any other
+  turn. Each tool message must answer, once, a tool call of the assistant message before it.
+  Otherwise the run does not start: it fails with an invalid-config error that names
+  `history[i]`. At the kernel level the field is `RunConfig.history`. The kernel clears it once the
+  messages are placed, so a snapshot does not hold them twice. There is still no session object:
+  the host keeps the conversation and passes it to the next run.
+- **Attachments (images and PDFs).** An attachment can go with the goal, with a user or tool
+  message of the history, or with a tool result.
+  - Build one with `attachment(mediaType, bytes)` (Python `attachment`, Rust
+    `ds_sdk::attachment`).
+  - Pass a goal's attachments with `attachments`.
+  - A tool returns attachments with `toolResult({ content, attachments })` (Python
+    `tool_result(...)`, Rust `tool_result(content, attachments)`).
+  - With a blob store, the SDK moves the bytes there when the run starts. Snapshots, journals
+    and inbox payloads then hold only `blob_ref`s. The SDK reads the bytes back before each
+    provider call.
+  - Each attachment counts as 1,600 tokens (`DEFAULT_ATTACHMENT_TOKENS`) unless it sets
+    `token_estimate`.
+  - Micro-compaction drops the attachments of old tool results and notes it in the tool
+    message.
+  - The built-in providers send images and PDFs in each API's own format. In OpenAI Chat
+    Completions a tool message carries text only, so a tool's images follow as a user message.
+    Other media types are replaced by a text note.
+- **Inbox payloads with attachments and history.** A payload `{ goal, attachments?, history? }`
+  starts a run with them. `inbox.push` (Python and Rust: `push_inbox`) moves the bytes to the
+  blob store first.
+- **Streaming provider output.** It turns on when a run has an event callback: `onEvent` or
+  `streamAgent` in TypeScript, `on_event` or `stream_agent` in Python, `on_event` in Rust. The SDK
+  then asks the provider to stream. It reports `provider_delta` events (pieces of `text`,
+  `reasoning` or a `tool_call`) between `provider_called` and `provider_result`.
+  - The built-in OpenAI and Anthropic providers stream over SSE. Anthropic thinking blocks keep
+    their signature for replay.
+  - A custom provider streams by accepting a new optional argument, and needs no change
+    otherwise:
+    - TypeScript: `complete(request, { onDelta, signal })`;
+    - Python: `complete(request, on_delta=...)`;
+    - Rust: `LlmProvider::complete_streaming`, whose default calls `complete`.
+  - In TypeScript and WASM, `signal` aborts the HTTP request when the run is cancelled or hits
+    its wall-clock limit.
+- **Prompt-cache tokens.** `provider_result` reports `cacheReadTokens` and `cacheWriteTokens`
+  (Python and Rust: `cache_read_tokens`, `cache_write_tokens`). OTel spans carry them as
+  `gen_ai.usage.cache_read_tokens` and `gen_ai.usage.cache_write_tokens`.
+- **HTTP provider options.**
+  - TypeScript: `maxTokens`, `extraBody` (merged into every request body), `headers`, `fetch`, and
+    `retry` (`ProviderRetryOptions | false`).
+  - Python: `max_tokens`, `extra_body`, `headers`, and `retry` (`ProviderRetry | False`).
+  - Rust: `with_max_tokens`, `with_extra_body`, `with_header`, `with_client`, `with_retry`,
+    `without_retry`, and `AnthropicProvider::with_base_url`.
+- **Structured provider errors and retry.** The built-in HTTP providers raise/return
+  `ProviderError` (Rust: `SdkError::ProviderCall(ProviderError)`, helper
+  `SdkError::provider_error()`) with `provider`, `kind` (`transport`, `auth`, `rate_limit`,
+  `context_overflow`, `invalid_request`, `modality`, `model_unavailable`, `protocol`, `unknown`),
+  `retryable`, `httpStatus` (`http_status`), `providerCode` (`provider_code`), and `retryAfterMs`
+  (`retry_after`). Custom providers can classify arbitrary errors with `classifyProviderError`
+  (Python `classify_provider_error`, Rust `ProviderError::classify`).
+  - Built-in HTTP providers automatically retry retryable failures (429, 5xx except 501, and
+    transport/network errors; not `insufficient_quota`, `model_not_found`, 404, 401/403, or
+    context overflow) with exponential backoff and jitter or the vendor's `Retry-After` /
+    `Retry-After-Ms`, only before any output has streamed (`onDelta` not yet called) and while not
+    aborted. When `Retry-After` exceeds the configured max delay, the error fails at once so the
+    caller can reschedule.
+  - Defaults: 2 retries, 500 ms base delay, 30 s max delay. Configure with `retry` (TypeScript
+    `ProviderRetryOptions | false`, Python `ProviderRetry | False`) or
+    `with_retry(ProviderRetry)` / `without_retry()` in Rust.
+- **Structured tool errors (`ToolError`).** Tools can throw or return `ToolError` with a
+  machine-readable `code` (default `"internal"`) and an actionable `hint`:
+  - TypeScript: `new ToolError(message, { code, hint, cause })` and `formatToolError`;
+  - Python: `ToolError(message, code=..., hint=..., cause=...)` and `format_tool_error`;
+  - Rust: `ToolError::new(msg).with_code(...).with_hint(...)` with `From<ToolError> for String`.
+
+  Errors carrying `code`, `hint`, or `cause` are formatted as JSON
+  `{"message", "code", "hint", ...}` for the model; plain errors remain plain text.
+- **Reconciling unknown irreversible tool effects.** `listUnresolvedToolEffects` and
+  `resolveToolEffect` (Python: `list_unresolved_tool_effects`, `resolve_tool_effect`; Rust:
+  `list_unresolved_tool_effects`, `resolve_tool_effect`, `ResolveToolEffect`) list `intent` entries
+  left behind by a crash or timeout and record a `committed` or `failed` outcome so a later retry
+  replays that result instead of `[EFFECT_OUTCOME_UNKNOWN]`. Backed by `AgentStore.listToolEffects`
+  (`AgentStore::list_tool_effects` in Rust, with a default implementation returning
+  `RuntimeError::InvalidInput`, implemented by `SqliteAgentStore`, `PostgresAgentStore`,
+  `DatabaseServiceHandler`, and `RemoteRpcAgentStore`).
+- **Background loop error reporting (`onError`).** `AgentRuntime` and `AlwaysOnWorker` accept an
+  `onError` callback (Python `on_error`, Rust `AgentRuntime::with_on_error` and
+  `AlwaysOnWorkerOptions.on_error`) receiving `(err, info)` when `poll`, `run`, or `deliver` fails
+  (`BackgroundErrorInfo` / `BackgroundPhase`). Errors thrown or panics raised inside `onError` are
+  caught so the loop keeps running.
+- **Taint propagation on `runAgent`.** `runAgent`, `streamAgent`, and `resumeAgent` accept
+  `triggerTrust: "trusted" | "untrusted_external"` (Python `trigger_trust`, Rust
+  `RunAgentOptions.trigger_trust`). `"untrusted_external"` marks the run tainted, passes
+  `triggerTrust` and `tainted` to the risk classifier, and records taint on checkpoints and
+  suspensions.
+- **Pinned memory inlining & worker option forwarding.** `AlwaysOnWorker` / `hostPlanWakeup`
+  inlines `pinned: true` memory documents directly into `initial_knowledge` (up to a 16 KB
+  `PINNED_MEMORY_INLINE_BUDGET_BYTES` budget, falling back to index lines beyond that), and
+  `AgentRuntime.mount` forwards `maxTurns` (`max_turns`) and `inlineLimitBytes`
+  (`inline_limit_bytes`) from `AgentSpec` to `AlwaysOnWorker`.
+- **PostgreSQL store parity and real-database CI.**
+  - Native host helpers `hostCronNextFireAfter`, `hostDecideOutbox`, `hostScanMemoryDir`, and
+    `hostScanSkillsDir` (Rust: `ds_runtime::outbox::decide_outbox`,
+    `ds_runtime::markdown::scan_memory_dir`, `scan_skills_dir`) let `PostgresAgentStore` and custom
+    stores share the Rust core's cron, outbox, and directory-scanning rules.
+  - `PostgresAgentStore` adds `StoreError`, `StaleLeaseError`, `StoreNotFoundError`,
+    `timerLimits`, `listToolEffects`, and `seq` columns on `inbox_events` and `outbox_messages`
+    (`001_init.sql` upgrades 0.3.0 schemas idempotently via `migrate()`) for deterministic FIFO
+    ordering.
+  - Real-PostgreSQL conformance suite (`packages/store-postgres/tests/conformance.test.mjs`) and
+    `npm run test:pg` (`scripts/test-postgres.sh`), which runs conformance and the Node test suites
+    on PostgreSQL; GitHub Actions CI now runs `npm run test:pg` against `postgres:16-alpine`.
+- **New providers in TypeScript, Python and Rust.**
+  - `OpenAIResponsesProvider` (Rust `OpenAiResponsesProvider`): stateless (`store: false`). With
+    `reasoning` (Rust `with_reasoning`), it asks for encrypted reasoning items and replays them on
+    the next turn.
+  - `GeminiProvider`: `generateContent`, or `streamGenerateContent` when streaming. `thinking`
+    (Rust `with_thinking`) becomes `thinkingConfig`; thought signatures are replayed.
+  - Both take the same options as the other HTTP providers, retry included.
+- **Anthropic caches the conversation.** Besides the system prompt and the knowledge section,
+  `AnthropicProvider` puts a cache breakpoint on the last cacheable block before the state turn,
+  so each call reads the earlier turns from the prompt cache and writes only the new ones.
+  `promptCache: false` (Python `prompt_cache=False`, Rust `with_prompt_cache(false)`) sends no
+  `cache_control` at all.
+- **Streaming `ReplayProvider`.** It can stream its scripted turns as deltas: `streamDeltas`
+  (Python `stream_deltas`, Rust `with_stream_deltas`).
+- **Token counting, effect correlation, mid-run host control, and memory proposal hooks.**
+  - `countTokens` / `count_tokens` exported across `ds-kernel`, `ds-bindings-node`,
+    `ds-bindings-py`, and the TypeScript, Python, and Rust SDKs.
+  - Provider `RunEvent` items (`provider_called`, `provider_delta`, `provider_result`) carry
+    `effectId` (`effect_id`), resource operations emit `resource_op_start` and `resource_op_end`
+    events, and `createOtelEventSink` / `create_otel_event_sink` records `ds.effect_id` plus
+    `ds.resource.<op>` spans.
+  - `pollControl` / `poll_control` lets hosts inject `HostControlCommand` values between turns in
+    the TypeScript, WASM, Python, and Rust drivers, `AgentSpec`, `RunAgentOptions`,
+    `AlwaysOnWorker`, and `AgentRuntime`.
+  - `onMemoryProposal` / `on_memory_proposal` lets hosts accept, reject, defer, or externally
+    persist `propose_memory` calls across the TypeScript, Python, and Rust SDKs.
+- **Unified Multi-Agent & Sub-Agent Collaboration (Three Forms + Persistent Teams).**
+  - Portable, stateless `AgentSpec` gains `description`, `subagentPolicy`, `subagents`, and
+    `delegation` across TypeScript, Python, and Rust, powering all three RFC-000 §4 forms plus
+    persistent peer teams.
+  - **Form 1 (Sub-Agent Delegation)**: `SubagentCoordinator` and `createSubagentTools`
+    (`spawn_agent`, `send_to_agent`, `wait_agents`, `cancel_agent`) with foreground/background
+    modes, non-blocking sibling approval bubbling (`onChildApproval`), `pollControl` background
+    notices in `state_turn`, resumable `send_to_agent` history, `RunLineage` / OTel child-to-parent
+    trace inheritance, `contextMode` (`isolated`, `inherit_summary`, `fork_prefix`), and
+    `memoryPolicy` (`inherit_pinned_readonly`, `isolated`, `own_namespace`) with hard memory-write
+    blocking for tainted sub-agents.
+  - **Form 2 (Code DurableFlow)**: `DurableFlowContext.run` (Python `run`, Rust `run_spec`) runs
+    any `AgentSpec` directly with `RunGroup` quota control and 0-token Step Memoization.
+  - **Form 3 (`@deepstrike/workgraph`)**: `WorkNodeSpec.agent` accepts an `AgentSpec` /
+    `AgentDefinition` and attaches `RunLineage` to graph node runs.
+  - **Persistent Role Teams**: `ds-runtime` `plan_wakeup` now supports `child_runs_result` resumes,
+    payload `group_id`/`parent_run_id`/`spawn_depth`/`tainted`, `RunConfig.host_metadata` (`peer_reply`),
+    and `shared_memory_documents`; SDKs add `childRunsPending` / `childRunsResolution` and
+    `AgentRuntime.createTeamTools` (`send_to_peer`, `ask_peer`) for lease-releasing cross-agent
+    calls. `ask_peer` persists `peer_dispatch` metadata inside `SuspensionKind::ChildRuns`,
+    dispatches the peer's inbox event atomically inside `commitSuspension`
+    (`follow_up_inbox_events`), persists `peer_reply` on the peer run across intermediate
+    suspensions/restarts to deliver the reply atomically inside `completeRun`, and propagates caller
+    taint one-way (`untrusted_external` / `tainted: true`) across peers.
+- **Explicit Inbox `trigger_trust` & fail-closed source allowlist.** `PushInboxCmd` and
+  `InboxEventRecord` carry an optional `trigger_trust` (`"trusted"` | `"untrusted_external"`,
+  exposed as `triggerTrust` on `mounted.inbox.push` in TS, `trigger_trust=` on `push_inbox` in
+  Python, and `push_inbox_with_trust` in Rust). When omitted, only known internal sources
+  (`user`, `timer`, `approval`, `agent`, `system`, `host`) default to `"trusted"`; all other
+  sources fail closed to `"untrusted_external"`. If any coalesced item in a `WakeupBatch` is
+  untrusted, the batch and run become `"untrusted_external"` and tainted.
+- **Bounded inbox coalescing.** `ClaimWakeupCmd` and `ClaimReadyWakeupCmd` enforce default
+  coalescing caps (`DEFAULT_MAX_COALESCED_EVENTS = 64`, `DEFAULT_MAX_COALESCED_BYTES = 65_536`,
+  `DEFAULT_MAX_COALESCED_TOKENS = 16_384`), configurable per claim or on `AgentRuntime` /
+  `AlwaysOnWorker`, leaving excess events `pending` in FIFO order for the next wakeup.
+- **Tenant-scoped timer/suspension polling & RPC scheduler auth boundary.** `AgentStore` adds
+  `poll_due_timers_for_tenant` / `poll_expired_suspensions_for_tenant` (and optional `tenantId` on
+  `PostgresAgentStore` / TypeScript / Python `pollDueTimers` & `pollExpiredSuspensions`), used by
+  single-tenant workers and `AgentRuntime`. `DatabaseServiceHandler` adds
+  `authorizeScheduler(bearerToken)` for global cross-tenant polls and rejects unprivileged
+  global polls with `403 forbidden_scheduler`.
+- **Rust SDK approval parity.** Adds `ApprovalInput`, `CallApprovalOverride`,
+  `build_approval_decisions`, `approval_resolution`, and `MountedAgent::resolve_approval_with`
+  matching TypeScript/Python `perCall` overrides and `abort_turn_on_deny`.
+- **Architecture Constitution (`INV-01` .. `INV-15`).** Codifies the 15 binding invariants
+  across kernel, runtime, stores, and SDKs in
+  [ARCHITECTURE-INVARIANTS.md](./docs/v0.3/ARCHITECTURE-INVARIANTS.md), enforced by
+  `scripts/check-invariants.mjs`.
+- **Outbox at-least-once delivery.** Outbox `deliver` callbacks execute with **at-least-once**
+  semantics (if a worker crashes after `deliver` before `markOutboxDelivered` commits, the claim
+  expires and the message is retried); host `deliver` functions must be idempotent (e.g., keying
+  external sends on `msg.id` or `msg.dedupe_key`).
+- **npm packages.** `@deepstrike/store-postgres` and `@deepstrike/workgraph` are published with
+  the SDK.
+  - They import `@deepstrike/sdk` by name (peer dependency `^0.3.1`), not by repository path.
+  - Both ship a README; the store also ships its schema.
+  - `release-node.yml` packs and smoke-tests them, then publishes them after the SDK.
+
+### Changed
+
+- **`OpenAIProvider` and OpenAI's token cap.** When the endpoint is api.openai.com (the
+  default), `maxTokens` is sent as `max_completion_tokens`, which OpenAI's reasoning models
+  require; other endpoints still get `max_tokens`. Override with `maxTokensParam` (Python
+  `max_tokens_param`, Rust `with_max_completion_tokens(bool)`).
+
+- **Failed irreversible tool calls replay on retry.** When an irreversible tool throws or fails,
+  the driver stores its error envelope in
+  `finishToolEffect(..., { status: "failed", result_envelope_json })`, and `beginToolEffect`
+  replays that error envelope (`already_committed`) instead of running the irreversible tool a
+  second time under the same `call_id`. Older 0.3.0 `failed` rows with no envelope still
+  re-execute.
+
+Rust only: code that builds these types with struct literals, or matches them exhaustively, needs
+edits.
+
+- New fields:
+  - `AgentStore::list_tool_effects` and `tool_effect_journal` now enforce effect identity validation
+    (`tool_name` and `args_sha256` must match on `call_id` retry) and terminal state protection
+    (cannot transition back to `intent` or overwrite `committed` / failed-with-envelope rows),
+    while `claimNextWakeup` / `ackWakeup` / `nackWakeup` / `commitSuspension` / `completeRun`
+    preserve `agent_leases.generation` (`lease_expires_at = 0`) so fencing tokens are never reused.
+  - `plan_wakeup` enforces one-way taint propagation across the entire `WakeupBatch` (including
+    `payload_json.tainted` on coalesced items), blocks default `propose_memory` on tainted runs,
+    checks `loaded.agent_id == input.agent_id` on suspension resume, and persists `peer_reply` in
+    `RunConfig.host_metadata`. `markOutboxDelivered` is idempotent on already-`sent` rows, and
+    `UpsertMemoryCmd` accepts an optional `lease` while forbidding `updated_by = "model"` with
+    `pinned = true`.
+  - `AgentSpec.estimate_cost_usd` / `DelegationPolicy.max_total_cost_usd` / `estimate_cost_usd`
+    enable real RunGroup cost budget enforcement across TS, Python, and Rust SDKs.
+  - New Rust fields:
+    `RunConfig.goal_attachments`, `RunConfig.history`, `ToolContext.tainted`,
+    `UpsertMemoryCmd.lease`, `DelegationPolicy.max_total_cost_usd`,
+    `DelegationPolicy.estimate_cost_usd`, `AgentSpec.estimate_cost_usd`,
+    `AlwaysOnWorkerOptions.estimate_cost_usd`, and `RunConfig.host_metadata`;
+  - `attachments` on `TurnMessage::User`, `TurnMessage::Tool`, `ToolResultEnvelope::Inline`,
+    `ToolResultEnvelope::External` and `StoredToolResult`;
+  - `PreparedRequest.state_attachments`;
+  - `RunAgentOptions.history`, `RunAgentOptions.attachments` and `RunAgentOptions.trigger_trust`;
+  - `AgentSpec.description`, `AgentSpec.max_turns`, `AgentSpec.poll_control`,
+    `AgentSpec.on_memory_proposal`, `AgentSpec.subagent_policy`, `AgentSpec.subagents`,
+    `AgentSpec.delegation`, `RunAgentOptions.poll_control`, `RunAgentOptions.on_memory_proposal`,
+    `RunAgentOptions.lineage`, `RunAgentOptions.initial_knowledge`, `RunAgentOptions.memory_index`,
+    `RunAgentOptions.memory_writes_enabled`, `RunAgentOptions.on_prepared_request`,
+    `AlwaysOnWorkerOptions.on_error`, `AlwaysOnWorkerOptions.max_turns`,
+    `AlwaysOnWorkerOptions.inline_limit_bytes`, `AlwaysOnWorkerOptions.poll_control`,
+    `AlwaysOnWorkerOptions.on_memory_proposal`, `AlwaysOnWorkerOptions.subagents`,
+    `AlwaysOnWorkerOptions.delegation`, `AlwaysOnWorkerOptions.shared_memory_agent_id`,
+    `AlwaysOnWorkerOptions.on_child_runs_suspended`, and `AlwaysOnWorkerOptions.on_wakeup_complete`;
+  - `PlanWakeupInput.initial_knowledge`, `PlanWakeupInput.memory_documents`,
+    `PlanWakeupInput.shared_memory_documents`, and `PlanWakeupInput.max_turns`;
+  - `PushInboxCmd.trigger_trust`, `InboxEventRecord.trigger_trust`,
+    `ClaimWakeupCmd.max_coalesced_events` / `max_coalesced_bytes` / `max_coalesced_tokens`,
+    `ClaimReadyWakeupCmd.max_coalesced_events` / `max_coalesced_bytes` / `max_coalesced_tokens`,
+    `CommitSuspensionCmd.follow_up_inbox_events`, `CompleteRunCmd.follow_up_inbox_events`,
+    `RunConfig.host_metadata`, `ToolResultEnvelope::ChildRunsPending.metadata`,
+    `SuspensionKind::ChildRuns.metadata`, and `AlwaysOnWorkerOptions.max_coalesced_*`;
+  - `RunEvent::ProviderCalled.effect_id`, `RunEvent::ProviderDelta.effect_id`,
+    `RunEvent::ProviderResult.effect_id`, `.cache_read_tokens`, and `.cache_write_tokens`.
+
+  Fill them in (`Vec::new()`, `None`), end a struct literal with `..Default::default()` where the
+  type has a default, or end a pattern with `..`.
+- `RunEvent` has new variants (`ProviderDelta`, `ResourceOpStart`, `ResourceOpEnd`, `ChildEvent`)
+  and is now `#[non_exhaustive]`: a `match` on it needs a `_` arm. Later event kinds will not
+  break builds again. The new `ProviderDelta` enum is `#[non_exhaustive]` as well.
+- `SdkError` has a new variant, `ProviderCall(ProviderError)`, and is now `#[non_exhaustive]`: a
+  `match` on it needs a `_` arm. The new `ProviderError`, `ProviderErrorKind`, `BackgroundPhase`,
+  and `BackgroundErrorInfo` types are `#[non_exhaustive]` as well.
+- Custom Rust `AgentStore` implementations must now implement
+  `poll_due_timers_for_tenant` and `poll_expired_suspensions_for_tenant` (required trait methods
+  so cross-tenant polling failures are caught at compile time instead of runtime).
+  `AgentStore::list_tool_effects` still has a default implementation returning
+  `RuntimeError::InvalidInput`; `ListToolEffectsCmd` and `ToolEffectRecord` are added to
+  `ds_runtime`.
+- `format_tool_output_with_blob` keeps its signature. `format_tool_output_with_attachments` is
+  new.
+
+The TypeScript, Python and WASM changes are additive. In stored and wire formats the new fields
+are optional and left out when empty. 0.3.1 reads 0.3.0 snapshots, journals and inbox payloads
+unchanged. A 0.3.0 process ignores the new fields: after a rollback, runs in flight continue
+without their attachments.
+
+### Fixed
+
+- `@deepstrike/store-postgres` and `@deepstrike/workgraph` imported the SDK from
+  `../../../sdks/typescript/dist`, a path that exists only in a checkout of this repository.
+- `README.md` and `README.zh-CN.md` named the built-in memory handle tool `memory` instead of
+  `memory_read`.
+- `SqliteAgentStore` and `PostgresAgentStore` now tie-break same-millisecond inbox, outbox,
+  expired-suspension, and memory-search queries (`rowid` in SQLite, `seq` in PostgreSQL) so
+  ordering is deterministic and FIFO.
+- `OpenAIProvider` streaming in TypeScript, Python, and Rust now reads `delta.reasoning` in
+  addition to `delta.reasoning_content` (used by Ollama and similar OpenAI-compatible endpoints).
+- `OpenAIProvider`, in TypeScript, Python and Rust, now keeps a thinking model's
+  `reasoning_content` (DeepSeek, Kimi, GLM, Qwen) as the turn's replay envelope and sends it back
+  on that assistant message. DeepSeek rejects a tool-calling request in thinking mode without it
+  (HTTP 400), and Kimi and GLM document the same requirement within a tool loop. Replies without
+  `reasoning_content`, including OpenAI's own and `delta.reasoning`, add nothing to the request.
+- TypeScript and WASM drivers now settle `raceWithInterrupts` / `raceWasmInterrupts` before aborting
+  the provider's `AbortSignal`, so wall-clock timeouts and cancellations always return
+  `status: "cancelled"` instead of leaking a raw `TimeoutError`.
+- `read_result` schema and externalized result previews now clearly document UTF-8 byte offsets and
+  `preview_bytes` (`offset={preview_bytes}, limit=4096`).
+- Python's `NativeRunKernel` no longer triggers `PytestUnraisableExceptionWarning` (`unsendable`)
+  when garbage-collected from another thread.
+
+### Known limitations
+
+- Python's built-in providers stream on a reader thread. When a run is cancelled, the thread
+  closes the response at the next line it reads, not at once.
+- The WASM SDK does not move attachment bytes to its blob store: they stay inline in its snapshots.
+
 ## [0.3.0] - 2026-12-03
 
 A rewrite. DeepStrike is now a pure run microkernel (`ds-kernel`) and a durable Always-On runtime

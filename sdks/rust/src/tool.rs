@@ -4,10 +4,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ds_kernel::{ExternalHandle, ToolErrorKind, ToolResultEnvelope, ToolSchema};
+use ds_kernel::{Attachment, ExternalHandle, ToolErrorKind, ToolResultEnvelope, ToolSchema};
 use ds_runtime::{
-    AgentStore, BlobStore, EnqueueOutboxCmd, MissedPolicy, OutboxPolicy, OutboxPriority,
-    TimerKind, UpsertTimerCmd,
+    AgentStore, BlobStore, EnqueueOutboxCmd, MissedPolicy, OutboxPolicy, OutboxPriority, TimerKind,
+    UpsertTimerCmd,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -28,10 +28,73 @@ pub enum SideEffect {
     WriteIrreversible,
 }
 
+/// An error a tool returns to tell the model what went wrong in a form it can act on: `code` is a
+/// stable machine-readable reason, `hint` a short next step ("call list_files first"). It converts
+/// into the tool's `Err(String)` as `{"message","code","hint"}`, the same JSON the TypeScript and
+/// Python SDKs send:
+///
+/// ```
+/// use ds_sdk::ToolError;
+/// let err: String = ToolError::new("card declined").with_code("card_declined").with_hint("ask for another card").into();
+/// assert_eq!(err, r#"{"message":"card declined","code":"card_declined","hint":"ask for another card"}"#);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolError {
+    pub message: String,
+    pub code: String,
+    pub hint: Option<String>,
+}
+
+impl ToolError {
+    /// An error with code `internal`.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: "internal".into(),
+            hint: None,
+        }
+    }
+
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = code.into();
+        self
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+}
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let quote = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+        write!(
+            f,
+            "{{\"message\":{},\"code\":{}",
+            quote(&self.message),
+            quote(&self.code)
+        )?;
+        if let Some(hint) = &self.hint {
+            write!(f, ",\"hint\":{}", quote(hint))?;
+        }
+        f.write_str("}")
+    }
+}
+
+impl std::error::Error for ToolError {}
+
+impl From<ToolError> for String {
+    fn from(err: ToolError) -> String {
+        err.to_string()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolContext {
     pub run_id: String,
     pub call_id: String,
+    pub tainted: bool,
 }
 
 pub type ToolExecFn = Arc<
@@ -116,6 +179,26 @@ pub fn format_tool_output_with_blob(
     blob_store: Option<&dyn BlobStore>,
     inline_limit_bytes: usize,
 ) -> ToolResultEnvelope {
+    format_tool_output_with_attachments(
+        call_id,
+        content,
+        Vec::new(),
+        tenant_id,
+        blob_store,
+        inline_limit_bytes,
+    )
+}
+
+/// [`format_tool_output_with_blob`] for a result that carries attachments (images, PDFs).
+/// Offload the attachments' bytes first (the driver does) so the envelope stays small.
+pub fn format_tool_output_with_attachments(
+    call_id: &str,
+    content: String,
+    attachments: Vec<Attachment>,
+    tenant_id: &str,
+    blob_store: Option<&dyn BlobStore>,
+    inline_limit_bytes: usize,
+) -> ToolResultEnvelope {
     let bytes = content.as_bytes();
     if let Some(bs) = blob_store
         && bytes.len() > inline_limit_bytes
@@ -124,6 +207,7 @@ pub fn format_tool_output_with_blob(
             let preview_end = bytes.len().min(512);
             let preview = String::from_utf8_lossy(&bytes[..preview_end]).to_string();
             return ToolResultEnvelope::External {
+                attachments,
                 call_id: call_id.to_string(),
                 handle: ExternalHandle {
                     blob_ref: put.blob_ref,
@@ -136,6 +220,7 @@ pub fn format_tool_output_with_blob(
         }
     }
     ToolResultEnvelope::Inline {
+        attachments,
         call_id: call_id.to_string(),
         content,
         is_error: false,
@@ -182,9 +267,20 @@ pub fn create_always_on_tools(
             let aid = a1.clone();
             let now = c1();
             async move {
-                let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let delay = args.get("delay_seconds").and_then(|v| v.as_u64()).unwrap_or(60);
-                let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let delay = args
+                    .get("delay_seconds")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(60);
+                let reason = args
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let rec = s
                     .upsert_timer(UpsertTimerCmd {
                         tenant_id: tid,
@@ -226,7 +322,9 @@ pub fn create_always_on_tools(
             let now = c2();
             async move {
                 let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let ok = s.cancel_timer(&tid, &aid, name, now).map_err(|e| e.to_string())?;
+                let ok = s
+                    .cancel_timer(&tid, &aid, name, now)
+                    .map_err(|e| e.to_string())?;
                 Ok(json!({ "cancelled": ok }).to_string())
             }
         },
@@ -287,12 +385,27 @@ pub fn create_always_on_tools(
                         tenant_id: tid,
                         agent_id: aid,
                         run_id: Some(rid),
-                        channel: args.get("channel").and_then(|v| v.as_str()).unwrap_or("default").to_string(),
+                        channel: args
+                            .get("channel")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("default")
+                            .to_string(),
                         priority,
-                        dedupe_key: args.get("dedupe_key").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+                        dedupe_key: args
+                            .get("dedupe_key")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned),
                         batch_key: None,
-                        subject: args.get("subject").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        body: args.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        subject: args
+                            .get("subject")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        body: args
+                            .get("body")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
                         metadata_json: None,
                         policy: pol,
                         now_ms: now,
@@ -313,6 +426,7 @@ pub fn create_always_on_tools(
 
 pub fn soft_recoverable_error(call_id: &str, message: impl Into<String>) -> ToolResultEnvelope {
     ToolResultEnvelope::Inline {
+        attachments: Vec::new(),
         call_id: call_id.to_string(),
         content: message.into(),
         is_error: true,

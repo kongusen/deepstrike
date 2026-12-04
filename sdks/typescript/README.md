@@ -41,6 +41,36 @@ const outcome = await runAgent(editor, "Use read_release. What shipped and when?
 console.log(outcome.output);
 ```
 
+## Conversations, Images and Streaming (since 0.3.1)
+
+```ts
+import { readFileSync } from "node:fs";
+import { attachment, runAgent, streamAgent, tool, toolResult } from "@deepstrike/sdk";
+
+// Continue an earlier conversation, and send an image with the goal.
+const outcome = await runAgent(editor, "Does this screenshot match the release note?", {
+  history: [
+    { role: "user", content: "What shipped in R17?" },
+    { role: "assistant", content: "Offline search, on May 8." },
+  ],
+  attachments: [attachment("image/png", readFileSync("screen.png"))],
+});
+
+// A tool can return images (or PDFs) next to its text.
+const screenshot = tool({
+  name: "screenshot",
+  description: "Capture the current page.",
+  execute: async () => toolResult({ content: "Captured.", attachments: [attachment("image/png", await capture())] }),
+});
+
+// With an event listener, the provider streams: `provider_delta` carries text as it arrives.
+for await (const ev of streamAgent(editor, "Write the brief.")) {
+  if (ev.type === "provider_delta" && ev.delta.type === "text") process.stdout.write(ev.delta.text);
+}
+```
+
+With a blob store, attachment bytes go to the blob store and runs keep only references. `OpenAIProvider`, `OpenAIResponsesProvider`, `AnthropicProvider` and `GeminiProvider` all accept `maxTokens`, `extraBody`, `headers` and `retry`. `OpenAIProvider` sends `maxTokens` as `max_completion_tokens` to api.openai.com (`maxTokensParam` overrides it). It also sends a thinking model's `reasoning_content` (DeepSeek, Kimi, GLM, Qwen) back with the turn that produced it. `AnthropicProvider` caches the system prompt and the conversation so far (`promptCache: false` turns it off).
+
 ## L2/L3 Host `AgentRuntime` & Pluggable Storage
 
 Agents never own storage adapters. Open local (`openLocalStorage("./.deepstrike")`) or cloud storage (`PostgresAgentStore` + `S3BlobStore`), inject it into `createRuntime(...)`, and mount one or more stateless agents:
@@ -57,6 +87,7 @@ await runtime.start();
 
 - **Zero-Env Sandboxed Execution**: `buildIsolatedEnv()`, `McpStdioClient`, and `createSandboxedExecTool()` block `process.env` secret leakage and pair with `@deepstrike/egress-proxy`.
 - **Durable Code Flows & Fail-Closed Risk Classifier**: `durableFlow()` (`RunGroup` + `Step Memoization`), `createRuleRiskClassifier()`, `createLlmRiskClassifier()`, and `createCompositeRiskClassifier()`.
+- **At-Least-Once Outbox Delivery**: `deliver(msg)` callbacks run with at-least-once semantics and must be idempotent (key external sends on `msg.id` or `msg.dedupe_key`).
 
 ## Build Native Module Locally
 

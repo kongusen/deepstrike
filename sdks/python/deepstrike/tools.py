@@ -8,6 +8,63 @@ from typing import Any, Callable
 from .native import AgentStore, BlobStore, now_ms
 
 
+class ToolError(Exception):
+    """An error a tool raises to tell the model what went wrong in a form it can act on: ``code``
+    is a stable machine-readable reason, ``hint`` a short next step ("call list_files first").
+    The model receives ``{"message", "code", "hint"}`` as the tool's error result."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "internal",
+        hint: str | None = None,
+        cause: BaseException | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.hint = hint
+        if cause is not None:
+            self.__cause__ = cause
+
+
+def format_tool_error(err: Any) -> str:
+    """The text a raised tool error becomes in the model's tool result.
+
+    - An exception without ``code``, ``hint`` or ``__cause__``: its message.
+    - An exception with any of them (a ``ToolError``, or any exception that sets ``code``):
+      JSON ``{message, name?, code?, hint?, cause?}``.
+    - Anything else: its JSON when it has one, otherwise ``str(value)``."""
+    if err is None:
+        return "None"
+    if isinstance(err, str):
+        return err
+    if isinstance(err, BaseException):
+        code = getattr(err, "code", None)
+        hint = getattr(err, "hint", None)
+        cause = err.__cause__
+        if code is None and hint is None and cause is None:
+            return str(err) or type(err).__name__
+        payload: dict[str, Any] = {"message": str(err)}
+        name = type(err).__name__
+        if name not in ("Exception", "ToolError"):
+            payload["name"] = name
+        if code is not None:
+            payload["code"] = code
+        if hint is not None:
+            payload["hint"] = hint
+        if cause is not None:
+            payload["cause"] = str(cause) if isinstance(cause, BaseException) else cause
+        try:
+            return json.dumps(payload, default=str, ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            return str(err) or type(err).__name__
+    try:
+        return json.dumps(err, default=str, ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        return str(err)
+
+
 @dataclass
 class ToolDef:
     schema: dict[str, Any]
@@ -74,9 +131,12 @@ async def format_tool_output_with_blob(
     tenant_id: str,
     blob_store: BlobStore | None,
     inline_limit_bytes: int = 8192,
+    *,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     content = raw_result if isinstance(raw_result, str) else json.dumps(raw_result)
     raw_bytes = content.encode("utf-8")
+    extra: dict[str, Any] = {"attachments": attachments} if attachments else {}
     if blob_store is not None and len(raw_bytes) > inline_limit_bytes:
         handle = await blob_store.put(tenant_id, raw_bytes)
         preview = raw_bytes[:512].decode("utf-8", errors="replace")
@@ -85,12 +145,14 @@ async def format_tool_output_with_blob(
             "call_id": call_id,
             "handle": {**handle, "preview": preview},
             "is_error": False,
+            **extra,
         }
     return {
         "kind": "inline",
         "call_id": call_id,
         "content": content,
         "is_error": False,
+        **extra,
     }
 
 
@@ -185,3 +247,69 @@ def create_always_on_tools(
         return json.dumps(res)
 
     return [schedule_followup, cancel_followup, list_followups, notify_user]
+
+
+def build_approval_decisions(
+    requests: list[dict[str, Any]],
+    *,
+    approved: bool,
+    responder: str,
+    reason: str | None = None,
+    per_call: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """One decision per pending call, so the kernel never denies a call by omission."""
+    per_call = per_call or {}
+    pending = [r["call_id"] for r in requests]
+    unknown = [cid for cid in per_call if cid not in pending]
+    if unknown:
+        raise ValueError(
+            f"per_call names calls not pending in this suspension: {', '.join(unknown)} "
+            f"(pending: {', '.join(pending)})"
+        )
+    decisions = []
+    for cid in pending:
+        override = per_call.get(cid)
+        if override is None:
+            ok, why = approved, reason
+        elif isinstance(override, bool):
+            ok, why = override, reason
+        else:
+            ok, why = bool(override["approved"]), override.get("reason", reason)
+        decisions.append({"call_id": cid, "approved": ok, "responder": responder, "reason": why})
+    return decisions
+
+
+def approval_resolution(
+    suspension_kind: dict[str, Any] | None,
+    *,
+    approved: bool,
+    responder: str,
+    reason: str | None = None,
+    per_call: dict[str, Any] | None = None,
+    abort_turn_on_deny: bool = False,
+) -> dict[str, Any]:
+    """Build the resolution for an approval suspension, for :func:`resume_agent`."""
+    kind = (suspension_kind or {}).get("kind")
+    if kind != "approval":
+        raise ValueError(f"Expected an approval suspension, got '{kind or 'none'}'")
+    return {
+        "kind": "approval",
+        "decisions": build_approval_decisions(
+            suspension_kind["requests"],
+            approved=approved,
+            responder=responder,
+            reason=reason,
+            per_call=per_call,
+        ),
+        "abort_turn_on_deny": abort_turn_on_deny,
+    }
+
+
+def child_runs_resolution(call_id: str, output: str, *, is_error: bool = False) -> dict[str, Any]:
+    """Build the resolution for a ``child_runs`` suspension."""
+    return {
+        "kind": "child_runs_result",
+        "call_id": call_id,
+        "output": output,
+        "is_error": is_error,
+    }

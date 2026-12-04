@@ -1,3 +1,4 @@
+from .attachments import attachment, child_runs_pending, tool_result
 from .driver import DriveRunContext, drive_run
 from .events import create_otel_event_sink
 from .facade import (
@@ -7,27 +8,41 @@ from .facade import (
     MountedAgentHandle,
     approval_resolution,
     build_approval_decisions,
+    child_runs_resolution,
     create_runtime,
     define_agent,
+    list_unresolved_tool_effects,
     open_local_storage,
+    resolve_tool_effect,
     resume_agent,
     run_agent,
     stream_agent,
 )
+from .subagents import SubagentCoordinator, create_subagent_tools
 from .native import (
     AgentStore,
     BlobStore,
     LocalFsBlobStore,
     RunKernelHandle,
     SqliteAgentStore,
+    count_tokens,
     host_compute_step_digest,
     host_derive_wakeup_run_id,
     host_merge_outbox_policy,
     host_plan_approval,
     host_plan_wakeup,
+    host_resolve_inbox_trigger_trust,
     now_ms,
 )
-from .providers import AnthropicProvider, LLMProvider, OpenAIProvider, ReplayProvider
+from .provider_error import ProviderError, ProviderErrorKind, ProviderRetry, classify_provider_error
+from .providers import (
+    AnthropicProvider,
+    GeminiProvider,
+    LLMProvider,
+    OpenAIProvider,
+    OpenAIResponsesProvider,
+    ReplayProvider,
+)
 from .security import (
     EgressCredentialBinding,
     EgressPolicyEngine,
@@ -39,7 +54,14 @@ from .security import (
     create_rule_risk_classifier,
     create_sandboxed_exec_tool,
 )
-from .tools import ToolDef, ToolRegistry, create_always_on_tools, tool
+from .tools import (
+    ToolDef,
+    ToolError,
+    ToolRegistry,
+    create_always_on_tools,
+    format_tool_error,
+    tool,
+)
 from .worker import (
     AlwaysOnWorker,
     DurableFlowContext,
@@ -49,6 +71,8 @@ from .worker import (
 )
 
 __all__ = [
+    "attachment",
+    "tool_result",
     "AgentRuntime",
     "AgentSpec",
     "AgentStore",
@@ -60,6 +84,7 @@ __all__ = [
     "EgressCredentialBinding",
     "EgressPolicyEngine",
     "FlowSuspendedError",
+    "GeminiProvider",
     "InMemoryCredentialVault",
     "LLMProvider",
     "LeaseLostError",
@@ -68,14 +93,23 @@ __all__ = [
     "McpStdioClient",
     "MountedAgentHandle",
     "OpenAIProvider",
+    "OpenAIResponsesProvider",
+    "ProviderError",
+    "ProviderErrorKind",
+    "ProviderRetry",
     "ReplayProvider",
     "RunKernelHandle",
     "SqliteAgentStore",
     "ToolDef",
+    "ToolError",
     "ToolRegistry",
     "approval_resolution",
     "build_approval_decisions",
     "build_isolated_env",
+    "child_runs_pending",
+    "child_runs_resolution",
+    "classify_provider_error",
+    "count_tokens",
     "create_always_on_tools",
     "create_composite_risk_classifier",
     "create_llm_risk_classifier",
@@ -83,18 +117,24 @@ __all__ = [
     "create_rule_risk_classifier",
     "create_runtime",
     "create_sandboxed_exec_tool",
+    "create_subagent_tools",
     "define_agent",
     "drive_run",
     "durable_flow",
+    "format_tool_error",
     "host_compute_step_digest",
     "host_derive_wakeup_run_id",
     "host_merge_outbox_policy",
     "host_plan_approval",
     "host_plan_wakeup",
+    "host_resolve_inbox_trigger_trust",
+    "list_unresolved_tool_effects",
     "now_ms",
     "open_local_storage",
+    "resolve_tool_effect",
     "resume_agent",
     "run_agent",
     "stream_agent",
+    "SubagentCoordinator",
     "tool",
 ]
