@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ds_kernel::{
-    AuthorizedToolCall, BudgetUsage, CancelReason, EffectEnvelope, KernelEffect, KernelInput,
-    KernelSnapshot,
-    ResourceOpRequest, ResourceOpResult, RunConfig, RunKernel, RunPhase, StepOutput,
-    SuspensionKind, SuspensionSpec, TerminationReason, ToolResultEnvelope,
+    AuthorizedToolCall, BudgetUsage, CancelReason, EffectEnvelope, HostControlCommand, KernelEffect,
+    KernelInput, KernelSnapshot, PreparedRequest, ResourceOpRequest, ResourceOpResult, RunConfig,
+    RunKernel, RunPhase, StepOutput, SuspensionKind, SuspensionSpec, TerminationReason,
+    ToolResultEnvelope,
 };
 use ds_runtime::{
     AgentStore, AuditEventInput, BeginToolEffectCmd, BeginToolEffectOutcome, BlobStore,
@@ -19,15 +20,92 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::error::SdkError;
-use crate::events::{EventCallback, RunEvent};
-use crate::provider::LlmProvider;
+use crate::events::{EventCallback, RunEvent, RunLineage};
+use crate::attachments::{
+    hydrate_request_attachments, offload_attachments, offload_config_attachments,
+    parse_child_runs_pending, parse_tool_result,
+};
+use crate::provider::{DeltaSink, LlmProvider};
 use crate::security::{RiskClassification, RiskClassifier, RiskClassifierInput};
 use crate::tool::{
-    SideEffect, ToolContext, ToolRegistry, format_tool_output_with_blob, soft_recoverable_error,
+    SideEffect, ToolContext, ToolRegistry, format_tool_output_with_attachments,
+    soft_recoverable_error,
     system_now_ms,
 };
 
 pub type NowFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// Polled before stepping completed effect inputs back into the kernel so hosts can inject
+/// notices, directives, compaction triggers, or grace extensions mid-run.
+pub type ControlPoller = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Vec<HostControlCommand>> + Send>> + Send + Sync,
+>;
+
+/// A memory write proposed by the model via `propose_memory`, surfaced to `MemoryProposalFn`.
+#[derive(Debug, Clone)]
+pub struct MemoryProposal {
+    pub call_id: String,
+    pub slot: String,
+    pub name: String,
+    pub summary: String,
+    pub content: String,
+    pub derived_from: Vec<String>,
+    pub run_id: String,
+    pub agent_id: String,
+    pub tenant_id: String,
+}
+
+/// Host policy decision for a model-proposed memory write.
+#[derive(Debug, Clone)]
+pub struct MemoryProposalDecision {
+    pub accepted: bool,
+    pub persist: bool,
+    pub record_id: Option<String>,
+    pub message: Option<String>,
+}
+
+impl MemoryProposalDecision {
+    /// Accepts the proposal and persists it to the configured `AgentStore`.
+    pub fn accepted() -> Self {
+        Self {
+            accepted: true,
+            persist: true,
+            record_id: None,
+            message: None,
+        }
+    }
+
+    /// Defers the proposal (for example, to an offline review queue) without writing to `AgentStore`.
+    pub fn deferred(message: impl Into<String>) -> Self {
+        Self {
+            accepted: false,
+            persist: false,
+            record_id: None,
+            message: Some(message.into()),
+        }
+    }
+
+    /// Rejects the proposal without writing to `AgentStore`.
+    pub fn rejected(message: impl Into<String>) -> Self {
+        Self {
+            accepted: false,
+            persist: false,
+            record_id: None,
+            message: Some(message.into()),
+        }
+    }
+}
+
+pub type PreparedRequestFn = Arc<dyn Fn(&PreparedRequest) + Send + Sync>;
+
+/// Optional host policy callback evaluated when the model proposes a memory write.
+pub type MemoryProposalFn = Arc<
+    dyn Fn(
+            MemoryProposal,
+        ) -> Pin<Box<dyn Future<Output = Result<MemoryProposalDecision, SdkError>> + Send>>
+        + Send
+        + Sync,
+>;
 
 pub fn default_now_fn() -> NowFn {
     Arc::new(system_now_ms)
@@ -157,6 +235,10 @@ pub struct DriveRunContext {
     pub default_tool_timeout_ms: Option<u64>,
     pub max_run_wall_ms: Option<u64>,
     pub on_event: Option<EventCallback>,
+    pub poll_control: Option<ControlPoller>,
+    pub on_memory_proposal: Option<MemoryProposalFn>,
+    pub lineage: Option<RunLineage>,
+    pub on_prepared_request: Option<PreparedRequestFn>,
     pub trigger_trust: String,
     pub tainted: bool,
     pub lease: Option<LeaseToken>,
@@ -188,6 +270,10 @@ impl DriveRunContext {
             default_tool_timeout_ms: None,
             max_run_wall_ms: None,
             on_event: None,
+            poll_control: None,
+            on_memory_proposal: None,
+            lineage: None,
+            on_prepared_request: None,
             trigger_trust: "trusted".to_string(),
             tainted: false,
             lease: None,
@@ -231,8 +317,46 @@ pub enum RunOutcome {
 
 fn emit_event(ctx: &DriveRunContext, event: RunEvent) {
     if let Some(ref cb) = ctx.on_event {
-        cb(event);
+        let out = match (&ctx.lineage, &event) {
+            (Some(lin), ev) if !matches!(ev, RunEvent::ChildEvent { .. }) => RunEvent::ChildEvent {
+                lineage: lin.clone(),
+                event: Box::new(event),
+            },
+            _ => event,
+        };
+        cb(out);
     }
+}
+
+async fn join_all_try<F, T, E>(futs: Vec<F>) -> Result<Vec<T>, E>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    let mut pinned: Vec<Pin<Box<F>>> = futs.into_iter().map(Box::pin).collect();
+    let mut out: Vec<Option<T>> = (0..pinned.len()).map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut all_done = true;
+        for (idx, fut) in pinned.iter_mut().enumerate() {
+            if out[idx].is_some() {
+                continue;
+            }
+            match fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(Ok(val)) => out[idx] = Some(val),
+                std::task::Poll::Ready(Err(err)) => return std::task::Poll::Ready(Err(err)),
+                std::task::Poll::Pending => all_done = false,
+            }
+        }
+        if all_done {
+            let collected = std::mem::take(&mut out)
+                .into_iter()
+                .map(|v| v.unwrap())
+                .collect();
+            std::task::Poll::Ready(Ok(collected))
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await
 }
 
 fn canonicalize_value(val: &Value) -> Value {
@@ -277,7 +401,10 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
         .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms.max(1)));
 
     let (mut kernel, mut step): (RunKernel, StepOutput) = match mode {
-        DriveMode::Start(cfg) => RunKernel::start(cfg, (ctx.now_fn)())?,
+        DriveMode::Start(mut cfg) => {
+            offload_config_attachments(&mut cfg, &ctx.tenant_id, ctx.blob_store.as_deref())?;
+            RunKernel::start(cfg, (ctx.now_fn)())?
+        }
         DriveMode::Resume { snapshot, input } => {
             let mut k = RunKernel::restore(snapshot)?;
             let s = k.step(input, (ctx.now_fn)())?;
@@ -302,34 +429,7 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
 
     loop {
         ensure_lease_held(ctx)?;
-        for obs in &step.observations {
-            let payload: Value = serde_json::to_value(obs)?;
-            emit_event(
-                ctx,
-                RunEvent::KernelObservation {
-                    run_id: ctx.run_id.clone(),
-                    observation: payload.clone(),
-                    ts_ms: (ctx.now_fn)(),
-                },
-            );
-            if let Some(ref store) = ctx.store {
-                let kind = payload
-                    .get("kind")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("observation")
-                    .to_string();
-                let _ = store.append_audit(AuditEventInput {
-                    tenant_id: ctx.tenant_id.clone(),
-                    agent_id: ctx.agent_id.clone(),
-                    run_id: Some(ctx.run_id.clone()),
-                    group_id: None,
-                    ts_ms: (ctx.now_fn)(),
-                    category: "kernel".to_string(),
-                    kind,
-                    payload_json: payload,
-                });
-            }
-        }
+        emit_observations(ctx, &step.observations)?;
 
         if step.phase == RunPhase::Terminal {
             for env in step.effects {
@@ -455,8 +555,9 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
             }
         }
 
-        let mut futs: Vec<std::pin::Pin<Box<dyn Future<Output = Result<KernelInput, SdkError>> + Send>>> =
-            Vec::new();
+        let mut futs: Vec<
+            std::pin::Pin<Box<dyn Future<Output = Result<KernelInput, SdkError>> + Send + '_>>,
+        > = Vec::new();
 
         for env in step.effects {
             match env.effect {
@@ -469,28 +570,75 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
                 KernelEffect::CallProvider(req) => {
                     let prov = ctx.provider.clone();
                     let eid = env.effect_id;
+                    let eid_str = eid.0.clone();
                     let turn_num = req.turn;
                     emit_event(
                         ctx,
                         RunEvent::ProviderCalled {
                             run_id: ctx.run_id.clone(),
                             turn: turn_num,
+                            effect_id: Some(eid_str.clone()),
                             ts_ms: (ctx.now_fn)(),
                         },
                     );
+                    let blob_store = ctx.blob_store.clone();
+                    let on_event = ctx.on_event.clone();
+                    let run_id = ctx.run_id.clone();
+                    let now_fn = ctx.now_fn.clone();
+                    let on_prepared = ctx.on_prepared_request.clone();
+                    let lineage = ctx.lineage.clone();
                     futs.push(Box::pin(async move {
-                        let turn = prov.complete(req).await?;
-                        emit_event(
-                            ctx,
-                            RunEvent::ProviderResult {
-                                run_id: ctx.run_id.clone(),
-                                turn: turn_num,
-                                tool_call_count: turn.tool_calls.len(),
-                                input_tokens: turn.usage.as_ref().map(|u| u.input_tokens),
-                                output_tokens: turn.usage.as_ref().map(|u| u.output_tokens),
-                                ts_ms: (ctx.now_fn)(),
-                            },
-                        );
+                        let req = hydrate_request_attachments(req, blob_store.as_deref())?;
+                        if let Some(ref hook) = on_prepared {
+                            hook(&req);
+                        }
+                        let turn = match on_event {
+                            Some(cb) => {
+                                let run_id_cb = run_id.clone();
+                                let now_fn_cb = now_fn.clone();
+                                let eid_cb = eid_str.clone();
+                                let cb_ref = cb.clone();
+                                let lin_cb = lineage.clone();
+                                let sink: DeltaSink = Arc::new(move |delta| {
+                                    let ev = RunEvent::ProviderDelta {
+                                        run_id: run_id_cb.clone(),
+                                        turn: turn_num,
+                                        effect_id: Some(eid_cb.clone()),
+                                        delta,
+                                        ts_ms: now_fn_cb(),
+                                    };
+                                    cb_ref(match lin_cb {
+                                        Some(ref lin) => RunEvent::ChildEvent {
+                                            lineage: lin.clone(),
+                                            event: Box::new(ev),
+                                        },
+                                        None => ev,
+                                    })
+                                });
+                                let res = prov.complete_streaming(req, sink).await?;
+                                let usage = res.usage.as_ref();
+                                let res_ev = RunEvent::ProviderResult {
+                                    run_id,
+                                    turn: turn_num,
+                                    effect_id: Some(eid_str),
+                                    tool_call_count: res.tool_calls.len(),
+                                    input_tokens: usage.map(|u| u.input_tokens),
+                                    output_tokens: usage.map(|u| u.output_tokens),
+                                    cache_read_tokens: usage.map(|u| u.cache_read_tokens),
+                                    cache_write_tokens: usage.map(|u| u.cache_write_tokens),
+                                    ts_ms: now_fn(),
+                                };
+                                cb(match lineage {
+                                    Some(lin) => RunEvent::ChildEvent {
+                                        lineage: lin,
+                                        event: Box::new(res_ev),
+                                    },
+                                    None => res_ev,
+                                });
+                                res
+                            }
+                            None => prov.complete(req).await?,
+                        };
                         Ok(KernelInput::ProviderTurn {
                             effect_id: eid,
                             turn,
@@ -499,11 +647,26 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
                 }
                 KernelEffect::ExecuteTools { calls } => {
                     let eid = env.effect_id;
+                    let all_read_only = calls.len() > 1
+                        && calls.iter().all(|c| {
+                            ctx.tools
+                                .get(&c.call.name)
+                                .is_some_and(|d| d.side_effect == SideEffect::ReadOnly)
+                        });
                     futs.push(Box::pin(async move {
-                        let mut results = Vec::with_capacity(calls.len());
-                        for c in calls {
-                            results.push(execute_authorized_call(c, ctx).await?);
-                        }
+                        let results = if all_read_only {
+                            let tool_futs = calls
+                                .into_iter()
+                                .map(|c| execute_authorized_call(c, ctx))
+                                .collect();
+                            join_all_try(tool_futs).await?
+                        } else {
+                            let mut results = Vec::with_capacity(calls.len());
+                            for c in calls {
+                                results.push(execute_authorized_call(c, ctx).await?);
+                            }
+                            results
+                        };
                         Ok(KernelInput::ToolResults {
                             effect_id: eid,
                             results,
@@ -512,8 +675,57 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
                 }
                 KernelEffect::ResourceOp(op) => {
                     let eid = env.effect_id;
-                    let result = execute_resource_op(op, ctx);
+                    let op_name = resource_op_name(&op).to_string();
+                    let call_id = op.call_id().to_string();
+                    let deps = ResourceOpDeps {
+                        tenant_id: ctx.tenant_id.clone(),
+                        agent_id: ctx.agent_id.clone(),
+                        run_id: ctx.run_id.clone(),
+                        store: ctx.store.clone(),
+                        blob_store: ctx.blob_store.clone(),
+                        on_memory_proposal: ctx.on_memory_proposal.clone(),
+                        now_fn: ctx.now_fn.clone(),
+                    };
+                    let on_event = ctx.on_event.clone();
+                    let run_id = ctx.run_id.clone();
+                    let now_fn = ctx.now_fn.clone();
+                    let lin_r = ctx.lineage.clone();
                     futs.push(Box::pin(async move {
+                        if let Some(ref cb) = on_event {
+                            let ev = RunEvent::ResourceOpStart {
+                                run_id: run_id.clone(),
+                                call_id: call_id.clone(),
+                                op: op_name.clone(),
+                                ts_ms: now_fn(),
+                            };
+                            cb(match lin_r {
+                                Some(ref lin) => RunEvent::ChildEvent {
+                                    lineage: lin.clone(),
+                                    event: Box::new(ev),
+                                },
+                                None => ev,
+                            });
+                        }
+                        let started = Instant::now();
+                        let result = execute_resource_op(op, deps).await;
+                        let is_error = matches!(result, ResourceOpResult::Error { .. });
+                        if let Some(ref cb) = on_event {
+                            let ev = RunEvent::ResourceOpEnd {
+                                run_id,
+                                call_id,
+                                op: op_name,
+                                is_error,
+                                duration_ms: started.elapsed().as_millis() as u64,
+                                ts_ms: now_fn(),
+                            };
+                            cb(match lin_r {
+                                Some(lin) => RunEvent::ChildEvent {
+                                    lineage: lin,
+                                    event: Box::new(ev),
+                                },
+                                None => ev,
+                            });
+                        }
                         Ok(KernelInput::ResourceResult {
                             effect_id: eid,
                             result,
@@ -560,6 +772,13 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
             }
         };
         ensure_lease_held(ctx)?;
+
+        if let Some(ref poller) = ctx.poll_control {
+            for cmd in (poller)().await {
+                let ctrl_step = kernel.step(KernelInput::HostControl(cmd), (ctx.now_fn)())?;
+                emit_observations(ctx, &ctrl_step.observations)?;
+            }
+        }
 
         let mut iter = next_inputs.into_iter();
         let first = iter.next().ok_or_else(|| {
@@ -772,9 +991,36 @@ async fn execute_authorized_call(
             ))
         }
         Ok(Ok(content)) => {
-            let env = format_tool_output_with_blob(
+            if let Some((child_run_ids, wait_mode)) = parse_child_runs_pending(&content) {
+                emit_event(
+                    ctx,
+                    RunEvent::ToolEnd {
+                        run_id: ctx.run_id.clone(),
+                        call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        is_error: false,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        effect_outcome: None,
+                        ts_ms: (ctx.now_fn)(),
+                    },
+                );
+                return Ok(ToolResultEnvelope::ChildRunsPending {
+                    call_id: call.id,
+                    child_run_ids,
+                    wait_mode,
+                });
+            }
+            let (content, attachments) = match parse_tool_result(&content) {
+                Some((content, attachments)) => (
+                    content,
+                    offload_attachments(attachments, &ctx.tenant_id, ctx.blob_store.as_deref())?,
+                ),
+                None => (content, Vec::new()),
+            };
+            let env = format_tool_output_with_attachments(
                 &call.id,
                 content,
+                attachments,
                 &ctx.tenant_id,
                 ctx.blob_store.as_deref(),
                 ctx.inline_limit_bytes,
@@ -811,14 +1057,17 @@ async fn execute_authorized_call(
             Ok(env)
         }
         Ok(Err(err)) => {
+            let failed = soft_recoverable_error(&call.id, err);
             if use_journal {
                 if let Some(ref store) = ctx.store {
+                    // Recorded with the error, so a retry of this call replays the failure
+                    // instead of running the irreversible tool a second time.
                     store.finish_tool_effect(FinishToolEffectCmd {
                         tenant_id: ctx.tenant_id.clone(),
                         run_id: ctx.run_id.clone(),
                         call_id: call.id.clone(),
                         status: ToolEffectStatus::Failed,
-                        result_envelope_json: None,
+                        result_envelope_json: Some(serde_json::to_value(&failed)?),
                         lease: ctx.lease.clone(),
                         now_ms: (ctx.now_fn)(),
                     })?;
@@ -832,13 +1081,71 @@ async fn execute_authorized_call(
                     tool_name: call.name.clone(),
                     is_error: true,
                     duration_ms: started.elapsed().as_millis() as u64,
-                    effect_outcome: None,
+                    effect_outcome: if use_journal {
+                        Some("proceed".into())
+                    } else {
+                        None
+                    },
                     ts_ms: (ctx.now_fn)(),
                 },
             );
-            Ok(soft_recoverable_error(&call.id, err))
+            Ok(failed)
         }
     }
+}
+
+fn emit_observations<T: serde::Serialize>(
+    ctx: &DriveRunContext,
+    observations: &[T],
+) -> Result<(), SdkError> {
+    for obs in observations {
+        let payload: Value = serde_json::to_value(obs)?;
+        emit_event(
+            ctx,
+            RunEvent::KernelObservation {
+                run_id: ctx.run_id.clone(),
+                observation: payload.clone(),
+                ts_ms: (ctx.now_fn)(),
+            },
+        );
+        if let Some(ref store) = ctx.store {
+            let kind = payload
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("observation")
+                .to_string();
+            let _ = store.append_audit(AuditEventInput {
+                tenant_id: ctx.tenant_id.clone(),
+                agent_id: ctx.agent_id.clone(),
+                run_id: Some(ctx.run_id.clone()),
+                group_id: None,
+                ts_ms: (ctx.now_fn)(),
+                category: "kernel".to_string(),
+                kind,
+                payload_json: payload,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn resource_op_name(op: &ResourceOpRequest) -> &'static str {
+    match op {
+        ResourceOpRequest::ReadPayloadPage { .. } => "read_payload_page",
+        ResourceOpRequest::ReadSkillBody { .. } => "read_skill_body",
+        ResourceOpRequest::ReadMemory { .. } => "read_memory",
+        ResourceOpRequest::ProposeMemory { .. } => "propose_memory",
+    }
+}
+
+struct ResourceOpDeps {
+    tenant_id: String,
+    agent_id: String,
+    run_id: String,
+    store: Option<Arc<dyn AgentStore>>,
+    blob_store: Option<Arc<dyn BlobStore>>,
+    on_memory_proposal: Option<MemoryProposalFn>,
+    now_fn: NowFn,
 }
 
 fn parse_memory_slot(raw: &str) -> MemorySlot {
@@ -850,7 +1157,7 @@ fn parse_memory_slot(raw: &str) -> MemorySlot {
     }
 }
 
-fn execute_resource_op(op: ResourceOpRequest, ctx: &DriveRunContext) -> ResourceOpResult {
+async fn execute_resource_op(op: ResourceOpRequest, ctx: ResourceOpDeps) -> ResourceOpResult {
     match op {
         ResourceOpRequest::ReadPayloadPage {
             call_id,
@@ -957,8 +1264,46 @@ fn execute_resource_op(op: ResourceOpRequest, ctx: &DriveRunContext) -> Resource
             name,
             summary,
             content,
-            ..
+            derived_from,
         } => {
+            let mut decision = MemoryProposalDecision::accepted();
+            if let Some(ref handler) = ctx.on_memory_proposal {
+                let proposal = MemoryProposal {
+                    call_id: call_id.clone(),
+                    slot: slot.clone(),
+                    name: name.clone(),
+                    summary: summary.clone(),
+                    content: content.clone(),
+                    derived_from,
+                    run_id: ctx.run_id.clone(),
+                    agent_id: ctx.agent_id.clone(),
+                    tenant_id: ctx.tenant_id.clone(),
+                };
+                match (handler)(proposal).await {
+                    Ok(d) => decision = d,
+                    Err(err) => {
+                        return ResourceOpResult::Error {
+                            call_id,
+                            message: err.to_string(),
+                        };
+                    }
+                }
+            }
+            let should_persist =
+                decision.accepted && decision.persist && decision.record_id.is_none();
+            if !should_persist {
+                let default_msg = if decision.accepted {
+                    "memory proposal accepted"
+                } else {
+                    "memory proposal rejected"
+                };
+                return ResourceOpResult::MemoryProposed {
+                    call_id,
+                    record_id: decision.record_id.unwrap_or_default(),
+                    accepted: decision.accepted,
+                    message: decision.message.unwrap_or_else(|| default_msg.into()),
+                };
+            }
             let Some(ref store) = ctx.store else {
                 return ResourceOpResult::Error {
                     call_id,
@@ -982,7 +1327,7 @@ fn execute_resource_op(op: ResourceOpRequest, ctx: &DriveRunContext) -> Resource
                     call_id,
                     record_id: doc.id,
                     accepted: true,
-                    message: "memory persisted".into(),
+                    message: decision.message.unwrap_or_else(|| "memory persisted".into()),
                 },
                 Err(err) => ResourceOpResult::Error {
                     call_id,

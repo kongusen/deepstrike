@@ -129,7 +129,7 @@ pub struct RunKernel {
 }
 
 impl RunKernel {
-    pub fn start(config: RunConfig, now_ms: u64) -> Result<(Self, StepOutput), KernelFault> {
+    pub fn start(mut config: RunConfig, now_ms: u64) -> Result<(Self, StepOutput), KernelFault> {
         if config.run_id.trim().is_empty() {
             return Err(KernelFault::InvalidConfig("run_id must not be empty".into()));
         }
@@ -139,8 +139,12 @@ impl RunKernel {
             ));
         }
         validate_context_config(&config.context)?;
+        for a in &config.goal_attachments {
+            a.validate()
+                .map_err(|e| KernelFault::InvalidConfig(format!("goal_attachments: {e}")))?;
+        }
 
-        let ctx = ContextManager::new(
+        let mut ctx = ContextManager::new(
             config.context.clone(),
             config.prompt_budget,
             config.system_prompt.clone(),
@@ -151,6 +155,11 @@ impl RunKernel {
             config.memory_writes_enabled,
             config.skills.clone(),
         );
+        ctx.set_goal_attachments(config.goal_attachments.clone());
+        // Seeded history lives on in the context's turn units; drop it from the config so a
+        // snapshot does not carry it twice.
+        ctx.seed_history(std::mem::take(&mut config.history))
+            .map_err(KernelFault::InvalidConfig)?;
         let governance = GovernancePipeline::from_policy(&config.governance);
         let repeat_fuse = RepeatFuseState::new(config.repeat_fuse);
         let budget_used = BudgetUsage {
@@ -582,6 +591,7 @@ impl RunKernel {
                                 content: voice::repeat_fuse_denied_message(streak, &signature),
                                 is_error: true,
                                 external_handle: None,
+                                attachments: Vec::new(),
                             },
                         );
                     }
@@ -617,6 +627,7 @@ impl RunKernel {
                                 content: voice::repeat_fuse_denied_message(streak, &signature),
                                 is_error: true,
                                 external_handle: None,
+                                attachments: Vec::new(),
                             },
                         );
                     }
@@ -642,6 +653,7 @@ impl RunKernel {
                         content: voice::unexposed_tool_refusal(&call.name),
                         is_error: true,
                         external_handle: None,
+                        attachments: Vec::new(),
                     },
                 );
                 continue;
@@ -675,6 +687,7 @@ impl RunKernel {
                             content: voice::governance_denied_message(&reason),
                             is_error: true,
                             external_handle: None,
+                            attachments: Vec::new(),
                         },
                     );
                 }
@@ -739,6 +752,7 @@ impl RunKernel {
                                 content: err_msg,
                                 is_error: true,
                                 external_handle: None,
+                                attachments: Vec::new(),
                             },
                         );
                     }
@@ -903,6 +917,7 @@ impl RunKernel {
                 call_id,
                 content,
                 is_error,
+                attachments,
                 ..
             } => {
                 settlement.settled.insert(
@@ -913,6 +928,7 @@ impl RunKernel {
                         content,
                         is_error,
                         external_handle: None,
+                        attachments,
                     },
                 );
             }
@@ -920,6 +936,7 @@ impl RunKernel {
                 call_id,
                 handle,
                 is_error,
+                attachments,
             } => {
                 let preview =
                     voice::external_result_preview(&call_id, handle.byte_len, &handle.preview);
@@ -932,6 +949,7 @@ impl RunKernel {
                         content: preview,
                         is_error,
                         external_handle: Some(handle),
+                        attachments,
                     },
                 );
             }
@@ -1034,6 +1052,7 @@ impl RunKernel {
                 content: format!("{content}\n[total_bytes={total_bytes}, has_more={has_more}]"),
                 is_error: false,
                 external_handle: None,
+                attachments: Vec::new(),
             },
             ResourceOpResult::SkillBody {
                 call_id,
@@ -1052,6 +1071,7 @@ impl RunKernel {
                     content: format!("[skill:{skill_name} activated]\n{body}"),
                     is_error: false,
                     external_handle: None,
+                    attachments: Vec::new(),
                 }
             }
             ResourceOpResult::MemoryContent { call_id, content } => StoredToolResult {
@@ -1060,6 +1080,7 @@ impl RunKernel {
                 content,
                 is_error: false,
                 external_handle: None,
+                attachments: Vec::new(),
             },
             ResourceOpResult::MemoryProposed {
                 call_id,
@@ -1074,6 +1095,7 @@ impl RunKernel {
                 ),
                 is_error: !accepted,
                 external_handle: None,
+                attachments: Vec::new(),
             },
             ResourceOpResult::Error { call_id, message } => StoredToolResult {
                 call_id,
@@ -1081,6 +1103,7 @@ impl RunKernel {
                 content: message,
                 is_error: true,
                 external_handle: None,
+                attachments: Vec::new(),
             },
         };
 
@@ -1157,6 +1180,7 @@ impl RunKernel {
                                     ),
                                     is_error: true,
                                     external_handle: None,
+                                    attachments: Vec::new(),
                                 },
                             );
                         }
@@ -1173,6 +1197,7 @@ impl RunKernel {
                                     ),
                                     is_error: true,
                                     external_handle: None,
+                                    attachments: Vec::new(),
                                 },
                             );
                         }
@@ -1191,6 +1216,7 @@ impl RunKernel {
                                 content: "call skipped: turn aborted after approval denial".into(),
                                 is_error: true,
                                 external_handle: None,
+                                attachments: Vec::new(),
                             },
                         );
                     } else {
@@ -1237,6 +1263,7 @@ impl RunKernel {
                         content: output,
                         is_error,
                         external_handle: None,
+                        attachments: Vec::new(),
                     },
                 );
             }
@@ -1262,6 +1289,7 @@ impl RunKernel {
                             content: format!("suspension timed out: {reason}"),
                             is_error: true,
                             external_handle: None,
+                            attachments: Vec::new(),
                         },
                     );
                 }
@@ -1274,6 +1302,7 @@ impl RunKernel {
                             content: format!("skipped due to suspension timeout: {reason}"),
                             is_error: true,
                             external_handle: None,
+                            attachments: Vec::new(),
                         },
                     );
                 }
@@ -1503,6 +1532,7 @@ impl RunKernel {
                 content: "note requires non-empty string 'id'".into(),
                 is_error: true,
                 external_handle: None,
+                attachments: Vec::new(),
             };
         }
 
@@ -1521,6 +1551,7 @@ impl RunKernel {
                         content: "note upsert requires string 'content'".into(),
                         is_error: true,
                         external_handle: None,
+                        attachments: Vec::new(),
                     };
                 };
                 let derived_from = call
@@ -1549,6 +1580,7 @@ impl RunKernel {
                 content: msg,
                 is_error: false,
                 external_handle: None,
+                attachments: Vec::new(),
             },
             Err(err) => StoredToolResult {
                 call_id: call.id.clone(),
@@ -1556,6 +1588,7 @@ impl RunKernel {
                 content: err,
                 is_error: true,
                 external_handle: None,
+                attachments: Vec::new(),
             },
         }
     }
@@ -1609,6 +1642,7 @@ impl RunKernel {
                 content: "plan updated".into(),
                 is_error: false,
                 external_handle: None,
+                attachments: Vec::new(),
             },
             Err(err) => StoredToolResult {
                 call_id: call.id.clone(),
@@ -1616,6 +1650,7 @@ impl RunKernel {
                 content: err,
                 is_error: true,
                 external_handle: None,
+                attachments: Vec::new(),
             },
         }
     }

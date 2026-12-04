@@ -482,6 +482,8 @@ fn atomic_commit_suspension_with_real_ds_kernel_and_codec_roundtrip() {
 
     // Drive real ds-kernel into Suspend(Approval)
     let cfg = RunConfig {
+        goal_attachments: Vec::new(),
+        history: Vec::new(),
         run_id: "run-ops-1".into(),
         goal: "Deploy prod safely".into(),
         system_prompt: "You are an ops agent.".into(),
@@ -1304,6 +1306,8 @@ fn create_run_cmd(run_id: &str, now_ms: u64) -> CreateRunCmd {
 /// A kernel that dispatched an irreversible call and has not received its result.
 fn kernel_awaiting_charge(run_id: &str) -> (RunKernel, Vec<ds_kernel::EffectEnvelope>) {
     let cfg = RunConfig {
+        goal_attachments: Vec::new(),
+        history: Vec::new(),
         run_id: run_id.into(),
         goal: "Charge the customer once".into(),
         system_prompt: "You are a billing agent.".into(),

@@ -760,6 +760,39 @@ pub enum BeginToolEffectOutcome {
     },
 }
 
+/// Lists entries of the irreversible tool-effect journal, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListToolEffectsCmd {
+    pub tenant_id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// Only entries with this status. `intent` lists the calls whose outcome no attempt recorded:
+    /// a worker died or the tool timed out while it ran.
+    #[serde(default)]
+    pub status: Option<ToolEffectStatus>,
+    #[serde(default = "default_tool_effect_list_limit")]
+    pub limit: usize,
+}
+
+fn default_tool_effect_list_limit() -> usize {
+    100
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolEffectRecord {
+    pub tenant_id: String,
+    pub run_id: String,
+    pub call_id: String,
+    pub tool_name: String,
+    pub args_sha256: String,
+    pub side_effect: String,
+    pub status: ToolEffectStatus,
+    /// The recorded tool result: set for `committed`, and for `failed` since 0.3.1.
+    pub result_envelope_json: Option<serde_json::Value>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FinishToolEffectCmd {
     pub tenant_id: String,

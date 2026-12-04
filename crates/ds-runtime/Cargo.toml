@@ -10,7 +10,7 @@ repository.workspace = true
 name = "ds_runtime"
 
 [dependencies]
-ds-kernel = { package = "deepstrike-kernel", path = "../ds-kernel", version = "0.3.0" }
+ds-kernel = { package = "deepstrike-kernel", path = "../ds-kernel", version = "0.3.1" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

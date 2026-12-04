@@ -46,6 +46,37 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+## Conversations, Images and Streaming (since 0.3.1)
+
+```python
+from deepstrike import attachment, run_agent, stream_agent, tool, tool_result
+
+# Continue an earlier conversation, and send an image with the goal.
+outcome = await run_agent(
+    editor,
+    "Does this screenshot match the release note?",
+    history=[
+        {"role": "user", "content": "What shipped in R17?"},
+        {"role": "assistant", "content": "Offline search, on May 8."},
+    ],
+    attachments=[attachment("image/png", open("screen.png", "rb").read())],
+)
+
+
+# A tool can return images (or PDFs) next to its text.
+@tool("screenshot", "Capture the current page.")
+async def screenshot(args: dict):
+    return tool_result("Captured.", [attachment("image/png", await capture())])
+
+
+# With an event listener, the provider streams: `provider_delta` carries text as it arrives.
+async for ev in stream_agent(editor, "Write the brief."):
+    if ev["type"] == "provider_delta" and ev["delta"]["type"] == "text":
+        print(ev["delta"]["text"], end="", flush=True)
+```
+
+With a blob store, attachment bytes go to the blob store and runs keep only references. The built-in providers are `OpenAIProvider` (Chat Completions and compatible endpoints), `OpenAIResponsesProvider`, `AnthropicProvider` and `GeminiProvider`. All accept `max_tokens`, `extra_body`, `headers` and `retry`. `OpenAIProvider` sends `max_tokens` as `max_completion_tokens` to api.openai.com (`max_tokens_param` overrides it). It also sends a thinking model's `reasoning_content` (DeepSeek, Kimi, GLM, Qwen) back with the turn that produced it. `AnthropicProvider` caches the system prompt and the conversation so far (`prompt_cache=False` turns it off).
+
 ## Capabilities
 
 - **Host `AgentRuntime` & Pluggable Storage**: `storage = open_local_storage("./.deepstrike")` + `runtime = create_runtime(store=storage.store, blob_store=storage.blob_store)` + `mounted = runtime.mount(editor)` cleanly decouples stateless `AgentSpec` definitions from `SqliteAgentStore` / `LocalFsBlobStore` lifecycle, plus `durable_flow(...)`.

@@ -23,6 +23,8 @@ fn tool_schema(name: &str) -> ToolSchema {
 
 fn base_config() -> RunConfig {
     RunConfig {
+        goal_attachments: Vec::new(),
+        history: Vec::new(),
         run_id: "run-1".into(),
         goal: "Verify kernel invariants".into(),
         system_prompt: "You are a precise assistant.".into(),
@@ -190,6 +192,7 @@ fn mixed_turn_parallel_effects_commit_in_exact_call_order() {
             KernelInput::ToolResults {
                 effect_id: eff_exec.unwrap(),
                 results: vec![ToolResultEnvelope::Inline {
+                    attachments: Vec::new(),
                     call_id: "c3".into(),
                     content: "R17 shipped".into(),
                     is_error: false,
@@ -576,6 +579,7 @@ fn suspend_restore_differential_produces_byte_identical_provider_request() {
         suspension_id: susp_a.suspension_id,
         resolution: SuspensionResolution::ExternalToolResult {
             result: ToolResultEnvelope::Inline {
+                attachments: Vec::new(),
                 call_id: "c_job".into(),
                 content: "CI green".into(),
                 is_error: false,
@@ -725,6 +729,7 @@ fn read_result_monotonic_k1_k2_k3_and_compaction_unit_atomicity() {
             KernelInput::ToolResults {
                 effect_id: eff1,
                 results: vec![ToolResultEnvelope::External {
+                    attachments: Vec::new(),
                     call_id: "c_big".into(),
                     handle: ExternalHandle {
                         blob_ref: "blob://default/abc".into(),
@@ -787,6 +792,7 @@ fn read_result_monotonic_k1_k2_k3_and_compaction_unit_atomicity() {
             KernelInput::ToolResults {
                 effect_id: eff2,
                 results: vec![ToolResultEnvelope::Inline {
+                    attachments: Vec::new(),
                     call_id: "c_heavy".into(),
                     content: "heavy payload ".repeat(120),
                     is_error: false,
@@ -940,6 +946,7 @@ fn suspend_after_reported_usage() -> (RunKernel, ds_kernel::SuspensionId) {
             KernelInput::ToolResults {
                 effect_id: o2.effects[0].effect_id.clone(),
                 results: vec![ToolResultEnvelope::Inline {
+                    attachments: Vec::new(),
                     call_id: "c_search".into(),
                     content: "log line ".repeat(300),
                     is_error: false,
@@ -1003,6 +1010,7 @@ fn approve_and_finish_tools(k: &mut RunKernel, susp_id: ds_kernel::SuspensionId)
         KernelInput::ToolResults {
             effect_id: exec.effects[0].effect_id.clone(),
             results: vec![ToolResultEnvelope::Inline {
+                attachments: Vec::new(),
                 call_id: "c_mail".into(),
                 content: "sent".into(),
                 is_error: false,
@@ -1116,6 +1124,7 @@ fn settle_mixed_turn(k: &mut RunKernel, dispatched: &StepOutput) -> StepOutput {
                 results: calls
                     .iter()
                     .map(|c| ToolResultEnvelope::Inline {
+                        attachments: Vec::new(),
                         call_id: c.call.id.clone(),
                         content: format!("{} done", c.call.name),
                         is_error: false,

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import uuid
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from .driver import DriveRunContext, drive_run
 from .native import (
@@ -16,7 +16,28 @@ from .native import (
     now_ms,
 )
 from .providers import LLMProvider
+from .subagents import SubagentCoordinator, create_subagent_tools
 from .tools import ToolDef, ToolRegistry, create_always_on_tools
+
+if TYPE_CHECKING:
+    from .facade import AgentSpec
+
+#: ``on_error(err, info)`` of a background loop. ``info["phase"]`` is ``"poll"`` (reading due
+#: timers, suspensions or wakeups), ``"run"`` (running a wakeup) or ``"deliver"`` (delivering an
+#: outbox message); ``info`` also carries ``agent_id`` and, for ``deliver``, ``message_id``.
+BackgroundErrorHandler = Callable[[BaseException, dict[str, Any]], None]
+
+
+def report_background_error(
+    on_error: BackgroundErrorHandler | None, err: BaseException, info: dict[str, Any]
+) -> None:
+    """Hand an error of a background loop to ``on_error``; an error it raises itself is dropped."""
+    if on_error is None:
+        return
+    try:
+        on_error(err, info)
+    except Exception:  # noqa: BLE001 - the loop must keep running
+        pass
 
 
 DEFAULT_OUTBOX_POLICY: dict[str, Any] = host_merge_outbox_policy(None)
@@ -67,7 +88,16 @@ class AlwaysOnWorker:
         risk_classifier_timeout_s: float = 5.0,
         default_tool_timeout_s: float | None = None,
         max_run_wall_s: float | None = None,
+        max_turns: int | None = None,
+        inline_limit_bytes: int = 8192,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        poll_control: Callable[[dict[str, Any]], Any] | None = None,
+        on_memory_proposal: Callable[[dict[str, Any]], Any] | None = None,
+        subagents: list[AgentSpec] | None = None,
+        delegation: dict[str, Any] | None = None,
+        shared_memory_agent_id: str | None = None,
+        on_child_runs_suspended: Callable[[dict[str, Any]], Any] | None = None,
+        on_wakeup_complete: Callable[[dict[str, Any], dict[str, Any]], Any] | None = None,
         cancel_event: asyncio.Event | None = None,
         should_wake: Callable[[dict[str, Any]], Any] | None = None,
         deliver: Callable[[dict[str, Any]], Any] | None = None,
@@ -76,7 +106,12 @@ class AlwaysOnWorker:
         poll_interval_s: float = 0.5,
         approval_channel: str = "approval_ui",
         now_fn: Callable[[], int] = now_ms,
+        on_error: BackgroundErrorHandler | None = None,
     ) -> None:
+        """``on_error(err, info)`` is called when the background loop (:meth:`start`) fails to run
+        a wakeup, or ``deliver`` fails. The loop keeps going either way: a failed wakeup is
+        retried, a failed delivery is retried after a minute."""
+        self._on_error = on_error
         self._tenant_id = tenant_id
         self._agent_id = agent_id
         self._worker_id = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
@@ -93,7 +128,16 @@ class AlwaysOnWorker:
         self._risk_classifier_timeout_s = risk_classifier_timeout_s
         self._default_tool_timeout_s = default_tool_timeout_s
         self._max_run_wall_s = max_run_wall_s
+        self._max_turns = max_turns
+        self._inline_limit_bytes = inline_limit_bytes
         self._on_event = on_event
+        self._poll_control = poll_control
+        self._on_memory_proposal = on_memory_proposal
+        self._subagents = list(subagents or [])
+        self._delegation = delegation
+        self._shared_memory_agent_id = shared_memory_agent_id
+        self._on_child_runs_suspended = on_child_runs_suspended
+        self._on_wakeup_complete = on_wakeup_complete
         self._cancel_event = cancel_event
         self._should_wake = should_wake
         self._deliver = deliver
@@ -182,7 +226,25 @@ class AlwaysOnWorker:
                 )
             else:
                 outcome = await self._execute_wakeup(batch, acked_ids, clock, ensure_lease_held)
-                if outcome["status"] != "suspended":
+                if outcome["status"] == "suspended":
+                    sk = outcome.get("suspension_kind") or {}
+                    if sk.get("kind") == "child_runs" and self._on_child_runs_suspended is not None:
+                        r = self._on_child_runs_suspended(
+                            {
+                                "run_id": outcome["run_id"],
+                                "suspension_id": outcome.get("suspension_id", ""),
+                                "call_id": sk.get("call_id", ""),
+                                "child_run_ids": list(sk.get("child_run_ids") or []),
+                                "wait_mode": sk.get("wait_mode", "all"),
+                            }
+                        )
+                        if inspect.isawaitable(r):
+                            await r
+                else:
+                    if self._on_wakeup_complete is not None:
+                        r = self._on_wakeup_complete(batch, outcome)
+                        if inspect.isawaitable(r):
+                            await r
                     usage = outcome.get("usage") or {}
                     await self._store.complete_run(
                         {
@@ -244,7 +306,12 @@ class AlwaysOnWorker:
                     {"tenant_id": self._tenant_id, "message_id": msg["id"], "now_ms": clock()}
                 )
                 delivered_outbox += 1
-            except Exception:
+            except Exception as err:
+                report_background_error(
+                    self._on_error,
+                    err,
+                    {"phase": "deliver", "agent_id": self._agent_id, "message_id": msg["id"]},
+                )
                 await self._store.mark_outbox_failed(
                     {
                         "tenant_id": self._tenant_id,
@@ -280,30 +347,69 @@ class AlwaysOnWorker:
         always_on_tools = create_always_on_tools(
             self._store, self._tenant_id, self._agent_id, run_id, self._outbox_policy, now_fn=now_fn
         )
-        registry = ToolRegistry([*self._tools, *always_on_tools])
+        base_tools = [*self._tools, *always_on_tools]
+        registry = ToolRegistry(base_tools)
 
         # Only a run that starts from scratch needs memory and skills for its prompt.
         fresh = checkpoint is None and loaded is None
-        memory_index = await self._store.list_memory_index(self._tenant_id, self._agent_id) if fresh else []
+        memory_docs = await self._store.list_memory_documents(self._tenant_id, self._agent_id) if fresh else []
+        shared_id = self._shared_memory_agent_id or (self._delegation or {}).get("shared_memory_agent_id")
+        shared_docs = (
+            await self._store.list_memory_documents(self._tenant_id, shared_id)
+            if fresh and shared_id
+            else []
+        )
         store_skills = await self._store.list_skill_catalog(self._tenant_id, self._agent_id) if fresh else []
         skills = store_skills if store_skills else self._skills
 
-        plan = host_plan_wakeup(
-            {
-                "tenant_id": self._tenant_id,
-                "agent_id": self._agent_id,
-                "batch": batch,
-                "suspension": loaded,
-                "checkpoint": checkpoint,
-                "system_prompt": self._system_prompt,
-                "directives": self._directives,
-                "memory_index": memory_index,
-                "skills": skills,
-                "tools": registry.schemas(),
-                "governance": self._governance or {},
-                "now_ms": now_fn(),
-            }
-        )
+        payload_obj = primary.get("payload_json")
+        if not isinstance(payload_obj, dict):
+            payload_obj = {}
+        group_id = payload_obj.get("group_id") or f"grp:{run_id}"
+        depth = int(payload_obj.get("spawn_depth", 0))
+
+        coordinator: SubagentCoordinator | None = None
+        if self._subagents:
+            is_tainted = bool(
+                (loaded or {}).get("tainted")
+                or payload_obj.get("tainted")
+                or primary.get("source") in ("webhook", "email")
+            )
+            coordinator = SubagentCoordinator(
+                agents=self._subagents,
+                parent_run_id=run_id,
+                parent_agent_id=self._agent_id,
+                tenant_id=self._tenant_id,
+                group_id=group_id,
+                depth=depth,
+                tainted=is_tainted,
+                store=self._store,
+                blob_store=self._blob_store,
+                on_event=self._on_event,
+                parent_cancel_event=self._cancel_event,
+                delegation=self._delegation,
+                now_fn=now_fn,
+            )
+            registry = ToolRegistry([*base_tools, *create_subagent_tools(coordinator)])
+
+        plan_input: dict[str, Any] = {
+            "tenant_id": self._tenant_id,
+            "agent_id": self._agent_id,
+            "batch": batch,
+            "suspension": loaded,
+            "checkpoint": checkpoint,
+            "system_prompt": self._system_prompt,
+            "directives": self._directives,
+            "memory_documents": memory_docs,
+            "shared_memory_documents": shared_docs,
+            "skills": skills,
+            "tools": registry.schemas(),
+            "governance": self._governance or {},
+            "now_ms": now_fn(),
+        }
+        if self._max_turns is not None:
+            plan_input["max_turns"] = self._max_turns
+        plan = host_plan_wakeup(plan_input)
 
         mode: dict[str, Any]
         if plan["mode"] == "start":
@@ -315,31 +421,63 @@ class AlwaysOnWorker:
         else:
             mode = {"checkpoint": plan["snapshot"]}
 
-        return await drive_run(
-            DriveRunContext(
-                tenant_id=self._tenant_id,
-                agent_id=self._agent_id,
-                run_id=plan["run_id"],
-                provider=self._provider,
-                tools=registry,
-                store=self._store,
-                blob_store=self._blob_store,
-                risk_classifier=self._risk_classifier,
-                risk_classifier_timeout_s=self._risk_classifier_timeout_s,
-                default_tool_timeout_s=self._default_tool_timeout_s,
-                max_run_wall_s=self._max_run_wall_s,
-                on_event=self._on_event,
-                trigger_trust=plan["trigger_trust"],
-                tainted=bool(plan["tainted"]),
-                lease=batch["lease"],
-                acked_inbox_ids=acked_ids,
-                approval_channel=self._approval_channel,
-                now_fn=now_fn,
-                ensure_active=ensure_active,
-                cancel_event=self._cancel_event,
-            ),
-            **mode,
+        async def _merged_poll(info: dict[str, Any]) -> list[dict[str, Any]]:
+            cmds: list[dict[str, Any]] = []
+            if self._poll_control is not None:
+                res = self._poll_control(info)
+                if inspect.isawaitable(res):
+                    res = await res
+                if res:
+                    cmds.extend(res)
+            if coordinator is not None:
+                cmds.extend(coordinator.drain_notices())
+            return cmds
+
+        lineage = (
+            {
+                "group_id": group_id,
+                **({"parent_run_id": payload_obj["parent_run_id"]} if isinstance(payload_obj.get("parent_run_id"), str) else {}),
+                "depth": depth,
+                "agent_id": self._agent_id,
+            }
+            if payload_obj.get("group_id")
+            else None
         )
+
+        try:
+            return await drive_run(
+                DriveRunContext(
+                    tenant_id=self._tenant_id,
+                    agent_id=self._agent_id,
+                    run_id=plan["run_id"],
+                    provider=self._provider,
+                    tools=registry,
+                    store=self._store,
+                    blob_store=self._blob_store,
+                    risk_classifier=self._risk_classifier,
+                    risk_classifier_timeout_s=self._risk_classifier_timeout_s,
+                    default_tool_timeout_s=self._default_tool_timeout_s,
+                    max_run_wall_s=self._max_run_wall_s,
+                    on_event=self._on_event,
+                    trigger_trust=plan["trigger_trust"],
+                    tainted=bool(plan["tainted"]),
+                    lease=batch["lease"],
+                    acked_inbox_ids=acked_ids,
+                    approval_channel=self._approval_channel,
+                    inline_limit_bytes=self._inline_limit_bytes,
+                    now_fn=now_fn,
+                    ensure_active=ensure_active,
+                    cancel_event=self._cancel_event,
+                    poll_control=_merged_poll if (coordinator is not None or self._poll_control is not None) else None,
+                    on_memory_proposal=self._on_memory_proposal,
+                    lineage=lineage,
+                    on_prepared_request=coordinator.record_parent_request if coordinator is not None else None,
+                ),
+                **mode,
+            )
+        finally:
+            if coordinator is not None:
+                coordinator.cancel_all("parent_finished")
 
     def start(self) -> None:
         if self._running:
@@ -350,8 +488,9 @@ class AlwaysOnWorker:
             while self._running:
                 try:
                     await self.tick_once()
-                except Exception:
-                    pass
+                except Exception as err:
+                    # The wakeup was nacked and will be retried; the loop keeps running.
+                    report_background_error(self._on_error, err, {"phase": "run", "agent_id": self._agent_id})
                 await asyncio.sleep(self._poll_interval_s)
 
         self._task = asyncio.create_task(_loop())
@@ -385,18 +524,25 @@ class DurableFlowContext:
         self._sem = asyncio.Semaphore(max_concurrent)
         self._now_fn = now_fn
 
-    async def agent(
+    async def _execute_step(
         self,
+        *,
         step_key: str,
         prompt: str,
-        *,
-        system_prompt: str = "You are a focused task agent.",
+        step_agent_id: str,
+        provider: LLMProvider,
+        system_prompt: str,
+        directives: list[str] | None = None,
         tools: list[ToolDef] | None = None,
         governance: dict[str, Any] | None = None,
+        risk_classifier: Callable[[dict[str, Any]], Any] | None = None,
+        max_turns: int | None = None,
+        on_memory_proposal: Callable[[dict[str, Any]], Any] | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
         tainted: bool = False,
     ) -> dict[str, Any]:
         registry = ToolRegistry(tools or [])
-        model_id = getattr(self._provider, "model_id", None) or getattr(self._provider, "model", None) or ""
+        model_id = getattr(provider, "model_id", None) or getattr(provider, "model", None) or ""
         digest = host_compute_step_digest(
             {
                 "step_key": step_key,
@@ -415,7 +561,7 @@ class DurableFlowContext:
                     "tenant_id": self._tenant_id,
                     "group_id": self._group_id,
                     "run_id": run_id,
-                    "agent_id": self._agent_id,
+                    "agent_id": step_agent_id,
                     "parent_run_id": None,
                     "spawn_depth": 1,
                     "parent_tainted": tainted,
@@ -425,27 +571,36 @@ class DurableFlowContext:
                 }
             )
             if "MemoHit" in slot:
-                return {"output": slot["MemoHit"]["output_json"].get("output", ""), "memo_hit": True}
+                return {"output": slot["MemoHit"]["output_json"].get("output", ""), "memo_hit": True, "run_id": run_id}
+
+            cfg: dict[str, Any] = {
+                "run_id": run_id,
+                "goal": prompt,
+                "system_prompt": system_prompt,
+                "directives": list(directives or []),
+                "tools": registry.schemas(),
+                **({"governance": governance} if governance is not None else {}),
+            }
+            if max_turns:
+                cfg["budget"] = {"max_turns": max_turns}
 
             outcome = await drive_run(
                 DriveRunContext(
                     tenant_id=self._tenant_id,
-                    agent_id=self._agent_id,
+                    agent_id=step_agent_id,
                     run_id=run_id,
-                    provider=self._provider,
+                    provider=provider,
                     tools=registry,
                     store=self._store,
                     blob_store=self._blob_store,
+                    risk_classifier=risk_classifier,
+                    on_event=on_event,
+                    on_memory_proposal=on_memory_proposal,
+                    lineage={"group_id": self._group_id, "depth": 1, "agent_id": step_agent_id},
                     tainted=bool(slot["Admitted"]["tainted"]),
                     now_fn=self._now_fn,
                 ),
-                config={
-                    "run_id": run_id,
-                    "goal": prompt,
-                    "system_prompt": system_prompt,
-                    "tools": registry.schemas(),
-                    **({"governance": governance} if governance is not None else {}),
-                },
+                config=cfg,
             )
             if outcome["status"] == "suspended":
                 raise FlowSuspendedError(
@@ -472,7 +627,54 @@ class DurableFlowContext:
             )
             if outcome["status"] != "completed":
                 raise RuntimeError(f"durable_flow step '{step_key}' failed: {outcome.get('reason')}")
-            return {"output": out_text, "memo_hit": False}
+            return {"output": out_text, "memo_hit": False, "run_id": run_id}
+
+    async def agent(
+        self,
+        step_key: str,
+        prompt: str,
+        *,
+        system_prompt: str = "You are a focused task agent.",
+        tools: list[ToolDef] | None = None,
+        governance: dict[str, Any] | None = None,
+        tainted: bool = False,
+    ) -> dict[str, Any]:
+        res = await self._execute_step(
+            step_key=step_key,
+            prompt=prompt,
+            step_agent_id=self._agent_id,
+            provider=self._provider,
+            system_prompt=system_prompt,
+            tools=tools,
+            governance=governance,
+            tainted=tainted,
+        )
+        return {"output": res["output"], "memo_hit": res["memo_hit"]}
+
+    async def run(
+        self,
+        step_key: str,
+        agent: AgentSpec,
+        prompt: str,
+        *,
+        tainted: bool = False,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        return await self._execute_step(
+            step_key=step_key,
+            prompt=prompt,
+            step_agent_id=agent.id,
+            provider=agent.model or self._provider,
+            system_prompt=agent.system_prompt,
+            directives=agent.directives,
+            tools=agent.tools,
+            governance=agent.governance,
+            risk_classifier=agent.risk_classifier,
+            max_turns=agent.max_turns,
+            on_memory_proposal=agent.on_memory_proposal,
+            on_event=on_event or agent.on_event,
+            tainted=tainted,
+        )
 
     async def parallel(self, items: list[Any], fn: Callable[[Any, int], Any]) -> list[Any]:
         return list(await asyncio.gather(*(fn(item, idx) for idx, item in enumerate(items))))

@@ -1,7 +1,8 @@
 name: Release Node.js SDK
 
 # Publishes @deepstrike/sdk and its native addon, one npm package per platform
-# (@deepstrike/core-<platform>, installed as an optional dependency of the SDK).
+# (@deepstrike/core-<platform>, installed as an optional dependency of the SDK), then the add-on
+# packages that build on the SDK: @deepstrike/store-postgres and @deepstrike/workgraph.
 #
 # - push of a v* tag on main: build, smoke-test and publish;
 # - workflow_dispatch on a v* tag with `publish`: the same, to finish an interrupted release;
@@ -25,7 +26,10 @@ on:
       - "scripts/add-native-optional-deps.mjs"
       - "scripts/publish-npm-package.mjs"
       - "scripts/smoke/node-sdk.mjs"
+      - "scripts/smoke/node-packages.mjs"
       - "sdks/typescript/package.json"
+      - "packages/store-postgres/package.json"
+      - "packages/workgraph/package.json"
       - "sdks/typescript/npm/**"
       - "crates/ds-bindings-node/**"
       - "crates/ds-store-sqlite/Cargo.toml"
@@ -140,10 +144,12 @@ jobs:
             cp LICENSE "$dir/LICENSE"
           done
 
-      - name: Build @deepstrike/sdk
+      - name: Build @deepstrike/sdk and the add-on packages
         run: |
           npm ci --ignore-scripts
           ./node_modules/.bin/tsc -p sdks/typescript/tsconfig.json
+          ./node_modules/.bin/tsc -p packages/store-postgres/tsconfig.json
+          ./node_modules/.bin/tsc -p packages/workgraph/tsconfig.json
           node scripts/add-native-optional-deps.mjs
 
       - name: Pack
@@ -153,6 +159,7 @@ jobs:
           mkdir -p packs
           npm pack ./sdks/typescript --pack-destination packs
           for dir in sdks/typescript/npm/*/; do npm pack "$dir" --pack-destination packs; done
+          npm pack ./packages/store-postgres ./packages/workgraph --pack-destination packs
           ls -l packs
           # The SDK carries no addon of its own; each platform package carries exactly one.
           # (List first: `tar | grep -q` fails under pipefail when grep exits early.)
@@ -163,6 +170,15 @@ jobs:
           for tgz in packs/deepstrike-core-*.tgz; do
             files="$(tar -tzf "$tgz")"
             grep -qx 'package/ds_native.node' <<<"$files"
+          done
+          # The add-ons ship their schema and reach the SDK by package name, never by repo path.
+          files="$(tar -tzf packs/deepstrike-store-postgres-*.tgz)"
+          grep -qx 'package/schema/001_init.sql' <<<"$files"
+          for tgz in packs/deepstrike-store-postgres-*.tgz packs/deepstrike-workgraph-*.tgz; do
+            dist="$(tar -xzOf "$tgz" --wildcards 'package/dist/*')"
+            if grep -n 'sdks/typescript' <<<"$dist"; then
+              echo "::error::$tgz imports the SDK by repository path"; exit 1
+            fi
           done
 
       - name: Smoke-test the packed SDK (linux-x64-gnu)
@@ -177,6 +193,20 @@ jobs:
             "$GITHUB_WORKSPACE"/packs/deepstrike-core-linux-x64-gnu-*.tgz
           cp "$GITHUB_WORKSPACE/scripts/smoke/node-sdk.mjs" .
           node node-sdk.mjs
+
+      - name: Smoke-test the packed add-on packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/smoke-node-packages"
+          mkdir -p "$app" && cd "$app"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund "$GITHUB_WORKSPACE"/packs/deepstrike-sdk-*.tgz \
+            "$GITHUB_WORKSPACE"/packs/deepstrike-core-linux-x64-gnu-*.tgz \
+            "$GITHUB_WORKSPACE"/packs/deepstrike-store-postgres-*.tgz \
+            "$GITHUB_WORKSPACE"/packs/deepstrike-workgraph-*.tgz
+          cp "$GITHUB_WORKSPACE/scripts/smoke/node-packages.mjs" .
+          node node-packages.mjs
 
       - uses: actions/upload-artifact@v4
         with:
@@ -209,3 +239,13 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         shell: bash
         run: node scripts/publish-npm-package.mjs packs/deepstrike-sdk-*.tgz
+      # After the SDK: the add-ons name it as a peer dependency.
+      - name: Publish @deepstrike/store-postgres and @deepstrike/workgraph
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tgz in packs/deepstrike-store-postgres-*.tgz packs/deepstrike-workgraph-*.tgz; do
+            node scripts/publish-npm-package.mjs "$tgz"
+          done

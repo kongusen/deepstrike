@@ -35,8 +35,37 @@ export type WasmRiskClassifier = (input: {
   sideEffect: string;
 }) => Promise<WasmRiskClassification>;
 
+/** A piece of a provider reply while it streams in (same shape as the Node SDK's `ProviderDelta`). */
+export type WasmProviderDelta =
+  | { type: "text"; text: string }
+  | { type: "reasoning"; text: string }
+  | { type: "tool_call"; index: number; id?: string; name?: string; arguments?: string };
+
 export interface WasmLLMProvider {
-  complete(request: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /**
+   * `options.onDelta` is set when someone listens to the run's events; `options.signal` aborts
+   * when the run is cancelled or times out.
+   */
+  complete(
+    request: Record<string, unknown>,
+    options?: { onDelta?: (delta: WasmProviderDelta) => void; signal?: AbortSignal },
+  ): Promise<Record<string, unknown>>;
+}
+
+/** An attachment (an image or a PDF) as base64 `data`; see the Node SDK's `Attachment`. */
+export interface WasmAttachment {
+  media_type: string;
+  data?: string;
+  blob_ref?: string;
+  name?: string;
+  token_estimate?: number;
+}
+
+const TOOL_RESULT_BRAND = "__ds_tool_result";
+
+/** A tool return value that carries attachments (for example a screenshot) next to its content. */
+export function toolResult(opts: { content: unknown; attachments?: WasmAttachment[] }) {
+  return { [TOOL_RESULT_BRAND]: true as const, content: opts.content, attachments: opts.attachments ?? [] };
 }
 
 type KernelCancelReason =
@@ -159,12 +188,17 @@ export interface WasmDriveContext {
   onEvent?: (event: Record<string, unknown>) => void;
   inlineLimitBytes?: number;
   now?: () => number;
+  pollControl?: (info: {
+    runId: string;
+    turn: number;
+  }) => Array<Record<string, unknown>> | null | undefined | Promise<Array<Record<string, unknown>> | null | undefined>;
 }
 
 async function raceWasmInterrupts<T>(
   work: Promise<T>,
   cancelSignal: AbortSignal | undefined,
   wallDeadline: number | undefined,
+  providerStop?: AbortController,
 ): Promise<{ kind: "ok"; value: T } | { kind: "cancelled"; reason: KernelCancelReason }> {
   if (!cancelSignal && wallDeadline === undefined) {
     return { kind: "ok", value: await work };
@@ -175,14 +209,21 @@ async function raceWasmInterrupts<T>(
     if (cancelSignal) {
       if (cancelSignal.aborted) {
         resolve({ kind: "cancelled", reason: normalizeCancelReason(cancelSignal.reason) });
+        providerStop?.abort(cancelSignal.reason);
         return;
       }
-      onCancel = () => resolve({ kind: "cancelled", reason: normalizeCancelReason(cancelSignal.reason) });
+      onCancel = () => {
+        resolve({ kind: "cancelled", reason: normalizeCancelReason(cancelSignal.reason) });
+        providerStop?.abort(cancelSignal.reason);
+      };
       cancelSignal.addEventListener("abort", onCancel, { once: true });
     }
     if (wallDeadline !== undefined) {
       wallTimer = setTimeout(
-        () => resolve({ kind: "cancelled", reason: "timeout" }),
+        () => {
+          resolve({ kind: "cancelled", reason: "timeout" });
+          providerStop?.abort("timeout");
+        },
         Math.max(0, wallDeadline - Date.now()),
       );
     }
@@ -282,18 +323,38 @@ export async function driveWasmRun(
       }
 
       const blocking = effects.filter((e) => e.effect.type !== "archive_context");
+      // Settle `raceWasmInterrupts` before aborting `providerStop` so a provider rejecting on
+      // `signal` never beats the clean `cancelled` return.
+      const providerStop = new AbortController();
+      const providerSignal = providerStop.signal;
       const raced = await raceWasmInterrupts(
         Promise.all(
           blocking.map(async (env) => {
             const eff = env.effect;
             if (eff.type === "call_provider") {
-              emitWasm(ctx, { type: "provider_called", runId: ctx.runId, turn: eff.turn ?? 0, tsMs: nowFn() });
-              const turn = await ctx.provider.complete(eff);
+              const turnNo = eff.turn ?? 0;
+              emitWasm(ctx, { type: "provider_called", runId: ctx.runId, turn: turnNo, effectId: env.effect_id, tsMs: nowFn() });
+              const { type: _type, ...request } = eff;
+              const turn = await ctx.provider.complete(request, {
+                ...(ctx.onEvent
+                  ? {
+                      onDelta: (delta: WasmProviderDelta) =>
+                        emitWasm(ctx, { type: "provider_delta", runId: ctx.runId, turn: turnNo, effectId: env.effect_id, delta, tsMs: nowFn() }),
+                    }
+                  : {}),
+                ...(providerSignal ? { signal: providerSignal } : {}),
+              });
+              const usage = (turn.usage ?? {}) as Record<string, number | undefined>;
               emitWasm(ctx, {
                 type: "provider_result",
                 runId: ctx.runId,
-                turn: eff.turn ?? 0,
+                turn: turnNo,
+                effectId: env.effect_id,
                 toolCallCount: Array.isArray(turn.tool_calls) ? turn.tool_calls.length : 0,
+                inputTokens: usage.input_tokens,
+                outputTokens: usage.output_tokens,
+                cacheReadTokens: usage.cache_read_tokens,
+                cacheWriteTokens: usage.cache_write_tokens,
                 tsMs: nowFn(),
               });
               return { type: "provider_turn", effect_id: env.effect_id, turn };
@@ -393,7 +454,13 @@ export async function driveWasmRun(
                             }),
                           ])
                         : await execP;
-                    const content = typeof raw === "string" ? raw : JSON.stringify(raw);
+                    const withAttachments =
+                      typeof raw === "object" && raw !== null && (raw as Record<string, unknown>)[TOOL_RESULT_BRAND] === true
+                        ? (raw as { content: unknown; attachments: WasmAttachment[] })
+                        : undefined;
+                    const body = withAttachments ? withAttachments.content : raw;
+                    const content = typeof body === "string" ? body : (JSON.stringify(body) ?? "");
+                    const extra = withAttachments?.attachments.length ? { attachments: withAttachments.attachments } : {};
                     const bytes = textEncoder.encode(content);
                     emitWasm(ctx, {
                       type: "tool_end",
@@ -407,9 +474,9 @@ export async function driveWasmRun(
                     if (ctx.blobStore && bytes.byteLength > inlineLimit) {
                       const handle = await ctx.blobStore.put(tenantId, bytes);
                       const preview = textDecoder.decode(bytes.subarray(0, 512));
-                      return { kind: "external", call_id: call.id, handle: { ...handle, preview }, is_error: false };
+                      return { kind: "external", call_id: call.id, handle: { ...handle, preview }, is_error: false, ...extra };
                     }
-                    return { kind: "inline", call_id: call.id, content, is_error: false };
+                    return { kind: "inline", call_id: call.id, content, is_error: false, ...extra };
                   } catch (err) {
                     emitWasm(ctx, {
                       type: "tool_end",
@@ -439,36 +506,60 @@ export async function driveWasmRun(
               return { type: "tool_results", effect_id: env.effect_id, results };
             }
             if (eff.type === "resource_op") {
+              const started = Date.now();
+              emitWasm(ctx, {
+                type: "resource_op_start",
+                runId: ctx.runId,
+                callId: eff.call_id,
+                op: eff.op,
+                tsMs: nowFn(),
+              });
+              let result: Record<string, unknown>;
               if (eff.op === "read_payload_page" && ctx.blobStore) {
                 const page = await ctx.blobStore.readRange(String(eff.blob_ref), Number(eff.offset), Number(eff.limit));
-                return {
-                  type: "resource_result",
-                  effect_id: env.effect_id,
-                  result: {
-                    op: "payload_page",
-                    call_id: eff.call_id,
-                    content: textDecoder.decode(page.content),
-                    total_bytes: page.total_bytes,
-                    has_more: page.has_more,
-                  },
+                result = {
+                  op: "payload_page",
+                  call_id: eff.call_id,
+                  content: textDecoder.decode(page.content),
+                  total_bytes: page.total_bytes,
+                  has_more: page.has_more,
                 };
+              } else {
+                result = { op: "error", call_id: eff.call_id, message: `unsupported resource_op '${String(eff.op)}' in WASM` };
               }
-              return {
-                type: "resource_result",
-                effect_id: env.effect_id,
-                result: { op: "error", call_id: eff.call_id, message: `unsupported resource_op '${String(eff.op)}' in WASM` },
-              };
+              emitWasm(ctx, {
+                type: "resource_op_end",
+                runId: ctx.runId,
+                callId: eff.call_id,
+                op: eff.op,
+                isError: result.op === "error",
+                durationMs: Date.now() - started,
+                tsMs: nowFn(),
+              });
+              return { type: "resource_result", effect_id: env.effect_id, result };
             }
             throw new Error(`unexpected WASM effect '${String(eff.type)}'`);
           }),
         ),
         ctx.cancelSignal,
         wallDeadline,
+        providerStop,
       );
 
       if (raced.kind === "cancelled") {
         step = kernel.step({ type: "cancel", reason: raced.reason }, nowFn());
         continue;
+      }
+
+      if (ctx.pollControl) {
+        const cmds = await ctx.pollControl({ runId: ctx.runId, turn: kernel.turn() });
+        for (const cmd of cmds ?? []) {
+          const ctrlStep = kernel.step({ type: "host_control", ...cmd }, nowFn());
+          const ctrlObs = (ctrlStep.observations as Array<Record<string, unknown>>) ?? [];
+          for (const obs of ctrlObs) {
+            emitWasm(ctx, { type: "kernel_observation", runId: ctx.runId, observation: obs, tsMs: nowFn() });
+          }
+        }
       }
 
       for (const inp of raced.value) {
@@ -524,6 +615,11 @@ export function createWasmAgent(opts: {
         defaultToolTimeoutMs?: number;
         maxRunWallMs?: number;
         onEvent?: (event: Record<string, unknown>) => void;
+        /** The conversation so far, oldest first (same shape as the Node SDK's `history`). */
+        history?: Array<Record<string, unknown>>;
+        /** Attachments of the goal, inline as base64 `data`. */
+        attachments?: WasmAttachment[];
+        pollControl?: WasmDriveContext["pollControl"];
       },
     ) {
       return driveWasmRun(
@@ -541,12 +637,15 @@ export function createWasmAgent(opts: {
           onEvent: runOpts?.onEvent ?? opts.onEvent,
           cancelSignal: runOpts?.cancelSignal,
           inlineLimitBytes: opts.inlineLimitBytes,
+          pollControl: runOpts?.pollControl,
         },
         {
           mode: "start",
           config: {
             run_id: runId,
             goal,
+            ...(runOpts?.attachments?.length ? { goal_attachments: runOpts.attachments } : {}),
+            ...(runOpts?.history?.length ? { history: runOpts.history } : {}),
             system_prompt: opts.systemPrompt ?? "You are a helpful WebAssembly agent.",
             tools: tools.map((t) => t.schema),
             ...(opts.governance ? { governance: opts.governance } : {}),

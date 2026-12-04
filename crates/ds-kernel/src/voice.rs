@@ -71,13 +71,21 @@ pub fn update_plan_tool_schema() -> ToolSchema {
 pub fn read_result_tool_schema() -> ToolSchema {
     ToolSchema {
         name: READ_RESULT_TOOL_NAME.to_string(),
-        description: "Read a slice of an oversized externalized tool result by call_id or blob_ref.".to_string(),
+        description: "Read a UTF-8 byte range of an oversized externalized tool result by call_id. Offsets and limits are in bytes, not lines.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "call_id": { "type": "string" },
-                "offset": { "type": "integer", "minimum": 0 },
-                "limit": { "type": "integer", "minimum": 1 }
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "0-based UTF-8 byte offset. To continue right after the preview, pass preview_bytes."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Maximum number of bytes to read (e.g. 4096)."
+                }
             },
             "required": ["call_id"]
         }),
@@ -138,8 +146,9 @@ pub fn memory_index_line(id: &str, name: &str, kind: &str, summary: &str) -> Str
 }
 
 pub fn external_result_preview(call_id: &str, byte_len: u64, preview: &str) -> String {
+    let preview_bytes = preview.len();
     format!(
-        "[externalized result call_id={call_id} bytes={byte_len}; use read_result(call_id=\"{call_id}\") to inspect]\n{preview}"
+        "[externalized result call_id={call_id} total_bytes={byte_len} preview_bytes={preview_bytes}; use read_result(call_id=\"{call_id}\", offset={preview_bytes}, limit=4096) to read more]\n{preview}"
     )
 }
 
@@ -207,6 +216,12 @@ pub fn compression_summary_line(archived_units: usize, approx_tokens: u32, tools
 
 pub fn micro_excerpt_marker(tool_name: &str, call_id: &str, original_tokens: u32) -> String {
     format!("[excerpted {tool_name} result call_id={call_id} (~{original_tokens} tokens)]")
+}
+
+/// Appended to a tool result whose attachments micro-compaction removed.
+pub fn attachments_removed_marker(count: usize) -> String {
+    let noun = if count == 1 { "attachment" } else { "attachments" };
+    format!("\n[{count} {noun} removed to save context]")
 }
 
 pub fn render_state_turn(

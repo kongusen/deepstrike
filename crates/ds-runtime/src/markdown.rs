@@ -101,15 +101,15 @@ pub fn mirror_memory_doc_to_dir(
     Ok(())
 }
 
-/// Scan `<base_dir>/{instructions,preferences,active-tasks,comms-history}/*.md` and sync into `AgentStore`.
-pub fn sync_memory_dir_to_store(
-    store: &dyn AgentStore,
+/// Read `<base_dir>/{instructions,preferences,active-tasks,comms-history}/*.md` into the upserts
+/// that sync them into an `AgentStore`, in slot order and file-name order within a slot.
+pub fn scan_memory_dir(
     tenant_id: &str,
     agent_id: &str,
     base_dir: &Path,
     now_ms: u64,
-) -> Result<usize, RuntimeError> {
-    let mut synced = 0usize;
+) -> Result<Vec<UpsertMemoryCmd>, RuntimeError> {
+    let mut out = Vec::new();
     for slot in [
         MemorySlot::Instructions,
         MemorySlot::Preferences,
@@ -138,7 +138,7 @@ pub fn sync_memory_dir_to_store(
             let name = meta.get("name").cloned().unwrap_or(fallback_name);
             let summary = meta.get("summary").cloned().unwrap_or_else(|| name.clone());
             let pinned = meta.get("pinned").is_some_and(|v| v == "true");
-            store.upsert_memory(UpsertMemoryCmd {
+            out.push(UpsertMemoryCmd {
                 tenant_id: tenant_id.to_string(),
                 agent_id: agent_id.to_string(),
                 slot,
@@ -150,25 +150,40 @@ pub fn sync_memory_dir_to_store(
                 updated_by: "human".into(),
                 expected_revision: None,
                 now_ms,
-            })?;
-            synced += 1;
+            });
         }
+    }
+    Ok(out)
+}
+
+/// Scan `<base_dir>/{instructions,preferences,active-tasks,comms-history}/*.md` and sync into `AgentStore`.
+pub fn sync_memory_dir_to_store(
+    store: &dyn AgentStore,
+    tenant_id: &str,
+    agent_id: &str,
+    base_dir: &Path,
+    now_ms: u64,
+) -> Result<usize, RuntimeError> {
+    let cmds = scan_memory_dir(tenant_id, agent_id, base_dir, now_ms)?;
+    let synced = cmds.len();
+    for cmd in cmds {
+        store.upsert_memory(cmd)?;
     }
     Ok(synced)
 }
 
-/// Scan `<skills_dir>/*/SKILL.md` and upsert into `skill_documents`.
-pub fn load_skills_from_dir(
-    store: &dyn AgentStore,
+/// Read `<skills_dir>/*/SKILL.md` into the upserts that load them into `skill_documents`, in
+/// directory-name order.
+pub fn scan_skills_dir(
     tenant_id: &str,
     scope_id: &str,
     skills_dir: &Path,
     now_ms: u64,
-) -> Result<usize, RuntimeError> {
+) -> Result<Vec<UpsertSkillCmd>, RuntimeError> {
     if !skills_dir.exists() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
-    let mut loaded = 0usize;
+    let mut out = Vec::new();
     let mut dirs: Vec<_> = fs::read_dir(skills_dir)?
         .filter_map(Result::ok)
         .map(|e| e.path())
@@ -203,7 +218,7 @@ pub fn load_skills_from_dir(
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(8);
 
-        store.upsert_skill(UpsertSkillCmd {
+        out.push(UpsertSkillCmd {
             tenant_id: tenant_id.to_string(),
             scope_id: scope_id.to_string(),
             name,
@@ -214,8 +229,23 @@ pub fn load_skills_from_dir(
             body_markdown: body,
             enabled: true,
             now_ms,
-        })?;
-        loaded += 1;
+        });
+    }
+    Ok(out)
+}
+
+/// Scan `<skills_dir>/*/SKILL.md` and upsert into `skill_documents`.
+pub fn load_skills_from_dir(
+    store: &dyn AgentStore,
+    tenant_id: &str,
+    scope_id: &str,
+    skills_dir: &Path,
+    now_ms: u64,
+) -> Result<usize, RuntimeError> {
+    let cmds = scan_skills_dir(tenant_id, scope_id, skills_dir, now_ms)?;
+    let loaded = cmds.len();
+    for cmd in cmds {
+        store.upsert_skill(cmd)?;
     }
     Ok(loaded)
 }

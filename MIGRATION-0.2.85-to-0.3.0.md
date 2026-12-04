@@ -5,6 +5,19 @@ repository layout and the stored formats are all new. Nothing translates 0.2.x c
 calls. This guide maps the 0.2.85 concepts to their 0.3.0 equivalents and lists what has no
 equivalent yet. For the design, read `docs/v0.3/RFC-000-architecture-overview.md` first.
 
+**Migrate to 0.3.1 or later, not 0.3.0.** 0.3.1 adds what most 0.2.85 applications still needed:
+
+- conversation history for a run;
+- images and PDFs;
+- provider token streaming;
+- the OpenAI Responses and Gemini providers (TypeScript);
+- `@deepstrike/store-postgres` and `@deepstrike/workgraph` on npm;
+- structured `ProviderError` with automatic retry before streaming, and structured `ToolError`;
+- crash-recovery reconciliation (`listUnresolvedToolEffects` / `resolveToolEffect`), replay of
+  failed irreversible tool calls, `triggerTrust` on `runAgent`, and `onError` on background loops.
+
+The sections below mark these with "Since 0.3.1".
+
 ## Stored state
 
 **0.3.0 cannot read anything 0.2.85 stored.** The crates that read 0.2.x checkpoints, journals,
@@ -26,7 +39,7 @@ session logs and memory stores were removed, and 0.3.0 has no importer. Before y
 | `deepstrike-sdk` crate (`rust/`) | `deepstrike-sdk` (`sdks/rust/`), library `ds_sdk` |
 | `deepstrike-core`, `deepstrike-tokenizer` | `deepstrike-kernel`, `deepstrike-runtime`, `deepstrike-store-sqlite`, `deepstrike-tokenizer` (libraries `ds_kernel`, `ds_runtime`, `ds_store_sqlite`, `ds_tokenizer`) |
 | `@deepstrike/wasm` | `@deepstrike/wasm` (`sdks/wasm/`), new API |
-| — | `@deepstrike/store-postgres`, `@deepstrike/egress-proxy`, `@deepstrike/workgraph`, `@deepstrike/evals` |
+| — | `@deepstrike/store-postgres` and `@deepstrike/workgraph` (on npm since 0.3.1); `@deepstrike/egress-proxy` and `@deepstrike/evals` (in this repository) |
 
 From a checkout, `./scripts/build-native.sh` builds the native addon, the Python extension and
 the WASM modules, and puts each next to its SDK.
@@ -133,6 +146,11 @@ if let RunOutcome::Completed { output, .. } = run_agent(&agent, "What is 17 + 28
 - `streamingTool`, `safeTool` and the `ok` / `fail` envelopes are gone. Return a string or a
   JSON-serializable value, and throw on error.
 
+Since 0.3.1, tools can throw or return `ToolError` with a machine-readable `code` and a `hint`
+(`formatToolError` / `format_tool_error`; `ToolError::new(msg).with_code(...).with_hint(...)` in
+Rust), sending structured JSON `{"message", "code", "hint"}` to the model. Plain errors still
+reach the model as plain text.
+
 ## Providers
 
 0.3.0 ships `OpenAIProvider` (Chat Completions), `AnthropicProvider` and `ReplayProvider` (for
@@ -142,6 +160,29 @@ endpoint with `new OpenAIProvider({ apiKey, model, baseUrl })` (Python: `base_ur
 `OpenAiProvider::new(key, model).with_base_url(url)`). Anything else implements `LLMProvider`:
 one `complete(request)` method that returns `{ content, tool_calls }`.
 
+Since 0.3.1:
+
+- `OpenAIResponsesProvider` and `GeminiProvider` are back, in TypeScript, Python and Rust (Rust:
+  `OpenAiResponsesProvider`, `GeminiProvider`).
+- `OpenAIProvider` sends the token cap as `max_completion_tokens` when it talks to
+  api.openai.com, and as `max_tokens` to other endpoints (`maxTokensParam`; Python
+  `max_tokens_param`; Rust `with_max_completion_tokens`).
+- `OpenAIProvider` sends a thinking model's `reasoning_content` (DeepSeek, Kimi, GLM, Qwen) back
+  on its assistant message, so DeepSeek's thinking mode works with tools.
+- `AnthropicProvider` also caches the conversation before the state turn, not only the system
+  prompt (`promptCache: false`; Python `prompt_cache=False`; Rust `with_prompt_cache(false)`).
+- Every built-in HTTP provider takes `maxTokens`, `extraBody`, `headers`, and `retry` (Python
+  `max_tokens`, `extra_body`, `headers`, `retry`; Rust `with_max_tokens`, `with_extra_body`,
+  `with_header`, `with_retry`, `without_retry`).
+- Built-in HTTP providers raise/return `ProviderError` (`kind`, `retryable`, `httpStatus`,
+  `providerCode`, `retryAfterMs`; Rust `SdkError::ProviderCall(ProviderError)`), and
+  automatically retry retryable failures (429, 5xx except 501, transport errors) before any output
+  has streamed. Custom providers can map arbitrary failures with `classifyProviderError` (Python
+  `classify_provider_error`, Rust `ProviderError::classify`).
+- Images and PDFs reach the model. Pass them with `attachments` on the goal, or return them from
+  a tool with `toolResult({ content, attachments })`. Build each one with `attachment(mediaType,
+  bytes)`.
+
 ## Sessions and memory
 
 There are no sessions (`session_id`, `agent.session(...)`, `AgentSession`). A run does not carry
@@ -149,6 +190,13 @@ its conversation into the next run. Long-lived state lives in the store as memor
 (`upsertMemory`); a run started by the runtime sees their index, and the model opens a document
 with the `memory_read` tool. An agent that needs to remember between runs is mounted on an
 `AgentRuntime` (below), not called again with the same session id.
+
+Since 0.3.1, a run can continue a conversation the host kept: pass the earlier messages as
+`history` (`runAgent(agent, goal, { history })`, Python `history=`, Rust
+`RunAgentOptions::history`, or `"history"` in an inbox payload). This replaces a 0.2.x session
+for a chat-style application. Keep each exchange: the user's goal and the run's output
+(`outcome.output`). Pass them back with the next goal as `user` and `assistant` messages, oldest
+first.
 
 ## Storage, Always-On agents and approvals
 
@@ -184,6 +232,15 @@ Without a store, the suspended outcome carries the only copy of the run's `snaps
 continue with `resumeAgent(editor, { runId, snapshot, suspensionId, resolution })`, where
 `resolution` comes from `approvalResolution(outcome.suspensionKind, { approved, responder })`.
 
+Since 0.3.1:
+
+- `createRuntime` and `AlwaysOnWorker` accept an `onError` callback (Python `on_error`, Rust
+  `AgentRuntime::with_on_error` / `AlwaysOnWorkerOptions.on_error`) for `poll`, `run`, and
+  `deliver` errors in background loops.
+- `runAgent`, `streamAgent`, and `resumeAgent` accept `triggerTrust: "trusted" | "untrusted_external"`
+  (Python `trigger_trust`, Rust `RunAgentOptions.trigger_trust`) to mark runs triggered by external
+  input as tainted for the risk classifier and checkpoints.
+
 ## Workflows and multi-agent
 
 `createWorkflow`, dynamic workflows (`ctx.agent`, `ctx.parallel`), `run_fanout` and handoffs have
@@ -197,8 +254,12 @@ no direct equivalent. 0.3.0 offers:
 
 `RunEvent` reports a run's lifecycle: `run_started`, `provider_called`, `provider_result`,
 `tool_start`, `tool_end`, `suspended`, `kernel_observation` and `run_finished`. Pass `onEvent` /
-`on_event`, iterate `streamAgent`, or export spans with `createOtelEventSink`. Token streaming and
-the 0.2.x session-event vocabulary (`SessionEvent`) are gone.
+`on_event`, iterate `streamAgent`, or export spans with `createOtelEventSink`. The 0.2.x
+session-event vocabulary (`SessionEvent`) is gone.
+
+Since 0.3.1, token streaming is back. With an event callback, the built-in providers stream, and
+`provider_delta` events carry the text, the reasoning and the tool-call pieces as they arrive.
+`provider_result` also reports prompt-cache tokens.
 
 ## Crash recovery
 
@@ -209,6 +270,15 @@ rejected. Another worker retries the wakeup under the same run id. Before an irr
 runs, the run saves a checkpoint, so the retry continues from it. A call that had committed is
 replayed from the journal; a call whose outcome is unknown returns `[EFFECT_OUTCOME_UNKNOWN]` to
 the model and does not run again. 0.3.0 has no API to settle an unknown call afterwards.
+
+Since 0.3.1:
+
+- A failed irreversible tool call records its error envelope in the journal and replays that error
+  on retry instead of running the tool again.
+- `listUnresolvedToolEffects` and `resolveToolEffect` (Python `list_unresolved_tool_effects` /
+  `resolve_tool_effect`, Rust `list_unresolved_tool_effects` / `resolve_tool_effect`) list
+  unresolved `intent` calls and record a `committed` or `failed` outcome so a later retry replays
+  that result instead of `[EFFECT_OUTCOME_UNKNOWN]`.
 
 ## Custom stores
 
@@ -222,6 +292,14 @@ wrote one against a pre-release v0.3 build (the `v0.3` branch), it must also:
 - implement `claimNextReadyWakeup`, `beginToolEffect`, `finishToolEffect`, `saveRunCheckpoint`
   and `loadRunCheckpoint`;
 - make `createRun` idempotent, and let `commitSuspension` insert a run that does not exist yet.
+
+Since 0.3.1, stores can also implement the optional `listToolEffects` (`AgentStore::list_tool_effects`
+in Rust) and persist/replay `result_envelope_json` on `failed` tool-effect rows. In TypeScript,
+custom stores can share the Rust core's cron, outbox, and directory-scanning rules via
+`hostCronNextFireAfter`, `hostDecideOutbox`, `hostScanMemoryDir`, and `hostScanSkillsDir`.
+`PostgresAgentStore.migrate()` upgrades 0.3.0 schemas with `seq` columns for FIFO ordering, and
+`npm run test:pg` (`packages/store-postgres/tests/conformance.test.mjs`) verifies parity against a
+real PostgreSQL instance.
 
 In Rust, `SqliteAgentStore` moved from `ds_runtime::store` to the `deepstrike-store-sqlite` crate
 (library `ds_store_sqlite`; re-exported as `ds_sdk::ds_store_sqlite` with the default `sqlite`

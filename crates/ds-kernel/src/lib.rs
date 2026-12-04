@@ -9,8 +9,8 @@ pub mod state_machine;
 pub mod voice;
 
 pub use abi::{
-    ApprovalDecision, ApprovalRequestItem, ArchiveBatch, AuthorizedToolCall, BudgetConfig,
-    BudgetUsage, CancelReason, ContextConfig, EffectEnvelope, EffectId, ExternalHandle,
+    ApprovalDecision, ApprovalRequestItem, ArchiveBatch, Attachment, AuthorizedToolCall, BudgetConfig,
+    BudgetUsage, CancelReason, ContextConfig, DEFAULT_ATTACHMENT_TOKENS, EffectEnvelope, EffectId, ExternalHandle,
     GovernanceConstraint, GovernancePolicy, GovernanceRateLimit, HostControlCommand,
     InitialKnowledgeItem, KERNEL_SNAPSHOT_SCHEMA_VERSION, KernelEffect, KernelFault, KernelInput,
     KernelObservation, KernelSnapshot, MemoryIndexEntry, PermissionAction, PermissionRule,
@@ -20,4 +20,5 @@ pub use abi::{
     TerminationReason, TokenUsage, ToolCall, ToolErrorKind, ToolResultEnvelope, ToolSchema,
     TurnMessage, WaitMode, compiled_tokenizer_id,
 };
+pub use ds_tokenizer::count_tokens;
 pub use state_machine::RunKernel;

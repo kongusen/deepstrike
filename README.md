@@ -16,7 +16,7 @@
 DeepStrike **v0.3.0** is a **dual-timescale Agent OS microkernel & durable Always-On runtime** powered by a single shared Rust core (`ds-kernel` + `ds-runtime`) and thin SDKs across **TypeScript**, **Python**, **Rust**, and **WebAssembly**.
 
 - **Axiom 1 — Dual-Timescale Separation (`Run ≠ Agent`)**: Short-lived bounded `Run`s execute in `ds-kernel` (seconds to minutes); long-lived Always-On `Agent`s sleep at **zero tokens** in `ds-runtime` and wake only on actionable events or schedules.
-- **Axiom 2 — Semantics to Model, Mechanics to Kernel, World to Host (`DEC-13`)**: The model writes `note`s, proposes `propose_memory`, and pulls detail via handles (`skill`, `memory`, `read_result`). The microkernel stays pure, deterministic, and I/O-free (`wasm32`-clean).
+- **Axiom 2 — Semantics to Model, Mechanics to Kernel, World to Host (`DEC-13`)**: The model writes `note`s, proposes `propose_memory`, and pulls detail via handles (`skill`, `memory_read`, `read_result`). The microkernel stays pure, deterministic, and I/O-free (`wasm32`-clean).
 - **Axiom 3 — Zero-Token Waiting (`Suspend / Restore`)**: Every deferred human approval, slow callback, or child wait persists a `2,285 B` snapshot to disk and frees processes cleanly across restarts.
 - **Axiom 4 — Security & Restraint First-Class**: Out-of-sandbox credential injection (`EgressProxy`), fail-closed `RiskClassifier` gating, and a 5-gate Start-Quiet `Outbox`.
 

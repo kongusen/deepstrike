@@ -1,17 +1,22 @@
 //! Deterministic, zero-I/O host planning logic shared across TypeScript, Python, Rust, and WASM.
 
 use ds_kernel::{
-    ApprovalDecision, BudgetConfig, ContextConfig, GovernancePolicy, InitialKnowledgeItem,
+    ApprovalDecision, Attachment, BudgetConfig, ContextConfig, GovernancePolicy, InitialKnowledgeItem,
     KernelInput, MemoryIndexEntry, PromptBudgetConfig, RepeatFuseConfig, RunConfig, SkillMetadata,
     SuspensionKind, SuspensionResolution, ToolErrorKind, ToolResultEnvelope, ToolSchema,
+    TurnMessage,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::types::{
-    BeginToolEffectCmd, ClaimWakeupCmd, CreateRunCmd, LoadedSuspension, OutboxPolicy,
+    BeginToolEffectCmd, ClaimWakeupCmd, CreateRunCmd, LoadedSuspension, MemoryDocument, OutboxPolicy,
     PushInboxCmd, QuietHoursConfig, RunCheckpoint, RuntimeError, WakeupBatch,
 };
+
+/// Maximum total markdown bytes of `pinned` memory documents inlined into `initial_knowledge`
+/// when planning a wakeup. Pinned memories beyond this budget fall back to index entries.
+pub const PINNED_MEMORY_INLINE_BUDGET_BYTES: usize = 16_384;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct PartialOutboxPolicy {
@@ -84,6 +89,29 @@ pub fn format_wakeup_goal(batch: &WakeupBatch) -> String {
     )
 }
 
+/// Attachments and earlier conversation that an inbox event carries next to its `goal`
+/// (`{ "goal": ..., "attachments": [...], "history": [...] }`).
+pub fn wakeup_conversation(
+    batch: &WakeupBatch,
+) -> Result<(Vec<Attachment>, Vec<TurnMessage>), RuntimeError> {
+    let payload = &batch.primary.payload_json;
+    if payload.get("goal").and_then(|v| v.as_str()).is_none() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let attachments = match payload.get("attachments") {
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| {
+            RuntimeError::InvalidInput(format!("inbox payload 'attachments': {e}"))
+        })?,
+        _ => Vec::new(),
+    };
+    let history = match payload.get("history") {
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+            .map_err(|e| RuntimeError::InvalidInput(format!("inbox payload 'history': {e}")))?,
+        _ => Vec::new(),
+    };
+    Ok((attachments, history))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlanWakeupInput {
     pub tenant_id: String,
@@ -100,13 +128,21 @@ pub struct PlanWakeupInput {
     #[serde(default)]
     pub directives: Vec<String>,
     #[serde(default)]
+    pub initial_knowledge: Vec<InitialKnowledgeItem>,
+    #[serde(default)]
     pub memory_index: Vec<MemoryIndexEntry>,
+    #[serde(default)]
+    pub memory_documents: Vec<MemoryDocument>,
+    #[serde(default)]
+    pub shared_memory_documents: Vec<MemoryDocument>,
     #[serde(default)]
     pub skills: Vec<SkillMetadata>,
     #[serde(default)]
     pub tools: Vec<ToolSchema>,
     #[serde(default)]
     pub governance: GovernancePolicy,
+    #[serde(default)]
+    pub max_turns: Option<u32>,
     #[serde(default)]
     pub now_ms: u64,
 }
@@ -203,6 +239,26 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
             let result: ToolResultEnvelope = serde_json::from_value(ext_val.clone())
                 .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
             SuspensionResolution::ExternalToolResult { result }
+        } else if let Some(cr_val) = p.get("child_runs_result") {
+            let call_id = cr_val
+                .get("call_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| RuntimeError::InvalidInput("child_runs_result missing call_id".into()))?
+                .to_string();
+            let output = cr_val
+                .get("output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let is_error = cr_val
+                .get("is_error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            SuspensionResolution::ChildRunsResult {
+                call_id,
+                output,
+                is_error,
+            }
         } else {
             return Err(RuntimeError::InvalidInput(format!(
                 "unsupported suspension_resolved payload for '{susp_id}'"
@@ -224,40 +280,93 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
 
     let run_id = derive_wakeup_run_id(&input.batch);
     let goal = format_wakeup_goal(&input.batch);
+    let (goal_attachments, history) = wakeup_conversation(&input.batch)?;
+    let payload = &input.batch.primary.payload_json;
+    let group_id = payload
+        .get("group_id")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let parent_run_id = payload
+        .get("parent_run_id")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let spawn_depth = payload
+        .get("spawn_depth")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let payload_tainted = payload
+        .get("tainted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let effective_tainted = untrusted || payload_tainted;
+
     let create_run_cmd = CreateRunCmd {
         tenant_id: input.tenant_id,
         run_id: run_id.clone(),
         agent_id: input.agent_id,
-        group_id: None,
-        parent_run_id: None,
-        spawn_depth: 0,
+        group_id,
+        parent_run_id,
+        spawn_depth,
         thread_id: None,
         step_memo_key: None,
         input_digest: None,
-        tainted: untrusted,
+        tainted: effective_tainted,
         now_ms: input.now_ms,
     };
+    let mut initial_knowledge = input.initial_knowledge;
+    let mut memory_index = input.memory_index;
+    let mut inline_bytes: usize = 0;
+    for (prefix, docs) in [
+        ("memory", &input.memory_documents),
+        ("shared_memory", &input.shared_memory_documents),
+    ] {
+        for doc in docs {
+            let len = doc.body_markdown.len();
+            if doc.pinned && inline_bytes.saturating_add(len) <= PINNED_MEMORY_INLINE_BUDGET_BYTES {
+                inline_bytes = inline_bytes.saturating_add(len);
+                initial_knowledge.push(InitialKnowledgeItem {
+                    key: format!("{prefix}:{}:{}", doc.slot.as_str(), doc.name),
+                    content: format!(
+                        "[MEMORY id={} name={} kind={}]\n{}",
+                        doc.id,
+                        doc.name,
+                        doc.slot.as_str(),
+                        doc.body_markdown
+                    ),
+                    pinned: true,
+                });
+            } else {
+                memory_index.push(doc.to_index_entry());
+            }
+        }
+    }
+    let mut budget = BudgetConfig::default();
+    if let Some(max_turns) = input.max_turns {
+        budget.max_turns = max_turns;
+    }
     let config = RunConfig {
+        goal_attachments,
+        history,
         run_id: run_id.clone(),
         goal,
         system_prompt: input.system_prompt,
         directives: input.directives,
-        initial_knowledge: Vec::<InitialKnowledgeItem>::new(),
-        memory_index: input.memory_index,
+        initial_knowledge,
+        memory_index,
         memory_writes_enabled: true,
         skills: input.skills,
         tools: input.tools,
         exposure_baseline: None,
         governance: input.governance,
         repeat_fuse: RepeatFuseConfig::default(),
-        budget: BudgetConfig::default(),
+        budget,
         context: ContextConfig::default(),
         prompt_budget: PromptBudgetConfig::default(),
     };
     Ok(WakeupPlan::Start {
         run_id,
         trigger_trust,
-        tainted: untrusted,
+        tainted: effective_tainted,
         create_run_cmd,
         config,
     })
@@ -357,6 +466,7 @@ pub fn compute_step_digest(mut input: StepDigestInput) -> String {
 
 pub fn format_effect_unknown_envelope(call_id: &str, tool_name: &str) -> ToolResultEnvelope {
     ToolResultEnvelope::Inline {
+        attachments: Vec::new(),
         call_id: call_id.to_string(),
         content: format!(
             "[EFFECT_OUTCOME_UNKNOWN] Previous attempt crashed or timed out mid-execution for irreversible tool '{tool_name}'. Verify external state before retrying."
@@ -466,10 +576,14 @@ mod tests {
             checkpoint,
             system_prompt: default_sys_prompt(),
             directives: vec![],
+            initial_knowledge: vec![],
             memory_index: vec![],
+            memory_documents: vec![],
+            shared_memory_documents: vec![],
             skills: vec![],
             tools: vec![],
             governance: GovernancePolicy::default(),
+            max_turns: None,
             now_ms: 1_000,
         }
     }
@@ -519,6 +633,30 @@ mod tests {
     }
 
     #[test]
+    fn inbox_goal_carries_attachments_and_history_into_the_run() {
+        let payload = serde_json::json!({
+            "goal": "What changed?",
+            "attachments": [{ "media_type": "image/png", "blob_ref": "blob://a" }],
+            "history": [
+                { "role": "user", "content": "Ship R17." },
+                { "role": "assistant", "content": "Shipped." }
+            ]
+        });
+        let plan = plan_wakeup(plan_input(batch("evt-9", "user", "event", payload), None)).unwrap();
+        let WakeupPlan::Start { config, .. } = plan else {
+            panic!("expected a start plan");
+        };
+        assert_eq!(config.goal, "What changed?");
+        assert_eq!(config.goal_attachments.len(), 1);
+        assert_eq!(config.goal_attachments[0].blob_ref.as_deref(), Some("blob://a"));
+        assert_eq!(config.history.len(), 2);
+
+        let bad = serde_json::json!({ "goal": "x", "history": [{ "role": "robot" }] });
+        let err = plan_wakeup(plan_input(batch("evt-10", "user", "event", bad), None));
+        assert!(matches!(err, Err(RuntimeError::InvalidInput(ref m)) if m.contains("history")), "{err:?}");
+    }
+
+    #[test]
     fn checkpoint_of_another_run_is_rejected() {
         let fresh = batch("evt-2", "user", "event", serde_json::json!({ "goal": "Deploy" }));
         let err = plan_wakeup(plan_input(fresh, Some(checkpoint_for("run:inbox:evt-1", false))));
@@ -551,5 +689,151 @@ mod tests {
         let mut altered_gov = base;
         altered_gov.governance.vetoes = vec!["a".into()];
         assert_ne!(d1, compute_step_digest(altered_gov));
+    }
+
+    #[test]
+    fn pinned_memories_inline_within_budget_and_max_turns_applies() {
+        use crate::types::MemorySlot;
+        let doc = |id: &str, name: &str, pinned: bool, body: String| MemoryDocument {
+            tenant_id: "default".into(),
+            agent_id: "ops".into(),
+            id: id.into(),
+            slot: MemorySlot::Instructions,
+            name: name.into(),
+            summary: format!("summary {name}"),
+            body_markdown: body,
+            revision: 1,
+            pinned,
+            source_run_id: None,
+            updated_by: "human".into(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let mut inp = plan_input(
+            batch("evt-pin", "user", "event", serde_json::json!({ "goal": "Hi" })),
+            None,
+        );
+        inp.max_turns = Some(7);
+        inp.memory_documents = vec![
+            doc("m1", "persona", true, "Always sign as Lin.".into()),
+            doc("m2", "notes", false, "Non-pinned body.".into()),
+            doc("m3", "huge-pinned", true, "x".repeat(PINNED_MEMORY_INLINE_BUDGET_BYTES)),
+        ];
+        let WakeupPlan::Start { config, .. } = plan_wakeup(inp).unwrap() else {
+            panic!("expected start plan");
+        };
+        assert_eq!(config.budget.max_turns, 7);
+        assert_eq!(config.initial_knowledge.len(), 1);
+        assert_eq!(config.initial_knowledge[0].key, "memory:instructions:persona");
+        assert!(config.initial_knowledge[0].content.contains("Always sign as Lin."));
+        assert!(config.initial_knowledge[0].pinned);
+        assert_eq!(config.memory_index.len(), 2);
+        assert_eq!(config.memory_index[0].name, "notes");
+        assert_eq!(config.memory_index[1].name, "huge-pinned");
+    }
+
+    #[test]
+    fn child_runs_result_payload_lineage_and_shared_memory_work() {
+        use crate::types::MemorySlot;
+        use ds_kernel::{RunKernel, SuspensionKind, WaitMode};
+
+        // 1) payload lineage + taint + shared_memory_documents
+        let shared_doc = |id: &str, name: &str, pinned: bool, body: &str| MemoryDocument {
+            tenant_id: "default".into(),
+            agent_id: "shared-team".into(),
+            id: id.into(),
+            slot: MemorySlot::Instructions,
+            name: name.into(),
+            summary: format!("shared {name}"),
+            body_markdown: body.into(),
+            revision: 1,
+            pinned,
+            source_run_id: None,
+            updated_by: "human".into(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let mut inp = plan_input(
+            batch(
+                "evt-peer",
+                "agent",
+                "peer_request",
+                serde_json::json!({
+                    "goal": "Review API",
+                    "group_id": "grp-9",
+                    "parent_run_id": "run-parent",
+                    "spawn_depth": 2,
+                    "tainted": true
+                }),
+            ),
+            None,
+        );
+        inp.shared_memory_documents = vec![
+            shared_doc("sm1", "style", true, "Use concise TypeScript."),
+            shared_doc("sm2", "history", false, "Old discussion"),
+        ];
+        let WakeupPlan::Start {
+            tainted,
+            create_run_cmd,
+            config,
+            ..
+        } = plan_wakeup(inp).unwrap()
+        else {
+            panic!("expected start plan");
+        };
+        assert!(tainted);
+        assert!(create_run_cmd.tainted);
+        assert_eq!(create_run_cmd.group_id.as_deref(), Some("grp-9"));
+        assert_eq!(create_run_cmd.parent_run_id.as_deref(), Some("run-parent"));
+        assert_eq!(create_run_cmd.spawn_depth, 2);
+        assert_eq!(config.initial_knowledge.len(), 1);
+        assert_eq!(config.initial_knowledge[0].key, "shared_memory:instructions:style");
+        assert_eq!(config.memory_index.len(), 1);
+        assert_eq!(config.memory_index[0].name, "history");
+
+        // 2) child_runs_result suspension_resolved resume
+        let (k, _) = RunKernel::start(config, 1).unwrap();
+        let snap = k.snapshot();
+        let susp = LoadedSuspension {
+            tenant_id: "default".into(),
+            run_id: "run-parent".into(),
+            agent_id: "ops".into(),
+            suspension_id: "susp-cr-1".into(),
+            kind: SuspensionKind::ChildRuns {
+                call_id: "call-1".into(),
+                child_run_ids: vec!["child-1".into()],
+                wait_mode: WaitMode::All,
+            },
+            expires_at_ms: None,
+            snapshot: snap,
+            tainted: false,
+        };
+        let mut r_inp = plan_input(
+            batch(
+                "evt-cr-res",
+                "system",
+                "suspension_resolved",
+                serde_json::json!({
+                    "suspension_id": "susp-cr-1",
+                    "child_runs_result": {
+                        "call_id": "call-1",
+                        "output": "peer approved",
+                        "is_error": false
+                    }
+                }),
+            ),
+            None,
+        );
+        r_inp.suspension = Some(susp);
+        let WakeupPlan::Resume { input, .. } = plan_wakeup(r_inp).unwrap() else {
+            panic!("expected resume plan");
+        };
+        assert!(matches!(
+            input,
+            KernelInput::SuspensionResolved {
+                resolution: SuspensionResolution::ChildRunsResult { ref call_id, ref output, is_error: false },
+                ..
+            } if call_id == "call-1" && output == "peer approved"
+        ));
     }
 }

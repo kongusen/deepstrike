@@ -15,7 +15,7 @@ use ds_runtime::store::AgentStore;
 use ds_runtime::{
     AckWakeupCmd, AcquireGroupSlotCmd, AuditEventInput, BeginToolEffectCmd, ClaimOutboxCmd,
     ClaimReadyWakeupCmd, ClaimWakeupCmd, CommitSuspensionCmd, CompleteRunCmd, CreateRunCmd,
-    CreateRunGroupCmd, EnqueueOutboxCmd, FinishToolEffectCmd, MarkOutboxDeliveredCmd,
+    CreateRunGroupCmd, EnqueueOutboxCmd, FinishToolEffectCmd, ListToolEffectsCmd, MarkOutboxDeliveredCmd,
     MarkOutboxFailedCmd, MemorySlot, NackWakeupCmd, PushInboxCmd, RenewLeaseCmd,
     SaveRunCheckpointCmd, UpsertMemoryCmd, UpsertSkillCmd, UpsertTimerCmd,
 };
@@ -37,10 +37,9 @@ fn phase_str(p: RunPhase) -> &'static str {
     }
 }
 
-#[pyclass(unsendable)]
+#[pyclass]
 pub struct NativeRunKernel {
-    inner: RunKernel,
-    initial_step: Option<StepOutput>,
+    inner: std::sync::Mutex<(RunKernel, Option<StepOutput>)>,
 }
 
 #[pymethods]
@@ -50,8 +49,7 @@ impl NativeRunKernel {
         let cfg: RunConfig = serde_json::from_str(config_json).map_err(to_py_err)?;
         let (kernel, out) = RunKernel::start(cfg, now_ms).map_err(to_py_err)?;
         Ok(Self {
-            inner: kernel,
-            initial_step: Some(out),
+            inner: std::sync::Mutex::new((kernel, Some(out))),
         })
     }
 
@@ -60,41 +58,69 @@ impl NativeRunKernel {
         let snap: KernelSnapshot = serde_json::from_str(snapshot_json).map_err(to_py_err)?;
         let kernel = RunKernel::restore(snap).map_err(to_py_err)?;
         Ok(Self {
-            inner: kernel,
-            initial_step: None,
+            inner: std::sync::Mutex::new((kernel, None)),
         })
     }
 
-    fn take_initial_step_json(&mut self) -> PyResult<Option<String>> {
-        match self.initial_step.take() {
+    fn take_initial_step_json(&self) -> PyResult<Option<String>> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("kernel mutex poisoned"))?;
+        match guard.1.take() {
             Some(step) => Ok(Some(serde_json::to_string(&step).map_err(to_py_err)?)),
             None => Ok(None),
         }
     }
 
-    fn step(&mut self, input_json: &str, now_ms: u64) -> PyResult<String> {
+    fn step(&self, input_json: &str, now_ms: u64) -> PyResult<String> {
         let input: KernelInput = serde_json::from_str(input_json).map_err(to_py_err)?;
-        let out = self.inner.step(input, now_ms).map_err(to_py_err)?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("kernel mutex poisoned"))?;
+        let out = guard.0.step(input, now_ms).map_err(to_py_err)?;
         serde_json::to_string(&out).map_err(to_py_err)
     }
 
     fn snapshot_json(&self) -> PyResult<String> {
-        serde_json::to_string(&self.inner.snapshot()).map_err(to_py_err)
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("kernel mutex poisoned"))?;
+        serde_json::to_string(&guard.0.snapshot()).map_err(to_py_err)
     }
 
     /// Re-issues the effects a restored checkpoint is still waiting on (same call ids).
-    fn outstanding_effects_json(&mut self) -> PyResult<String> {
-        let out = self.inner.outstanding_effects().map_err(to_py_err)?;
+    fn outstanding_effects_json(&self) -> PyResult<String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("kernel mutex poisoned"))?;
+        let out = guard.0.outstanding_effects().map_err(to_py_err)?;
         serde_json::to_string(&out).map_err(to_py_err)
     }
 
-    fn phase(&self) -> &'static str {
-        phase_str(self.inner.phase())
+    fn phase(&self) -> PyResult<&'static str> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("kernel mutex poisoned"))?;
+        Ok(phase_str(guard.0.phase()))
     }
 
-    fn turn(&self) -> u32 {
-        self.inner.turn()
+    fn turn(&self) -> PyResult<u32> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("kernel mutex poisoned"))?;
+        Ok(guard.0.turn())
     }
+}
+
+#[pyfunction]
+fn count_tokens(text: &str) -> u32 {
+    ds_kernel::count_tokens(text)
 }
 
 #[pyfunction]
@@ -356,6 +382,14 @@ impl NativeRuntimeStore {
             .map_err(to_py_err)
     }
 
+    fn list_tool_effects(&self, py: Python<'_>, cmd_json: &str) -> PyResult<String> {
+        let cmd: ListToolEffectsCmd = serde_json::from_str(cmd_json).map_err(to_py_err)?;
+        let res = py
+            .allow_threads(|| self.inner.list_tool_effects(cmd))
+            .map_err(to_py_err)?;
+        serde_json::to_string(&res).map_err(to_py_err)
+    }
+
     fn enqueue_outbox(&self, py: Python<'_>, cmd_json: &str) -> PyResult<String> {
         let cmd: EnqueueOutboxCmd = serde_json::from_str(cmd_json).map_err(to_py_err)?;
         let res = py
@@ -586,5 +620,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(host_plan_approval, m)?)?;
     m.add_function(wrap_pyfunction!(host_merge_outbox_policy, m)?)?;
     m.add_function(wrap_pyfunction!(host_compute_step_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(count_tokens, m)?)?;
     Ok(())
 }

@@ -17,8 +17,8 @@ bundled = ["libsqlite3-sys/bundled"]
 
 [dependencies]
 libsqlite3-sys = "0.40"
-ds-kernel = { package = "deepstrike-kernel", path = "../ds-kernel", version = "0.3.0" }
-ds-runtime = { package = "deepstrike-runtime", path = "../ds-runtime", version = "0.3.0" }
+ds-kernel = { package = "deepstrike-kernel", path = "../ds-kernel", version = "0.3.1" }
+ds-runtime = { package = "deepstrike-runtime", path = "../ds-runtime", version = "0.3.1" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

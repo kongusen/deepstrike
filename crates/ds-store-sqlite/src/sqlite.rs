@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 
 use ds_runtime::codec::{NoopCodec, StorageCodec};
 use ds_runtime::cron::next_fire_after;
-use ds_runtime::outbox::{OutboxGateDecision, evaluate_outbox_decision};
+use ds_runtime::outbox::{OutboxDecision, OutboxDecisionInput, decide_outbox};
 use ds_runtime::store::AgentStore;
 use crate::schema::{MIGRATION_V1_SQL, SCHEMA_VERSION};
 use crate::sqlite_ffi::{SqliteConn, SqliteStmt};
@@ -15,10 +15,10 @@ use ds_runtime::types::{
     BeginToolEffectOutcome, ClaimOutboxCmd, ClaimReadyWakeupCmd, ClaimWakeupCmd,
     CommitSuspensionCmd, CompleteRunCmd, CreateRunCmd, CreateRunGroupCmd, EnqueueOutboxCmd,
     ExpiredSuspension, FinishToolEffectCmd, FiredTimer, GroupSlotOutcome, InboxEventRecord,
-    LeaseToken, LoadedSuspension, MarkOutboxDeliveredCmd, MarkOutboxFailedCmd, MemoryDocument,
+    LeaseToken, ListToolEffectsCmd, LoadedSuspension, MarkOutboxDeliveredCmd, MarkOutboxFailedCmd, MemoryDocument,
     MemorySlot, MissedPolicy, NackWakeupCmd, OutboxEnqueueResult, OutboxMessageRecord,
     OutboxPriority, PushInboxCmd, PushInboxResult, RenewLeaseCmd, RunCheckpoint, RunGroupRecord,
-    RuntimeError, SaveRunCheckpointCmd, SkillDocument, TimerKind, TimerLimits, TimerRecord, ToolEffectStatus, UpsertMemoryCmd,
+    RuntimeError, SaveRunCheckpointCmd, SkillDocument, TimerKind, TimerLimits, TimerRecord, ToolEffectRecord, ToolEffectStatus, UpsertMemoryCmd,
     UpsertSkillCmd, UpsertTimerCmd, WakeupBatch,
 };
 
@@ -414,7 +414,7 @@ impl AgentStore for SqliteAgentStore {
                         payload_json, priority, status, attempts, max_attempts, available_at, created_at
                  FROM inbox_events
                  WHERE tenant_id = ?1 AND agent_id = ?2 AND status = 'pending' AND available_at <= ?3
-                 ORDER BY priority DESC, created_at ASC
+                 ORDER BY priority DESC, created_at ASC, rowid ASC
                  LIMIT 1",
             )?;
             sel.bind_text(1, &cmd.tenant_id)?;
@@ -448,7 +448,7 @@ impl AgentStore for SqliteAgentStore {
                  FROM inbox_events
                  WHERE tenant_id = ?1 AND agent_id = ?2 AND status = 'pending'
                    AND coalesce_key = ?3 AND available_at <= ?4 AND id != ?5
-                 ORDER BY created_at ASC",
+                 ORDER BY created_at ASC, rowid ASC",
             )?;
             csel.bind_text(1, &cmd.tenant_id)?;
             csel.bind_text(2, &cmd.agent_id)?;
@@ -530,7 +530,7 @@ impl AgentStore for SqliteAgentStore {
                          (i.status = 'pending' AND i.available_at <= ?2 AND (l.lease_expires_at IS NULL OR l.lease_expires_at <= ?2))
                          OR (i.status = 'claimed' AND l.lease_expires_at IS NOT NULL AND l.lease_expires_at <= ?2)
                        )
-                     ORDER BY i.priority DESC, i.available_at ASC, i.created_at ASC
+                     ORDER BY i.priority DESC, i.available_at ASC, i.created_at ASC, i.rowid ASC
                      LIMIT 1"
                 );
                 let mut sel = conn.prepare(&sql)?;
@@ -804,7 +804,7 @@ impl AgentStore for SqliteAgentStore {
             "SELECT id, tenant_id, agent_id, kind, name, cron_expr, timezone, next_fire_at,
                     payload_json, missed_policy, enabled, created_by, created_at, updated_at
              FROM timers WHERE tenant_id = ?1 AND agent_id = ?2 AND enabled = 1
-             ORDER BY next_fire_at ASC",
+             ORDER BY next_fire_at ASC, created_at ASC, name ASC",
         )?;
         sel.bind_text(1, tenant_id)?;
         sel.bind_text(2, agent_id)?;
@@ -824,7 +824,8 @@ impl AgentStore for SqliteAgentStore {
             let mut sel = conn.prepare(
                 "SELECT id, tenant_id, agent_id, kind, name, cron_expr, timezone, next_fire_at,
                         payload_json, missed_policy, enabled, created_by, created_at, updated_at
-                 FROM timers WHERE enabled = 1 AND next_fire_at <= ?1 ORDER BY next_fire_at ASC",
+                 FROM timers WHERE enabled = 1 AND next_fire_at <= ?1
+                 ORDER BY next_fire_at ASC, created_at ASC, name ASC",
             )?;
             sel.bind_i64(1, now_ms as i64)?;
             while sel.step_row()? {
@@ -1278,6 +1279,17 @@ impl AgentStore for SqliteAgentStore {
                     started_at_ms,
                 })
             }
+            // A failure recorded with its error is replayed: the irreversible tool may have
+            // acted before it failed, so it must not run again under the same call id.
+            ToolEffectStatus::Failed if raw_env.is_some() => {
+                let result_envelope_json: serde_json::Value =
+                    serde_json::from_str(raw_env.as_deref().unwrap_or("null"))
+                        .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
+                tx.commit()?;
+                Ok(BeginToolEffectOutcome::AlreadyCommitted {
+                    result_envelope_json,
+                })
+            }
             ToolEffectStatus::Failed => {
                 let mut upd = conn.prepare(
                     "UPDATE tool_effect_journal
@@ -1329,6 +1341,48 @@ impl AgentStore for SqliteAgentStore {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    fn list_tool_effects(
+        &self,
+        cmd: ListToolEffectsCmd,
+    ) -> Result<Vec<ToolEffectRecord>, RuntimeError> {
+        let conn = self.lock_conn()?;
+        let mut sel = conn.prepare(
+            "SELECT tenant_id, run_id, call_id, tool_name, args_sha256, side_effect, status,
+                    result_envelope_json, created_at, updated_at
+             FROM tool_effect_journal
+             WHERE tenant_id = ?1 AND (?2 IS NULL OR run_id = ?2) AND (?3 IS NULL OR status = ?3)
+             ORDER BY created_at ASC, run_id ASC, call_id ASC
+             LIMIT ?4",
+        )?;
+        sel.bind_text(1, &cmd.tenant_id)?;
+        sel.bind_opt_text(2, cmd.run_id.as_deref())?;
+        sel.bind_opt_text(3, cmd.status.map(ToolEffectStatus::as_str))?;
+        sel.bind_i64(4, cmd.limit as i64)?;
+        let mut out = Vec::new();
+        while sel.step_row()? {
+            let result_envelope_json = match sel.col_opt_text(7) {
+                Some(raw) => Some(
+                    serde_json::from_str(&raw)
+                        .map_err(|e| RuntimeError::Serialization(e.to_string()))?,
+                ),
+                None => None,
+            };
+            out.push(ToolEffectRecord {
+                tenant_id: sel.col_text(0),
+                run_id: sel.col_text(1),
+                call_id: sel.col_text(2),
+                tool_name: sel.col_text(3),
+                args_sha256: sel.col_text(4),
+                side_effect: sel.col_text(5),
+                status: ToolEffectStatus::from_str(&sel.col_text(6))?,
+                result_envelope_json,
+                created_at_ms: sel.col_i64(8) as u64,
+                updated_at_ms: sel.col_i64(9) as u64,
+            });
+        }
+        Ok(out)
     }
 
     fn commit_suspension(&self, cmd: CommitSuspensionCmd) -> Result<(), RuntimeError> {
@@ -1514,7 +1568,8 @@ impl AgentStore for SqliteAgentStore {
                 "SELECT tenant_id, run_id, agent_id, suspension_id
                  FROM runs_and_suspensions
                  WHERE status = 'suspended' AND suspension_expires_at IS NOT NULL
-                   AND suspension_expires_at <= ?1",
+                   AND suspension_expires_at <= ?1
+                 ORDER BY suspension_expires_at ASC, created_at ASC, run_id ASC",
             )?;
             q.bind_i64(1, now_ms as i64)?;
             while q.step_row()? {
@@ -1771,34 +1826,20 @@ impl AgentStore for SqliteAgentStore {
             q.col_i64(0) as u32
         };
 
-        let decision = evaluate_outbox_decision(
-            cmd.priority,
-            cmd.now_ms,
-            &cmd.policy,
-            is_dup,
-            sent_hour,
-            sent_day,
-            cmd.batch_key.as_deref(),
-        );
-
-        let (status, suppression_reason, batch_key, not_before_ms) = match decision {
-            OutboxGateDecision::Suppressed { reason } => (
-                "suppressed".to_string(),
-                Some(reason),
-                cmd.batch_key.clone(),
-                cmd.now_ms,
-            ),
-            OutboxGateDecision::Queued { not_before_ms } => (
-                "queued".to_string(),
-                None,
-                cmd.batch_key.clone(),
-                not_before_ms,
-            ),
-            OutboxGateDecision::Batched {
-                batch_key,
-                not_before_ms,
-            } => ("batched".to_string(), None, Some(batch_key), not_before_ms),
-        };
+        let OutboxDecision {
+            status,
+            suppression_reason,
+            batch_key,
+            not_before_ms,
+        } = decide_outbox(&OutboxDecisionInput {
+            priority: cmd.priority,
+            now_ms: cmd.now_ms,
+            policy: cmd.policy.clone(),
+            is_duplicate_in_window: is_dup,
+            sent_or_queued_last_hour: sent_hour,
+            sent_or_queued_last_day: sent_day,
+            batch_key: cmd.batch_key.clone(),
+        });
 
         let msg_id = uuid::Uuid::new_v4().to_string();
         let meta_str = match cmd.metadata_json {
@@ -1876,7 +1917,7 @@ impl AgentStore for SqliteAgentStore {
                  FROM outbox_messages
                  WHERE tenant_id = ?1 AND agent_id = ?2
                    AND status IN ('queued', 'sending') AND not_before <= ?3
-                 ORDER BY created_at ASC
+                 ORDER BY created_at ASC, rowid ASC
                  LIMIT ?4",
             )?;
             sel.bind_text(1, &cmd.tenant_id)?;
@@ -2046,7 +2087,7 @@ impl AgentStore for SqliteAgentStore {
                     subject, metadata_json, body, status, suppression_reason, not_before,
                     attempts, created_at, sent_at
              FROM outbox_messages WHERE tenant_id = ?1 AND agent_id = ?2
-             ORDER BY created_at ASC",
+             ORDER BY created_at ASC, rowid ASC",
         )?;
         sel.bind_text(1, tenant_id)?;
         sel.bind_text(2, agent_id)?;
@@ -2201,7 +2242,7 @@ impl AgentStore for SqliteAgentStore {
              FROM memory_documents
              WHERE tenant_id = ?1 AND agent_id = ?2 AND deleted_at IS NULL
                AND (LOWER(name) LIKE ?3 OR LOWER(summary) LIKE ?3 OR LOWER(body_markdown) LIKE ?3)
-             ORDER BY pinned DESC, updated_at DESC
+             ORDER BY pinned DESC, updated_at DESC, name ASC
              LIMIT ?4",
         )?;
         sel.bind_text(1, tenant_id)?;

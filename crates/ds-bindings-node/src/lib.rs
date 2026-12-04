@@ -12,12 +12,15 @@ use ds_runtime::host_plan::{
 use ds_runtime::markdown::{load_skills_from_dir, sync_memory_dir_to_store};
 #[cfg(feature = "sqlite")]
 use ds_runtime::store::AgentStore;
+use ds_runtime::cron::next_fire_after;
+use ds_runtime::markdown::{scan_memory_dir, scan_skills_dir};
+use ds_runtime::outbox::{decide_outbox, OutboxDecisionInput};
 use ds_runtime::RuntimeError;
 #[cfg(feature = "sqlite")]
 use ds_runtime::{
     AckWakeupCmd, AcquireGroupSlotCmd, AuditEventInput, BeginToolEffectCmd, ClaimOutboxCmd,
     ClaimReadyWakeupCmd, ClaimWakeupCmd, CommitSuspensionCmd, CompleteRunCmd, CreateRunCmd,
-    CreateRunGroupCmd, EnqueueOutboxCmd, FinishToolEffectCmd, MarkOutboxDeliveredCmd,
+    CreateRunGroupCmd, EnqueueOutboxCmd, FinishToolEffectCmd, ListToolEffectsCmd, MarkOutboxDeliveredCmd,
     MarkOutboxFailedCmd, MemorySlot, NackWakeupCmd, PushInboxCmd, RenewLeaseCmd,
     SaveRunCheckpointCmd, UpsertMemoryCmd, UpsertSkillCmd, UpsertTimerCmd,
 };
@@ -231,6 +234,55 @@ pub fn host_merge_outbox_policy(partial_json: Option<String>) -> Result<String> 
 pub fn host_compute_step_digest(input_json: String) -> Result<String> {
     let input: StepDigestInput = serde_json::from_str(&input_json).map_err(to_napi_err)?;
     Ok(compute_step_digest(input))
+}
+
+#[napi]
+pub fn count_tokens(text: String) -> u32 {
+    ds_kernel::count_tokens(&text)
+}
+
+/// The next fire time of a cron timer strictly after `after_ms`, in UTC ms. Errors with the
+/// store's `invalid input: ...` message when the expression or timezone is invalid.
+#[napi]
+pub fn host_cron_next_fire_after(expr: String, timezone: String, after_ms: i64) -> Result<i64> {
+    let after = u64::try_from(after_ms).map_err(to_napi_err)?;
+    let next = next_fire_after(&expr, &timezone, after).map_err(to_napi_err)?;
+    i64::try_from(next).map_err(to_napi_err)
+}
+
+/// How a store enqueues one outbox message: `{status, suppression_reason, batch_key, not_before_ms}`.
+#[napi]
+pub fn host_decide_outbox(input_json: String) -> Result<String> {
+    let input: OutboxDecisionInput = serde_json::from_str(&input_json).map_err(to_napi_err)?;
+    serde_json::to_string(&decide_outbox(&input)).map_err(to_napi_err)
+}
+
+/// The memory upserts a store applies to sync `<dir>/{instructions,preferences,...}/*.md`.
+#[napi]
+pub fn host_scan_memory_dir(
+    tenant_id: String,
+    agent_id: String,
+    dir_path: String,
+    now_ms: i64,
+) -> Result<String> {
+    let now = u64::try_from(now_ms).map_err(to_napi_err)?;
+    let cmds = scan_memory_dir(&tenant_id, &agent_id, std::path::Path::new(&dir_path), now)
+        .map_err(to_napi_err)?;
+    serde_json::to_string(&cmds).map_err(to_napi_err)
+}
+
+/// The skill upserts a store applies to load `<dir>/*/SKILL.md`.
+#[napi]
+pub fn host_scan_skills_dir(
+    tenant_id: String,
+    scope_id: String,
+    dir_path: String,
+    now_ms: i64,
+) -> Result<String> {
+    let now = u64::try_from(now_ms).map_err(to_napi_err)?;
+    let cmds = scan_skills_dir(&tenant_id, &scope_id, std::path::Path::new(&dir_path), now)
+        .map_err(to_napi_err)?;
+    serde_json::to_string(&cmds).map_err(to_napi_err)
 }
 
 #[cfg(feature = "sqlite")]
@@ -526,6 +578,16 @@ impl NativeRuntimeStore {
         spawn_void(move || {
             let cmd: FinishToolEffectCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             store.finish_tool_effect(cmd).map_err(to_napi_err)
+        })
+    }
+
+    #[napi]
+    pub fn list_tool_effects(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
+        let store = Arc::clone(&self.inner);
+        spawn_blocking(move || {
+            let cmd: ListToolEffectsCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
+            let res = store.list_tool_effects(cmd).map_err(to_napi_err)?;
+            serde_json::to_string(&res).map_err(to_napi_err)
         })
     }
 

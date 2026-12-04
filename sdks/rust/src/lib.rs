@@ -1,43 +1,59 @@
 //! DeepStrike v0.3.0 thin Rust SDK over `ds-kernel` + `ds-runtime`.
 
+pub mod attachments;
 pub mod driver;
 pub mod error;
 pub mod events;
 pub mod facade;
 pub mod provider;
+pub mod provider_error;
 pub mod security;
+pub mod subagents;
 pub mod tool;
 pub mod worker;
 
+pub use attachments::{CHILD_RUNS_PENDING_BRAND, TOOL_RESULT_BRAND, attachment, child_runs_pending, tool_result};
 pub use driver::{
-    CancelToken, DriveMode, DriveRunContext, LeaseGuard, NowFn, RunOutcome, default_now_fn,
-    drive_run,
+    CancelToken, ControlPoller, DriveMode, DriveRunContext, LeaseGuard, MemoryProposal,
+    MemoryProposalDecision, MemoryProposalFn, NowFn, PreparedRequestFn, RunOutcome,
+    default_now_fn, drive_run,
 };
 pub use ds_kernel;
+pub use ds_kernel::{HostControlCommand, WaitMode, count_tokens};
 pub use ds_runtime;
 #[cfg(feature = "sqlite")]
 pub use ds_store_sqlite;
 pub use error::SdkError;
-pub use events::{EventCallback, RunEvent};
+pub use events::{EventCallback, RunEvent, RunLineage};
 #[cfg(feature = "sqlite")]
 pub use facade::{LocalStorage, open_local_storage};
 pub use facade::{
-    AgentRuntime, AgentScheduleSpec, AgentSpec, MountedAgent, RunAgentOptions, resume_agent,
+    AgentRuntime, AgentScheduleSpec, AgentSpec, MountedAgent, ResolveToolEffect, RunAgentOptions,
+    child_runs_resolution, list_unresolved_tool_effects, resolve_tool_effect, resume_agent,
     run_agent,
 };
-pub use provider::{
-    AnthropicProvider, LlmProvider, OpenAiProvider, ReplayProvider, ReplayTurn,
-    normalize_provider_turn, normalize_provider_turn_json,
+pub use subagents::{
+    ChildApprovalFn, ChildApprovalRequest, DelegationPolicy, SubagentContextMode,
+    SubagentCoordinator, SubagentCoordinatorOptions, SubagentMemoryPolicy, SubagentPolicy,
+    create_subagent_tools,
 };
+pub use provider::{
+    AnthropicProvider, DeltaSink, GEMINI_CALL_PREFIX, GeminiProvider, LlmProvider, OpenAiProvider,
+    OpenAiResponsesProvider, ProviderDelta, ReplayProvider, ReplayTurn, normalize_provider_turn,
+    normalize_provider_turn_json, openai_max_tokens_param,
+};
+pub use provider_error::{ProviderError, ProviderErrorKind, ProviderRetry};
 pub use security::{
     RiskClassification, RiskClassifier, RiskClassifierInput, RuleRiskClassifier,
     build_isolated_env,
 };
 pub use tool::{
-    SideEffect, ToolContext, ToolDef, ToolRegistry, TrustTier, create_always_on_tools, fn_tool,
-    format_tool_output_with_blob,
+    SideEffect, ToolContext, ToolDef, ToolError, ToolRegistry, TrustTier, create_always_on_tools,
+    fn_tool,
+    format_tool_output_with_attachments, format_tool_output_with_blob,
 };
 pub use worker::{
-    AlwaysOnWorker, AlwaysOnWorkerOptions, DeliverFn, DurableFlowContext, DurableStepOutput,
-    ShouldWakeFn, TickReport, durable_flow,
+    AlwaysOnWorker, AlwaysOnWorkerOptions, BackgroundErrorFn, BackgroundErrorInfo,
+    BackgroundPhase, DeliverFn, DurableFlowContext, DurableStepOutput, ShouldWakeFn, TickReport,
+    durable_flow,
 };

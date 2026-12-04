@@ -31,12 +31,22 @@ node --test \
   sdks/typescript/tests/worker_safety.test.mjs \
   sdks/typescript/tests/crash_recovery.test.mjs \
   sdks/typescript/tests/host_scenarios.test.mjs \
+  sdks/typescript/tests/conversation_media.test.mjs \
+  sdks/typescript/tests/errors.test.mjs \
+  sdks/typescript/tests/subagents.test.mjs \
   sdks/wasm/tests/wasm_e2e.test.mjs \
   packages/egress-proxy/tests/egress_proxy.test.mjs \
   packages/evals/tests/evals_and_redteam.test.mjs \
   packages/store-postgres/tests/store_postgres.test.mjs \
   packages/workgraph/tests/workgraph.test.mjs \
   benchmarks/tests/benchmarks.test.mjs
+
+if [[ -n "${DEEPSTRIKE_PG_URL:-}" ]]; then
+  echo "Running the PostgreSQL store tests (DEEPSTRIKE_PG_URL is set)..."
+  bash scripts/test-postgres.sh
+else
+  echo "Skipping the PostgreSQL store tests (set DEEPSTRIKE_PG_URL to run them)."
+fi
 
 echo "Running Dual-Track Eval gates..."
 node packages/evals/dist/cli.js

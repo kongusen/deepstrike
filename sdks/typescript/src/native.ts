@@ -38,6 +38,11 @@ interface NativeBinding {
   hostPlanApproval(inputJson: string): string;
   hostMergeOutboxPolicy(partialJson: string | null): string;
   hostComputeStepDigest(inputJson: string): string;
+  countTokens(text: string): number;
+  hostCronNextFireAfter(expr: string, timezone: string, afterMs: number): number;
+  hostDecideOutbox(inputJson: string): string;
+  hostScanMemoryDir(tenantId: string, agentId: string, dirPath: string, nowMs: number): string;
+  hostScanSkillsDir(tenantId: string, scopeId: string, dirPath: string, nowMs: number): string;
 }
 
 interface NativeRunKernelRaw {
@@ -73,6 +78,7 @@ interface NativeRuntimeStoreRaw {
   loadRunCheckpoint(tenantId: string, runId: string): Promise<string | null>;
   beginToolEffect(cmdJson: string): Promise<string>;
   finishToolEffect(cmdJson: string): Promise<void>;
+  listToolEffects(cmdJson: string): Promise<string>;
   enqueueOutbox(cmdJson: string): Promise<string>;
   claimDueOutbox(cmdJson: string): Promise<string>;
   markOutboxDelivered(cmdJson: string): Promise<void>;
@@ -232,10 +238,14 @@ export function hostPlanWakeup(input: {
   checkpoint?: RunCheckpoint | null;
   system_prompt?: string;
   directives?: string[];
+  initial_knowledge?: Array<{ key: string; content: string; pinned?: boolean }>;
   memory_index?: MemoryIndexEntry[];
+  memory_documents?: Array<Record<string, unknown>>;
+  shared_memory_documents?: Array<Record<string, unknown>>;
   skills?: SkillMetadata[];
   tools?: ToolSchema[];
   governance?: GovernancePolicy;
+  max_turns?: number;
   now_ms: number;
 }): WakeupPlan {
   return JSON.parse(loadNative().hostPlanWakeup(JSON.stringify(input))) as WakeupPlan;
@@ -294,6 +304,101 @@ export function hostComputeStepDigest(input: {
   return loadNative().hostComputeStepDigest(JSON.stringify(input));
 }
 
+/** Count tokens in `text` using the compiled kernel tokenizer (`cl100k` by default). */
+export function countTokens(text: string): number {
+  return loadNative().countTokens(text);
+}
+
+/**
+ * The next fire time of a cron timer strictly after `afterMs`, in UTC ms. Throws the store's
+ * `invalid input: ...` error when the expression or timezone is invalid. For `AgentStore`
+ * implementations: `upsertTimer` and `pollDueTimers` schedule cron timers with it.
+ */
+export function hostCronNextFireAfter(expr: string, timezone: string, afterMs: number): number {
+  return loadNative().hostCronNextFireAfter(expr, timezone, afterMs);
+}
+
+export interface OutboxDecisionInput {
+  priority: OutboxPriority;
+  now_ms: number;
+  policy: OutboxPolicy;
+  /** A message with the same dedupe key is queued, sending, batched or sent within the window. */
+  is_duplicate_in_window?: boolean;
+  /** Non-critical messages queued, sending or sent in the last hour. */
+  sent_or_queued_last_hour?: number;
+  /** Non-critical messages queued, sending or sent in the last 24 hours. */
+  sent_or_queued_last_day?: number;
+  batch_key?: string | null;
+}
+
+export interface OutboxDecision {
+  status: "queued" | "batched" | "suppressed";
+  suppression_reason: string | null;
+  batch_key: string | null;
+  not_before_ms: number;
+}
+
+/**
+ * How `enqueueOutbox` stores a message: the dedupe window, the critical bypass, quiet hours and
+ * the hourly and daily budgets, evaluated as the built-in store does. For `AgentStore`
+ * implementations.
+ */
+export function hostDecideOutbox(input: OutboxDecisionInput): OutboxDecision {
+  return JSON.parse(loadNative().hostDecideOutbox(JSON.stringify(input))) as OutboxDecision;
+}
+
+/** One `upsertMemory` command read from a memory directory. */
+export interface ScannedMemoryUpsert {
+  tenant_id: string;
+  agent_id: string;
+  slot: MemorySlot;
+  name: string;
+  summary: string;
+  body_markdown: string;
+  pinned: boolean;
+  source_run_id: string | null;
+  updated_by: string;
+  expected_revision: number | null;
+  now_ms: number;
+}
+
+/** One `upsertSkill` command read from a skills directory. */
+export interface ScannedSkillUpsert {
+  tenant_id: string;
+  scope_id: string;
+  name: string;
+  description: string;
+  when_to_use: string | null;
+  allowed_tools: string[];
+  lease_turns: number;
+  body_markdown: string;
+  enabled: boolean;
+  now_ms: number;
+}
+
+/**
+ * Reads `<dirPath>/{instructions,preferences,active-tasks,comms-history}/*.md` into the upserts
+ * `syncMemoryDir` applies. For `AgentStore` implementations.
+ */
+export function hostScanMemoryDir(
+  tenantId: string,
+  agentId: string,
+  dirPath: string,
+  nowMs: number,
+): ScannedMemoryUpsert[] {
+  return JSON.parse(loadNative().hostScanMemoryDir(tenantId, agentId, dirPath, nowMs)) as ScannedMemoryUpsert[];
+}
+
+/** Reads `<dirPath>/<skill>/SKILL.md` into the upserts `loadSkillsDir` applies. For `AgentStore` implementations. */
+export function hostScanSkillsDir(
+  tenantId: string,
+  scopeId: string,
+  dirPath: string,
+  nowMs: number,
+): ScannedSkillUpsert[] {
+  return JSON.parse(loadNative().hostScanSkillsDir(tenantId, scopeId, dirPath, nowMs)) as ScannedSkillUpsert[];
+}
+
 export interface BlobStore {
   put(tenantId: string, bytes: Buffer): Promise<{ blob_ref: string; sha256: string; byte_len: number }>;
   readRange(blobRef: string, offset: number, limit: number): Promise<{ content: Buffer; total_bytes: number; has_more: boolean }>;
@@ -346,6 +451,36 @@ export interface ClaimOutboxCmd {
   claim_ttl_ms?: number;
 }
 
+export type ToolEffectStatus = "intent" | "committed" | "failed";
+
+/** One entry of the irreversible tool-effect journal. */
+export interface ToolEffectRecord {
+  tenant_id: string;
+  run_id: string;
+  call_id: string;
+  tool_name: string;
+  args_sha256: string;
+  side_effect: string;
+  /** `intent`: started, outcome never recorded (the worker died or the tool timed out). */
+  status: ToolEffectStatus;
+  /** The recorded result: set for `committed`, and for `failed` since 0.3.1. */
+  result_envelope_json: unknown;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface ListToolEffectsCmd {
+  tenant_id: string;
+  run_id?: string | null;
+  status?: ToolEffectStatus | null;
+  /** Defaults to 100. */
+  limit?: number;
+}
+
+/**
+ * `already_committed` replays a recorded result, a recorded failure included: an irreversible
+ * call never runs twice under the same call id.
+ */
 export type BeginToolEffectOutcome =
   | { status: "proceed" }
   | { status: "already_committed"; result_envelope_json: unknown }
@@ -455,10 +590,13 @@ export interface AgentStore {
     run_id: string;
     call_id: string;
     status: "committed" | "failed";
+    /** For `failed`, the error result: a retry of the call replays it instead of running the tool. */
     result_envelope_json?: unknown;
     lease: LeaseToken | null;
     now_ms: number;
   }): Promise<void>;
+  /** Journal entries, oldest first. Optional: `listUnresolvedToolEffects` needs it. */
+  listToolEffects?(cmd: ListToolEffectsCmd): Promise<ToolEffectRecord[]>;
   enqueueOutbox(cmd: {
     tenant_id: string;
     agent_id: string;
@@ -581,6 +719,9 @@ export class SqliteAgentStore implements AgentStore {
   }
   async finishToolEffect(cmd: Parameters<AgentStore["finishToolEffect"]>[0]) {
     await this.raw.finishToolEffect(JSON.stringify(cmd));
+  }
+  async listToolEffects(cmd: ListToolEffectsCmd): Promise<ToolEffectRecord[]> {
+    return JSON.parse(await this.raw.listToolEffects(JSON.stringify(cmd))) as ToolEffectRecord[];
   }
   async enqueueOutbox(cmd: Parameters<AgentStore["enqueueOutbox"]>[0]) {
     return JSON.parse(await this.raw.enqueueOutbox(JSON.stringify(cmd)));

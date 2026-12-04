@@ -4,11 +4,13 @@ import type {
   AgentStore,
   BlobStore,
   ClaimOutboxCmd,
+  ListToolEffectsCmd,
   MemorySlot,
   OutboxMessageRecord,
   RunCheckpoint,
   SaveRunCheckpointCmd,
-} from "../../../sdks/typescript/dist/index.js";
+  ToolEffectRecord,
+} from "@deepstrike/sdk";
 import { S3BlobStore } from "./s3_blob_store.js";
 
 export interface RpcRequest {
@@ -199,6 +201,10 @@ export class DatabaseServiceHandler {
           case "loadRunCheckpoint": response = ok(await s.loadRunCheckpoint(String(body.tenantId), String(body.runId))); break;
           case "beginToolEffect": response = ok(await s.beginToolEffect(body as Parameters<AgentStore["beginToolEffect"]>[0])); break;
           case "finishToolEffect": await s.finishToolEffect(body as Parameters<AgentStore["finishToolEffect"]>[0]); response = ok(null); break;
+          case "listToolEffects":
+            if (!s.listToolEffects) throw new Error("the backing store does not implement listToolEffects");
+            response = ok(await s.listToolEffects(body as unknown as ListToolEffectsCmd));
+            break;
           case "enqueueOutbox": response = ok(await s.enqueueOutbox(body as Parameters<AgentStore["enqueueOutbox"]>[0])); break;
           case "claimDueOutbox": response = ok(await s.claimDueOutbox(body as unknown as ClaimOutboxCmd)); break;
           case "markOutboxDelivered": await s.markOutboxDelivered(body as Parameters<AgentStore["markOutboxDelivered"]>[0]); response = ok(null); break;
@@ -393,6 +399,7 @@ export class RemoteRpcAgentStore implements AgentStore {
   loadRunCheckpoint(tenantId: string, runId: string) { return this.rpc<RunCheckpoint | null>("loadRunCheckpoint", { tenantId, runId }); }
   beginToolEffect(cmd: Parameters<AgentStore["beginToolEffect"]>[0]) { return this.rpc<ReturnType<AgentStore["beginToolEffect"]> extends Promise<infer R> ? R : never>("beginToolEffect", cmd as unknown as Record<string, unknown>); }
   finishToolEffect(cmd: Parameters<AgentStore["finishToolEffect"]>[0]) { return this.rpc<void>("finishToolEffect", cmd as unknown as Record<string, unknown>); }
+  listToolEffects(cmd: ListToolEffectsCmd) { return this.rpc<ToolEffectRecord[]>("listToolEffects", cmd as unknown as Record<string, unknown>); }
   enqueueOutbox(cmd: Parameters<AgentStore["enqueueOutbox"]>[0]) { return this.rpc<ReturnType<AgentStore["enqueueOutbox"]> extends Promise<infer R> ? R : never>("enqueueOutbox", cmd as unknown as Record<string, unknown>); }
   claimDueOutbox(cmd: ClaimOutboxCmd) { return this.rpc<OutboxMessageRecord[]>("claimDueOutbox", cmd as unknown as Record<string, unknown>); }
   markOutboxDelivered(cmd: Parameters<AgentStore["markOutboxDelivered"]>[0]) { return this.rpc<void>("markOutboxDelivered", cmd as unknown as Record<string, unknown>); }
