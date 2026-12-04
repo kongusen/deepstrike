@@ -27,8 +27,26 @@ pub fn child_runs_pending(child_run_ids: Vec<String>, wait_mode: WaitMode) -> St
     .to_string()
 }
 
-/// Extract `(child_run_ids, wait_mode)` if `raw` was built via [`child_runs_pending`].
-pub(crate) fn parse_child_runs_pending(raw: &str) -> Option<(Vec<String>, WaitMode)> {
+/// Build a branded tool return indicating execution delegated to child run(s) with durable
+/// suspension metadata (e.g. `peer_dispatch` for Role Teams).
+pub fn child_runs_pending_with_metadata(
+    child_run_ids: Vec<String>,
+    wait_mode: WaitMode,
+    metadata: Value,
+) -> String {
+    json!({
+        CHILD_RUNS_PENDING_BRAND: true,
+        "child_run_ids": child_run_ids,
+        "wait_mode": wait_mode,
+        "metadata": metadata,
+    })
+    .to_string()
+}
+
+/// Extract `(child_run_ids, wait_mode, metadata)` if `raw` was built via [`child_runs_pending`].
+pub(crate) fn parse_child_runs_pending(
+    raw: &str,
+) -> Option<(Vec<String>, WaitMode, Option<Value>)> {
     if !raw.starts_with('{') || !raw.contains(CHILD_RUNS_PENDING_BRAND) {
         return None;
     }
@@ -37,14 +55,21 @@ pub(crate) fn parse_child_runs_pending(raw: &str) -> Option<(Vec<String>, WaitMo
         return None;
     }
     let child_run_ids: Vec<String> = serde_json::from_value(
-        value.get("child_run_ids").cloned().unwrap_or_else(|| json!([])),
+        value
+            .get("child_run_ids")
+            .cloned()
+            .unwrap_or_else(|| json!([])),
     )
     .ok()?;
     let wait_mode: WaitMode = serde_json::from_value(
-        value.get("wait_mode").cloned().unwrap_or_else(|| json!("all")),
+        value
+            .get("wait_mode")
+            .cloned()
+            .unwrap_or_else(|| json!("all")),
     )
     .unwrap_or(WaitMode::All);
-    Some((child_run_ids, wait_mode))
+    let metadata = value.get("metadata").filter(|v| !v.is_null()).cloned();
+    Some((child_run_ids, wait_mode, metadata))
 }
 
 /// Build an attachment from its bytes.

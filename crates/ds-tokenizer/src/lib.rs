@@ -35,13 +35,13 @@ impl Tokenizer {
     pub fn new(backend: TokenizerBackend) -> Self {
         let engine = match backend {
             #[cfg(feature = "cl100k")]
-            TokenizerBackend::Cl100k => Engine::Bpe(
-                tiktoken_rs::cl100k_base().expect("failed to load cl100k_base"),
-            ),
+            TokenizerBackend::Cl100k => {
+                Engine::Bpe(tiktoken_rs::cl100k_base().expect("failed to load cl100k_base"))
+            }
             #[cfg(feature = "o200k")]
-            TokenizerBackend::O200k => Engine::Bpe(
-                tiktoken_rs::o200k_base().expect("failed to load o200k_base"),
-            ),
+            TokenizerBackend::O200k => {
+                Engine::Bpe(tiktoken_rs::o200k_base().expect("failed to load o200k_base"))
+            }
             TokenizerBackend::Heuristic => Engine::Heuristic,
         };
         Self { engine }

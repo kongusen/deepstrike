@@ -13,6 +13,7 @@ from .native import (
     host_derive_wakeup_run_id,
     host_merge_outbox_policy,
     host_plan_wakeup,
+    host_resolve_inbox_trigger_trust,
     now_ms,
 )
 from .providers import LLMProvider
@@ -95,12 +96,16 @@ class AlwaysOnWorker:
         on_memory_proposal: Callable[[dict[str, Any]], Any] | None = None,
         subagents: list[AgentSpec] | None = None,
         delegation: dict[str, Any] | None = None,
+        estimate_cost_usd: Callable[[dict[str, Any]], float] | None = None,
         shared_memory_agent_id: str | None = None,
         on_child_runs_suspended: Callable[[dict[str, Any]], Any] | None = None,
         on_wakeup_complete: Callable[[dict[str, Any], dict[str, Any]], Any] | None = None,
         cancel_event: asyncio.Event | None = None,
         should_wake: Callable[[dict[str, Any]], Any] | None = None,
         deliver: Callable[[dict[str, Any]], Any] | None = None,
+        max_coalesced_events: int | None = None,
+        max_coalesced_bytes: int | None = None,
+        max_coalesced_tokens: int | None = None,
         lease_ms: int = 30_000,
         lease_renew_interval_s: float | None = None,
         poll_interval_s: float = 0.5,
@@ -110,7 +115,10 @@ class AlwaysOnWorker:
     ) -> None:
         """``on_error(err, info)`` is called when the background loop (:meth:`start`) fails to run
         a wakeup, or ``deliver`` fails. The loop keeps going either way: a failed wakeup is
-        retried, a failed delivery is retried after a minute."""
+        retried, a failed delivery is retried after a minute.
+
+        Outbox delivery is at-least-once: ``deliver`` must be idempotent (for example, keying
+        external sends on ``msg["id"]`` or ``msg["dedupe_key"]``)."""
         self._on_error = on_error
         self._tenant_id = tenant_id
         self._agent_id = agent_id
@@ -135,12 +143,16 @@ class AlwaysOnWorker:
         self._on_memory_proposal = on_memory_proposal
         self._subagents = list(subagents or [])
         self._delegation = delegation
+        self._estimate_cost_usd = estimate_cost_usd
         self._shared_memory_agent_id = shared_memory_agent_id
         self._on_child_runs_suspended = on_child_runs_suspended
         self._on_wakeup_complete = on_wakeup_complete
         self._cancel_event = cancel_event
         self._should_wake = should_wake
         self._deliver = deliver
+        self._max_coalesced_events = max_coalesced_events
+        self._max_coalesced_bytes = max_coalesced_bytes
+        self._max_coalesced_tokens = max_coalesced_tokens
         self._lease_ms = lease_ms
         self._lease_renew_interval_s = (
             lease_renew_interval_s
@@ -156,21 +168,26 @@ class AlwaysOnWorker:
     async def tick_once(self, now_override: int | None = None) -> dict[str, Any]:
         clock = (lambda: now_override) if now_override is not None else self._now_fn
         ts = clock()
-        await self._store.poll_due_timers(ts)
-        await self._store.poll_expired_suspensions(ts)
+        await self._store.poll_due_timers(ts, self._tenant_id)
+        await self._store.poll_expired_suspensions(ts, self._tenant_id)
 
         woke = False
         outcome: dict[str, Any] | None = None
 
-        batch = await self._store.claim_next_wakeup(
-            {
-                "tenant_id": self._tenant_id,
-                "agent_id": self._agent_id,
-                "worker_id": self._worker_id,
-                "lease_ms": self._lease_ms,
-                "now_ms": ts,
-            }
-        )
+        claim_cmd: dict[str, Any] = {
+            "tenant_id": self._tenant_id,
+            "agent_id": self._agent_id,
+            "worker_id": self._worker_id,
+            "lease_ms": self._lease_ms,
+            "now_ms": ts,
+        }
+        if self._max_coalesced_events is not None:
+            claim_cmd["max_coalesced_events"] = self._max_coalesced_events
+        if self._max_coalesced_bytes is not None:
+            claim_cmd["max_coalesced_bytes"] = self._max_coalesced_bytes
+        if self._max_coalesced_tokens is not None:
+            claim_cmd["max_coalesced_tokens"] = self._max_coalesced_tokens
+        batch = await self._store.claim_next_wakeup(claim_cmd)
 
         if batch is not None:
             res = await self.execute_claimed_batch(batch, now_override=now_override)
@@ -225,7 +242,7 @@ class AlwaysOnWorker:
                     }
                 )
             else:
-                outcome = await self._execute_wakeup(batch, acked_ids, clock, ensure_lease_held)
+                outcome, host_metadata = await self._execute_wakeup(batch, acked_ids, clock, ensure_lease_held)
                 if outcome["status"] == "suspended":
                     sk = outcome.get("suspension_kind") or {}
                     if sk.get("kind") == "child_runs" and self._on_child_runs_suspended is not None:
@@ -241,27 +258,72 @@ class AlwaysOnWorker:
                         if inspect.isawaitable(r):
                             await r
                 else:
+                    done_ts = clock()
+                    p = batch["primary"].get("payload_json")
+                    p = p if isinstance(p, dict) else {}
+                    peer_reply = (host_metadata or {}).get("peer_reply") if isinstance(host_metadata, dict) else None
+                    if isinstance(peer_reply, dict):
+                        reply_agent = peer_reply.get("agent_id")
+                        reply_susp = peer_reply.get("suspension_id")
+                        reply_call = peer_reply.get("call_id")
+                        reply_run = peer_reply.get("run_id")
+                    else:
+                        reply_agent = p.get("reply_to_agent_id")
+                        reply_susp = p.get("reply_to_suspension_id")
+                        reply_call = p.get("reply_to_call_id")
+                        reply_run = p.get("reply_to_run_id")
+                    follow_up_events: list[dict[str, Any]] = []
+                    if isinstance(reply_agent, str) and reply_agent and isinstance(reply_susp, str) and reply_susp and isinstance(reply_call, str) and reply_call:
+                        reply_payload: dict[str, Any] = {
+                            "suspension_id": reply_susp,
+                            "child_runs_result": {
+                                "call_id": reply_call,
+                                "output": str(outcome.get("output") or outcome.get("reason") or ""),
+                                "is_error": outcome.get("status") != "completed",
+                            },
+                        }
+                        if isinstance(reply_run, str) and reply_run:
+                            reply_payload["run_id"] = reply_run
+                        follow_up_events.append(
+                            {
+                                "tenant_id": self._tenant_id,
+                                "agent_id": reply_agent,
+                                "source": "agent",
+                                "kind": "suspension_resolved",
+                                "trigger_trust": "trusted",
+                                "dedupe_key": f"child_res:{reply_susp}",
+                                "priority": 90,
+                                "payload_json": reply_payload,
+                                "available_at_ms": done_ts,
+                                "now_ms": done_ts,
+                            }
+                        )
+                    usage = outcome.get("usage") or {}
+                    cost_used = 0.0
+                    if self._estimate_cost_usd is not None and usage:
+                        raw_cost = float(self._estimate_cost_usd(usage) or 0.0)
+                        cost_used = max(0.0, raw_cost) if raw_cost == raw_cost else 0.0
+                    complete_cmd: dict[str, Any] = {
+                        "tenant_id": self._tenant_id,
+                        "run_id": outcome["run_id"],
+                        "status": outcome["status"],
+                        "output_json": {
+                            "output": outcome.get("output", ""),
+                            "reason": outcome.get("reason"),
+                        },
+                        "tokens_used": int(usage.get("total_tokens", 0)),
+                        "cost_used_usd": cost_used,
+                        "lease": lease,
+                        "acked_inbox_ids": acked_ids,
+                        "now_ms": done_ts,
+                    }
+                    if follow_up_events:
+                        complete_cmd["follow_up_inbox_events"] = follow_up_events
+                    await self._store.complete_run(complete_cmd)
                     if self._on_wakeup_complete is not None:
                         r = self._on_wakeup_complete(batch, outcome)
                         if inspect.isawaitable(r):
                             await r
-                    usage = outcome.get("usage") or {}
-                    await self._store.complete_run(
-                        {
-                            "tenant_id": self._tenant_id,
-                            "run_id": outcome["run_id"],
-                            "status": outcome["status"],
-                            "output_json": {
-                                "output": outcome.get("output", ""),
-                                "reason": outcome.get("reason"),
-                            },
-                            "tokens_used": int(usage.get("total_tokens", 0)),
-                            "cost_used_usd": 0.0,
-                            "lease": lease,
-                            "acked_inbox_ids": acked_ids,
-                            "now_ms": clock(),
-                        }
-                    )
             return {"woke": True, "outcome": outcome}
         except Exception as err:
             # Best effort: after a lost lease the nack is fenced off, and its error must not
@@ -328,7 +390,7 @@ class AlwaysOnWorker:
         acked_ids: list[str],
         now_fn: Callable[[], int],
         ensure_active: Callable[[], None],
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         primary = batch["primary"]
         # Every attempt at this wakeup drives the same run. If an earlier attempt was interrupted
         # after checkpointing, continue from there: its calls keep their ids, so the effect
@@ -370,10 +432,15 @@ class AlwaysOnWorker:
 
         coordinator: SubagentCoordinator | None = None
         if self._subagents:
+            batch_untrusted = any(
+                host_resolve_inbox_trigger_trust(str(ev.get("source", "")), ev.get("trigger_trust"))
+                == "untrusted_external"
+                for ev in [primary, *batch.get("coalesced_items", [])]
+            )
             is_tainted = bool(
                 (loaded or {}).get("tainted")
                 or payload_obj.get("tainted")
-                or primary.get("source") in ("webhook", "email")
+                or batch_untrusted
             )
             coordinator = SubagentCoordinator(
                 agents=self._subagents,
@@ -412,13 +479,17 @@ class AlwaysOnWorker:
         plan = host_plan_wakeup(plan_input)
 
         mode: dict[str, Any]
+        host_metadata: dict[str, Any] | None
         if plan["mode"] == "start":
             # Idempotent: a retry after a failure before any checkpoint starts the run over.
             await self._store.create_run(plan["create_run_cmd"])
+            host_metadata = plan["config"].get("host_metadata")
             mode = {"config": plan["config"]}
         elif plan["mode"] == "resume":
+            host_metadata = (plan["snapshot"].get("config") or {}).get("host_metadata")
             mode = {"snapshot": plan["snapshot"], "resume_input": plan["input"]}
         else:
+            host_metadata = (plan["snapshot"].get("config") or {}).get("host_metadata")
             mode = {"checkpoint": plan["snapshot"]}
 
         async def _merged_poll(info: dict[str, Any]) -> list[dict[str, Any]]:
@@ -445,7 +516,7 @@ class AlwaysOnWorker:
         )
 
         try:
-            return await drive_run(
+            outcome = await drive_run(
                 DriveRunContext(
                     tenant_id=self._tenant_id,
                     agent_id=self._agent_id,
@@ -475,6 +546,7 @@ class AlwaysOnWorker:
                 ),
                 **mode,
             )
+            return outcome, host_metadata
         finally:
             if coordinator is not None:
                 coordinator.cancel_all("parent_finished")

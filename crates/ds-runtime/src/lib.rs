@@ -17,8 +17,10 @@ pub use blob::{BlobPutResult, BlobRangePage, BlobStore, InMemoryBlobStore, Local
 pub use codec::{NoopCodec, StorageCodec};
 pub use host_plan::{
     PartialOutboxPolicy, PlanApprovalInput, PlanWakeupInput, StepDigestInput, WakeupPlan,
-    compute_step_digest, derive_wakeup_run_id, format_effect_unknown_envelope, format_wakeup_goal,
-    merge_outbox_policy, plan_approval_resolution, plan_wakeup,
+    build_peer_reply_follow_up_event, build_suspension_follow_up_inbox_events, compute_step_digest,
+    derive_wakeup_run_id, format_effect_unknown_envelope, format_wakeup_goal, merge_outbox_policy,
+    plan_approval_resolution, plan_wakeup, resolve_batch_trigger_trust,
+    resolve_inbox_trigger_trust,
 };
 pub use store::AgentStore;
 pub use types::*;

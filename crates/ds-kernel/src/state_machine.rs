@@ -9,10 +9,10 @@ use crate::abi::{
     SuspensionSpec, TerminationReason, ToolCall, ToolResultEnvelope, TurnSettlementSnapshot,
     compiled_tokenizer_id,
 };
-use crate::context::{
-    Authority, ContextManager, TaskUpdateInput, validate_context_config,
+use crate::context::{Authority, ContextManager, TaskUpdateInput, validate_context_config};
+use crate::governance::{
+    GovernancePipeline, GovernanceVerdict, RepeatFuseOutcome, RepeatFuseState,
 };
-use crate::governance::{GovernancePipeline, GovernanceVerdict, RepeatFuseOutcome, RepeatFuseState};
 use crate::voice;
 
 #[derive(Debug, Clone)]
@@ -131,11 +131,23 @@ pub struct RunKernel {
 impl RunKernel {
     pub fn start(mut config: RunConfig, now_ms: u64) -> Result<(Self, StepOutput), KernelFault> {
         if config.run_id.trim().is_empty() {
-            return Err(KernelFault::InvalidConfig("run_id must not be empty".into()));
+            return Err(KernelFault::InvalidConfig(
+                "run_id must not be empty".into(),
+            ));
         }
         if config.budget.max_turns == 0 {
             return Err(KernelFault::InvalidConfig(
                 "budget.max_turns must be > 0".into(),
+            ));
+        }
+        if config.budget.max_tokens == Some(0) {
+            return Err(KernelFault::InvalidConfig(
+                "budget.max_tokens must be > 0 when set".into(),
+            ));
+        }
+        if config.budget.max_wall_clock_ms == Some(0) {
+            return Err(KernelFault::InvalidConfig(
+                "budget.max_wall_clock_ms must be > 0 when set".into(),
             ));
         }
         validate_context_config(&config.context)?;
@@ -213,7 +225,8 @@ impl RunKernel {
             snapshot.config.skills.clone(),
             snapshot.context,
         );
-        let repeat_fuse = RepeatFuseState::restore(snapshot.config.repeat_fuse, snapshot.repeat_fuse);
+        let repeat_fuse =
+            RepeatFuseState::restore(snapshot.config.repeat_fuse, snapshot.repeat_fuse);
         let runtime_tok = compiled_tokenizer_id();
         let mut pending_observations = Vec::new();
         if snapshot.tokenizer_id != runtime_tok {
@@ -236,9 +249,7 @@ impl RunKernel {
             repeat_fuse,
             budget_used: snapshot.budget_used,
             pending_provider_effect: snapshot.pending_provider_effect,
-            turn_settlement: snapshot
-                .turn_settlement
-                .map(TurnSettlement::from_snapshot),
+            turn_settlement: snapshot.turn_settlement.map(TurnSettlement::from_snapshot),
             final_report_turn: snapshot.final_report_turn,
             terminal: snapshot.terminal,
             pending_observations,
@@ -257,7 +268,10 @@ impl RunKernel {
             last_observed_input_tokens: self.last_observed_input_tokens,
             tokenizer_id: compiled_tokenizer_id().to_string(),
             context: self.ctx.snapshot(),
-            turn_settlement: self.turn_settlement.as_ref().map(TurnSettlement::to_snapshot),
+            turn_settlement: self
+                .turn_settlement
+                .as_ref()
+                .map(TurnSettlement::to_snapshot),
             budget_used: self.budget_used,
             repeat_fuse: self.repeat_fuse.snapshot(),
             rate_limit_windows: self.governance.snapshot_rate_windows(),
@@ -309,7 +323,10 @@ impl RunKernel {
             settlement.pending_effects.iter().collect();
         // Effect ids are "eff-<seq>": re-issue in allocation order, not string order.
         pending.sort_by_key(|(id, _)| {
-            id.0.rsplit('-').next().and_then(|n| n.parse::<u64>().ok()).unwrap_or(u64::MAX)
+            id.0.rsplit('-')
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(u64::MAX)
         });
 
         let mut effects = Vec::with_capacity(pending.len());
@@ -435,7 +452,8 @@ impl RunKernel {
                 content,
                 pinned,
             } => {
-                self.ctx.append_or_defer_knowledge(key, content, pinned, false);
+                self.ctx
+                    .append_or_defer_knowledge(key, content, pinned, false);
             }
             HostControlCommand::RemoveKnowledge { key } => {
                 self.ctx.remove_knowledge(&key);
@@ -546,8 +564,7 @@ impl RunKernel {
             &self.governance,
             true,
         );
-        let exposed_names: BTreeSet<String> =
-            exposed_schemas.into_iter().map(|s| s.name).collect();
+        let exposed_names: BTreeSet<String> = exposed_schemas.into_iter().map(|s| s.name).collect();
 
         let mut settlement = TurnSettlement::from_turn(turn);
 
@@ -971,23 +988,29 @@ impl RunKernel {
                 external_job_id,
                 summary,
             } => {
-                settlement.queued_suspensions.push(SuspensionKind::ExternalTool {
-                    call_id,
-                    tool_name,
-                    external_job_id,
-                    summary,
-                });
+                settlement
+                    .queued_suspensions
+                    .push(SuspensionKind::ExternalTool {
+                        call_id,
+                        tool_name,
+                        external_job_id,
+                        summary,
+                    });
             }
             ToolResultEnvelope::ChildRunsPending {
                 call_id,
                 child_run_ids,
                 wait_mode,
+                metadata,
             } => {
-                settlement.queued_suspensions.push(SuspensionKind::ChildRuns {
-                    call_id,
-                    child_run_ids,
-                    wait_mode,
-                });
+                settlement
+                    .queued_suspensions
+                    .push(SuspensionKind::ChildRuns {
+                        call_id,
+                        child_run_ids,
+                        wait_mode,
+                        metadata,
+                    });
             }
         }
     }
@@ -1122,14 +1145,12 @@ impl RunKernel {
                 phase: self.phase_label().into(),
             });
         }
-        let mut settlement = self
-            .turn_settlement
-            .take()
-            .ok_or_else(|| KernelFault::CorruptSnapshot("missing turn_settlement while suspended".into()))?;
-        let spec = settlement
-            .active_suspension
-            .take()
-            .ok_or_else(|| KernelFault::CorruptSnapshot("missing active_suspension while suspended".into()))?;
+        let mut settlement = self.turn_settlement.take().ok_or_else(|| {
+            KernelFault::CorruptSnapshot("missing turn_settlement while suspended".into())
+        })?;
+        let spec = settlement.active_suspension.take().ok_or_else(|| {
+            KernelFault::CorruptSnapshot("missing active_suspension while suspended".into())
+        })?;
 
         if spec.suspension_id != suspension_id {
             settlement.active_suspension = Some(spec.clone());

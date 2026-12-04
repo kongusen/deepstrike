@@ -31,6 +31,7 @@ from .native import (
     host_merge_outbox_policy,
     host_plan_approval,
     host_plan_wakeup,
+    host_resolve_inbox_trigger_trust,
     now_ms,
 )
 from .provider_error import ProviderError, ProviderErrorKind, ProviderRetry, classify_provider_error
@@ -126,6 +127,7 @@ __all__ = [
     "host_merge_outbox_policy",
     "host_plan_approval",
     "host_plan_wakeup",
+    "host_resolve_inbox_trigger_trust",
     "list_unresolved_tool_effects",
     "now_ms",
     "open_local_storage",

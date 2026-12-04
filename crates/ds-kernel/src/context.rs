@@ -611,11 +611,9 @@ impl ContextManager {
     }
 
     pub fn get_handle(&self, call_id_or_ref: &str) -> Option<&ExternalHandle> {
-        self.handles.get(call_id_or_ref).or_else(|| {
-            self.handles
-                .values()
-                .find(|h| h.blob_ref == call_id_or_ref)
-        })
+        self.handles
+            .get(call_id_or_ref)
+            .or_else(|| self.handles.values().find(|h| h.blob_ref == call_id_or_ref))
     }
 
     pub fn skill_catalog(&self) -> &SkillCatalog {
@@ -674,7 +672,8 @@ impl ContextManager {
         is_skill: bool,
     ) {
         if let Some(existing) = self.knowledge.get_mut(&key) {
-            if existing.content == content && existing.pinned == pinned && !existing.pending_remove {
+            if existing.content == content && existing.pinned == pinned && !existing.pending_remove
+            {
                 return;
             }
             existing.pending_upsert = Some(content);
@@ -797,7 +796,10 @@ impl ContextManager {
 
         for (idx, msg) in history.into_iter().enumerate() {
             match msg {
-                TurnMessage::User { content, attachments } => {
+                TurnMessage::User {
+                    content,
+                    attachments,
+                } => {
                     for a in &attachments {
                         a.validate().map_err(|e| format!("history[{idx}]: {e}"))?;
                     }
@@ -853,7 +855,9 @@ impl ContextManager {
                         ));
                     }
                     if unit.tool_results.iter().any(|r| r.call_id == call_id) {
-                        return Err(format!("history[{idx}]: tool call '{call_id}' is answered twice"));
+                        return Err(format!(
+                            "history[{idx}]: tool call '{call_id}' is answered twice"
+                        ));
                     }
                     unit.tool_results.push(StoredToolResult {
                         call_id,
@@ -872,7 +876,10 @@ impl ContextManager {
         for unit in &units {
             for call in &unit.tool_calls {
                 if !unit.tool_results.iter().any(|r| r.call_id == call.id) {
-                    return Err(format!("history: tool call '{}' has no tool message", call.id));
+                    return Err(format!(
+                        "history: tool call '{}' has no tool message",
+                        call.id
+                    ));
                 }
             }
         }
@@ -937,8 +944,8 @@ impl ContextManager {
                 }
             }
         }
-        let baseline_set: Option<BTreeSet<&str>> = exposure_baseline
-            .map(|list| list.iter().map(String::as_str).collect());
+        let baseline_set: Option<BTreeSet<&str>> =
+            exposure_baseline.map(|list| list.iter().map(String::as_str).collect());
 
         // Exposed = ((Baseline or Ceiling) ∪ ActiveSkillAllowed) ∩ Ceiling \ StaticDeniedOrVetoed ∪ KernelMetaTools
         let mut out: BTreeMap<String, ToolSchema> = BTreeMap::new();
@@ -947,7 +954,8 @@ impl ContextManager {
                 continue;
             }
             if let Some(ref baseline) = baseline_set {
-                if !baseline.contains(tool.name.as_str()) && !allowed_by_skill.contains(&tool.name) {
+                if !baseline.contains(tool.name.as_str()) && !allowed_by_skill.contains(&tool.name)
+                {
                     continue;
                 }
             }
@@ -1023,7 +1031,8 @@ impl ContextManager {
             turn_unit_hashes.push(unit.fingerprint());
         }
 
-        let estimated_tokens = self.estimate_total_tokens(&system_stable, &system_knowledge, &state_turn, &tools);
+        let estimated_tokens =
+            self.estimate_total_tokens(&system_stable, &system_knowledge, &state_turn, &tools);
         let kernel_text_tokens = count_tokens(&state_turn);
 
         let fingerprint = PrefixFingerprint {
@@ -1098,7 +1107,8 @@ impl ContextManager {
         }
 
         let target = (self.config.max_tokens as f64 * self.config.target_after_compress) as u32;
-        let snip_cap = ((self.config.max_tokens as f64 * self.config.snip_per_msg_ratio) as u32).max(50);
+        let snip_cap =
+            ((self.config.max_tokens as f64 * self.config.snip_per_msg_ratio) as u32).max(50);
 
         // Tier 1: Micro-compact older tool results outside preserve_recent_units & preserved_tool_results
         if !self.config.delegate_tool_result_clearing && rho >= self.config.micro_threshold {
@@ -1121,12 +1131,14 @@ impl ContextManager {
                     }
                     let tok = count_tokens(&res.content);
                     if tok > snip_cap {
-                        res.content = voice::micro_excerpt_marker(&res.tool_name, &res.call_id, tok);
+                        res.content =
+                            voice::micro_excerpt_marker(&res.tool_name, &res.call_id, tok);
                         touched = true;
                     }
                     if !res.attachments.is_empty() {
                         let removed = std::mem::take(&mut res.attachments);
-                        res.content.push_str(&voice::attachments_removed_marker(removed.len()));
+                        res.content
+                            .push_str(&voice::attachments_removed_marker(removed.len()));
                         touched = true;
                     }
                 }
@@ -1156,7 +1168,8 @@ impl ContextManager {
             let removable_limit = self.turns.len().saturating_sub(preserve_units);
             let mut removed = Vec::new();
 
-            while removed.len() < removable_limit && self.estimate_rendered_tokens(&tools) > target {
+            while removed.len() < removable_limit && self.estimate_rendered_tokens(&tools) > target
+            {
                 let unit = self.turns.remove(0);
                 removed.push(unit);
             }

@@ -13,7 +13,7 @@
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT%20%2B%20Commercial-374151?style=for-the-badge&labelColor=111827"></a>
 </p>
 
-DeepStrike **v0.3.0** 是基于共享 Rust 内核（`ds-kernel` + `ds-runtime`）构建的**双时间尺度 Agent OS 微内核与 Always-On 持久化运行时**，提供 **TypeScript / Python / Rust / WebAssembly** 四端统一薄 SDK 及全套安全、云存储与双轨评测扩展。
+DeepStrike **v0.3.1** 是基于共享 Rust 内核（`ds-kernel` + `ds-runtime`）构建的**双时间尺度 Agent OS 微内核与 Always-On 持久化运行时**，提供 **TypeScript / Python / Rust / WebAssembly** 四端统一薄 SDK 及全套安全、云存储与双轨评测扩展。
 
 - **公理一 · 双时间尺度分离（`Run ≠ Agent`）**：短命有界 `Run`（秒~分钟级）在 `ds-kernel` 中运行；长周期常驻 `Agent`（天~月级）平时在 `ds-runtime` 中**零 Token 休眠**，仅在有效事件或定时器到达时唤醒。
 - **公理二 · 语义归模型，力学归内核，世界归宿主（`DEC-13`）**：模型负责记笔记 `note`、提议记忆 `propose_memory` 与按需拉取 `skill` / `memory_read` / `read_result`；微内核只做纯确定性状态迁移，零 I/O 且原生兼容 `wasm32`。
@@ -29,9 +29,9 @@ DeepStrike **v0.3.0** 是基于共享 Rust 内核（`ds-kernel` + `ds-runtime`�
 DeepStrike 将“纯计算状态机”与“宿主持久化/外部副作用”彻底分层：
 
 - **`crates/ds-kernel`（Layer 1）**：零 I/O 确定性微内核，同时编译为 Node 原生模块、Python 扩展以及 `3.9 MB` 纯标准 `wasm32` 模块。
-- **`crates/ds-runtime`（Layer 0+2）**：多租户 9 表 SQLite WAL 持久化底座、`BlobStore` 大结果外置存储，以及 Always-On 五大原语（`Inbox`、`Timers`、`Memory`、`Suspension`、`Outbox`）与 `RunGroup + Step Memoization`。
+- **`crates/ds-runtime`（Layer 0+2）**：多租户 11 表 SQLite WAL 持久化底座、`BlobStore` 大结果外置存储，以及 Always-On 五大原语（`Inbox`、`Timers`、`Memory`、`Suspension`、`Outbox`）与 `RunGroup + Step Memoization`。
 - **`crates/ds-tokenizer`**：确定性 `cl100k` / `o200k` BPE 与启发式分词计数器，支持 UTF-8 安全预算截断。
-- **`packages/*`**：可选扩展包，包括沙箱外凭据代理 `@deepstrike/egress-proxy`、云端 `@deepstrike/store-postgres`（9 表 PG + AES-GCM S3 + RPC）、声明式 `@deepstrike/workgraph` 与双轨评测门禁 `@deepstrike/evals`。
+- **`packages/*`**：可选扩展包，包括沙箱外凭据代理 `@deepstrike/egress-proxy`、云端 `@deepstrike/store-postgres`（11 表 PG + AES-GCM S3 + RPC）、声明式 `@deepstrike/workgraph` 与双轨评测门禁 `@deepstrike/evals`。
 
 ---
 
@@ -112,7 +112,7 @@ console.log(outcome.output);
 | **Rust SDK** | `deepstrike-sdk` (`use ds_sdk`) | 直连 `ds-kernel` + `ds-runtime` 原生 Tokio 异步 SDK（`AgentSpec`、`AgentRuntime`）· [sdks/rust/README.md](./sdks/rust/README.md) |
 | **WebAssembly SDK** | `@deepstrike/wasm` | 零依赖标准 C-ABI (`3.9 MB` `.wasm`)，`driveWasmRun`，浏览器与边缘可用 · [sdks/wasm/README.md](./sdks/wasm/README.md) |
 | **Egress Proxy** | `@deepstrike/egress-proxy` | 沙箱外 Vault 密钥注入、`403` 走私阻断、响应明文脱敏 · [packages/egress-proxy](./packages/egress-proxy/) |
-| **Postgres & S3 Store** | `@deepstrike/store-postgres` | 9 表 PG DDL、`FOR UPDATE SKIP LOCKED`、AES-GCM S3 加密与 HTTP RPC · [packages/store-postgres](./packages/store-postgres/) |
+| **Postgres & S3 Store** | `@deepstrike/store-postgres` | 11 表 PG DDL、`FOR UPDATE SKIP LOCKED`、AES-GCM S3 加密与 HTTP RPC · [packages/store-postgres](./packages/store-postgres/) |
 | **WorkGraph** | `@deepstrike/workgraph` | 基于 `RunGroup + Step Memo` 的声明式 DAG 调度与 Mermaid 可视化 · [packages/workgraph](./packages/workgraph/) |
 | **CI 双轨门禁** | `@deepstrike/evals` | CI 快速质量门禁（Track A + Track B）· [packages/evals](./packages/evals/) |
 | **Benchmark 体系** | `@deepstrike/benchmarks` | 系统压测、配对 LLM A/B 与 30 天耐久红队套件 · [benchmarks/README.md](./benchmarks/README.md) |
@@ -134,7 +134,7 @@ deepstrike/  (分支: v0.3)
 ```
 
 - [总体架构蓝图 (RFC-000)](./docs/v0.3/RFC-000-architecture-overview.md) · [`ds-kernel` 微内核 (RFC-001)](./docs/v0.3/RFC-001-ds-kernel.md) · [`ds-runtime` 持久化底座 (RFC-002)](./docs/v0.3/RFC-002-ds-runtime.md)
-- [薄 SDK 与安全平面 (RFC-003)](./docs/v0.3/RFC-003-sdk-and-security.md) · [双轨评测与路线图 (RFC-004)](./docs/v0.3/RFC-004-evals-and-roadmap.md) · [v0.3.0 发布就绪报告](./docs/v0.3/V0.3-RELEASE-READINESS.md)
+- [薄 SDK 与安全平面 (RFC-003)](./docs/v0.3/RFC-003-sdk-and-security.md) · [双轨评测与路线图 (RFC-004)](./docs/v0.3/RFC-004-evals-and-roadmap.md) · [架构不变量宪法 (`INV-01`..`INV-15`)](./docs/v0.3/ARCHITECTURE-INVARIANTS.md) · [v0.3.0 发布就绪报告](./docs/v0.3/V0.3-RELEASE-READINESS.md)
 - [更新日志](./CHANGELOG.md) · [贡献指南](./CONTRIBUTING.md) · [安全策略](./SECURITY.md)
 
 ## 一键离线构建与验收

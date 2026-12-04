@@ -58,7 +58,13 @@ export type ToolResultEnvelope =
   | { kind: "external"; call_id: string; handle: ExternalHandle; is_error?: boolean; attachments?: Attachment[] }
   | { kind: "async_pending"; call_id: string; external_job_id: string; summary: string }
   | { kind: "defer_requested"; call_id: string; reason: string; risk_hint?: string }
-  | { kind: "child_runs_pending"; call_id: string; child_run_ids: string[]; wait_mode: "all" | "any" };
+  | {
+      kind: "child_runs_pending";
+      call_id: string;
+      child_run_ids: string[];
+      wait_mode: "all" | "any";
+      metadata?: Record<string, unknown>;
+    };
 
 export interface TokenUsage {
   input_tokens: number;
@@ -123,7 +129,13 @@ export interface ApprovalRequestItem {
 export type SuspensionKind =
   | { kind: "approval"; requests: ApprovalRequestItem[] }
   | { kind: "external_tool"; call_id: string; tool_name: string; external_job_id: string; summary: string }
-  | { kind: "child_runs"; call_id: string; child_run_ids: string[]; wait_mode: "all" | "any" };
+  | {
+      kind: "child_runs";
+      call_id: string;
+      child_run_ids: string[];
+      wait_mode: "all" | "any";
+      metadata?: Record<string, unknown>;
+    };
 
 export interface SuspensionSpec {
   suspension_id: string;
@@ -207,6 +219,7 @@ export interface RunConfig {
   repeat_fuse?: { enabled?: boolean; deny_after?: number; terminate_after?: number };
   budget?: { max_turns?: number; max_tokens?: number; max_wall_clock_ms?: number };
   context?: Record<string, unknown>;
+  host_metadata?: Record<string, unknown>;
 }
 
 export interface ToolDef {
@@ -217,7 +230,7 @@ export interface ToolDef {
   /** `ctx.signal` aborts when the run must stop (for example, the worker lost its lease or cancelled). */
   execute(
     args: Record<string, unknown>,
-    ctx: { runId: string; callId: string; signal?: AbortSignal },
+    ctx: { runId: string; callId: string; signal?: AbortSignal; tainted?: boolean },
   ): Promise<unknown>;
 }
 
@@ -288,6 +301,7 @@ export interface InboxEventRecord {
   agent_id: string;
   source: string;
   kind: string;
+  trigger_trust?: "trusted" | "untrusted_external";
   dedupe_key?: string;
   coalesce_key?: string;
   priority: number;
@@ -427,6 +441,8 @@ export interface DelegationPolicy {
   maxDepth?: number;
   maxTotalRuns?: number;
   maxTotalTokens?: number;
+  maxTotalCostUsd?: number;
+  estimateCostUsd?: (usage: Record<string, unknown>) => number;
   allowBackground?: boolean;
   sharedMemoryAgentId?: string;
   durableChildRuns?: boolean;

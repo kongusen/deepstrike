@@ -32,8 +32,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+          components: rustfmt
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
       - name: Check that every manifest carries VERSION
         run: node scripts/sync-release-version.mjs --check
+      - name: Check architecture & release invariants
+        run: node scripts/check-invariants.mjs
       - name: Install dev dependencies
         run: |
           npm ci --ignore-scripts
@@ -50,6 +55,11 @@ jobs:
           cargo test --workspace
           cargo test -p deepstrike-tokenizer --features o200k
           cargo test -p deepstrike-tokenizer --no-default-features
+          cargo check -p deepstrike-kernel --no-default-features
+          cargo check -p deepstrike-runtime --no-default-features
+          cargo check -p ds-bindings-node --no-default-features
+          cargo check -p ds-bindings-py --no-default-features
+          cargo check -p deepstrike-sdk --no-default-features
           npm run test:node
           npm run eval:dual-track
           PYTHONPATH=sdks/python python -m pytest sdks/python/tests/ -v

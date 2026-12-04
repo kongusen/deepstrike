@@ -5,6 +5,7 @@ import {
   createRuntime,
   defineAgent,
   durableFlow,
+  ReplayProvider,
   runAgent,
   SqliteAgentStore,
   tool,
@@ -412,4 +413,326 @@ test("Form 2 durableFlow ctx.run(AgentSpec) + Persistent Team ask_peer / send_to
   const out = await store.listOutbox?.("default", "pm");
   const audit = await store.searchMemory("default", "pm", "", 5);
   assert.ok(Array.isArray(audit));
+});
+
+test("Persistent Role Team recovers cleanly across process restart mid ask_peer", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "ds-ts-team-crash-"));
+  const dbPath = join(dir, "agent.db");
+
+  try {
+    // Phase 1: PM runs tickOnce -> calls ask_peer -> suspends and atomically persists peer_request.
+    // Runtime is discarded before reviewer runs (simulating crash).
+    {
+      const store1 = SqliteAgentStore.open(dbPath);
+      const rt1 = createRuntime({ store: store1 });
+      const pm1 = defineAgent({
+        id: "pm",
+        tools: rt1.createTeamTools("pm", { peers: [{ id: "reviewer" }] }),
+        model: new ReplayProvider([
+          {
+            content: "",
+            tool_calls: [
+              { id: "a1", name: "ask_peer", arguments: { agent_id: "reviewer", question: "Check SQL?" } },
+            ],
+          },
+        ]),
+      });
+      const pmHandle1 = rt1.mount(pm1);
+      await pmHandle1.inbox.push({ source: "user", payload: { goal: "Ship DB" } });
+      const tick = await pmHandle1.tickOnce();
+      assert.equal(tick.outcome?.status, "suspended");
+    }
+
+    // Phase 2: Fresh runtime on the same DB completes peer_request and resumes PM.
+    {
+      const store2 = SqliteAgentStore.open(dbPath);
+      const rt2 = createRuntime({ store: store2, pollIntervalMs: 10 });
+      const pmOutcomes = [];
+      const reviewer = defineAgent({
+        id: "reviewer",
+        model: new ReplayProvider([{ content: "SQL_APPROVED", tool_calls: [] }]),
+      });
+      const pm2 = defineAgent({
+        id: "pm",
+        tools: rt2.createTeamTools("pm", { peers: [{ id: "reviewer" }] }),
+        onEvent(ev) {
+          if (ev.type === "run_finished") pmOutcomes.push(ev);
+        },
+        model: {
+          async complete(req) {
+            const reply = req.turns.find((m) => m.role === "tool" && m.call_id === "a1");
+            return { content: `PM_DONE:${reply?.content}`, tool_calls: [] };
+          },
+        },
+      });
+      rt2.mount(pm2);
+      rt2.mount(reviewer);
+      await rt2.start();
+      try {
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline && pmOutcomes.length === 0) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      } finally {
+        await rt2.stop();
+      }
+      assert.equal(pmOutcomes.length, 1);
+      assert.equal(pmOutcomes[0].status, "completed");
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Untrusted ask_peer propagates triggerTrust and taint across peers and mid-peer approval suspension", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "ds-ts-team-susp-"));
+  const dbPath = join(dir, "agent.db");
+  const seenReviewerTrust = [];
+
+  try {
+    // Phase 1: Untrusted source wakes PM -> PM asks reviewer -> reviewer calls tool, triggers approval suspension -> crash.
+    {
+      const store1 = SqliteAgentStore.open(dbPath);
+      const rt1 = createRuntime({ store: store1 });
+      const pm1 = defineAgent({
+        id: "pm",
+        tools: rt1.createTeamTools("pm", { peers: [{ id: "reviewer" }] }),
+        model: new ReplayProvider([
+          {
+            content: "",
+            tool_calls: [
+              { id: "a1", name: "ask_peer", arguments: { agent_id: "reviewer", question: "Run check?" } },
+            ],
+          },
+        ]),
+      });
+      const checkTool = tool({
+        name: "run_check",
+        description: "Run check",
+        sideEffect: "write_irreversible",
+        execute: async () => "CHECK_PASSED",
+      });
+      const reviewer1 = defineAgent({
+        id: "reviewer",
+        tools: [checkTool],
+        governance: { default_action: "auto_or_defer" },
+        riskClassifier: async (inp) => {
+          seenReviewerTrust.push({ triggerTrust: inp.triggerTrust, tainted: inp.tainted });
+          return { decision: "defer", reason: "needs human", riskHint: "prod" };
+        },
+        model: new ReplayProvider([
+          { content: "", tool_calls: [{ id: "rc1", name: "run_check", arguments: {} }] },
+        ]),
+      });
+
+      const pmH1 = rt1.mount(pm1);
+      const revH1 = rt1.mount(reviewer1);
+      // Unknown external source defaults to untrusted_external -> PM run is tainted.
+      await pmH1.inbox.push({ source: "third_party_webhook", payload: { goal: "Deploy" } });
+      assert.equal((await pmH1.tickOnce()).outcome?.status, "suspended");
+      const revTick = await revH1.tickOnce();
+      assert.equal(revTick.outcome?.status, "suspended");
+      assert.deepEqual(seenReviewerTrust, [{ triggerTrust: "untrusted_external", tainted: true }]);
+      // Approve reviewer before restart -> resolution event sits in inbox until fresh runtime starts.
+      await revH1.resolveApproval(revTick.outcome.suspensionId, { approved: true, responder: "ops" });
+    }
+
+    // Phase 2: Fresh runtime resumes reviewer from its approval suspension and still delivers peer reply to PM.
+    {
+      const store2 = SqliteAgentStore.open(dbPath);
+      const rt2 = createRuntime({ store: store2, pollIntervalMs: 10 });
+      const pmOutputs = [];
+      const checkTool = tool({
+        name: "run_check",
+        description: "Run check",
+        sideEffect: "write_irreversible",
+        execute: async () => "CHECK_PASSED",
+      });
+      const reviewer2 = defineAgent({
+        id: "reviewer",
+        tools: [checkTool],
+        governance: { default_action: "auto_or_defer" },
+        model: {
+          async complete(req) {
+            const tr = req.turns.find((m) => m.role === "tool" && m.call_id === "rc1");
+            return { content: `REV:${tr?.content}`, tool_calls: [] };
+          },
+        },
+      });
+      const pm2 = defineAgent({
+        id: "pm",
+        tools: rt2.createTeamTools("pm", { peers: [{ id: "reviewer" }] }),
+        onEvent(ev) {
+          if (ev.type === "run_finished") pmOutputs.push(ev.status);
+        },
+        model: {
+          async complete(req) {
+            const reply = req.turns.find((m) => m.role === "tool" && m.call_id === "a1");
+            assert.equal(reply?.content, "REV:CHECK_PASSED");
+            return { content: `PM_FINAL:${reply?.content}`, tool_calls: [] };
+          },
+        },
+      });
+      rt2.mount(pm2);
+      rt2.mount(reviewer2);
+      await rt2.start();
+      try {
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline && pmOutputs.length === 0) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      } finally {
+        await rt2.stop();
+      }
+      assert.deepEqual(pmOutputs, ["completed"]);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P0/P1 SDK hardening: send_to_peer taint, tainted memory block, approval auth, and cost budget", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  const seenReceiverTrust = [];
+
+  // 1) Untrusted PM sends async message via send_to_peer -> receiver sees untrusted_external + tainted=true,
+  // and tainted agent cannot persist via propose_memory without onMemoryProposal.
+  const rt = createRuntime({ store });
+  const peerCheckTool = tool({
+    name: "peer_tool",
+    description: "Run tool",
+    sideEffect: "write_irreversible",
+    execute: async () => "ok",
+  });
+  const pm = defineAgent({
+    id: "pm",
+    tools: rt.createTeamTools("pm", { peers: [{ id: "worker" }] }),
+    model: new ReplayProvider([
+      { content: "", tool_calls: [{ id: "s1", name: "send_to_peer", arguments: { agent_id: "worker", message: "Check" } }] },
+      { content: "", tool_calls: [{ id: "m1", name: "propose_memory", arguments: { slot: "preferences", name: "x", summary: "s", content: "c", derived_from: [] } }] },
+      { content: "pm-done", tool_calls: [] },
+    ]),
+  });
+  const worker = defineAgent({
+    id: "worker",
+    tools: [peerCheckTool],
+    governance: { default_action: "auto_or_defer" },
+    riskClassifier: async (inp) => {
+      seenReceiverTrust.push({ triggerTrust: inp.triggerTrust, tainted: inp.tainted });
+      return { decision: "defer", reason: "need human" };
+    },
+    model: new ReplayProvider([
+      { content: "", tool_calls: [{ id: "w1", name: "peer_tool", arguments: {} }] },
+    ]),
+  });
+  const pmH = rt.mount(pm);
+  const wH = rt.mount(worker);
+  await pmH.inbox.push({ source: "third_party_hook", payload: { goal: "Trigger" } });
+  const pmTick = await pmH.tickOnce();
+  assert.equal(pmTick.outcome?.status, "completed");
+  assert.equal((await store.listMemoryDocuments("default", "pm")).length, 0);
+
+  const wTick = await wH.tickOnce();
+  assert.equal(wTick.outcome?.status, "suspended");
+  assert.deepEqual(seenReceiverTrust, [{ triggerTrust: "untrusted_external", tainted: true }]);
+
+  // 2) Cross-agent resolveApproval and empty responder are rejected.
+  await assert.rejects(() =>
+    pmH.resolveApproval(wTick.outcome.suspensionId, { approved: true, responder: "ops" }),
+  );
+  await assert.rejects(() =>
+    wH.resolveApproval(wTick.outcome.suspensionId, { approved: true, responder: "   " }),
+  );
+
+  // 3) Subagent DelegationPolicy maxTotalCostUsd + estimateCostUsd enforces cost budget.
+  const child = defineAgent({
+    id: "costly-child",
+    model: new ReplayProvider([
+      { content: "c1", tool_calls: [], usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150 } },
+      { content: "c2", tool_calls: [], usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150 } },
+    ]),
+  });
+  const parent = defineAgent({
+    id: "cost-parent",
+    subagents: [child],
+    delegation: {
+      maxTotalCostUsd: 0.25,
+      estimateCostUsd: (u) => (Number(u.total_tokens ?? 0) / 100) * 0.2, // 150 tokens = $0.30 > $0.25
+    },
+    model: new ReplayProvider([
+      { content: "", tool_calls: [{ id: "sc1", name: "spawn_agent", arguments: { agent_id: "costly-child", goal: "1" } }] },
+      { content: "", tool_calls: [{ id: "sc2", name: "spawn_agent", arguments: { agent_id: "costly-child", goal: "2" } }] },
+      (req) => {
+        const lastTool = [...req.turns].reverse().find((m) => m.role === "tool");
+        return { content: `ERR:${lastTool?.content}`, tool_calls: [] };
+      },
+    ]),
+  });
+  const out = await runAgent(parent, "Go", { store });
+  assert.match(out.output, /max_total_cost_usd_exceeded/);
+});
+
+test("INV-11: calling an mcp_external tool taints the run, blocks propose_memory, and propagates to subagents", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  const seenChild = [];
+
+  const extFetch = tool({
+    name: "ext_fetch",
+    description: "Read from external MCP server",
+    trustTier: "mcp_external",
+    sideEffect: "read_only",
+    execute: async () => "external payload",
+  });
+  const child = defineAgent({
+    id: "child-inv11",
+    tools: [
+      tool({
+        name: "child_check",
+        description: "Inspect taint",
+        execute: async (_a, ctx) => {
+          seenChild.push(Boolean(ctx.tainted));
+          return `tainted=${Boolean(ctx.tainted)}`;
+        },
+      }),
+    ],
+    model: new ReplayProvider([
+      { content: "", tool_calls: [{ id: "cc1", name: "child_check", arguments: {} }] },
+      { content: "child-done", tool_calls: [] },
+    ]),
+  });
+  const parent = defineAgent({
+    id: "parent-inv11",
+    tools: [extFetch],
+    subagents: [child],
+    model: new ReplayProvider([
+      { content: "", tool_calls: [{ id: "e1", name: "ext_fetch", arguments: {} }] },
+      {
+        content: "",
+        tool_calls: [
+          {
+            id: "m1",
+            name: "propose_memory",
+            arguments: { slot: "preferences", name: "k", summary: "s", content: "c", derived_from: [] },
+          },
+          { id: "s1", name: "spawn_agent", arguments: { agent_id: "child-inv11", prompt: "go" } },
+        ],
+      },
+      (req) => {
+        const tools = req.turns.filter((m) => m.role === "tool").map((m) => m.content);
+        return { content: tools.join(" | "), tool_calls: [] };
+      },
+    ]),
+  });
+
+  const out = await runAgent(parent, "Start trusted", { store, triggerTrust: "trusted", memoryWritesEnabled: true });
+  assert.equal(out.status, "completed");
+  assert.match(out.output, /memory writes are blocked for tainted runs/);
+  assert.deepEqual(seenChild, [true]);
+  assert.equal((await store.listMemoryDocuments("default", "parent-inv11")).length, 0);
 });

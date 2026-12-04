@@ -58,6 +58,7 @@ export interface ChildRunsPendingResult {
   [CHILD_RUNS_PENDING_BRAND]: true;
   childRunIds: string[];
   waitMode: "all" | "any";
+  metadata?: Record<string, unknown>;
 }
 
 /**
@@ -67,11 +68,13 @@ export interface ChildRunsPendingResult {
 export function childRunsPending(opts: {
   childRunIds: string[];
   waitMode?: "all" | "any";
+  metadata?: Record<string, unknown>;
 }): ChildRunsPendingResult {
   return {
     [CHILD_RUNS_PENDING_BRAND]: true,
     childRunIds: opts.childRunIds,
     waitMode: opts.waitMode ?? "all",
+    ...(opts.metadata !== undefined ? { metadata: opts.metadata } : {}),
   };
 }
 

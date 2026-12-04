@@ -267,6 +267,53 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
       const spec = suspEff.effect as { type: "suspend" } & SuspensionSpec;
       const snapshot = kernel.snapshot();
       if (ctx.store) {
+        const now = nowFn();
+        const followUpEvents: Array<{
+          tenant_id: string;
+          agent_id: string;
+          source: string;
+          kind: string;
+          trigger_trust?: "trusted" | "untrusted_external";
+          dedupe_key?: string;
+          priority?: number;
+          payload_json: unknown;
+          available_at_ms: number;
+          now_ms: number;
+        }> = [];
+        if (spec.kind.kind === "child_runs" && spec.kind.metadata) {
+          const pd = spec.kind.metadata.peer_dispatch as
+            | {
+                target_agent_id?: string;
+                dedupe_key?: string;
+                priority?: number;
+                trigger_trust?: "trusted" | "untrusted_external";
+                payload?: Record<string, unknown>;
+              }
+            | undefined;
+          if (pd && typeof pd.target_agent_id === "string" && pd.payload && typeof pd.payload === "object") {
+            const payload: Record<string, unknown> = { ...pd.payload, reply_to_suspension_id: spec.suspension_id };
+            const effectiveTainted =
+              Boolean(ctx.tainted) || Boolean(payload.tainted) || pd.trigger_trust === "untrusted_external";
+            if (effectiveTainted) {
+              payload.tainted = true;
+            }
+            const trust: "trusted" | "untrusted_external" = effectiveTainted
+              ? "untrusted_external"
+              : (pd.trigger_trust ?? "trusted");
+            followUpEvents.push({
+              tenant_id: ctx.tenantId,
+              agent_id: pd.target_agent_id,
+              source: "agent",
+              kind: "peer_request",
+              trigger_trust: trust,
+              ...(pd.dedupe_key ? { dedupe_key: pd.dedupe_key } : {}),
+              priority: pd.priority ?? 70,
+              payload_json: payload,
+              available_at_ms: now,
+              now_ms: now,
+            });
+          }
+        }
         await ctx.store.commitSuspension({
           tenant_id: ctx.tenantId,
           run_id: ctx.runId,
@@ -278,7 +325,9 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
           snapshot,
           acked_inbox_ids: ctx.ackedInboxIds ?? [],
           approval_channel: ctx.approvalChannel ?? "approval_ui",
-          now_ms: nowFn(),
+          ...(followUpEvents.length > 0 ? { follow_up_inbox_events: followUpEvents } : {}),
+          tainted: Boolean(ctx.tainted),
+          now_ms: now,
         });
       }
       emit(ctx, {
@@ -592,6 +641,9 @@ async function executeAuthorizedCall(
       now_ms: nowFn(),
     });
     if (journalOutcome.status === "already_committed") {
+      if (def.trustTier === "mcp_external") {
+        ctx.tainted = true;
+      }
       const replayed = journalOutcome.result_envelope_json as ToolResultEnvelope;
       const isErr = "is_error" in replayed ? Boolean(replayed.is_error) : false;
       emit(ctx, {
@@ -635,7 +687,12 @@ async function executeAuthorizedCall(
 
   try {
     const execPromise = Promise.resolve(
-      def.execute(call.arguments, { runId: ctx.runId, callId: call.id, signal: merged.signal }),
+      def.execute(call.arguments, {
+        runId: ctx.runId,
+        callId: call.id,
+        signal: merged.signal,
+        tainted: Boolean(ctx.tainted),
+      }),
     );
     const raw =
       toolTimeoutMs !== undefined
@@ -652,6 +709,9 @@ async function executeAuthorizedCall(
         : await execPromise;
 
     ctx.signal?.throwIfAborted();
+    if (def.trustTier === "mcp_external") {
+      ctx.tainted = true;
+    }
 
     let env: ToolResultEnvelope;
     if (isChildRunsPending(raw)) {
@@ -669,6 +729,7 @@ async function executeAuthorizedCall(
         call_id: call.id,
         child_run_ids: raw.childRunIds,
         wait_mode: raw.waitMode,
+        ...(raw.metadata !== undefined ? { metadata: raw.metadata } : {}),
       };
     }
     if (typeof raw === "object" && raw !== null && "__ds_async_pending" in raw) {
@@ -779,6 +840,9 @@ async function executeAuthorizedCall(
     });
     return failed;
   } finally {
+    if (def.trustTier === "mcp_external") {
+      ctx.tainted = true;
+    }
     if (toolTimer !== undefined) clearTimeout(toolTimer);
     merged.dispose();
   }
@@ -819,6 +883,15 @@ async function executeResourceOp(
       return { op: "memory_content", call_id: op.call_id, content: JSON.stringify(hits) };
     }
     if (op.op === "propose_memory") {
+      if (ctx.tainted && !ctx.onMemoryProposal) {
+        return {
+          op: "memory_proposed",
+          call_id: op.call_id,
+          record_id: "",
+          accepted: false,
+          message: "memory writes are blocked for tainted runs",
+        };
+      }
       if (ctx.onMemoryProposal) {
         const decision = await ctx.onMemoryProposal({
           runId: ctx.runId,
@@ -852,6 +925,7 @@ async function executeResourceOp(
           pinned: false,
           source_run_id: ctx.runId,
           updated_by: "model",
+          ...(ctx.lease ? { lease: ctx.lease } : {}),
           now_ms: nowFn(),
         });
         return {

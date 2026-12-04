@@ -208,21 +208,57 @@ async def drive_run(
                 raise RuntimeError("kernel entered suspended phase without Suspend effect")
             snapshot = kernel.snapshot()
             if ctx.store is not None:
-                await ctx.store.commit_suspension(
-                    {
-                        "tenant_id": ctx.tenant_id,
-                        "run_id": ctx.run_id,
-                        "agent_id": ctx.agent_id,
-                        "lease": ctx.lease,
-                        "suspension_id": susp_eff["suspension_id"],
-                        "kind": susp_eff["kind"],
-                        "expires_at_ms": susp_eff.get("expires_at_ms"),
-                        "snapshot": snapshot,
-                        "acked_inbox_ids": ctx.acked_inbox_ids or [],
-                        "approval_channel": ctx.approval_channel,
-                        "now_ms": ctx.now_fn(),
-                    }
-                )
+                now = ctx.now_fn()
+                follow_up_events: list[dict[str, Any]] = []
+                kind_obj = susp_eff["kind"]
+                if kind_obj.get("kind") == "child_runs":
+                    meta = kind_obj.get("metadata") or {}
+                    pd = meta.get("peer_dispatch") if isinstance(meta, dict) else None
+                    if isinstance(pd, dict) and isinstance(pd.get("target_agent_id"), str) and isinstance(pd.get("payload"), dict):
+                        payload = {**pd["payload"], "reply_to_suspension_id": susp_eff["suspension_id"]}
+                        effective_tainted = (
+                            bool(ctx.tainted)
+                            or bool(payload.get("tainted"))
+                            or pd.get("trigger_trust") == "untrusted_external"
+                        )
+                        if effective_tainted:
+                            payload["tainted"] = True
+                        trust = (
+                            "untrusted_external"
+                            if effective_tainted
+                            else (pd.get("trigger_trust") or "trusted")
+                        )
+                        ev: dict[str, Any] = {
+                            "tenant_id": ctx.tenant_id,
+                            "agent_id": pd["target_agent_id"],
+                            "source": "agent",
+                            "kind": "peer_request",
+                            "trigger_trust": trust,
+                            "priority": int(pd.get("priority", 70)),
+                            "payload_json": payload,
+                            "available_at_ms": now,
+                            "now_ms": now,
+                        }
+                        if pd.get("dedupe_key"):
+                            ev["dedupe_key"] = pd["dedupe_key"]
+                        follow_up_events.append(ev)
+                commit_cmd: dict[str, Any] = {
+                    "tenant_id": ctx.tenant_id,
+                    "run_id": ctx.run_id,
+                    "agent_id": ctx.agent_id,
+                    "lease": ctx.lease,
+                    "suspension_id": susp_eff["suspension_id"],
+                    "kind": susp_eff["kind"],
+                    "expires_at_ms": susp_eff.get("expires_at_ms"),
+                    "snapshot": snapshot,
+                    "acked_inbox_ids": ctx.acked_inbox_ids or [],
+                    "approval_channel": ctx.approval_channel,
+                    "tainted": bool(ctx.tainted),
+                    "now_ms": now,
+                }
+                if follow_up_events:
+                    commit_cmd["follow_up_inbox_events"] = follow_up_events
+                await ctx.store.commit_suspension(commit_cmd)
             _emit(
                 ctx,
                 {
@@ -522,6 +558,8 @@ async def _execute_call(auth_call: dict[str, Any], ctx: DriveRunContext) -> dict
             }
         )
         if outcome["status"] == "already_committed":
+            if tool_def.trust_tier == "mcp_external":
+                ctx.tainted = True
             replayed = outcome["result_envelope_json"]
             _emit(
                 ctx,
@@ -565,7 +603,7 @@ async def _execute_call(auth_call: dict[str, Any], ctx: DriveRunContext) -> dict
 
     timeout_s = tool_def.timeout_s if tool_def.timeout_s is not None else ctx.default_tool_timeout_s
     try:
-        coro = tool_def.fn(call["arguments"], {"run_id": ctx.run_id, "call_id": cid})
+        coro = tool_def.fn(call["arguments"], {"run_id": ctx.run_id, "call_id": cid, "tainted": bool(ctx.tainted)})
         if timeout_s is not None:
             raw = await asyncio.wait_for(coro, timeout=timeout_s)
         else:
@@ -573,6 +611,8 @@ async def _execute_call(auth_call: dict[str, Any], ctx: DriveRunContext) -> dict
 
         if ctx.ensure_active is not None:
             ctx.ensure_active()
+        if tool_def.trust_tier == "mcp_external":
+            ctx.tainted = True
 
         if is_child_runs_pending(raw):
             _emit(
@@ -587,12 +627,15 @@ async def _execute_call(auth_call: dict[str, Any], ctx: DriveRunContext) -> dict
                     "ts_ms": ctx.now_fn(),
                 },
             )
-            return {
+            env_pending: dict[str, Any] = {
                 "kind": "child_runs_pending",
                 "call_id": cid,
                 "child_run_ids": list(raw["child_run_ids"]),
                 "wait_mode": raw.get("wait_mode", "all"),
             }
+            if raw.get("metadata") is not None:
+                env_pending["metadata"] = raw["metadata"]
+            return env_pending
         if isinstance(raw, dict) and raw.get("__ds_async_pending"):
             env: dict[str, Any] = {
                 "kind": "async_pending",
@@ -703,6 +746,9 @@ async def _execute_call(auth_call: dict[str, Any], ctx: DriveRunContext) -> dict
             },
         )
         return failed
+    finally:
+        if tool_def.trust_tier == "mcp_external":
+            ctx.tainted = True
 
 
 async def _execute_resource_op(op: dict[str, Any], ctx: DriveRunContext) -> dict[str, Any]:
@@ -742,6 +788,14 @@ async def _execute_resource_op(op: dict[str, Any], ctx: DriveRunContext) -> dict
             hits = await ctx.store.search_memory(ctx.tenant_id, ctx.agent_id, op.get("query") or "", op["top_k"])
             return {"op": "memory_content", "call_id": cid, "content": json.dumps(hits)}
         if kind == "propose_memory":
+            if ctx.tainted and ctx.on_memory_proposal is None:
+                return {
+                    "op": "memory_proposed",
+                    "call_id": cid,
+                    "record_id": "",
+                    "accepted": False,
+                    "message": "memory writes are blocked for tainted runs",
+                }
             if ctx.on_memory_proposal is not None:
                 decision = ctx.on_memory_proposal(
                     {
@@ -787,6 +841,7 @@ async def _execute_resource_op(op: dict[str, Any], ctx: DriveRunContext) -> dict
                         "source_run_id": ctx.run_id,
                         "updated_by": "model",
                         "expected_revision": None,
+                        "lease": ctx.lease,
                         "now_ms": ctx.now_fn(),
                     }
                 )
@@ -811,6 +866,7 @@ async def _execute_resource_op(op: dict[str, Any], ctx: DriveRunContext) -> dict
                     "source_run_id": ctx.run_id,
                     "updated_by": "model",
                     "expected_revision": None,
+                    "lease": ctx.lease,
                     "now_ms": ctx.now_fn(),
                 }
             )

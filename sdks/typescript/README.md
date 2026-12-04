@@ -87,6 +87,7 @@ await runtime.start();
 
 - **Zero-Env Sandboxed Execution**: `buildIsolatedEnv()`, `McpStdioClient`, and `createSandboxedExecTool()` block `process.env` secret leakage and pair with `@deepstrike/egress-proxy`.
 - **Durable Code Flows & Fail-Closed Risk Classifier**: `durableFlow()` (`RunGroup` + `Step Memoization`), `createRuleRiskClassifier()`, `createLlmRiskClassifier()`, and `createCompositeRiskClassifier()`.
+- **At-Least-Once Outbox Delivery**: `deliver(msg)` callbacks run with at-least-once semantics and must be idempotent (key external sends on `msg.id` or `msg.dedupe_key`).
 
 ## Build Native Module Locally
 

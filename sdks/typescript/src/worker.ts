@@ -7,6 +7,7 @@ import {
   hostDeriveWakeupRunId,
   hostMergeOutboxPolicy,
   hostPlanWakeup,
+  hostResolveInboxTriggerTrust,
   type AgentStore,
   type BlobStore,
 } from "./native.js";
@@ -100,6 +101,7 @@ export interface AlwaysOnWorkerOptions {
   onMemoryProposal?: MemoryProposalHandler;
   subagents?: Array<AgentDefinition | AgentSpec>;
   delegation?: DelegationPolicy;
+  estimateCostUsd?: (usage: Record<string, unknown>) => number;
   sharedMemoryAgentId?: string;
   onChildRunsSuspended?: (info: {
     runId: string;
@@ -112,8 +114,11 @@ export interface AlwaysOnWorkerOptions {
   cancelSignal?: AbortSignal;
   /** Optional 0-token Pre-Wake filter: return false to ack and stay asleep without invoking LLM. */
   shouldWake?: (batch: WakeupBatch) => Promise<boolean> | boolean;
-  /** Optional outbound delivery hook for Outbox messages. */
+  /** Optional outbound delivery hook for Outbox messages. Delivery is at-least-once: `deliver` must be idempotent (key external sends on `msg.id` or `msg.dedupe_key`). */
   deliver?: (msg: OutboxMessageRecord) => Promise<void>;
+  maxCoalescedEvents?: number;
+  maxCoalescedBytes?: number;
+  maxCoalescedTokens?: number;
   leaseMs?: number;
   /** How often a running wakeup renews its lease. Default: a third of `leaseMs`, at least 1 s. */
   leaseRenewIntervalMs?: number;
@@ -159,8 +164,8 @@ export class AlwaysOnWorker {
     const clock = nowOverride !== undefined ? () => nowOverride : (this.opts.now ?? Date.now);
     const now = clock();
 
-    await this.opts.store.pollDueTimers(now);
-    await this.opts.store.pollExpiredSuspensions(now);
+    await this.opts.store.pollDueTimers(now, this.tenantId);
+    await this.opts.store.pollExpiredSuspensions(now, this.tenantId);
 
     let woke = false;
     let outcome: RunOutcome | undefined;
@@ -171,6 +176,9 @@ export class AlwaysOnWorker {
       worker_id: this.workerId,
       lease_ms: this.leaseMs,
       now_ms: now,
+      ...(this.opts.maxCoalescedEvents !== undefined ? { max_coalesced_events: this.opts.maxCoalescedEvents } : {}),
+      ...(this.opts.maxCoalescedBytes !== undefined ? { max_coalesced_bytes: this.opts.maxCoalescedBytes } : {}),
+      ...(this.opts.maxCoalescedTokens !== undefined ? { max_coalesced_tokens: this.opts.maxCoalescedTokens } : {}),
     });
 
     if (batch) {
@@ -219,7 +227,8 @@ export class AlwaysOnWorker {
           now_ms: clock(),
         });
       } else {
-        outcome = await this.executeWakeupBatch(batch, ackedIds, clock, leaseGuard.signal);
+        const executed = await this.executeWakeupBatch(batch, ackedIds, clock, leaseGuard.signal);
+        outcome = executed.outcome;
         if (outcome.status === "suspended") {
           if (outcome.suspensionKind?.kind === "child_runs") {
             await this.opts.onChildRunsSuspended?.({
@@ -231,18 +240,75 @@ export class AlwaysOnWorker {
             });
           }
         } else {
-          await this.opts.onWakeupComplete?.({ batch, outcome });
+          const doneTs = clock();
+          const p = (batch.primary.payload_json ?? {}) as Record<string, unknown>;
+          const peerReply = executed.hostMetadata?.peer_reply as Record<string, unknown> | undefined;
+          const replyAgent =
+            typeof peerReply?.agent_id === "string"
+              ? peerReply.agent_id
+              : typeof p.reply_to_agent_id === "string"
+                ? p.reply_to_agent_id
+                : undefined;
+          const replySusp =
+            typeof peerReply?.suspension_id === "string"
+              ? peerReply.suspension_id
+              : typeof p.reply_to_suspension_id === "string"
+                ? p.reply_to_suspension_id
+                : undefined;
+          const replyCall =
+            typeof peerReply?.call_id === "string"
+              ? peerReply.call_id
+              : typeof p.reply_to_call_id === "string"
+                ? p.reply_to_call_id
+                : undefined;
+          const replyRun =
+            typeof peerReply?.run_id === "string"
+              ? peerReply.run_id
+              : typeof p.reply_to_run_id === "string"
+                ? p.reply_to_run_id
+                : undefined;
+          const followUpEvents =
+            replyAgent && replySusp && replyCall
+              ? [
+                  {
+                    tenant_id: this.tenantId,
+                    agent_id: replyAgent,
+                    source: "agent",
+                    kind: "suspension_resolved",
+                    trigger_trust: "trusted" as const,
+                    dedupe_key: `child_res:${replySusp}`,
+                    priority: 90,
+                    payload_json: {
+                      suspension_id: replySusp,
+                      ...(replyRun ? { run_id: replyRun } : {}),
+                      child_runs_result: {
+                        call_id: replyCall,
+                        output: outcome.output ?? outcome.reason ?? "",
+                        is_error: outcome.status !== "completed",
+                      },
+                    },
+                    available_at_ms: doneTs,
+                    now_ms: doneTs,
+                  },
+                ]
+              : undefined;
+          const costUsedUsd =
+            this.opts.estimateCostUsd && outcome.usage
+              ? Math.max(0, Number(this.opts.estimateCostUsd(outcome.usage) || 0))
+              : 0;
           await this.opts.store.completeRun({
             tenant_id: this.tenantId,
             run_id: outcome.runId,
             status: outcome.status,
             output_json: { output: outcome.output ?? "", reason: outcome.reason },
             tokens_used: Number((outcome.usage as { total_tokens?: number })?.total_tokens ?? 0),
-            cost_used_usd: 0,
+            cost_used_usd: costUsedUsd,
             lease,
             acked_inbox_ids: ackedIds,
-            now_ms: clock(),
+            ...(followUpEvents ? { follow_up_inbox_events: followUpEvents } : {}),
+            now_ms: doneTs,
           });
+          await this.opts.onWakeupComplete?.({ batch, outcome });
         }
       }
       return { woke: true, outcome };
@@ -307,7 +373,7 @@ export class AlwaysOnWorker {
     ackedIds: string[],
     nowFn: () => number,
     signal: AbortSignal,
-  ): Promise<RunOutcome> {
+  ): Promise<{ outcome: RunOutcome; hostMetadata?: Record<string, unknown> }> {
     // Every attempt at this wakeup drives the same run. If an earlier attempt was interrupted
     // after checkpointing, continue from there: its calls keep their ids, so the effect journal
     // recognises the ones that already started.
@@ -355,6 +421,9 @@ export class AlwaysOnWorker {
     let tools = baseTools;
     let registry = baseRegistry;
     if (this.opts.subagents?.length) {
+      const batchUntrusted = [batch.primary, ...batch.coalesced_items].some(
+        (ev) => hostResolveInboxTriggerTrust(ev.source, ev.trigger_trust ?? null) === "untrusted_external",
+      );
       coordinator = new SubagentCoordinator({
         agents: this.opts.subagents,
         parentRunId: runId,
@@ -362,7 +431,7 @@ export class AlwaysOnWorker {
         tenantId: this.tenantId,
         groupId,
         depth,
-        tainted: Boolean(loaded?.tainted ?? payloadObj.tainted ?? (batch.primary.source === "webhook" || batch.primary.source === "email")),
+        tainted: Boolean(loaded?.tainted ?? payloadObj.tainted ?? batchUntrusted),
         store: this.opts.store,
         blobStore: this.opts.blobStore,
         onEvent: this.opts.onEvent,
@@ -392,13 +461,19 @@ export class AlwaysOnWorker {
     });
 
     let mode: DriveRunMode;
+    let hostMetadata: Record<string, unknown> | undefined;
     if (plan.mode === "start") {
       // Idempotent: a retry after a failure before any checkpoint starts the run over.
       await this.opts.store.createRun(plan.create_run_cmd);
+      hostMetadata = plan.config.host_metadata;
       mode = { mode: "start", config: plan.config };
     } else if (plan.mode === "resume") {
+      hostMetadata = (plan.snapshot as { config?: { host_metadata?: Record<string, unknown> } } | undefined)?.config
+        ?.host_metadata;
       mode = { mode: "resume", snapshot: plan.snapshot, input: plan.input };
     } else {
+      hostMetadata = (plan.snapshot as { config?: { host_metadata?: Record<string, unknown> } } | undefined)?.config
+        ?.host_metadata;
       mode = { mode: "checkpoint", snapshot: plan.snapshot };
     }
 
@@ -410,7 +485,7 @@ export class AlwaysOnWorker {
       : this.opts.pollControl;
 
     try {
-      return await driveRun(
+      const outcome = await driveRun(
         {
           tenantId: this.tenantId,
           agentId: this.opts.agentId,
@@ -447,6 +522,7 @@ export class AlwaysOnWorker {
         },
         mode,
       );
+      return { outcome, hostMetadata };
     } finally {
       coordinator?.cancelAll("parent_finished");
     }

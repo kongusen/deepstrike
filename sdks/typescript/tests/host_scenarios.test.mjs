@@ -633,3 +633,64 @@ test("countTokens, effectId/OTel resource spans, pollControl, and onMemoryPropos
   assert.ok(workerEvents.some((e) => e.type === "resource_op_end" && e.op === "propose_memory" && e.isError === false));
   assert.ok(workerSpans.some((s) => s.name === "ds.resource.propose_memory"));
 });
+
+test("Inbox explicit triggerTrust, unknown source fail-closed tainting, and coalescing caps", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  const seen = [];
+  const riskyTool = tool({
+    name: "deploy_prod",
+    description: "Deploy",
+    sideEffect: "write_irreversible",
+    execute: async () => "ok",
+  });
+  const agent = defineAgent({
+    id: "trust-cap-agent",
+    tools: [riskyTool],
+    governance: { default_action: "auto_or_defer" },
+    riskClassifier: async (inp) => {
+      seen.push({ triggerTrust: inp.triggerTrust, tainted: inp.tainted });
+      return { decision: "allow" };
+    },
+    model: {
+      async complete(req) {
+        if (req.turn === 1) {
+          return { content: "", tool_calls: [{ id: "c1", name: "deploy_prod", arguments: {} }] };
+        }
+        return { content: "done", tool_calls: [] };
+      },
+    },
+  });
+
+  const rt = createRuntime({ store, maxCoalescedEvents: 2 });
+  const handle = rt.mount(agent);
+
+  // Unknown source defaults fail-closed to untrusted_external
+  await handle.inbox.push({ source: "custom_webhook", payload: { goal: "Run 1" } });
+  await handle.tickOnce();
+  // Explicit triggerTrust: "trusted" overrides unknown source
+  await handle.inbox.push({ source: "custom_webhook", triggerTrust: "trusted", payload: { goal: "Run 2" } });
+  await handle.tickOnce();
+  // Explicit triggerTrust: "untrusted_external" taints even "user" source
+  await handle.inbox.push({ source: "user", triggerTrust: "untrusted_external", payload: { goal: "Run 3" } });
+  await handle.tickOnce();
+
+  assert.deepEqual(seen, [
+    { triggerTrust: "untrusted_external", tainted: true },
+    { triggerTrust: "trusted", tainted: false },
+    { triggerTrust: "untrusted_external", tainted: true },
+  ]);
+
+  // Coalescing cap of 2 on runtime limits burst to 2 items per wakeup
+  for (let i = 0; i < 4; i++) {
+    await handle.inbox.push({ source: "user", coalesceKey: "burst", payload: { i } });
+  }
+  const b1 = await store.claimNextWakeup({
+    tenant_id: "default",
+    agent_id: "trust-cap-agent",
+    worker_id: "w1",
+    lease_ms: 10_000,
+    now_ms: Date.now() + 1_000,
+    max_coalesced_events: 2,
+  });
+  assert.equal(b1?.coalesced_count, 2);
+});

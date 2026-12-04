@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ds_kernel::{
-    AuthorizedToolCall, BudgetUsage, CancelReason, EffectEnvelope, HostControlCommand, KernelEffect,
-    KernelInput, KernelSnapshot, PreparedRequest, ResourceOpRequest, ResourceOpResult, RunConfig,
-    RunKernel, RunPhase, StepOutput, SuspensionKind, SuspensionSpec, TerminationReason,
-    ToolResultEnvelope,
+    AuthorizedToolCall, BudgetUsage, CancelReason, EffectEnvelope, HostControlCommand,
+    KernelEffect, KernelInput, KernelSnapshot, PreparedRequest, ResourceOpRequest,
+    ResourceOpResult, RunConfig, RunKernel, RunPhase, StepOutput, SuspensionKind, SuspensionSpec,
+    TerminationReason, ToolResultEnvelope,
 };
 use ds_runtime::{
     AgentStore, AuditEventInput, BeginToolEffectCmd, BeginToolEffectOutcome, BlobStore,
@@ -19,27 +19,25 @@ use ds_runtime::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::error::SdkError;
-use crate::events::{EventCallback, RunEvent, RunLineage};
 use crate::attachments::{
     hydrate_request_attachments, offload_attachments, offload_config_attachments,
     parse_child_runs_pending, parse_tool_result,
 };
+use crate::error::SdkError;
+use crate::events::{EventCallback, RunEvent, RunLineage};
 use crate::provider::{DeltaSink, LlmProvider};
 use crate::security::{RiskClassification, RiskClassifier, RiskClassifierInput};
 use crate::tool::{
     SideEffect, ToolContext, ToolRegistry, format_tool_output_with_attachments,
-    soft_recoverable_error,
-    system_now_ms,
+    soft_recoverable_error, system_now_ms,
 };
 
 pub type NowFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// Polled before stepping completed effect inputs back into the kernel so hosts can inject
 /// notices, directives, compaction triggers, or grace extensions mid-run.
-pub type ControlPoller = Arc<
-    dyn Fn() -> Pin<Box<dyn Future<Output = Vec<HostControlCommand>> + Send>> + Send + Sync,
->;
+pub type ControlPoller =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Vec<HostControlCommand>> + Send>> + Send + Sync>;
 
 /// A memory write proposed by the model via `propose_memory`, surfaced to `MemoryProposalFn`.
 #[derive(Debug, Clone)]
@@ -102,7 +100,8 @@ pub type PreparedRequestFn = Arc<dyn Fn(&PreparedRequest) + Send + Sync>;
 pub type MemoryProposalFn = Arc<
     dyn Fn(
             MemoryProposal,
-        ) -> Pin<Box<dyn Future<Output = Result<MemoryProposalDecision, SdkError>> + Send>>
+        )
+            -> Pin<Box<dyn Future<Output = Result<MemoryProposalDecision, SdkError>> + Send>>
         + Send
         + Sync,
 >;
@@ -396,6 +395,7 @@ fn suspension_kind_str(kind: &SuspensionKind) -> &'static str {
 }
 
 pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutcome, SdkError> {
+    let live_tainted = Arc::new(AtomicBool::new(ctx.tainted));
     let wall_deadline = ctx
         .max_run_wall_ms
         .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms.max(1)));
@@ -472,7 +472,9 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
                     });
                 }
             }
-            return Err(SdkError::Other("terminal phase missing Complete effect".into()));
+            return Err(SdkError::Other(
+                "terminal phase missing Complete effect".into(),
+            ));
         }
 
         if step.phase == RunPhase::Suspended {
@@ -487,6 +489,16 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
 
             let snapshot = kernel.snapshot();
             if let Some(ref store) = ctx.store {
+                let now = (ctx.now_fn)();
+                let cur_tainted = live_tainted.load(Ordering::SeqCst);
+                let follow_up_inbox_events =
+                    ds_runtime::host_plan::build_suspension_follow_up_inbox_events(
+                        &ctx.tenant_id,
+                        &susp.suspension_id.0,
+                        &susp.kind,
+                        cur_tainted,
+                        now,
+                    );
                 store.commit_suspension(CommitSuspensionCmd {
                     tenant_id: ctx.tenant_id.clone(),
                     run_id: ctx.run_id.clone(),
@@ -498,7 +510,9 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
                     snapshot: snapshot.clone(),
                     acked_inbox_ids: ctx.acked_inbox_ids.clone(),
                     approval_channel: Some(ctx.approval_channel.clone()),
-                    now_ms: (ctx.now_fn)(),
+                    follow_up_inbox_events,
+                    tainted: cur_tainted,
+                    now_ms: now,
                 })?;
             }
             emit_event(
@@ -547,7 +561,7 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
                     tenant_id: ctx.tenant_id.clone(),
                     run_id: ctx.run_id.clone(),
                     agent_id: ctx.agent_id.clone(),
-                    tainted: ctx.tainted,
+                    tainted: live_tainted.load(Ordering::SeqCst),
                     snapshot: kernel.snapshot(),
                     lease: ctx.lease.clone(),
                     now_ms: (ctx.now_fn)(),
@@ -653,17 +667,18 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
                                 .get(&c.call.name)
                                 .is_some_and(|d| d.side_effect == SideEffect::ReadOnly)
                         });
+                    let lt = &live_tainted;
                     futs.push(Box::pin(async move {
                         let results = if all_read_only {
                             let tool_futs = calls
                                 .into_iter()
-                                .map(|c| execute_authorized_call(c, ctx))
+                                .map(|c| execute_authorized_call(c, ctx, lt))
                                 .collect();
                             join_all_try(tool_futs).await?
                         } else {
                             let mut results = Vec::with_capacity(calls.len());
                             for c in calls {
-                                results.push(execute_authorized_call(c, ctx).await?);
+                                results.push(execute_authorized_call(c, ctx, lt).await?);
                             }
                             results
                         };
@@ -681,6 +696,8 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
                         tenant_id: ctx.tenant_id.clone(),
                         agent_id: ctx.agent_id.clone(),
                         run_id: ctx.run_id.clone(),
+                        tainted: live_tainted.load(Ordering::SeqCst),
+                        lease: ctx.lease.clone(),
                         store: ctx.store.clone(),
                         blob_store: ctx.blob_store.clone(),
                         on_memory_proposal: ctx.on_memory_proposal.clone(),
@@ -781,9 +798,9 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
         }
 
         let mut iter = next_inputs.into_iter();
-        let first = iter.next().ok_or_else(|| {
-            SdkError::Other("active step produced no blocking effects".into())
-        })?;
+        let first = iter
+            .next()
+            .ok_or_else(|| SdkError::Other("active step produced no blocking effects".into()))?;
         step = kernel.step(first, (ctx.now_fn)())?;
         for inp in iter {
             step = kernel.step(inp, (ctx.now_fn)())?;
@@ -818,6 +835,7 @@ fn envelope_is_error(env: &ToolResultEnvelope) -> bool {
 async fn execute_authorized_call(
     auth: AuthorizedToolCall,
     ctx: &DriveRunContext,
+    live_tainted: &AtomicBool,
 ) -> Result<ToolResultEnvelope, SdkError> {
     let call = auth.call;
     let Some(def) = ctx.tools.get(&call.name).cloned() else {
@@ -838,7 +856,7 @@ async fn execute_authorized_call(
         let input = RiskClassifierInput {
             run_id: ctx.run_id.clone(),
             trigger_trust: ctx.trigger_trust.clone(),
-            tainted: ctx.tainted,
+            tainted: live_tainted.load(Ordering::SeqCst),
             tool_name: call.name.clone(),
             arguments: call.arguments.clone(),
             trust_tier: def.trust_tier,
@@ -901,7 +919,11 @@ async fn execute_authorized_call(
                 BeginToolEffectOutcome::AlreadyCommitted {
                     result_envelope_json,
                 } => {
-                    let replayed: ToolResultEnvelope = serde_json::from_value(result_envelope_json)?;
+                    if def.trust_tier == crate::tool::TrustTier::McpExternal {
+                        live_tainted.store(true, Ordering::SeqCst);
+                    }
+                    let replayed: ToolResultEnvelope =
+                        serde_json::from_value(result_envelope_json)?;
                     emit_event(
                         ctx,
                         RunEvent::ToolEnd {
@@ -947,6 +969,7 @@ async fn execute_authorized_call(
     let exec_ctx = ToolContext {
         run_id: ctx.run_id.clone(),
         call_id: call.id.clone(),
+        tainted: live_tainted.load(Ordering::SeqCst),
     };
     let timeout_ms = def.timeout_ms.or(ctx.default_tool_timeout_ms);
     let exec_fut = (def.exec)(call.arguments, exec_ctx);
@@ -959,6 +982,9 @@ async fn execute_authorized_call(
     };
 
     ensure_lease_held(ctx)?;
+    if def.trust_tier == crate::tool::TrustTier::McpExternal {
+        live_tainted.store(true, Ordering::SeqCst);
+    }
 
     match timed_res {
         Err(ms) => {
@@ -991,7 +1017,7 @@ async fn execute_authorized_call(
             ))
         }
         Ok(Ok(content)) => {
-            if let Some((child_run_ids, wait_mode)) = parse_child_runs_pending(&content) {
+            if let Some((child_run_ids, wait_mode, metadata)) = parse_child_runs_pending(&content) {
                 emit_event(
                     ctx,
                     RunEvent::ToolEnd {
@@ -1008,6 +1034,7 @@ async fn execute_authorized_call(
                     call_id: call.id,
                     child_run_ids,
                     wait_mode,
+                    metadata,
                 });
             }
             let (content, attachments) = match parse_tool_result(&content) {
@@ -1142,6 +1169,8 @@ struct ResourceOpDeps {
     tenant_id: String,
     agent_id: String,
     run_id: String,
+    tainted: bool,
+    lease: Option<LeaseToken>,
     store: Option<Arc<dyn AgentStore>>,
     blob_store: Option<Arc<dyn BlobStore>>,
     on_memory_proposal: Option<MemoryProposalFn>,
@@ -1266,6 +1295,14 @@ async fn execute_resource_op(op: ResourceOpRequest, ctx: ResourceOpDeps) -> Reso
             content,
             derived_from,
         } => {
+            if ctx.tainted && ctx.on_memory_proposal.is_none() {
+                return ResourceOpResult::MemoryProposed {
+                    call_id,
+                    record_id: String::new(),
+                    accepted: false,
+                    message: "memory writes are blocked for tainted runs".into(),
+                };
+            }
             let mut decision = MemoryProposalDecision::accepted();
             if let Some(ref handler) = ctx.on_memory_proposal {
                 let proposal = MemoryProposal {
@@ -1321,13 +1358,16 @@ async fn execute_resource_op(op: ResourceOpRequest, ctx: ResourceOpDeps) -> Reso
                 source_run_id: Some(ctx.run_id.clone()),
                 updated_by: "model".into(),
                 expected_revision: None,
+                lease: ctx.lease.clone(),
                 now_ms: (ctx.now_fn)(),
             }) {
                 Ok(doc) => ResourceOpResult::MemoryProposed {
                     call_id,
                     record_id: doc.id,
                     accepted: true,
-                    message: decision.message.unwrap_or_else(|| "memory persisted".into()),
+                    message: decision
+                        .message
+                        .unwrap_or_else(|| "memory persisted".into()),
                 },
                 Err(err) => ResourceOpResult::Error {
                     call_id,

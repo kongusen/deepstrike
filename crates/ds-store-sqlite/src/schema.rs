@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS inbox_events (
     agent_id         TEXT NOT NULL,
     source           TEXT NOT NULL,
     kind             TEXT NOT NULL,
+    trigger_trust    TEXT,
     dedupe_key       TEXT,
     coalesce_key     TEXT,
     priority         INTEGER NOT NULL DEFAULT 50,

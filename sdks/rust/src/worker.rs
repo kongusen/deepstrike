@@ -6,7 +6,7 @@ use std::time::Duration;
 use ds_kernel::{GovernancePolicy, RunConfig, SkillMetadata, SuspensionKind};
 use ds_runtime::host_plan::{
     PlanWakeupInput, StepDigestInput, WakeupPlan, compute_step_digest, derive_wakeup_run_id,
-    plan_wakeup,
+    plan_wakeup, resolve_batch_trigger_trust,
 };
 use ds_runtime::{
     AckWakeupCmd, AcquireGroupSlotCmd, AgentStore, BlobStore, ClaimOutboxCmd, ClaimWakeupCmd,
@@ -26,12 +26,15 @@ use crate::events::{EventCallback, RunLineage};
 use crate::facade::AgentSpec;
 use crate::provider::LlmProvider;
 use crate::security::RiskClassifier;
-use crate::subagents::{
-    DelegationPolicy, SubagentCoordinator, SubagentCoordinatorOptions, create_subagent_tools,
-};
+use crate::subagents::{SubagentCoordinator, SubagentCoordinatorOptions, create_subagent_tools};
 use crate::tool::{ToolDef, ToolRegistry, create_always_on_tools};
 
 pub type ShouldWakeFn = Arc<dyn Fn(&WakeupBatch) -> bool + Send + Sync>;
+/// Outbound delivery hook for Outbox messages.
+///
+/// Outbox delivery is **at-least-once**: if a worker crashes after calling `deliver` and before
+/// `mark_outbox_delivered` commits, the message is retried once its claim expires. Implementations
+/// must be idempotent (for example, keying external sends on `msg.id` or `msg.dedupe_key`).
 pub type DeliverFn = Arc<
     dyn Fn(OutboxMessageRecord) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
         + Send
@@ -129,13 +132,17 @@ pub struct AlwaysOnWorkerOptions {
     pub poll_control: Option<ControlPoller>,
     pub on_memory_proposal: Option<MemoryProposalFn>,
     pub subagents: Vec<AgentSpec>,
-    pub delegation: Option<DelegationPolicy>,
+    pub delegation: Option<crate::subagents::DelegationPolicy>,
+    pub estimate_cost_usd: Option<crate::subagents::CostEstimatorFn>,
     pub shared_memory_agent_id: Option<String>,
     pub on_child_runs_suspended: Option<ChildRunsSuspendedFn>,
     pub on_wakeup_complete: Option<WakeupCompleteFn>,
     pub cancel_token: Option<CancelToken>,
     pub should_wake: Option<ShouldWakeFn>,
     pub deliver: Option<DeliverFn>,
+    pub max_coalesced_events: Option<usize>,
+    pub max_coalesced_bytes: Option<usize>,
+    pub max_coalesced_tokens: Option<usize>,
     pub lease_ms: u64,
     /// How often a running wakeup renews its lease. `None`: a third of `lease_ms`, at least 1 s.
     pub lease_renew_interval: Option<Duration>,
@@ -176,12 +183,16 @@ impl AlwaysOnWorkerOptions {
             on_memory_proposal: None,
             subagents: Vec::new(),
             delegation: None,
+            estimate_cost_usd: None,
             shared_memory_agent_id: None,
             on_child_runs_suspended: None,
             on_wakeup_complete: None,
             cancel_token: None,
             should_wake: None,
             deliver: None,
+            max_coalesced_events: None,
+            max_coalesced_bytes: None,
+            max_coalesced_tokens: None,
             lease_ms: 30_000,
             lease_renew_interval: None,
             approval_channel: "approval_ui".into(),
@@ -250,8 +261,12 @@ impl AlwaysOnWorker {
         };
         let now = clock();
 
-        self.opts.store.poll_due_timers(now)?;
-        self.opts.store.poll_expired_suspensions(now)?;
+        self.opts
+            .store
+            .poll_due_timers_for_tenant(&self.opts.tenant_id, now)?;
+        self.opts
+            .store
+            .poll_expired_suspensions_for_tenant(&self.opts.tenant_id, now)?;
 
         let mut woke = false;
         let mut outcome: Option<RunOutcome> = None;
@@ -262,6 +277,9 @@ impl AlwaysOnWorker {
             worker_id: self.opts.worker_id.clone(),
             lease_ms: self.opts.lease_ms,
             now_ms: now,
+            max_coalesced_events: self.opts.max_coalesced_events,
+            max_coalesced_bytes: self.opts.max_coalesced_bytes,
+            max_coalesced_tokens: self.opts.max_coalesced_tokens,
         })? {
             let exec_rep = self.execute_claimed_batch(&batch, now_override).await?;
             woke = exec_rep.woke;
@@ -324,7 +342,7 @@ impl AlwaysOnWorker {
                 .execute_wakeup(batch, &acked_ids, clock.clone(), &lease_guard)
                 .await
             {
-                Ok(run_out) => {
+                Ok((run_out, host_metadata)) => {
                     if let RunOutcome::Suspended {
                         ref run_id,
                         ref spec,
@@ -335,6 +353,7 @@ impl AlwaysOnWorker {
                             ref call_id,
                             ref child_run_ids,
                             wait_mode,
+                            ..
                         } = spec.kind
                         {
                             if let Some(ref cb) = self.opts.on_child_runs_suspended {
@@ -348,63 +367,123 @@ impl AlwaysOnWorker {
                                 .await?;
                             }
                         }
-                    } else if let Some(ref cb) = self.opts.on_wakeup_complete {
-                        cb(batch.clone(), run_out.clone()).await?;
-                    }
-                    match &run_out {
-                        RunOutcome::Suspended { .. } => {}
-                        RunOutcome::Completed {
-                            run_id,
-                            output,
-                            usage,
-                        } => {
-                            self.opts.store.complete_run(CompleteRunCmd {
-                                tenant_id: self.opts.tenant_id.clone(),
-                                run_id: run_id.clone(),
-                                status: "completed".into(),
-                                output_json: json!({ "output": output }),
-                                tokens_used: usage.total_tokens,
-                                cost_used_usd: 0.0,
-                                lease: Some(lease),
-                                acked_inbox_ids: acked_ids,
-                                now_ms: clock(),
-                            })?;
+                    } else {
+                        let done_ts = clock();
+                        let follow_up_inbox_events: Vec<ds_runtime::PushInboxCmd> = match &run_out {
+                            RunOutcome::Completed { output, .. } => {
+                                ds_runtime::host_plan::build_peer_reply_follow_up_event(
+                                    &self.opts.tenant_id,
+                                    host_metadata.as_ref(),
+                                    &batch.primary.payload_json,
+                                    output,
+                                    false,
+                                    done_ts,
+                                )
+                                .into_iter()
+                                .collect()
+                            }
+                            RunOutcome::Failed { output, reason, .. }
+                            | RunOutcome::Cancelled { output, reason, .. } => {
+                                let msg = if output.is_empty() {
+                                    reason.as_str()
+                                } else {
+                                    output.as_str()
+                                };
+                                ds_runtime::host_plan::build_peer_reply_follow_up_event(
+                                    &self.opts.tenant_id,
+                                    host_metadata.as_ref(),
+                                    &batch.primary.payload_json,
+                                    msg,
+                                    true,
+                                    done_ts,
+                                )
+                                .into_iter()
+                                .collect()
+                            }
+                            RunOutcome::Suspended { .. } => Vec::new(),
+                        };
+                        match &run_out {
+                            RunOutcome::Suspended { .. } => {}
+                            RunOutcome::Completed {
+                                run_id,
+                                output,
+                                usage,
+                            } => {
+                                let cost_used_usd = self
+                                    .opts
+                                    .estimate_cost_usd
+                                    .as_ref()
+                                    .map(|f| f(usage).max(0.0))
+                                    .filter(|c| c.is_finite())
+                                    .unwrap_or(0.0);
+                                self.opts.store.complete_run(CompleteRunCmd {
+                                    tenant_id: self.opts.tenant_id.clone(),
+                                    run_id: run_id.clone(),
+                                    status: "completed".into(),
+                                    output_json: json!({ "output": output }),
+                                    tokens_used: usage.total_tokens,
+                                    cost_used_usd,
+                                    lease: Some(lease),
+                                    acked_inbox_ids: acked_ids,
+                                    follow_up_inbox_events,
+                                    now_ms: done_ts,
+                                })?;
+                            }
+                            RunOutcome::Failed {
+                                run_id,
+                                output,
+                                reason,
+                                usage,
+                            } => {
+                                let cost_used_usd = self
+                                    .opts
+                                    .estimate_cost_usd
+                                    .as_ref()
+                                    .map(|f| f(usage).max(0.0))
+                                    .filter(|c| c.is_finite())
+                                    .unwrap_or(0.0);
+                                self.opts.store.complete_run(CompleteRunCmd {
+                                    tenant_id: self.opts.tenant_id.clone(),
+                                    run_id: run_id.clone(),
+                                    status: "failed".into(),
+                                    output_json: json!({ "output": output, "reason": reason }),
+                                    tokens_used: usage.total_tokens,
+                                    cost_used_usd,
+                                    lease: Some(lease),
+                                    acked_inbox_ids: acked_ids,
+                                    follow_up_inbox_events,
+                                    now_ms: done_ts,
+                                })?;
+                            }
+                            RunOutcome::Cancelled {
+                                run_id,
+                                output,
+                                reason,
+                                usage,
+                            } => {
+                                let cost_used_usd = self
+                                    .opts
+                                    .estimate_cost_usd
+                                    .as_ref()
+                                    .map(|f| f(usage).max(0.0))
+                                    .filter(|c| c.is_finite())
+                                    .unwrap_or(0.0);
+                                self.opts.store.complete_run(CompleteRunCmd {
+                                    tenant_id: self.opts.tenant_id.clone(),
+                                    run_id: run_id.clone(),
+                                    status: "cancelled".into(),
+                                    output_json: json!({ "output": output, "reason": reason }),
+                                    tokens_used: usage.total_tokens,
+                                    cost_used_usd,
+                                    lease: Some(lease),
+                                    acked_inbox_ids: acked_ids,
+                                    follow_up_inbox_events,
+                                    now_ms: done_ts,
+                                })?;
+                            }
                         }
-                        RunOutcome::Failed {
-                            run_id,
-                            output,
-                            reason,
-                            usage,
-                        } => {
-                            self.opts.store.complete_run(CompleteRunCmd {
-                                tenant_id: self.opts.tenant_id.clone(),
-                                run_id: run_id.clone(),
-                                status: "failed".into(),
-                                output_json: json!({ "output": output, "reason": reason }),
-                                tokens_used: usage.total_tokens,
-                                cost_used_usd: 0.0,
-                                lease: Some(lease),
-                                acked_inbox_ids: acked_ids,
-                                now_ms: clock(),
-                            })?;
-                        }
-                        RunOutcome::Cancelled {
-                            run_id,
-                            output,
-                            reason,
-                            usage,
-                        } => {
-                            self.opts.store.complete_run(CompleteRunCmd {
-                                tenant_id: self.opts.tenant_id.clone(),
-                                run_id: run_id.clone(),
-                                status: "cancelled".into(),
-                                output_json: json!({ "output": output, "reason": reason }),
-                                tokens_used: usage.total_tokens,
-                                cost_used_usd: 0.0,
-                                lease: Some(lease),
-                                acked_inbox_ids: acked_ids,
-                                now_ms: clock(),
-                            })?;
+                        if let Some(ref cb) = self.opts.on_wakeup_complete {
+                            cb(batch.clone(), run_out.clone()).await?;
                         }
                     }
                     outcome = Some(run_out);
@@ -450,11 +529,13 @@ impl AlwaysOnWorker {
             let msg_id = msg.id.clone();
             match deliver_fn(msg).await {
                 Ok(()) => {
-                    self.opts.store.mark_outbox_delivered(MarkOutboxDeliveredCmd {
-                        tenant_id: self.opts.tenant_id.clone(),
-                        message_id: msg_id,
-                        now_ms: clock(),
-                    })?;
+                    self.opts
+                        .store
+                        .mark_outbox_delivered(MarkOutboxDeliveredCmd {
+                            tenant_id: self.opts.tenant_id.clone(),
+                            message_id: msg_id,
+                            now_ms: clock(),
+                        })?;
                     delivered_outbox += 1;
                 }
                 Err(reason) => {
@@ -483,7 +564,7 @@ impl AlwaysOnWorker {
         acked_ids: &[String],
         now_fn: NowFn,
         lease_guard: &LeaseGuard,
-    ) -> Result<RunOutcome, SdkError> {
+    ) -> Result<(RunOutcome, Option<serde_json::Value>), SdkError> {
         let store = &self.opts.store;
         let tenant_id = &self.opts.tenant_id;
         // Every attempt at this wakeup drives the same run. If an earlier attempt was
@@ -499,11 +580,9 @@ impl AlwaysOnWorker {
                 .get("suspension_id")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            Some(
-                store
-                    .load_suspension(tenant_id, susp_id)?
-                    .ok_or_else(|| SdkError::Other(format!("Suspended run not found for '{susp_id}'")))?,
-            )
+            Some(store.load_suspension(tenant_id, susp_id)?.ok_or_else(|| {
+                SdkError::Other(format!("Suspended run not found for '{susp_id}'"))
+            })?)
         } else {
             None
         };
@@ -526,16 +605,12 @@ impl AlwaysOnWorker {
         let fresh = checkpoint.is_none() && loaded.is_none();
         let (memory_documents, shared_memory_documents, skills) = if fresh {
             let store_skills = store.list_skill_catalog(tenant_id, &self.opts.agent_id)?;
-            let shared_id = self
-                .opts
-                .shared_memory_agent_id
-                .as_deref()
-                .or_else(|| {
-                    self.opts
-                        .delegation
-                        .as_ref()
-                        .and_then(|d| d.shared_memory_agent_id.as_deref())
-                });
+            let shared_id = self.opts.shared_memory_agent_id.as_deref().or_else(|| {
+                self.opts
+                    .delegation
+                    .as_ref()
+                    .and_then(|d| d.shared_memory_agent_id.as_deref())
+            });
             let shared_docs = match shared_id {
                 Some(sid) => store.list_memory_documents(tenant_id, sid, None)?,
                 None => Vec::new(),
@@ -571,7 +646,7 @@ impl AlwaysOnWorker {
             .unwrap_or(false);
         let effective_tainted = loaded.as_ref().map(|l| l.tainted).unwrap_or(false)
             || payload_tainted
-            || matches!(batch.primary.source.as_str(), "webhook" | "email");
+            || resolve_batch_trigger_trust(batch)? == "untrusted_external";
 
         let coordinator = if !self.opts.subagents.is_empty() {
             let coord = SubagentCoordinator::new(SubagentCoordinatorOptions {
@@ -615,7 +690,7 @@ impl AlwaysOnWorker {
             now_ms: now_fn(),
         })?;
 
-        let (plan_run_id, trigger_trust, tainted, mode) = match plan {
+        let (plan_run_id, trigger_trust, tainted, mode, host_metadata) = match plan {
             WakeupPlan::Start {
                 run_id,
                 trigger_trust,
@@ -625,7 +700,14 @@ impl AlwaysOnWorker {
             } => {
                 // Idempotent: a retry after a failure before any checkpoint starts the run over.
                 store.create_run(create_run_cmd)?;
-                (run_id, trigger_trust, tainted, DriveMode::Start(config))
+                let meta = config.host_metadata.clone();
+                (
+                    run_id,
+                    trigger_trust,
+                    tainted,
+                    DriveMode::Start(config),
+                    meta,
+                )
             }
             WakeupPlan::Resume {
                 run_id,
@@ -634,13 +716,31 @@ impl AlwaysOnWorker {
                 snapshot,
                 input,
                 ..
-            } => (run_id, trigger_trust, tainted, DriveMode::Resume { snapshot, input }),
+            } => {
+                let meta = snapshot.config.host_metadata.clone();
+                (
+                    run_id,
+                    trigger_trust,
+                    tainted,
+                    DriveMode::Resume { snapshot, input },
+                    meta,
+                )
+            }
             WakeupPlan::Checkpoint {
                 run_id,
                 trigger_trust,
                 tainted,
                 snapshot,
-            } => (run_id, trigger_trust, tainted, DriveMode::Checkpoint(snapshot)),
+            } => {
+                let meta = snapshot.config.host_metadata.clone();
+                (
+                    run_id,
+                    trigger_trust,
+                    tainted,
+                    DriveMode::Checkpoint(snapshot),
+                    meta,
+                )
+            }
         };
 
         let merged_poll: Option<ControlPoller> = match (&self.opts.poll_control, &coordinator) {
@@ -711,11 +811,11 @@ impl AlwaysOnWorker {
             lease_guard: Some(lease_guard.clone()),
             cancel_token: self.opts.cancel_token.clone(),
         };
-        let out = drive_run(&ctx, mode).await;
+        let out = drive_run(&ctx, mode).await?;
         if let Some(c) = coordinator {
             c.cancel_all("parent_finished");
         }
-        out
+        Ok((out, host_metadata))
     }
 }
 
@@ -762,7 +862,12 @@ impl DurableFlowContext {
             governance: governance.clone(),
             model_id: String::new(),
         });
-        let run_id = format!("{}:{}:{}", self.group_id, step_key, &Uuid::new_v4().to_string()[..6]);
+        let run_id = format!(
+            "{}:{}:{}",
+            self.group_id,
+            step_key,
+            &Uuid::new_v4().to_string()[..6]
+        );
 
         match self.store.acquire_group_slot(AcquireGroupSlotCmd {
             tenant_id: self.tenant_id.clone(),
@@ -810,6 +915,7 @@ impl DurableFlowContext {
                     budget,
                     context: Default::default(),
                     prompt_budget: Default::default(),
+                    host_metadata: None,
                 };
                 let ctx = DriveRunContext {
                     tenant_id: self.tenant_id.clone(),
@@ -867,6 +973,7 @@ impl DurableFlowContext {
                             cost_used_usd: 0.0,
                             lease: None,
                             acked_inbox_ids: Vec::new(),
+                            follow_up_inbox_events: Vec::new(),
                             now_ms: (self.now_fn)(),
                         })?;
                         Ok(DurableStepOutput {

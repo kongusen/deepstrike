@@ -31,6 +31,7 @@ fn config(goal: &str) -> RunConfig {
         budget: Default::default(),
         context: ContextConfig::default(),
         prompt_budget: Default::default(),
+        host_metadata: None,
     }
 }
 

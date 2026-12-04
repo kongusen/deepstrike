@@ -75,7 +75,7 @@ export function tool(opts: {
   timeoutMs?: number;
   execute: (
     args: Record<string, unknown>,
-    ctx: { runId: string; callId: string; signal?: AbortSignal },
+    ctx: { runId: string; callId: string; signal?: AbortSignal; tainted?: boolean },
   ) => Promise<unknown> | unknown;
 }): ToolDef {
   return {

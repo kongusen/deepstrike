@@ -13,7 +13,6 @@ from .native import (
     BlobStore,
     LocalFsBlobStore,
     SqliteAgentStore,
-    host_derive_wakeup_run_id,
     host_merge_outbox_policy,
     now_ms,
 )
@@ -77,6 +76,7 @@ class AgentSpec:
         subagent_policy: dict[str, Any] | None = None,
         subagents: list[AgentSpec] | None = None,
         delegation: dict[str, Any] | None = None,
+        estimate_cost_usd: Callable[[dict[str, Any]], float] | None = None,
     ) -> None:
         self.id = id or "default-agent"
         self.description = description
@@ -103,6 +103,7 @@ class AgentSpec:
         self.subagent_policy = subagent_policy
         self.subagents = list(subagents or [])
         self.delegation = delegation
+        self.estimate_cost_usd = estimate_cost_usd
 
     async def run(
         self,
@@ -524,25 +525,27 @@ class MountedAgentHandle:
         source: str,
         payload: Any,
         kind: str = "event",
+        trigger_trust: str | None = None,
         dedupe_key: str | None = None,
         coalesce_key: str | None = None,
         priority: int = 50,
     ) -> dict[str, Any]:
         ts = self._now_fn()
-        res = await self._store.push_inbox(
-            {
-                "tenant_id": self.tenant_id,
-                "agent_id": self.agent_id,
-                "source": source,
-                "kind": kind,
-                "dedupe_key": dedupe_key,
-                "coalesce_key": coalesce_key,
-                "priority": priority,
-                "payload_json": await offload_payload_attachments(payload, self.tenant_id, self._blob_store),
-                "available_at_ms": ts,
-                "now_ms": ts,
-            }
-        )
+        cmd: dict[str, Any] = {
+            "tenant_id": self.tenant_id,
+            "agent_id": self.agent_id,
+            "source": source,
+            "kind": kind,
+            "dedupe_key": dedupe_key,
+            "coalesce_key": coalesce_key,
+            "priority": priority,
+            "payload_json": await offload_payload_attachments(payload, self.tenant_id, self._blob_store),
+            "available_at_ms": ts,
+            "now_ms": ts,
+        }
+        if trigger_trust is not None:
+            cmd["trigger_trust"] = trigger_trust
+        res = await self._store.push_inbox(cmd)
         if self._on_wake is not None:
             self._on_wake()
         return res
@@ -558,9 +561,15 @@ class MountedAgentHandle:
         abort_turn_on_deny: bool = False,
     ) -> dict[str, Any]:
         """Resolve an approval suspension in one step."""
+        if not responder or not responder.strip():
+            raise ValueError("Approval responder must not be empty")
         loaded = await self._store.load_suspension(self.tenant_id, suspension_id)
         if loaded is None:
             raise RuntimeError(f"No suspended run for '{suspension_id}'")
+        if loaded.get("agent_id") != self.agent_id:
+            raise RuntimeError(
+                f"Suspension '{suspension_id}' belongs to agent '{loaded.get('agent_id')}', not '{self.agent_id}'"
+            )
         kind_obj = loaded["kind"]
         if kind_obj["kind"] != "approval":
             raise RuntimeError(f"Suspension '{suspension_id}' is not an approval")
@@ -578,6 +587,7 @@ class MountedAgentHandle:
                 "agent_id": self.agent_id,
                 "source": "approval",
                 "kind": "suspension_resolved",
+                "trigger_trust": "trusted",
                 "dedupe_key": f"resolve:{suspension_id}",
                 "priority": 90,
                 "payload_json": {
@@ -641,6 +651,9 @@ class AgentRuntime:
         tenant_id: str = "default",
         poll_interval_s: float = 0.5,
         max_concurrent_runs: int = 4,
+        max_coalesced_events: int | None = None,
+        max_coalesced_bytes: int | None = None,
+        max_coalesced_tokens: int | None = None,
         shared_memory_agent_id: str | None = None,
         now_fn: Callable[[], int] = now_ms,
         on_error: BackgroundErrorHandler | None = None,
@@ -654,12 +667,13 @@ class AgentRuntime:
         self.tenant_id = tenant_id
         self._poll_interval_s = poll_interval_s
         self._max_concurrent_runs = max(1, max_concurrent_runs)
+        self._max_coalesced_events = max_coalesced_events
+        self._max_coalesced_bytes = max_coalesced_bytes
+        self._max_coalesced_tokens = max_coalesced_tokens
         self._shared_memory_agent_id = shared_memory_agent_id
         self._now_fn = now_fn
         self._mounted: dict[str, MountedAgentHandle] = {}
         self._agent_descriptions: dict[str, str] = {}
-        self._pending_peer_dispatches: dict[str, dict[str, dict[str, Any]]] = {}
-        self._peer_reply_targets: dict[str, dict[str, str]] = {}
         self._scheduler_worker_id = f"runtime-{uuid.uuid4().hex[:8]}"
         self._scheduler_running = False
         self._scheduler_task: asyncio.Task[None] | None = None
@@ -676,76 +690,11 @@ class AgentRuntime:
             agent.description or agent.system_prompt[:120] or "Persistent peer agent"
         )
 
-        async def _on_child_runs_suspended(info: dict[str, Any]) -> None:
-            by_call = self._pending_peer_dispatches.get(info["run_id"])
-            if not by_call or info["call_id"] not in by_call:
-                return
-            pending = by_call.pop(info["call_id"])
-            if not by_call:
-                self._pending_peer_dispatches.pop(info["run_id"], None)
-            payload = {**pending["payload"], "reply_to_suspension_id": info["suspension_id"]}
-            pushed = await self.store.push_inbox(
-                {
-                    "tenant_id": self.tenant_id,
-                    "agent_id": pending["target_agent_id"],
-                    "source": "agent",
-                    "kind": "peer_request",
-                    "dedupe_key": pending["dedupe_key"],
-                    "priority": 70,
-                    "payload_json": payload,
-                    "available_at_ms": self._now_fn(),
-                    "now_ms": self._now_fn(),
-                }
-            )
-            peer_run_id = host_derive_wakeup_run_id(
-                {
-                    "lease": {
-                        "tenant_id": self.tenant_id,
-                        "agent_id": pending["target_agent_id"],
-                        "worker_id": "",
-                        "generation": 0,
-                        "expires_at_ms": 0,
-                    },
-                    "primary": {
-                        "id": pushed["event_id"],
-                        "tenant_id": self.tenant_id,
-                        "agent_id": pending["target_agent_id"],
-                        "source": "agent",
-                        "kind": "peer_request",
-                        "priority": 70,
-                        "payload_json": payload,
-                        "status": "queued",
-                        "attempts": 0,
-                        "max_attempts": 5,
-                        "available_at_ms": 0,
-                        "created_at_ms": 0,
-                    },
-                    "coalesced_items": [],
-                    "coalesced_count": 1,
-                }
-            )
-            self._peer_reply_targets[peer_run_id] = {
-                "reply_to_agent_id": agent.id,
-                "reply_to_suspension_id": info["suspension_id"],
-                "reply_to_call_id": info["call_id"],
-            }
+        async def _on_child_runs_suspended(_info: dict[str, Any]) -> None:
             self.notify_wakeup()
 
-        async def _on_wakeup_complete(batch: dict[str, Any], outcome: dict[str, Any]) -> None:
-            mapped = self._peer_reply_targets.pop(outcome["run_id"], None)
-            p = batch["primary"].get("payload_json")
-            p = p if isinstance(p, dict) else {}
-            reply_to_agent = (mapped or {}).get("reply_to_agent_id") or p.get("reply_to_agent_id")
-            reply_to_susp = (mapped or {}).get("reply_to_suspension_id") or p.get("reply_to_suspension_id")
-            reply_to_call = (mapped or {}).get("reply_to_call_id") or p.get("reply_to_call_id")
-            if reply_to_agent and reply_to_susp and reply_to_call:
-                await self.resolve_child_runs(
-                    str(reply_to_agent),
-                    str(reply_to_susp),
-                    str(reply_to_call),
-                    str(outcome.get("output") or outcome.get("reason") or ""),
-                    is_error=outcome.get("status") != "completed",
-                )
+        async def _on_wakeup_complete(_batch: dict[str, Any], _outcome: dict[str, Any]) -> None:
+            self.notify_wakeup()
 
         shared_mem = (agent.delegation or {}).get("shared_memory_agent_id") or self._shared_memory_agent_id
         worker = AlwaysOnWorker(
@@ -771,11 +720,15 @@ class AgentRuntime:
             on_memory_proposal=agent.on_memory_proposal,
             subagents=agent.subagents,
             delegation=agent.delegation,
+            estimate_cost_usd=agent.estimate_cost_usd or (agent.delegation or {}).get("estimate_cost_usd"),
             shared_memory_agent_id=shared_mem,
             on_child_runs_suspended=_on_child_runs_suspended,
             on_wakeup_complete=_on_wakeup_complete,
             should_wake=agent.should_wake,
             deliver=agent.deliver,
+            max_coalesced_events=self._max_coalesced_events,
+            max_coalesced_bytes=self._max_coalesced_bytes,
+            max_coalesced_tokens=self._max_coalesced_tokens,
             poll_interval_s=self._poll_interval_s,
             now_fn=self._now_fn,
             on_error=self._on_error,
@@ -804,24 +757,29 @@ class AgentRuntime:
         output: str,
         *,
         is_error: bool = False,
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         ts = self._now_fn()
+        payload: dict[str, Any] = {
+            "suspension_id": suspension_id,
+            "child_runs_result": {
+                "call_id": call_id,
+                "output": output,
+                "is_error": is_error,
+            },
+        }
+        if run_id:
+            payload["run_id"] = run_id
         res = await self.store.push_inbox(
             {
                 "tenant_id": self.tenant_id,
                 "agent_id": agent_id,
                 "source": "agent",
                 "kind": "suspension_resolved",
+                "trigger_trust": "trusted",
                 "dedupe_key": f"child_res:{suspension_id}",
                 "priority": 90,
-                "payload_json": {
-                    "suspension_id": suspension_id,
-                    "child_runs_result": {
-                        "call_id": call_id,
-                        "output": output,
-                        "is_error": is_error,
-                    },
-                },
+                "payload_json": payload,
                 "available_at_ms": ts,
                 "now_ms": ts,
             }
@@ -855,8 +813,9 @@ class AgentRuntime:
             },
             side_effect="write_irreversible",
         )
-        async def send_to_peer(args: dict[str, Any], ctx: dict[str, str]) -> str:
+        async def send_to_peer(args: dict[str, Any], ctx: dict[str, Any]) -> str:
             target_id = str(args["agent_id"])
+            effective_tainted = bool(tainted) or bool(ctx.get("tainted"))
             ts = self._now_fn()
             res = await self.store.push_inbox(
                 {
@@ -864,6 +823,7 @@ class AgentRuntime:
                     "agent_id": target_id,
                     "source": "agent",
                     "kind": "peer_message",
+                    "trigger_trust": "untrusted_external" if effective_tainted else "trusted",
                     "dedupe_key": f"peer_msg:{caller_agent_id}:{ctx['run_id']}:{ctx['call_id']}",
                     "priority": 60,
                     "payload_json": {
@@ -871,7 +831,7 @@ class AgentRuntime:
                         "from_agent_id": caller_agent_id,
                         "group_id": group_id or f"team:{ctx['run_id']}",
                         "parent_run_id": ctx["run_id"],
-                        "tainted": tainted,
+                        "tainted": effective_tainted,
                     },
                     "available_at_ms": ts,
                     "now_ms": ts,
@@ -892,10 +852,10 @@ class AgentRuntime:
         )
         async def ask_peer(args: dict[str, Any], ctx: dict[str, str]) -> dict[str, Any]:
             target_id = str(args["agent_id"])
-            by_call = self._pending_peer_dispatches.setdefault(ctx["run_id"], {})
-            by_call[ctx["call_id"]] = {
+            dispatch: dict[str, Any] = {
                 "target_agent_id": target_id,
                 "dedupe_key": f"peer_req:{caller_agent_id}:{ctx['run_id']}:{ctx['call_id']}",
+                "priority": 70,
                 "payload": {
                     "goal": str(args["question"]),
                     "from_agent_id": caller_agent_id,
@@ -903,11 +863,18 @@ class AgentRuntime:
                     "parent_run_id": ctx["run_id"],
                     "spawn_depth": 1,
                     "reply_to_agent_id": caller_agent_id,
+                    "reply_to_run_id": ctx["run_id"],
                     "reply_to_call_id": ctx["call_id"],
                     "tainted": tainted,
                 },
             }
-            return child_runs_pending([f"peer:{target_id}:{ctx['call_id']}"], wait_mode="all")
+            if tainted:
+                dispatch["trigger_trust"] = "untrusted_external"
+            return child_runs_pending(
+                [f"peer:{target_id}:{ctx['call_id']}"],
+                wait_mode="all",
+                metadata={"peer_dispatch": dispatch},
+            )
 
         return [send_to_peer, ask_peer]
 
@@ -965,8 +932,8 @@ class AgentRuntime:
                 self._wake_event.clear()
                 try:
                     ts = self._now_fn()
-                    due_timers = await self.store.poll_due_timers(ts)
-                    expired = await self.store.poll_expired_suspensions(ts)
+                    due_timers = await self.store.poll_due_timers(ts, self.tenant_id)
+                    expired = await self.store.poll_expired_suspensions(ts, self.tenant_id)
                     if due_timers or expired:
                         self._wake_event.set()
 
@@ -976,15 +943,20 @@ class AgentRuntime:
                         and agent_ids
                         and len(self._active_tasks) < self._max_concurrent_runs
                     ):
-                        batch = await self.store.claim_next_ready_wakeup(
-                            {
-                                "tenant_id": self.tenant_id,
-                                "agent_ids": agent_ids,
-                                "worker_id": self._scheduler_worker_id,
-                                "lease_ms": 30_000,
-                                "now_ms": self._now_fn(),
-                            }
-                        )
+                        claim_cmd: dict[str, Any] = {
+                            "tenant_id": self.tenant_id,
+                            "agent_ids": agent_ids,
+                            "worker_id": self._scheduler_worker_id,
+                            "lease_ms": 30_000,
+                            "now_ms": self._now_fn(),
+                        }
+                        if self._max_coalesced_events is not None:
+                            claim_cmd["max_coalesced_events"] = self._max_coalesced_events
+                        if self._max_coalesced_bytes is not None:
+                            claim_cmd["max_coalesced_bytes"] = self._max_coalesced_bytes
+                        if self._max_coalesced_tokens is not None:
+                            claim_cmd["max_coalesced_tokens"] = self._max_coalesced_tokens
+                        batch = await self.store.claim_next_ready_wakeup(claim_cmd)
                         if batch is None:
                             break
                         aid = batch["primary"]["agent_id"]
