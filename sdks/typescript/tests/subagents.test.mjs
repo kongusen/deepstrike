@@ -399,7 +399,7 @@ test("Form 2 durableFlow ctx.run(AgentSpec) + Persistent Team ask_peer / send_to
 
   try {
     const deadline = Date.now() + 5_000;
-    while (Date.now() < deadline && pmOutcomes.length === 0) {
+    while (Date.now() < deadline && (pmOutcomes.length === 0 || !peerNotices.includes("got_async"))) {
       await new Promise((r) => setTimeout(r, 15));
     }
   } finally {

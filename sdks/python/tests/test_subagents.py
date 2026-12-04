@@ -310,7 +310,7 @@ async def test_durable_flow_run_spec_and_persistent_team_ask_peer() -> None:
     await runtime.start()
     try:
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and not pm_outcomes:
+        while time.monotonic() < deadline and (not pm_outcomes or "got_async" not in peer_notices):
             await asyncio.sleep(0.015)
     finally:
         runtime.stop()
