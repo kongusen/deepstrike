@@ -5,10 +5,10 @@ use crate::types::{
     BeginToolEffectOutcome, ClaimOutboxCmd, ClaimReadyWakeupCmd, ClaimWakeupCmd,
     CommitSuspensionCmd, CompleteRunCmd, CreateRunCmd, CreateRunGroupCmd, EnqueueOutboxCmd,
     ExpiredSuspension, FinishToolEffectCmd, FiredTimer, GroupSlotOutcome, LeaseToken,
-    LoadedSuspension, MarkOutboxDeliveredCmd, MarkOutboxFailedCmd, MemoryDocument, MemorySlot,
+    ListToolEffectsCmd, LoadedSuspension, MarkOutboxDeliveredCmd, MarkOutboxFailedCmd, MemoryDocument, MemorySlot,
     NackWakeupCmd, OutboxEnqueueResult, OutboxMessageRecord, PushInboxCmd, PushInboxResult,
     RenewLeaseCmd, RunCheckpoint, RunGroupRecord, RuntimeError, SaveRunCheckpointCmd,
-    SkillDocument, TimerRecord, UpsertMemoryCmd, UpsertSkillCmd, UpsertTimerCmd, WakeupBatch,
+    SkillDocument, TimerRecord, ToolEffectRecord, UpsertMemoryCmd, UpsertSkillCmd, UpsertTimerCmd, WakeupBatch,
 };
 
 /// Coarse-grained, atomic business-command contract for durable storage.
@@ -79,7 +79,20 @@ pub trait AgentStore: Send + Sync {
         &self,
         cmd: BeginToolEffectCmd,
     ) -> Result<BeginToolEffectOutcome, RuntimeError>;
+    /// Records a call's outcome. A `failed` call recorded with its error envelope is replayed by
+    /// `begin_tool_effect` as that error; one recorded without an envelope runs again.
     fn finish_tool_effect(&self, cmd: FinishToolEffectCmd) -> Result<(), RuntimeError>;
+    /// Entries of the tool-effect journal, oldest first. Stores that cannot list them return an
+    /// `InvalidInput` error.
+    fn list_tool_effects(
+        &self,
+        cmd: ListToolEffectsCmd,
+    ) -> Result<Vec<ToolEffectRecord>, RuntimeError> {
+        let _ = cmd;
+        Err(RuntimeError::InvalidInput(
+            "this store does not list tool effects".into(),
+        ))
+    }
     fn commit_suspension(&self, cmd: CommitSuspensionCmd) -> Result<(), RuntimeError>;
     fn load_suspension(
         &self,

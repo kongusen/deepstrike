@@ -16,7 +16,7 @@
 DeepStrike **v0.3.0** 是基于共享 Rust 内核（`ds-kernel` + `ds-runtime`）构建的**双时间尺度 Agent OS 微内核与 Always-On 持久化运行时**，提供 **TypeScript / Python / Rust / WebAssembly** 四端统一薄 SDK 及全套安全、云存储与双轨评测扩展。
 
 - **公理一 · 双时间尺度分离（`Run ≠ Agent`）**：短命有界 `Run`（秒~分钟级）在 `ds-kernel` 中运行；长周期常驻 `Agent`（天~月级）平时在 `ds-runtime` 中**零 Token 休眠**，仅在有效事件或定时器到达时唤醒。
-- **公理二 · 语义归模型，力学归内核，世界归宿主（`DEC-13`）**：模型负责记笔记 `note`、提议记忆 `propose_memory` 与按需拉取 `skill` / `memory` / `read_result`；微内核只做纯确定性状态迁移，零 I/O 且原生兼容 `wasm32`。
+- **公理二 · 语义归模型，力学归内核，世界归宿主（`DEC-13`）**：模型负责记笔记 `note`、提议记忆 `propose_memory` 与按需拉取 `skill` / `memory_read` / `read_result`；微内核只做纯确定性状态迁移，零 I/O 且原生兼容 `wasm32`。
 - **公理三 · 一切等待皆可落盘退场（`Suspend / Restore`）**：等待人工审批、慢工具或子任务回调统一生成 `2,285 B` 挂起快照落盘并释放进程，跨重启精准续跑。
 - **公理四 · 安全与克制为一等原语**：沙箱外凭据注入出口代理（`EgressProxy`）、Fail-Closed `RiskClassifier` 风控门控，以及五道门控的 `Start-Quiet` 发件箱。
 

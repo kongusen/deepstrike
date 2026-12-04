@@ -14,6 +14,7 @@ from deepstrike import (
     ReplayProvider,
     SqliteAgentStore,
     approval_resolution,
+    count_tokens,
     create_otel_event_sink,
     create_runtime,
     define_agent,
@@ -315,3 +316,197 @@ async def test_python_runtime_scheduler_immediate_wake_streaming_and_durable_flo
             ),
             group_id="py-flow-susp",
         )
+
+
+async def test_run_agent_untrusted_trigger_marks_the_run_tainted() -> None:
+    seen: list[tuple[str, bool]] = []
+
+    @tool(name="send", description="send", side_effect="write_irreversible")
+    async def send(_args: dict[str, Any]) -> str:
+        return "sent"
+
+    async def classifier(inp: dict[str, Any]) -> dict[str, Any]:
+        seen.append((inp["trigger_trust"], inp["tainted"]))
+        return {"decision": "allow"}
+
+    agent = define_agent(
+        id="trust",
+        model=ReplayProvider(
+            [
+                {"content": "", "tool_calls": [{"id": "s1", "name": "send", "arguments": {}}]},
+                {"content": "done"},
+                {"content": "", "tool_calls": [{"id": "s2", "name": "send", "arguments": {}}]},
+                {"content": "done"},
+            ]
+        ),
+        tools=[send],
+        governance={"rules": [{"tool_pattern": "send", "action": "auto_or_defer"}]},
+        risk_classifier=classifier,
+    )
+    assert (await run_agent(agent, "Reply to this email.", trigger_trust="untrusted_external"))["status"] == "completed"
+    assert (await run_agent(agent, "Reply to the boss."))["status"] == "completed"
+    assert seen == [("untrusted_external", True), ("trusted", False)]
+
+
+async def test_runtime_scheduler_reports_background_failures_to_on_error() -> None:
+    store = SqliteAgentStore.open_in_memory()
+    errors: list[tuple[str, dict[str, Any]]] = []
+
+    class Down:
+        async def complete(self, _request: dict[str, Any]) -> dict[str, Any]:
+            raise RuntimeError("model down")
+
+    def refuse(_msg: dict[str, Any]) -> None:
+        raise RuntimeError("smtp refused")
+
+    runtime = create_runtime(store=store, poll_interval_s=0.01, on_error=lambda err, info: errors.append((str(err), info)))
+    handle = runtime.mount(define_agent(id="flaky", model=Down(), deliver=refuse))
+    await store.enqueue_outbox(
+        {
+            "tenant_id": "default",
+            "agent_id": "flaky",
+            "run_id": None,
+            "channel": "email",
+            "priority": "high",
+            "dedupe_key": None,
+            "subject": "s",
+            "body": "b",
+            "policy": host_merge_outbox_policy({}),
+            "now_ms": int(time.time() * 1000),
+        }
+    )
+    await handle.push_inbox(source="user", payload={"goal": "hi"})
+    await runtime.start()
+    deadline = time.monotonic() + 5
+    phases = lambda: {info["phase"] for _, info in errors}  # noqa: E731
+    while time.monotonic() < deadline and not {"run", "deliver"} <= phases():
+        await asyncio.sleep(0.01)
+    runtime.stop()
+    run = next(((m, i) for m, i in errors if i["phase"] == "run"), None)
+    assert run is not None, errors
+    assert "model down" in run[0] and run[1]["agent_id"] == "flaky"
+    delivery = next((i for m, i in errors if i["phase"] == "deliver" and m == "smtp refused"), None)
+    assert delivery is not None and delivery["message_id"]
+
+
+async def test_count_tokens_effect_id_poll_control_and_memory_proposal() -> None:
+    assert count_tokens("") == 0
+    short_cnt = count_tokens("hello world")
+    long_cnt = count_tokens("hello world " * 20)
+    assert short_cnt > 0 and long_cnt > short_cnt
+
+    @tool(name="ping", description="ping")
+    async def ping(_args: dict[str, Any]) -> str:
+        return "pong"
+
+    seen_requests: list[dict[str, Any]] = []
+    raw_events: list[dict[str, Any]] = []
+    otel_spans: list[dict[str, Any]] = []
+    otel = create_otel_event_sink(on_span=otel_spans.append)
+    polled = False
+
+    def poll_control(_info: dict[str, Any]) -> list[dict[str, Any]]:
+        nonlocal polled
+        if not polled:
+            polled = True
+            return [{"cmd": "inject_notice", "text": "PY_MID_NOTICE"}]
+        return []
+
+    def script_turn(req: dict[str, Any]) -> dict[str, Any]:
+        seen_requests.append(req)
+        if req["turn"] == 1:
+            return {"content": "", "tool_calls": [{"id": "p1", "name": "ping", "arguments": {}}]}
+        return {"content": "done", "tool_calls": [], "usage": {"input_tokens": 9, "output_tokens": 2}}
+
+    def on_event(ev: dict[str, Any]) -> None:
+        raw_events.append(ev)
+        otel(ev)
+
+    outcome = await run_agent(
+        define_agent(
+            id="hooks-py",
+            tools=[ping],
+            model=ReplayProvider([script_turn, script_turn], stream_deltas=True),
+        ),
+        "Ping",
+        on_event=on_event,
+        poll_control=poll_control,
+    )
+    assert outcome["status"] == "completed"
+    assert len(seen_requests) == 2
+    assert "PY_MID_NOTICE" in seen_requests[1]["state_turn"]
+
+    called1 = next(e for e in raw_events if e["type"] == "provider_called" and e["turn"] == 1)
+    delta1 = next(e for e in raw_events if e["type"] == "provider_delta" and e["turn"] == 1)
+    result1 = next(e for e in raw_events if e["type"] == "provider_result" and e["turn"] == 1)
+    assert called1["effect_id"] and called1["effect_id"] == delta1["effect_id"] == result1["effect_id"]
+    p_span1 = next(s for s in otel_spans if s["name"] == "ds.provider.complete" and s["attributes"]["ds.turn"] == 1)
+    assert p_span1["attributes"]["ds.effect_id"] == called1["effect_id"]
+
+    # on_memory_proposal + resource_op_start/end + ds.resource.propose_memory
+    store = SqliteAgentStore.open_in_memory()
+    proposals: list[dict[str, Any]] = []
+    modes = ["reject", "external", "persist"]
+    w_requests: list[dict[str, Any]] = []
+    w_events: list[dict[str, Any]] = []
+    w_spans: list[dict[str, Any]] = []
+    w_otel = create_otel_event_sink(on_span=w_spans.append)
+
+    async def on_memory_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
+        proposals.append(proposal)
+        mode = modes.pop(0)
+        if mode == "reject":
+            return {"accepted": False, "message": "deferred in python host"}
+        if mode == "external":
+            return {"accepted": True, "persist": False, "record_id": "ext-py-1", "message": "externalized"}
+        return {"accepted": True}
+
+    def w_turn(req: dict[str, Any]) -> dict[str, Any]:
+        w_requests.append(req)
+        if req["turn"] == 1:
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"pm-{len(w_requests)}",
+                        "name": "propose_memory",
+                        "arguments": {
+                            "slot": "preferences",
+                            "name": "tone",
+                            "summary": "Be concise",
+                            "content": "Concise answers only.",
+                        },
+                    }
+                ],
+            }
+        return {"content": "noted", "tool_calls": []}
+
+    def on_w_event(ev: dict[str, Any]) -> None:
+        w_events.append(ev)
+        w_otel(ev)
+
+    rt = create_runtime(store=store)
+    handle = rt.mount(
+        define_agent(
+            id="mem-hook-py",
+            model=ReplayProvider([w_turn] * 6),
+            on_event=on_w_event,
+            on_memory_proposal=on_memory_proposal,
+        )
+    )
+    for idx in range(3):
+        await handle.push_inbox(source="user", payload={"goal": f"Mem {idx}"})
+        tick = await handle.tick_once()
+        assert tick["outcome"]["status"] == "completed"
+
+    assert len(proposals) == 3
+    replies = [next(m["content"] for m in r["turns"] if m["role"] == "tool") for r in w_requests if r["turn"] == 2]
+    assert "deferred in python host" in replies[0]
+    assert "ext-py-1" in replies[1] and "externalized" in replies[1]
+    assert "memory persisted" in replies[2]
+
+    stored = await store.search_memory("default", "mem-hook-py", "", 10)
+    assert len(stored) == 1 and stored[0]["name"] == "tone"
+    assert any(e["type"] == "resource_op_start" and e["op"] == "propose_memory" for e in w_events)
+    assert any(e["type"] == "resource_op_end" and e["op"] == "propose_memory" and not e["is_error"] for e in w_events)
+    assert any(s["name"] == "ds.resource.propose_memory" for s in w_spans)

@@ -115,6 +115,8 @@ async fn rust_sdk_passes_cross_language_host_scenarios() {
                                 RunEvent::Suspended { .. } => "suspended",
                                 RunEvent::KernelObservation { .. } => "kernel_observation",
                                 RunEvent::RunFinished { .. } => "run_finished",
+                                RunEvent::ProviderDelta { .. } => "provider_delta",
+                                _ => "other",
                             };
                             ev_c.lock().unwrap().push(tag.into());
                         })),

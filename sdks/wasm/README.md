@@ -60,6 +60,10 @@ const outcome = await driveWasmRun(
 console.log(outcome.status, outcome.output);
 ```
 
+## Conversations, Images and Streaming (since 0.3.1)
+
+`createWasmAgent({ runtime, model, ... }).run(goal, runId, { history, attachments, onEvent })` continues an earlier conversation (`history`, oldest first) and sends attachments with the goal. Attachments are `{ media_type, data }`, with `data` in base64. With `driveWasmRun`, pass the same values as `config.history` and `config.goal_attachments`. A tool returns images next to its text with `toolResult({ content, attachments })`. When `onEvent` is set, the provider is called with `options.onDelta`, and the run reports `provider_delta` events. `options.signal` aborts the call when the run is cancelled or runs out of time. Attachment bytes stay inline in WASM snapshots.
+
 ## Build & Verify WASM Target
 
 ```bash

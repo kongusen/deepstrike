@@ -1,6 +1,7 @@
 use thiserror::Error;
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum SdkError {
     #[error("kernel fault: {0}")]
     Kernel(#[from] ds_kernel::KernelFault),
@@ -10,6 +11,10 @@ pub enum SdkError {
 
     #[error("provider error: {0}")]
     Provider(String),
+
+    /// A model call failed: what went wrong, and whether it may succeed if sent again.
+    #[error("provider error: {0}")]
+    ProviderCall(crate::provider_error::ProviderError),
 
     #[error("http error: {0}")]
     Http(#[from] reqwest::Error),
@@ -33,4 +38,14 @@ pub enum SdkError {
 
     #[error("{0}")]
     Other(String),
+}
+
+impl SdkError {
+    /// The [`ProviderError`](crate::ProviderError) of a failed model call, if this is one.
+    pub fn provider_error(&self) -> Option<&crate::provider_error::ProviderError> {
+        match self {
+            SdkError::ProviderCall(err) => Some(err),
+            _ => None,
+        }
+    }
 }

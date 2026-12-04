@@ -61,12 +61,21 @@ const npmPackages = [".", "sdks/typescript", "sdks/wasm", ...dirs("packages"), "
 for (const file of npmPackages) {
   update(file, setAll(/^(\s*"version": ")[^"]+(")/m, file));
 }
+// Published add-on packages accept any @deepstrike/sdk of the same release line.
+for (const file of npmPackages) {
+  update(file, (text) =>
+    text.replace(/("peerDependencies": \{[^}]*"@deepstrike\/sdk": "\^)[^"]+(")/, `$1${version}$2`),
+  );
+}
 update("package-lock.json", (text) => {
   const lock = JSON.parse(text);
   lock.version = version;
   for (const [path, entry] of Object.entries(lock.packages ?? {})) {
     // The root ("") and the workspaces; links and registry packages keep their own versions.
     if (!path.startsWith("node_modules/") && entry.version !== undefined) entry.version = version;
+    if (!path.startsWith("node_modules/") && entry.peerDependencies?.["@deepstrike/sdk"]) {
+      entry.peerDependencies["@deepstrike/sdk"] = `^${version}`;
+    }
   }
   return `${JSON.stringify(lock, null, 2)}\n`;
 });
@@ -80,7 +89,13 @@ update("sdks/python/deepstrike/security.py", setAll(/("clientInfo": \{"name": "d
 
 // Each published package ships the root LICENSE.
 const license = readFileSync("LICENSE", "utf8");
-for (const file of ["sdks/python/LICENSE", "sdks/typescript/LICENSE", "sdks/wasm/LICENSE"]) {
+for (const file of [
+  "sdks/python/LICENSE",
+  "sdks/typescript/LICENSE",
+  "sdks/wasm/LICENSE",
+  "packages/store-postgres/LICENSE",
+  "packages/workgraph/LICENSE",
+]) {
   if (existsSync(file) && readFileSync(file, "utf8") === license) continue;
   if (check) drift.push(file);
   else writeFileSync(file, license);

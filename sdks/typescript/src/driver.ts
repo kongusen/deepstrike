@@ -1,16 +1,29 @@
 import { createHash } from "node:crypto";
+import {
+  hydrateRequestAttachments,
+  isChildRunsPending,
+  isToolResultWithAttachments,
+  offloadAttachments,
+  offloadConfigAttachments,
+} from "./attachments.js";
 import type { RunEvent } from "./events.js";
 import type { AgentStore, BlobStore } from "./native.js";
 import { RunKernelHandle } from "./native.js";
-import { formatToolOutputWithBlob, ToolRegistry } from "./tools.js";
+import { formatToolError, formatToolOutputWithBlob, ToolRegistry } from "./tools.js";
 import type {
   AuthorizedToolCall,
+  ControlPoller,
   KernelEffect,
   LeaseToken,
   LLMProvider,
+  MemoryProposalHandler,
+  MemorySlot,
+  PreparedRequest,
+  ProviderDelta,
   ResourceOpRequest,
   RiskClassifier,
   RunConfig,
+  RunLineage,
   RunOutcome,
   StepOutput,
   SuspensionSpec,
@@ -37,6 +50,10 @@ export interface DriveRunContext {
   approvalChannel?: string;
   inlineLimitBytes?: number;
   now?: () => number;
+  pollControl?: ControlPoller;
+  onMemoryProposal?: MemoryProposalHandler;
+  lineage?: RunLineage;
+  onPreparedRequest?: (req: PreparedRequest) => void;
   /**
    * Once aborted, the run stops before its next effect or tool execution and rejects with the
    * signal's reason. The Always-On worker aborts it when it loses its lease, so a run another
@@ -137,7 +154,8 @@ function createCombinedSignal(signals: Array<AbortSignal | undefined>): {
 
 function emit(ctx: DriveRunContext, event: RunEvent): void {
   try {
-    ctx.onEvent?.(event);
+    const out = ctx.lineage && !event.lineage ? { ...event, lineage: ctx.lineage } : event;
+    ctx.onEvent?.(out);
   } catch {
     // Telemetry listeners must not crash agent runs.
   }
@@ -151,7 +169,8 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
   let step: StepOutput;
 
   if (startOrResume.mode === "start") {
-    const started = RunKernelHandle.start(startOrResume.config, nowFn());
+    const config = await offloadConfigAttachments(startOrResume.config, ctx.tenantId, ctx.blobStore);
+    const started = RunKernelHandle.start(config, nowFn());
     kernel = started.kernel;
     step = started.initialStep;
   } else if (startOrResume.mode === "resume") {
@@ -305,17 +324,33 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
       });
     }
 
+    // Let `raceWithInterrupts` settle the race before aborting `providerStop`, so a provider
+    // reacting to `signal` never beats the clean `cancelled` / `LeaseLostError` settlement.
+    const providerStop = new AbortController();
     const raced = await raceWithInterrupts(
-      Promise.all(blocking.map((env) => dispatchBlockingEffect(env.effect_id, env.effect, ctx, nowFn))),
+      Promise.all(
+        blocking.map((env) => dispatchBlockingEffect(env.effect_id, env.effect, ctx, nowFn, providerStop.signal)),
+      ),
       ctx.signal,
       ctx.cancelSignal,
       wallDeadline,
+      providerStop,
     );
     ctx.signal?.throwIfAborted();
 
     if (raced.kind === "cancelled") {
       step = kernel.step({ type: "cancel", reason: raced.reason }, nowFn());
       continue;
+    }
+
+    if (ctx.pollControl) {
+      const cmds = await ctx.pollControl({ runId: ctx.runId, turn: kernel.turn() });
+      for (const cmd of cmds ?? []) {
+        const ctrlStep = kernel.step({ type: "host_control", ...cmd }, nowFn());
+        for (const obs of ctrlStep.observations) {
+          emit(ctx, { type: "kernel_observation", runId: ctx.runId, observation: obs, tsMs: nowFn() });
+        }
+      }
     }
 
     for (const input of raced.inputs) {
@@ -329,6 +364,7 @@ async function raceWithInterrupts<T>(
   leaseSignal: AbortSignal | undefined,
   cancelSignal: AbortSignal | undefined,
   wallDeadline: number | undefined,
+  providerStop?: AbortController,
 ): Promise<{ kind: "ok"; inputs: T } | { kind: "cancelled"; reason: KernelCancelReason }> {
   if (!leaseSignal && !cancelSignal && wallDeadline === undefined) {
     return { kind: "ok", inputs: await work };
@@ -342,22 +378,33 @@ async function raceWithInterrupts<T>(
     if (leaseSignal) {
       if (leaseSignal.aborted) {
         reject(leaseSignal.reason);
+        providerStop?.abort(leaseSignal.reason);
         return;
       }
-      onLease = () => reject(leaseSignal.reason);
+      onLease = () => {
+        reject(leaseSignal.reason);
+        providerStop?.abort(leaseSignal.reason);
+      };
       leaseSignal.addEventListener("abort", onLease, { once: true });
     }
     if (cancelSignal) {
       if (cancelSignal.aborted) {
         resolve({ kind: "cancelled", reason: normalizeCancelReason(cancelSignal.reason) });
+        providerStop?.abort(cancelSignal.reason);
         return;
       }
-      onCancel = () => resolve({ kind: "cancelled", reason: normalizeCancelReason(cancelSignal.reason) });
+      onCancel = () => {
+        resolve({ kind: "cancelled", reason: normalizeCancelReason(cancelSignal.reason) });
+        providerStop?.abort(cancelSignal.reason);
+      };
       cancelSignal.addEventListener("abort", onCancel, { once: true });
     }
     if (wallDeadline !== undefined) {
       const remaining = Math.max(0, wallDeadline - Date.now());
-      wallTimer = setTimeout(() => resolve({ kind: "cancelled", reason: "timeout" }), remaining);
+      wallTimer = setTimeout(() => {
+        resolve({ kind: "cancelled", reason: "timeout" });
+        providerStop?.abort("timeout");
+      }, remaining);
     }
   });
 
@@ -380,17 +427,31 @@ async function dispatchBlockingEffect(
   effect: KernelEffect,
   ctx: DriveRunContext,
   nowFn: () => number,
+  providerSignal?: AbortSignal,
 ): Promise<unknown> {
   if (effect.type === "call_provider") {
-    emit(ctx, { type: "provider_called", runId: ctx.runId, turn: effect.turn, tsMs: nowFn() });
-    const turn = await ctx.provider.complete(effect);
+    const { type: _type, ...prepared } = effect;
+    const request = await hydrateRequestAttachments(prepared, ctx.blobStore);
+    ctx.onPreparedRequest?.(request);
+    emit(ctx, { type: "provider_called", runId: ctx.runId, turn: effect.turn, effectId, tsMs: nowFn() });
+    const onDelta = ctx.onEvent
+      ? (delta: ProviderDelta) =>
+          emit(ctx, { type: "provider_delta", runId: ctx.runId, turn: effect.turn, effectId, delta, tsMs: nowFn() })
+      : undefined;
+    const turn = await ctx.provider.complete(request, {
+      ...(onDelta ? { onDelta } : {}),
+      ...(providerSignal ? { signal: providerSignal } : {}),
+    });
     emit(ctx, {
       type: "provider_result",
       runId: ctx.runId,
       turn: effect.turn,
+      effectId,
       toolCallCount: turn.tool_calls?.length ?? 0,
       inputTokens: turn.usage?.input_tokens,
       outputTokens: turn.usage?.output_tokens,
+      cacheReadTokens: turn.usage?.cache_read_tokens,
+      cacheWriteTokens: turn.usage?.cache_write_tokens,
       tsMs: nowFn(),
     });
     return { type: "provider_turn", effect_id: effectId, turn };
@@ -402,7 +463,26 @@ async function dispatchBlockingEffect(
   }
 
   if (effect.type === "resource_op") {
+    const startedAt = Date.now();
+    emit(ctx, {
+      type: "resource_op_start",
+      runId: ctx.runId,
+      callId: effect.call_id,
+      op: effect.op,
+      tsMs: nowFn(),
+    });
     const result = await executeResourceOp(effect, ctx, nowFn);
+    const resObj = result as { op?: string; accepted?: boolean };
+    const isError = resObj.op === "error" || (resObj.op === "memory_proposed" && !resObj.accepted);
+    emit(ctx, {
+      type: "resource_op_end",
+      runId: ctx.runId,
+      callId: effect.call_id,
+      op: effect.op,
+      isError,
+      durationMs: Date.now() - startedAt,
+      tsMs: nowFn(),
+    });
     return { type: "resource_result", effect_id: effectId, result };
   }
 
@@ -574,6 +654,23 @@ async function executeAuthorizedCall(
     ctx.signal?.throwIfAborted();
 
     let env: ToolResultEnvelope;
+    if (isChildRunsPending(raw)) {
+      emit(ctx, {
+        type: "tool_end",
+        runId: ctx.runId,
+        callId: call.id,
+        toolName: call.name,
+        isError: false,
+        durationMs: Date.now() - startedAt,
+        tsMs: nowFn(),
+      });
+      return {
+        kind: "child_runs_pending",
+        call_id: call.id,
+        child_run_ids: raw.childRunIds,
+        wait_mode: raw.waitMode,
+      };
+    }
     if (typeof raw === "object" && raw !== null && "__ds_async_pending" in raw) {
       const pending = raw as unknown as { external_job_id: string; summary: string };
       env = {
@@ -582,6 +679,15 @@ async function executeAuthorizedCall(
         external_job_id: pending.external_job_id,
         summary: pending.summary,
       };
+    } else if (isToolResultWithAttachments(raw)) {
+      env = await formatToolOutputWithBlob(
+        call.id,
+        raw.content,
+        ctx.tenantId,
+        ctx.blobStore,
+        ctx.inlineLimitBytes ?? 8192,
+        await offloadAttachments(raw.attachments, ctx.tenantId, ctx.blobStore),
+      );
     } else {
       env = await formatToolOutputWithBlob(
         call.id,
@@ -641,12 +747,22 @@ async function executeAuthorizedCall(
         error_kind: "recoverable",
       };
     }
+    const failed: ToolResultEnvelope = {
+      kind: "inline",
+      call_id: call.id,
+      content: formatToolError(err),
+      is_error: true,
+      error_kind: "recoverable",
+    };
     if (useJournal && ctx.store && !ctx.cancelSignal?.aborted) {
+      // Recorded with the error, so a retry of this call replays the failure instead of running
+      // the irreversible tool a second time.
       await ctx.store.finishToolEffect({
         tenant_id: ctx.tenantId,
         run_id: ctx.runId,
         call_id: call.id,
         status: "failed",
+        result_envelope_json: failed,
         lease: ctx.lease ?? null,
         now_ms: nowFn(),
       });
@@ -658,15 +774,10 @@ async function executeAuthorizedCall(
       toolName: call.name,
       isError: true,
       durationMs: Date.now() - startedAt,
+      effectOutcome: useJournal ? "proceed" : undefined,
       tsMs: nowFn(),
     });
-    return {
-      kind: "inline",
-      call_id: call.id,
-      content: err instanceof Error ? err.message : String(err),
-      is_error: true,
-      error_kind: "recoverable",
-    };
+    return failed;
   } finally {
     if (toolTimer !== undefined) clearTimeout(toolTimer);
     merged.dispose();
@@ -708,6 +819,49 @@ async function executeResourceOp(
       return { op: "memory_content", call_id: op.call_id, content: JSON.stringify(hits) };
     }
     if (op.op === "propose_memory") {
+      if (ctx.onMemoryProposal) {
+        const decision = await ctx.onMemoryProposal({
+          runId: ctx.runId,
+          tenantId: ctx.tenantId,
+          agentId: ctx.agentId,
+          callId: op.call_id,
+          slot: op.slot as MemorySlot,
+          name: op.name,
+          summary: op.summary,
+          content: op.content,
+          derivedFrom: op.derived_from,
+        });
+        const shouldPersist = decision.accepted && (decision.persist ?? decision.recordId === undefined);
+        if (!shouldPersist) {
+          return {
+            op: "memory_proposed",
+            call_id: op.call_id,
+            record_id: decision.recordId ?? "",
+            accepted: decision.accepted,
+            message: decision.message ?? (decision.accepted ? "memory proposal accepted" : "memory proposal rejected"),
+          };
+        }
+        if (!ctx.store) return { op: "error", call_id: op.call_id, message: "AgentStore not configured" };
+        const doc = await ctx.store.upsertMemory({
+          tenant_id: ctx.tenantId,
+          agent_id: ctx.agentId,
+          slot: op.slot,
+          name: op.name,
+          summary: op.summary,
+          body_markdown: op.content,
+          pinned: false,
+          source_run_id: ctx.runId,
+          updated_by: "model",
+          now_ms: nowFn(),
+        });
+        return {
+          op: "memory_proposed",
+          call_id: op.call_id,
+          record_id: String(doc.id ?? decision.recordId ?? `${op.slot}-${op.name}`),
+          accepted: true,
+          message: decision.message ?? "memory persisted",
+        };
+      }
       if (!ctx.store) return { op: "error", call_id: op.call_id, message: "AgentStore not configured" };
       const doc = await ctx.store.upsertMemory({
         tenant_id: ctx.tenantId,

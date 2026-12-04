@@ -5,6 +5,23 @@ export type SideEffect = "read_only" | "write_reversible" | "write_irreversible"
 export type OutboxPriority = "low" | "normal" | "high" | "critical";
 export type MemorySlot = "instructions" | "preferences" | "active_tasks" | "comms_history";
 
+/**
+ * Binary content (an image or a PDF) that travels with a message's text. Exactly one of `data`
+ * (base64) and `blob_ref` (a `BlobStore` reference) is set. The driver moves `data` into the run's
+ * `blobStore` when it has one, and resolves `blob_ref` back into `data` before calling the provider.
+ * Build one with `attachment()`.
+ */
+export interface Attachment {
+  media_type: string;
+  data?: string;
+  blob_ref?: string;
+  sha256?: string;
+  byte_len?: number;
+  name?: string;
+  /** Tokens the provider charges for it, if known; the kernel assumes 1,600 otherwise. */
+  token_estimate?: number;
+}
+
 export interface ToolCall {
   id: string;
   name: string;
@@ -30,8 +47,15 @@ export interface ExternalHandle {
 }
 
 export type ToolResultEnvelope =
-  | { kind: "inline"; call_id: string; content: string; is_error: boolean; error_kind?: "recoverable" | "governance_denied" | "fatal" }
-  | { kind: "external"; call_id: string; handle: ExternalHandle; is_error?: boolean }
+  | {
+      kind: "inline";
+      call_id: string;
+      content: string;
+      is_error: boolean;
+      error_kind?: "recoverable" | "governance_denied" | "fatal";
+      attachments?: Attachment[];
+    }
+  | { kind: "external"; call_id: string; handle: ExternalHandle; is_error?: boolean; attachments?: Attachment[] }
   | { kind: "async_pending"; call_id: string; external_job_id: string; summary: string }
   | { kind: "defer_requested"; call_id: string; reason: string; risk_hint?: string }
   | { kind: "child_runs_pending"; call_id: string; child_run_ids: string[]; wait_mode: "all" | "any" };
@@ -51,9 +75,9 @@ export interface ProviderTurnResult {
 }
 
 export type TurnMessage =
-  | { role: "user"; content: string }
+  | { role: "user"; content: string; attachments?: Attachment[] }
   | { role: "assistant"; content: string; tool_calls?: ToolCall[]; replay_envelope?: unknown }
-  | { role: "tool"; call_id: string; tool_name: string; content: string; is_error: boolean };
+  | { role: "tool"; call_id: string; tool_name: string; content: string; is_error: boolean; attachments?: Attachment[] };
 
 export interface PreparedRequest {
   turn: number;
@@ -61,6 +85,8 @@ export interface PreparedRequest {
   system_knowledge: string;
   turns: TurnMessage[];
   state_turn: string;
+  /** Attachments of the run's goal; send them with `state_turn`. */
+  state_attachments?: Attachment[];
   tools: ToolSchema[];
   fingerprint: {
     system_stable_hash: string;
@@ -137,6 +163,12 @@ export interface MemoryIndexEntry {
   summary: string;
 }
 
+export interface InitialKnowledgeItem {
+  key: string;
+  content: string;
+  pinned?: boolean;
+}
+
 export interface SkillMetadata {
   name: string;
   description: string;
@@ -157,6 +189,12 @@ export interface GovernancePolicy {
 export interface RunConfig {
   run_id: string;
   goal: string;
+  goal_attachments?: Attachment[];
+  /**
+   * Earlier conversation the run continues from, oldest first. A `tool` message must answer a tool
+   * call of the assistant message before it, and every such call must be answered.
+   */
+  history?: TurnMessage[];
   system_prompt?: string;
   directives?: string[];
   initial_knowledge?: Array<{ key: string; content: string; pinned?: boolean }>;
@@ -183,8 +221,25 @@ export interface ToolDef {
   ): Promise<unknown>;
 }
 
+/** A piece of a provider reply, reported while the reply streams in. */
+export type ProviderDelta =
+  | { type: "text"; text: string }
+  | { type: "reasoning"; text: string }
+  /** A fragment of tool call `index`: `id` and `name` arrive once, `arguments` (JSON text) in pieces. */
+  | { type: "tool_call"; index: number; id?: string; name?: string; arguments?: string };
+
+export interface ProviderCallOptions {
+  /**
+   * Present when someone listens to the run's events. A provider that can stream reports each
+   * piece of the reply here as it arrives; it still returns the whole reply.
+   */
+  onDelta?: (delta: ProviderDelta) => void;
+  /** Aborts when the run stops (cancelled, or the worker lost its lease). */
+  signal?: AbortSignal;
+}
+
 export interface LLMProvider {
-  complete(request: PreparedRequest): Promise<ProviderTurnResult>;
+  complete(request: PreparedRequest, options?: ProviderCallOptions): Promise<ProviderTurnResult>;
 }
 
 export interface RiskClassifierInput {
@@ -281,4 +336,99 @@ export interface RunOutcome {
    */
   snapshot?: unknown;
   usage?: Record<string, unknown>;
+}
+
+/** Control command fed into `RunKernel` between turns (see `RunAgentOptions.pollControl`). */
+export type HostControlCommand =
+  | { cmd: "update_task"; plan?: string[]; current_step?: string; directives?: string[]; preserved_refs?: string[] }
+  | { cmd: "upsert_knowledge"; key: string; content: string; pinned?: boolean }
+  | { cmd: "remove_knowledge"; key: string }
+  | { cmd: "deactivate_skill"; name: string }
+  | { cmd: "inject_notice"; text: string };
+
+/** Polled right before each turn's effects are stepped into the kernel. */
+export type ControlPoller = (info: {
+  runId: string;
+  turn: number;
+}) => HostControlCommand[] | null | undefined | Promise<HostControlCommand[] | null | undefined>;
+
+export interface MemoryProposal {
+  runId: string;
+  tenantId: string;
+  agentId: string;
+  callId: string;
+  slot: MemorySlot;
+  name: string;
+  summary: string;
+  content: string;
+  derivedFrom?: string[];
+}
+
+export interface MemoryProposalDecision {
+  accepted: boolean;
+  /** Defaults to `true` when `accepted` is `true` and `recordId` is omitted; set `false` when handled externally (e.g. a review queue). */
+  persist?: boolean;
+  recordId?: string;
+  message?: string;
+}
+
+export type MemoryProposalHandler = (
+  proposal: MemoryProposal,
+) => MemoryProposalDecision | Promise<MemoryProposalDecision>;
+
+/** A human decision on an approval suspension. */
+export interface ApprovalInput {
+  /** Decision for every pending call that `perCall` does not name. */
+  approved: boolean;
+  responder: string;
+  reason?: string;
+  /** Per-call overrides, keyed by `call_id`; every key must be a call pending in this suspension. */
+  perCall?: Record<string, boolean | { approved: boolean; reason?: string }>;
+  abortTurnOnDeny?: boolean;
+}
+
+/** Lineage metadata propagated across child runs and multi-agent team calls. */
+export interface RunLineage {
+  groupId: string;
+  parentRunId?: string;
+  parentCallId?: string;
+  depth: number;
+  agentId: string;
+}
+
+/** How a delegated sub-agent initializes its initial conversation context. */
+export type SubagentContextMode = "isolated" | "inherit_summary" | "fork_prefix";
+
+/** How a delegated sub-agent accesses long-term AgentStore memory. */
+export type SubagentMemoryPolicy = "inherit_pinned_readonly" | "isolated" | "own_namespace";
+
+export interface SubagentPolicy {
+  contextMode?: SubagentContextMode;
+  memoryPolicy?: SubagentMemoryPolicy;
+  allowMemoryWrites?: boolean;
+  canSpawnSubagents?: boolean;
+}
+
+export interface ChildApprovalRequest {
+  childRunId: string;
+  agentId: string;
+  parentRunId: string;
+  parentCallId: string;
+  suspensionId: string;
+  requests: ApprovalRequestItem[];
+}
+
+export type ChildApprovalHandler = (
+  req: ChildApprovalRequest,
+) => ApprovalInput | Promise<ApprovalInput>;
+
+export interface DelegationPolicy {
+  maxConcurrent?: number;
+  maxDepth?: number;
+  maxTotalRuns?: number;
+  maxTotalTokens?: number;
+  allowBackground?: boolean;
+  sharedMemoryAgentId?: string;
+  durableChildRuns?: boolean;
+  onChildApproval?: ChildApprovalHandler;
 }

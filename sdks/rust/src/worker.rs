@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ds_kernel::{GovernancePolicy, RunConfig, SkillMetadata};
+use ds_kernel::{GovernancePolicy, RunConfig, SkillMetadata, SuspensionKind};
 use ds_runtime::host_plan::{
     PlanWakeupInput, StepDigestInput, WakeupPlan, compute_step_digest, derive_wakeup_run_id,
     plan_wakeup,
@@ -18,13 +18,17 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::driver::{
-    CancelToken, DriveMode, DriveRunContext, LeaseGuard, NowFn, RunOutcome, default_now_fn,
-    drive_run,
+    CancelToken, ControlPoller, DriveMode, DriveRunContext, LeaseGuard, MemoryProposalFn, NowFn,
+    PreparedRequestFn, RunOutcome, default_now_fn, drive_run,
 };
 use crate::error::SdkError;
-use crate::events::EventCallback;
+use crate::events::{EventCallback, RunLineage};
+use crate::facade::AgentSpec;
 use crate::provider::LlmProvider;
 use crate::security::RiskClassifier;
+use crate::subagents::{
+    DelegationPolicy, SubagentCoordinator, SubagentCoordinatorOptions, create_subagent_tools,
+};
 use crate::tool::{ToolDef, ToolRegistry, create_always_on_tools};
 
 pub type ShouldWakeFn = Arc<dyn Fn(&WakeupBatch) -> bool + Send + Sync>;
@@ -33,6 +37,68 @@ pub type DeliverFn = Arc<
         + Send
         + Sync,
 >;
+
+#[derive(Debug, Clone)]
+pub struct ChildRunsSuspendedInfo {
+    pub run_id: String,
+    pub suspension_id: String,
+    pub call_id: String,
+    pub child_run_ids: Vec<String>,
+    pub wait_mode: ds_kernel::WaitMode,
+}
+
+pub type ChildRunsSuspendedFn = Arc<
+    dyn Fn(ChildRunsSuspendedInfo) -> Pin<Box<dyn Future<Output = Result<(), SdkError>> + Send>>
+        + Send
+        + Sync,
+>;
+pub type WakeupCompleteFn = Arc<
+    dyn Fn(WakeupBatch, RunOutcome) -> Pin<Box<dyn Future<Output = Result<(), SdkError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Where a background loop failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BackgroundPhase {
+    /// Reading due timers, expired suspensions or ready wakeups.
+    Poll,
+    /// Running a wakeup. The wakeup was nacked and will be retried.
+    Run,
+    /// Delivering outbox messages. A failed delivery is retried after a minute.
+    Deliver,
+}
+
+/// What failed in a background loop, besides the error itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BackgroundErrorInfo {
+    pub phase: BackgroundPhase,
+    pub agent_id: Option<String>,
+    /// The outbox message, for a failed delivery.
+    pub message_id: Option<String>,
+}
+
+/// Receives the errors of background loops, which keep running after them.
+pub type BackgroundErrorFn = Arc<dyn Fn(&SdkError, &BackgroundErrorInfo) + Send + Sync>;
+
+/// Hands an error to `on_error`; a panic inside `on_error` is caught, so the loop keeps running.
+pub(crate) fn report_background_error(
+    on_error: Option<&BackgroundErrorFn>,
+    err: &SdkError,
+    phase: BackgroundPhase,
+    agent_id: Option<&str>,
+    message_id: Option<&str>,
+) {
+    let Some(on_error) = on_error else { return };
+    let info = BackgroundErrorInfo {
+        phase,
+        agent_id: agent_id.map(str::to_string),
+        message_id: message_id.map(str::to_string),
+    };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_error(err, &info)));
+}
 
 pub struct TickReport {
     pub woke: bool,
@@ -57,7 +123,16 @@ pub struct AlwaysOnWorkerOptions {
     pub risk_classifier_timeout: Duration,
     pub default_tool_timeout_ms: Option<u64>,
     pub max_run_wall_ms: Option<u64>,
+    pub max_turns: Option<u32>,
+    pub inline_limit_bytes: usize,
     pub on_event: Option<EventCallback>,
+    pub poll_control: Option<ControlPoller>,
+    pub on_memory_proposal: Option<MemoryProposalFn>,
+    pub subagents: Vec<AgentSpec>,
+    pub delegation: Option<DelegationPolicy>,
+    pub shared_memory_agent_id: Option<String>,
+    pub on_child_runs_suspended: Option<ChildRunsSuspendedFn>,
+    pub on_wakeup_complete: Option<WakeupCompleteFn>,
     pub cancel_token: Option<CancelToken>,
     pub should_wake: Option<ShouldWakeFn>,
     pub deliver: Option<DeliverFn>,
@@ -66,6 +141,9 @@ pub struct AlwaysOnWorkerOptions {
     pub lease_renew_interval: Option<Duration>,
     pub approval_channel: String,
     pub now_fn: NowFn,
+    /// Called when `deliver` fails (the message is retried after a minute). An
+    /// [`AgentRuntime`](crate::AgentRuntime) passes its own `on_error` here.
+    pub on_error: Option<BackgroundErrorFn>,
 }
 
 impl AlwaysOnWorkerOptions {
@@ -91,7 +169,16 @@ impl AlwaysOnWorkerOptions {
             risk_classifier_timeout: Duration::from_secs(5),
             default_tool_timeout_ms: None,
             max_run_wall_ms: None,
+            max_turns: None,
+            inline_limit_bytes: 8192,
             on_event: None,
+            poll_control: None,
+            on_memory_proposal: None,
+            subagents: Vec::new(),
+            delegation: None,
+            shared_memory_agent_id: None,
+            on_child_runs_suspended: None,
+            on_wakeup_complete: None,
             cancel_token: None,
             should_wake: None,
             deliver: None,
@@ -99,6 +186,7 @@ impl AlwaysOnWorkerOptions {
             lease_renew_interval: None,
             approval_channel: "approval_ui".into(),
             now_fn: default_now_fn(),
+            on_error: None,
         }
     }
 }
@@ -237,6 +325,32 @@ impl AlwaysOnWorker {
                 .await
             {
                 Ok(run_out) => {
+                    if let RunOutcome::Suspended {
+                        ref run_id,
+                        ref spec,
+                        ..
+                    } = run_out
+                    {
+                        if let SuspensionKind::ChildRuns {
+                            ref call_id,
+                            ref child_run_ids,
+                            wait_mode,
+                        } = spec.kind
+                        {
+                            if let Some(ref cb) = self.opts.on_child_runs_suspended {
+                                cb(ChildRunsSuspendedInfo {
+                                    run_id: run_id.clone(),
+                                    suspension_id: spec.suspension_id.0.clone(),
+                                    call_id: call_id.clone(),
+                                    child_run_ids: child_run_ids.clone(),
+                                    wait_mode,
+                                })
+                                .await?;
+                            }
+                        }
+                    } else if let Some(ref cb) = self.opts.on_wakeup_complete {
+                        cb(batch.clone(), run_out.clone()).await?;
+                    }
                     match &run_out {
                         RunOutcome::Suspended { .. } => {}
                         RunOutcome::Completed {
@@ -343,7 +457,14 @@ impl AlwaysOnWorker {
                     })?;
                     delivered_outbox += 1;
                 }
-                Err(_) => {
+                Err(reason) => {
+                    report_background_error(
+                        self.opts.on_error.as_ref(),
+                        &SdkError::Other(reason),
+                        BackgroundPhase::Deliver,
+                        Some(&self.opts.agent_id),
+                        Some(&msg_id),
+                    );
                     self.opts.store.mark_outbox_failed(MarkOutboxFailedCmd {
                         tenant_id: self.opts.tenant_id.clone(),
                         message_id: msg_id,
@@ -396,18 +517,32 @@ impl AlwaysOnWorker {
             store.clone(),
             tenant_id.clone(),
             self.opts.agent_id.clone(),
-            run_id,
+            run_id.clone(),
             self.opts.outbox_policy.clone(),
             now_fn.clone(),
         ));
-        let registry = ToolRegistry::new(all_tools);
 
         // Only a run that starts from scratch needs memory and skills for its prompt.
         let fresh = checkpoint.is_none() && loaded.is_none();
-        let (memory_index, skills) = if fresh {
+        let (memory_documents, shared_memory_documents, skills) = if fresh {
             let store_skills = store.list_skill_catalog(tenant_id, &self.opts.agent_id)?;
+            let shared_id = self
+                .opts
+                .shared_memory_agent_id
+                .as_deref()
+                .or_else(|| {
+                    self.opts
+                        .delegation
+                        .as_ref()
+                        .and_then(|d| d.shared_memory_agent_id.as_deref())
+                });
+            let shared_docs = match shared_id {
+                Some(sid) => store.list_memory_documents(tenant_id, sid, None)?,
+                None => Vec::new(),
+            };
             (
-                store.list_memory_index(tenant_id, &self.opts.agent_id)?,
+                store.list_memory_documents(tenant_id, &self.opts.agent_id, None)?,
+                shared_docs,
                 if store_skills.is_empty() {
                     self.opts.skills.clone()
                 } else {
@@ -415,8 +550,51 @@ impl AlwaysOnWorker {
                 },
             )
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new())
         };
+
+        let payload_obj = &batch.primary.payload_json;
+        let payload_group = payload_obj
+            .get("group_id")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        let group_id = payload_group
+            .clone()
+            .unwrap_or_else(|| format!("grp:{run_id}"));
+        let depth = payload_obj
+            .get("spawn_depth")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        let payload_tainted = payload_obj
+            .get("tainted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let effective_tainted = loaded.as_ref().map(|l| l.tainted).unwrap_or(false)
+            || payload_tainted
+            || matches!(batch.primary.source.as_str(), "webhook" | "email");
+
+        let coordinator = if !self.opts.subagents.is_empty() {
+            let coord = SubagentCoordinator::new(SubagentCoordinatorOptions {
+                agents: self.opts.subagents.clone(),
+                parent_run_id: run_id.clone(),
+                parent_agent_id: self.opts.agent_id.clone(),
+                tenant_id: tenant_id.clone(),
+                group_id: group_id.clone(),
+                depth,
+                tainted: effective_tainted,
+                store: Some(store.clone()),
+                blob_store: self.opts.blob_store.clone(),
+                on_event: self.opts.on_event.clone(),
+                parent_cancel: self.opts.cancel_token.clone(),
+                delegation: self.opts.delegation.clone(),
+                now_fn: now_fn.clone(),
+            });
+            all_tools.extend(create_subagent_tools(coord.clone()));
+            Some(coord)
+        } else {
+            None
+        };
+        let registry = ToolRegistry::new(all_tools);
 
         let plan = plan_wakeup(PlanWakeupInput {
             tenant_id: tenant_id.clone(),
@@ -426,14 +604,18 @@ impl AlwaysOnWorker {
             checkpoint,
             system_prompt: self.opts.system_prompt.clone(),
             directives: self.opts.directives.clone(),
-            memory_index,
+            initial_knowledge: Vec::new(),
+            memory_index: Vec::new(),
+            memory_documents,
+            shared_memory_documents,
             skills,
             tools: registry.schemas(),
             governance: self.opts.governance.clone(),
+            max_turns: self.opts.max_turns,
             now_ms: now_fn(),
         })?;
 
-        let (run_id, trigger_trust, tainted, mode) = match plan {
+        let (plan_run_id, trigger_trust, tainted, mode) = match plan {
             WakeupPlan::Start {
                 run_id,
                 trigger_trust,
@@ -461,10 +643,51 @@ impl AlwaysOnWorker {
             } => (run_id, trigger_trust, tainted, DriveMode::Checkpoint(snapshot)),
         };
 
+        let merged_poll: Option<ControlPoller> = match (&self.opts.poll_control, &coordinator) {
+            (Some(u), Some(c)) => {
+                let u = u.clone();
+                let c = c.clone();
+                Some(Arc::new(move || {
+                    let u = u.clone();
+                    let c = c.clone();
+                    Box::pin(async move {
+                        let mut out = u().await;
+                        out.extend(c.drain_notices());
+                        out
+                    })
+                }))
+            }
+            (None, Some(c)) => {
+                let c = c.clone();
+                Some(Arc::new(move || {
+                    let c = c.clone();
+                    Box::pin(async move { c.drain_notices() })
+                }))
+            }
+            (u, None) => u.clone(),
+        };
+
+        let on_prepared_request: Option<PreparedRequestFn> = coordinator.as_ref().map(|c| {
+            let c = c.clone();
+            Arc::new(move |req: &ds_kernel::PreparedRequest| c.record_parent_request(req))
+                as PreparedRequestFn
+        });
+
+        let lineage = payload_group.map(|gid| RunLineage {
+            group_id: gid,
+            parent_run_id: payload_obj
+                .get("parent_run_id")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned),
+            parent_call_id: None,
+            depth,
+            agent_id: self.opts.agent_id.clone(),
+        });
+
         let ctx = DriveRunContext {
             tenant_id: tenant_id.clone(),
             agent_id: self.opts.agent_id.clone(),
-            run_id,
+            run_id: plan_run_id,
             provider: self.opts.provider.clone(),
             tools: registry,
             store: Some(store.clone()),
@@ -474,17 +697,25 @@ impl AlwaysOnWorker {
             default_tool_timeout_ms: self.opts.default_tool_timeout_ms,
             max_run_wall_ms: self.opts.max_run_wall_ms,
             on_event: self.opts.on_event.clone(),
+            poll_control: merged_poll,
+            on_memory_proposal: self.opts.on_memory_proposal.clone(),
+            lineage,
+            on_prepared_request,
             trigger_trust,
             tainted,
             lease: Some(batch.lease.clone()),
             acked_inbox_ids: acked_ids.to_vec(),
             approval_channel: self.opts.approval_channel.clone(),
-            inline_limit_bytes: 8192,
+            inline_limit_bytes: self.opts.inline_limit_bytes,
             now_fn,
             lease_guard: Some(lease_guard.clone()),
             cancel_token: self.opts.cancel_token.clone(),
         };
-        drive_run(&ctx, mode).await
+        let out = drive_run(&ctx, mode).await;
+        if let Some(c) = coordinator {
+            c.cancel_all("parent_finished");
+        }
+        out
     }
 }
 
@@ -505,15 +736,24 @@ pub struct DurableFlowContext {
 }
 
 impl DurableFlowContext {
-    pub async fn agent(
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_step(
         &self,
         step_key: &str,
         prompt: &str,
+        step_agent_id: &str,
+        provider: Arc<dyn LlmProvider>,
+        system_prompt: &str,
+        directives: Vec<String>,
         tools: Vec<ToolDef>,
         governance: GovernancePolicy,
+        risk_classifier: Option<Arc<dyn RiskClassifier>>,
+        max_turns: Option<u32>,
+        on_memory_proposal: Option<MemoryProposalFn>,
+        on_event: Option<EventCallback>,
+        parent_tainted: bool,
     ) -> Result<DurableStepOutput, SdkError> {
         let registry = ToolRegistry::new(tools);
-        let system_prompt = "You are a focused task agent.";
         let digest = compute_step_digest(StepDigestInput {
             step_key: step_key.to_string(),
             prompt: prompt.to_string(),
@@ -528,10 +768,10 @@ impl DurableFlowContext {
             tenant_id: self.tenant_id.clone(),
             group_id: self.group_id.clone(),
             run_id: run_id.clone(),
-            agent_id: self.agent_id.clone(),
+            agent_id: step_agent_id.to_string(),
             parent_run_id: None,
             spawn_depth: 1,
-            parent_tainted: false,
+            parent_tainted,
             step_memo_key: Some(step_key.to_string()),
             input_digest: Some(digest),
             now_ms: (self.now_fn)(),
@@ -548,11 +788,17 @@ impl DurableFlowContext {
                 })
             }
             GroupSlotOutcome::Admitted { tainted } => {
+                let mut budget = ds_kernel::BudgetConfig::default();
+                if let Some(mt) = max_turns {
+                    budget.max_turns = mt;
+                }
                 let cfg = RunConfig {
+                    goal_attachments: Vec::new(),
+                    history: Vec::new(),
                     run_id: run_id.clone(),
                     goal: prompt.to_string(),
                     system_prompt: system_prompt.into(),
-                    directives: Vec::new(),
+                    directives,
                     initial_knowledge: Vec::new(),
                     memory_index: Vec::new(),
                     memory_writes_enabled: false,
@@ -561,23 +807,33 @@ impl DurableFlowContext {
                     exposure_baseline: None,
                     governance,
                     repeat_fuse: Default::default(),
-                    budget: Default::default(),
+                    budget,
                     context: Default::default(),
                     prompt_budget: Default::default(),
                 };
                 let ctx = DriveRunContext {
                     tenant_id: self.tenant_id.clone(),
-                    agent_id: self.agent_id.clone(),
+                    agent_id: step_agent_id.to_string(),
                     run_id: run_id.clone(),
-                    provider: self.provider.clone(),
+                    provider,
                     tools: registry,
                     store: Some(self.store.clone()),
                     blob_store: self.blob_store.clone(),
-                    risk_classifier: None,
+                    risk_classifier,
                     risk_classifier_timeout: Duration::from_secs(5),
                     default_tool_timeout_ms: None,
                     max_run_wall_ms: None,
-                    on_event: None,
+                    on_event,
+                    poll_control: None,
+                    on_memory_proposal,
+                    lineage: Some(RunLineage {
+                        group_id: self.group_id.clone(),
+                        parent_run_id: None,
+                        parent_call_id: None,
+                        depth: 1,
+                        agent_id: step_agent_id.to_string(),
+                    }),
+                    on_prepared_request: None,
                     trigger_trust: "trusted".into(),
                     tainted,
                     lease: None,
@@ -624,6 +880,57 @@ impl DurableFlowContext {
                 }
             }
         }
+    }
+
+    pub async fn agent(
+        &self,
+        step_key: &str,
+        prompt: &str,
+        tools: Vec<ToolDef>,
+        governance: GovernancePolicy,
+    ) -> Result<DurableStepOutput, SdkError> {
+        self.execute_step(
+            step_key,
+            prompt,
+            &self.agent_id,
+            self.provider.clone(),
+            "You are a focused task agent.",
+            Vec::new(),
+            tools,
+            governance,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+    }
+
+    /// Execute a portable `AgentSpec` step with `RunGroup` slot control and 0-token Step Memoization.
+    pub async fn run_spec(
+        &self,
+        step_key: &str,
+        spec: &AgentSpec,
+        prompt: &str,
+        tainted: bool,
+    ) -> Result<DurableStepOutput, SdkError> {
+        self.execute_step(
+            step_key,
+            prompt,
+            &spec.id,
+            spec.provider.clone(),
+            &spec.system_prompt,
+            spec.directives.clone(),
+            spec.tools.clone(),
+            spec.governance.clone(),
+            spec.risk_classifier.clone(),
+            spec.max_turns,
+            spec.on_memory_proposal.clone(),
+            spec.on_event.clone(),
+            tainted,
+        )
+        .await
     }
 }
 

@@ -8,9 +8,16 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .attachments import (
+    hydrate_request_attachments,
+    is_child_runs_pending,
+    is_tool_result,
+    offload_attachments,
+    offload_config_attachments,
+)
 from .native import AgentStore, BlobStore, RunKernelHandle, now_ms
-from .providers import LLMProvider
-from .tools import ToolRegistry, format_tool_output_with_blob
+from .providers import LLMProvider, accepts_on_delta
+from .tools import ToolRegistry, format_tool_error, format_tool_output_with_blob
 
 
 def _normalize_cancel_reason(reason: str | None) -> str | dict[str, str]:
@@ -25,7 +32,12 @@ def _emit(ctx: DriveRunContext, event: dict[str, Any]) -> None:
     if ctx.on_event is None:
         return
     try:
-        ctx.on_event(event)
+        out = (
+            {**event, "lineage": ctx.lineage}
+            if ctx.lineage is not None and "lineage" not in event
+            else event
+        )
+        ctx.on_event(out)
     except Exception:
         pass
 
@@ -57,6 +69,10 @@ class DriveRunContext:
     # Cooperative run cancellation trigger mapped to KernelInput::Cancel.
     cancel_event: asyncio.Event | None = None
     cancel_reason: str = "user_requested"
+    poll_control: Callable[[dict[str, Any]], Any] | None = None
+    on_memory_proposal: Callable[[dict[str, Any]], Any] | None = None
+    lineage: dict[str, Any] | None = None
+    on_prepared_request: Callable[[dict[str, Any]], Any] | None = None
 
 
 def _needs_checkpoint(ctx: DriveRunContext, effects: list[dict[str, Any]]) -> bool:
@@ -100,6 +116,7 @@ async def drive_run(
     )
 
     if config is not None:
+        config = await offload_config_attachments(config, ctx.tenant_id, ctx.blob_store)
         kernel, step = RunKernelHandle.start(config, ctx.now_fn())
     elif snapshot is not None and resume_input is not None:
         kernel = RunKernelHandle.restore(snapshot)
@@ -269,6 +286,18 @@ async def drive_run(
             step = kernel.step({"type": "cancel", "reason": cancelled_reason}, ctx.now_fn())
             continue
 
+        if ctx.poll_control is not None:
+            raw_cmds = ctx.poll_control({"run_id": ctx.run_id, "turn": kernel.turn()})
+            if inspect.isawaitable(raw_cmds):
+                raw_cmds = await raw_cmds
+            for cmd in raw_cmds or []:
+                ctrl_step = kernel.step({"type": "host_control", **cmd}, ctx.now_fn())
+                for obs in ctrl_step.get("observations") or []:
+                    _emit(
+                        ctx,
+                        {"type": "kernel_observation", "run_id": ctx.run_id, "observation": obs, "ts_ms": ctx.now_fn()},
+                    )
+
         for inp in inputs:
             step = kernel.step(inp, ctx.now_fn())
 
@@ -319,9 +348,31 @@ async def _dispatch_blocking(effect_id: str, effect: dict[str, Any], ctx: DriveR
         turn_num = int(effect.get("turn", 0))
         _emit(
             ctx,
-            {"type": "provider_called", "run_id": ctx.run_id, "turn": turn_num, "ts_ms": ctx.now_fn()},
+            {"type": "provider_called", "run_id": ctx.run_id, "turn": turn_num, "effect_id": effect_id, "ts_ms": ctx.now_fn()},
         )
-        turn = await ctx.provider.complete(effect)
+        request = await hydrate_request_attachments(
+            {k: v for k, v in effect.items() if k != "type"}, ctx.blob_store
+        )
+        if ctx.on_prepared_request is not None:
+            ctx.on_prepared_request(request)
+        if ctx.on_event is not None and accepts_on_delta(ctx.provider):
+
+            def on_delta(delta: dict[str, Any]) -> None:
+                _emit(
+                    ctx,
+                    {
+                        "type": "provider_delta",
+                        "run_id": ctx.run_id,
+                        "turn": turn_num,
+                        "effect_id": effect_id,
+                        "delta": delta,
+                        "ts_ms": ctx.now_fn(),
+                    },
+                )
+
+            turn = await ctx.provider.complete(request, on_delta=on_delta)
+        else:
+            turn = await ctx.provider.complete(request)
         usage = turn.get("usage") or {}
         _emit(
             ctx,
@@ -329,9 +380,12 @@ async def _dispatch_blocking(effect_id: str, effect: dict[str, Any], ctx: DriveR
                 "type": "provider_result",
                 "run_id": ctx.run_id,
                 "turn": turn_num,
+                "effect_id": effect_id,
                 "tool_call_count": len(turn.get("tool_calls") or []),
                 "input_tokens": usage.get("input_tokens"),
                 "output_tokens": usage.get("output_tokens"),
+                "cache_read_tokens": usage.get("cache_read_tokens"),
+                "cache_write_tokens": usage.get("cache_write_tokens"),
                 "ts_ms": ctx.now_fn(),
             },
         )
@@ -340,7 +394,27 @@ async def _dispatch_blocking(effect_id: str, effect: dict[str, Any], ctx: DriveR
         results = await asyncio.gather(*(_execute_call(c, ctx) for c in effect["calls"]))
         return {"type": "tool_results", "effect_id": effect_id, "results": list(results)}
     if etype == "resource_op":
+        cid = effect["call_id"]
+        kind = effect["op"]
+        started_mono = time.monotonic()
+        _emit(
+            ctx,
+            {"type": "resource_op_start", "run_id": ctx.run_id, "call_id": cid, "op": kind, "ts_ms": ctx.now_fn()},
+        )
         res = await _execute_resource_op(effect, ctx)
+        is_err = res.get("op") == "error" or (res.get("op") == "memory_proposed" and not res.get("accepted", False))
+        _emit(
+            ctx,
+            {
+                "type": "resource_op_end",
+                "run_id": ctx.run_id,
+                "call_id": cid,
+                "op": kind,
+                "is_error": is_err,
+                "duration_ms": int((time.monotonic() - started_mono) * 1000),
+                "ts_ms": ctx.now_fn(),
+            },
+        )
         return {"type": "resource_result", "effect_id": effect_id, "result": res}
     raise RuntimeError(f"unexpected effect type: {etype}")
 
@@ -500,6 +574,25 @@ async def _execute_call(auth_call: dict[str, Any], ctx: DriveRunContext) -> dict
         if ctx.ensure_active is not None:
             ctx.ensure_active()
 
+        if is_child_runs_pending(raw):
+            _emit(
+                ctx,
+                {
+                    "type": "tool_end",
+                    "run_id": ctx.run_id,
+                    "call_id": cid,
+                    "tool_name": name,
+                    "is_error": False,
+                    "duration_ms": int((time.monotonic() - started_mono) * 1000),
+                    "ts_ms": ctx.now_fn(),
+                },
+            )
+            return {
+                "kind": "child_runs_pending",
+                "call_id": cid,
+                "child_run_ids": list(raw["child_run_ids"]),
+                "wait_mode": raw.get("wait_mode", "all"),
+            }
         if isinstance(raw, dict) and raw.get("__ds_async_pending"):
             env: dict[str, Any] = {
                 "kind": "async_pending",
@@ -507,6 +600,15 @@ async def _execute_call(auth_call: dict[str, Any], ctx: DriveRunContext) -> dict
                 "external_job_id": raw["external_job_id"],
                 "summary": raw["summary"],
             }
+        elif is_tool_result(raw):
+            env = await format_tool_output_with_blob(
+                cid,
+                raw["content"],
+                ctx.tenant_id,
+                ctx.blob_store,
+                ctx.inline_limit_bytes,
+                attachments=await offload_attachments(raw["attachments"], ctx.tenant_id, ctx.blob_store),
+            )
         else:
             env = await format_tool_output_with_blob(
                 cid, raw, ctx.tenant_id, ctx.blob_store, ctx.inline_limit_bytes
@@ -566,13 +668,23 @@ async def _execute_call(auth_call: dict[str, Any], ctx: DriveRunContext) -> dict
     except asyncio.CancelledError:
         raise
     except Exception as err:
+        failed = {
+            "kind": "inline",
+            "call_id": cid,
+            "content": format_tool_error(err),
+            "is_error": True,
+            "error_kind": "recoverable",
+        }
         if use_journal and ctx.store is not None:
+            # Recorded with the error, so a retry of this call replays the failure instead of
+            # running the irreversible tool a second time.
             await ctx.store.finish_tool_effect(
                 {
                     "tenant_id": ctx.tenant_id,
                     "run_id": ctx.run_id,
                     "call_id": cid,
                     "status": "failed",
+                    "result_envelope_json": failed,
                     "lease": ctx.lease,
                     "now_ms": ctx.now_fn(),
                 }
@@ -586,16 +698,11 @@ async def _execute_call(auth_call: dict[str, Any], ctx: DriveRunContext) -> dict
                 "tool_name": name,
                 "is_error": True,
                 "duration_ms": int((time.monotonic() - started_mono) * 1000),
+                "effect_outcome": "proceed" if use_journal else None,
                 "ts_ms": ctx.now_fn(),
             },
         )
-        return {
-            "kind": "inline",
-            "call_id": cid,
-            "content": str(err),
-            "is_error": True,
-            "error_kind": "recoverable",
-        }
+        return failed
 
 
 async def _execute_resource_op(op: dict[str, Any], ctx: DriveRunContext) -> dict[str, Any]:
@@ -635,6 +742,61 @@ async def _execute_resource_op(op: dict[str, Any], ctx: DriveRunContext) -> dict
             hits = await ctx.store.search_memory(ctx.tenant_id, ctx.agent_id, op.get("query") or "", op["top_k"])
             return {"op": "memory_content", "call_id": cid, "content": json.dumps(hits)}
         if kind == "propose_memory":
+            if ctx.on_memory_proposal is not None:
+                decision = ctx.on_memory_proposal(
+                    {
+                        "run_id": ctx.run_id,
+                        "tenant_id": ctx.tenant_id,
+                        "agent_id": ctx.agent_id,
+                        "call_id": cid,
+                        "slot": op["slot"],
+                        "name": op["name"],
+                        "summary": op["summary"],
+                        "content": op["content"],
+                        "derived_from": op.get("derived_from") or [],
+                    }
+                )
+                if inspect.isawaitable(decision):
+                    decision = await decision
+                accepted = bool(decision.get("accepted"))
+                record_id = decision.get("record_id")
+                persist = decision.get("persist")
+                should_persist = accepted and ((record_id is None) if persist is None else bool(persist))
+                if not should_persist:
+                    return {
+                        "op": "memory_proposed",
+                        "call_id": cid,
+                        "record_id": str(record_id or ""),
+                        "accepted": accepted,
+                        "message": str(
+                            decision.get("message")
+                            or ("memory proposal accepted" if accepted else "memory proposal rejected")
+                        ),
+                    }
+                if ctx.store is None:
+                    return {"op": "error", "call_id": cid, "message": "AgentStore not configured"}
+                doc = await ctx.store.upsert_memory(
+                    {
+                        "tenant_id": ctx.tenant_id,
+                        "agent_id": ctx.agent_id,
+                        "slot": op["slot"],
+                        "name": op["name"],
+                        "summary": op["summary"],
+                        "body_markdown": op["content"],
+                        "pinned": False,
+                        "source_run_id": ctx.run_id,
+                        "updated_by": "model",
+                        "expected_revision": None,
+                        "now_ms": ctx.now_fn(),
+                    }
+                )
+                return {
+                    "op": "memory_proposed",
+                    "call_id": cid,
+                    "record_id": str(doc.get("id") or record_id or ""),
+                    "accepted": True,
+                    "message": str(decision.get("message") or "memory persisted"),
+                }
             if ctx.store is None:
                 return {"op": "error", "call_id": cid, "message": "AgentStore not configured"}
             doc = await ctx.store.upsert_memory(

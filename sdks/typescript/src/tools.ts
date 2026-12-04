@@ -1,5 +1,70 @@
 import type { AgentStore, BlobStore } from "./native.js";
-import type { OutboxPolicy, OutboxPriority, SideEffect, ToolDef, ToolSchema, TrustTier } from "./types.js";
+import type {
+  ApprovalDecision,
+  ApprovalInput,
+  ApprovalRequestItem,
+  Attachment,
+  OutboxPolicy,
+  OutboxPriority,
+  SideEffect,
+  SuspensionKind,
+  SuspensionResolution,
+  ToolDef,
+  ToolResultEnvelope,
+  ToolSchema,
+  TrustTier,
+} from "./types.js";
+
+/**
+ * An error a tool throws to tell the model what went wrong in a form it can act on: `code` is a
+ * stable machine-readable reason, `hint` a short next step ("call list_files first"). The model
+ * receives `{"message", "code", "hint"}` as the tool's error result.
+ */
+export class ToolError extends Error {
+  code: string;
+  hint?: string;
+  constructor(message: string, opts: { code?: string; hint?: string; cause?: unknown } = {}) {
+    super(message, opts.cause !== undefined ? { cause: opts.cause } : undefined);
+    this.name = "ToolError";
+    this.code = opts.code ?? "internal";
+    if (opts.hint !== undefined) this.hint = opts.hint;
+  }
+}
+
+/**
+ * The text a thrown tool error becomes in the model's tool result.
+ *
+ * - An `Error` without `code`, `hint` or `cause`: its message.
+ * - An `Error` with any of them (a `ToolError`, or any error that sets `code`):
+ *   JSON `{message, name?, code?, hint?, cause?}`.
+ * - A plain object: its JSON. Anything else: `String(value)`.
+ */
+export function formatToolError(err: unknown): string {
+  if (err == null) return String(err);
+  if (typeof err === "string") return err;
+  if (err instanceof Error) {
+    const { code, hint, cause } = err as Error & { code?: unknown; hint?: unknown; cause?: unknown };
+    if (code === undefined && hint === undefined && cause === undefined) return err.message || err.name || "Error";
+    const payload: Record<string, unknown> = { message: err.message };
+    if (err.name && err.name !== "Error" && err.name !== "ToolError") payload.name = err.name;
+    if (code !== undefined) payload.code = code;
+    if (hint !== undefined) payload.hint = hint;
+    if (cause !== undefined) payload.cause = cause instanceof Error ? cause.message : cause;
+    try {
+      return JSON.stringify(payload);
+    } catch {
+      return err.message || err.name || "Error";
+    }
+  }
+  if (typeof err === "object") {
+    try {
+      return JSON.stringify(err);
+    } catch {
+      return Object.prototype.toString.call(err);
+    }
+  }
+  return String(err);
+}
 
 export function tool(opts: {
   name: string;
@@ -53,9 +118,11 @@ export async function formatToolOutputWithBlob(
   tenantId: string,
   blobStore?: BlobStore,
   inlineLimitBytes = 8192,
-) {
-  const content = typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult);
+  attachments?: Attachment[],
+): Promise<ToolResultEnvelope> {
+  const content = typeof rawResult === "string" ? rawResult : (JSON.stringify(rawResult) ?? "");
   const bytes = Buffer.from(content, "utf8");
+  const extra = attachments?.length ? { attachments } : {};
   if (blobStore && bytes.byteLength > inlineLimitBytes) {
     const handle = await blobStore.put(tenantId, bytes);
     const preview = bytes.subarray(0, 512).toString("utf8");
@@ -64,6 +131,7 @@ export async function formatToolOutputWithBlob(
       call_id: callId,
       handle: { ...handle, preview },
       is_error: false,
+      ...extra,
     };
   }
   return {
@@ -71,6 +139,7 @@ export async function formatToolOutputWithBlob(
     call_id: callId,
     content,
     is_error: false,
+    ...extra,
   };
 }
 
@@ -165,4 +234,66 @@ export function createAlwaysOnTools(
       },
     }),
   ];
+}
+
+/**
+ * Turn a decision into one `ApprovalDecision` per pending call.
+ * Every pending call gets an explicit decision, so the kernel never denies one by omission.
+ */
+export function buildApprovalDecisions(
+  requests: readonly ApprovalRequestItem[],
+  input: ApprovalInput,
+): ApprovalDecision[] {
+  const pending = new Set(requests.map((r) => r.call_id));
+  const unknown = Object.keys(input.perCall ?? {}).filter((callId) => !pending.has(callId));
+  if (unknown.length > 0) {
+    throw new Error(
+      `perCall names calls not pending in this suspension: ${unknown.join(", ")} ` +
+        `(pending: ${[...pending].join(", ")})`,
+    );
+  }
+  return requests.map((r) => {
+    const override = input.perCall?.[r.call_id];
+    if (override === undefined) {
+      return { call_id: r.call_id, approved: input.approved, responder: input.responder, reason: input.reason };
+    }
+    if (typeof override === "boolean") {
+      return { call_id: r.call_id, approved: override, responder: input.responder, reason: input.reason };
+    }
+    return {
+      call_id: r.call_id,
+      approved: override.approved,
+      responder: input.responder,
+      reason: override.reason ?? input.reason,
+    };
+  });
+}
+
+/** Build the resolution for an approval suspension, for `resumeAgent`. */
+export function approvalResolution(
+  suspensionKind: SuspensionKind | undefined,
+  input: ApprovalInput,
+): SuspensionResolution {
+  if (suspensionKind?.kind !== "approval") {
+    throw new Error(`Expected an approval suspension, got '${suspensionKind?.kind ?? "none"}'`);
+  }
+  return {
+    kind: "approval",
+    decisions: buildApprovalDecisions(suspensionKind.requests, input),
+    abort_turn_on_deny: Boolean(input.abortTurnOnDeny),
+  };
+}
+
+/** Build the resolution for a `child_runs` suspension. */
+export function childRunsResolution(
+  callId: string,
+  output: string,
+  isError = false,
+): SuspensionResolution {
+  return {
+    kind: "child_runs_result",
+    call_id: callId,
+    output,
+    is_error: isError,
+  };
 }

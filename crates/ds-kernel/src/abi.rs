@@ -61,6 +61,58 @@ pub struct AuthorizedToolCall {
     pub requires_risk_check: bool,
 }
 
+/// Token estimate for an attachment that does not carry its own `token_estimate`. Roughly what
+/// providers charge for a 1,000 × 1,000 pixel image.
+pub const DEFAULT_ATTACHMENT_TOKENS: u32 = 1_600;
+
+/// Binary content (an image) that travels with a message's text.
+///
+/// Exactly one of `data` (base64) and `blob_ref` (a `BlobStore` reference) is set. The kernel never
+/// reads the bytes: it carries the attachment, counts `estimated_tokens` toward the context budget,
+/// and drops attachments of old tool results under context pressure. The host resolves `blob_ref`
+/// into `data` before it hands a request to the provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// MIME type, for example `image/png`.
+    pub media_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_len: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Tokens this attachment costs the provider, when the host knows better than the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_estimate: Option<u32>,
+}
+
+impl Attachment {
+    pub fn estimated_tokens(&self) -> u32 {
+        self.token_estimate.unwrap_or(DEFAULT_ATTACHMENT_TOKENS)
+    }
+
+    /// Why the attachment is malformed, if it is.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.media_type.trim().is_empty() {
+            return Err("attachment media_type must not be empty".into());
+        }
+        match (&self.data, &self.blob_ref) {
+            (Some(_), None) | (None, Some(_)) => Ok(()),
+            _ => Err("attachment must set exactly one of data and blob_ref".into()),
+        }
+    }
+}
+
+pub(crate) fn attachments_tokens(attachments: &[Attachment]) -> u32 {
+    attachments
+        .iter()
+        .fold(0u32, |acc, a| acc.saturating_add(a.estimated_tokens()))
+}
+
 /// Content-addressed descriptor for an oversized tool output stored outside the kernel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalHandle {
@@ -95,12 +147,16 @@ pub enum ToolResultEnvelope {
         is_error: bool,
         #[serde(default)]
         error_kind: Option<ToolErrorKind>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
     },
     External {
         call_id: String,
         handle: ExternalHandle,
         #[serde(default)]
         is_error: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
     },
     AsyncPending {
         call_id: String,
@@ -163,6 +219,9 @@ pub struct PreparedRequest {
     pub system_knowledge: String,
     pub turns: Vec<TurnMessage>,
     pub state_turn: String,
+    /// Attachments of the run's goal; providers send them with `state_turn`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub state_attachments: Vec<Attachment>,
     pub tools: Vec<ToolSchema>,
     pub fingerprint: PrefixFingerprint,
     pub estimated_tokens: u32,
@@ -176,6 +235,8 @@ pub struct PreparedRequest {
 pub enum TurnMessage {
     User {
         content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
     },
     Assistant {
         content: String,
@@ -189,6 +250,8 @@ pub enum TurnMessage {
         tool_name: String,
         content: String,
         is_error: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
     },
 }
 
@@ -798,6 +861,15 @@ impl Default for ContextConfig {
 pub struct RunConfig {
     pub run_id: String,
     pub goal: String,
+    /// Attachments of the goal (for example, images the user sent with the request).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub goal_attachments: Vec<Attachment>,
+    /// Earlier conversation the run continues from, oldest first. The kernel seeds it into context
+    /// as ordinary turns (compacted and archived like the run's own) and then clears this field, so
+    /// a snapshot does not carry it twice. A `tool` message must answer a tool call of the
+    /// assistant message before it, and every such tool call must be answered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<TurnMessage>,
     #[serde(default)]
     pub system_prompt: String,
     #[serde(default)]
@@ -864,6 +936,8 @@ pub struct StoredToolResult {
     pub is_error: bool,
     #[serde(default)]
     pub external_handle: Option<ExternalHandle>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

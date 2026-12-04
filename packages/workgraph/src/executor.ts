@@ -8,8 +8,9 @@ import {
   type ApprovalDecision,
   type BlobStore,
   type LLMProvider,
+  type RunEvent,
   type RunOutcome,
-} from "../../../sdks/typescript/dist/index.js";
+} from "@deepstrike/sdk";
 import { computeCriticalPath, renderMermaid, validateWorkGraph } from "./dag.js";
 import type {
   WorkGraphRunResult,
@@ -25,6 +26,7 @@ export interface WorkGraphExecutorOptions {
   provider: LLMProvider;
   tenantId?: string;
   agentId?: string;
+  onEvent?: (event: RunEvent) => void;
   now?: () => number;
 }
 
@@ -154,18 +156,22 @@ export class WorkGraphExecutor {
     nodeEntry.status = "running";
     await this.saveSnapshot(snapshot);
 
-    const registry = new ToolRegistry(nodeSpec.tools ?? []);
+    const resolved = this.resolveNodeRuntimeConfig(nodeSpec, agentId);
+    const registry = new ToolRegistry(resolved.tools);
     const outcome = await driveRun(
       {
         tenantId,
-        agentId,
+        agentId: resolved.agentId,
         runId: loaded.run_id,
-        provider: this.opts.provider,
+        provider: resolved.provider,
         tools: registry,
         store: this.opts.store,
         blobStore: this.opts.blobStore,
-        riskClassifier: nodeSpec.riskClassifier,
-        riskClassifierTimeoutMs: nodeSpec.riskClassifierTimeoutMs,
+        riskClassifier: resolved.riskClassifier,
+        riskClassifierTimeoutMs: resolved.riskClassifierTimeoutMs,
+        onEvent: resolved.onEvent,
+        onMemoryProposal: resolved.onMemoryProposal,
+        lineage: { groupId: snapshot.groupId, depth: 1, agentId: resolved.agentId },
         tainted: loaded.tainted,
         now: this.nowFn,
       },
@@ -248,6 +254,25 @@ export class WorkGraphExecutor {
     }
   }
 
+  private resolveNodeRuntimeConfig(node: WorkNodeSpec, fallbackAgentId: string) {
+    const agentDef = node.agent;
+    const spec = agentDef && "spec" in agentDef ? agentDef.spec : agentDef;
+    const nodeAgentId = agentDef && "spec" in agentDef ? agentDef.id : (agentDef?.id ?? fallbackAgentId);
+    return {
+      agentId: nodeAgentId,
+      provider: spec?.model ?? this.opts.provider,
+      systemPrompt: node.systemPrompt ?? spec?.systemPrompt ?? "You are a focused WorkGraph task node.",
+      directives: spec?.directives ?? [],
+      tools: node.tools ?? spec?.tools ?? [],
+      governance: node.governance ?? spec?.governance,
+      riskClassifier: node.riskClassifier ?? spec?.riskClassifier,
+      riskClassifierTimeoutMs: node.riskClassifierTimeoutMs ?? spec?.riskClassifierTimeoutMs,
+      maxTurns: spec?.maxTurns,
+      onMemoryProposal: spec?.onMemoryProposal,
+      onEvent: node.onEvent ?? spec?.onEvent ?? this.opts.onEvent,
+    };
+  }
+
   private async executeNode(node: WorkNodeSpec, snapshot: WorkGraphSnapshot): Promise<void> {
     const state = snapshot.nodes[node.id];
     const depOutputs: Record<string, string> = {};
@@ -270,11 +295,18 @@ export class WorkGraphExecutor {
       return;
     }
 
+    const resolved = this.resolveNodeRuntimeConfig(node, snapshot.agentId);
     const promptText =
       typeof node.prompt === "function" ? node.prompt(depOutputs) : String(node.prompt ?? "");
-    const sysPrompt = node.systemPrompt ?? "You are a focused WorkGraph task node.";
     const digest = createHash("sha256")
-      .update(JSON.stringify({ id: node.id, prompt: promptText, systemPrompt: sysPrompt }))
+      .update(
+        JSON.stringify({
+          id: node.id,
+          agentId: resolved.agentId,
+          prompt: promptText,
+          systemPrompt: resolved.systemPrompt,
+        }),
+      )
       .digest("hex");
     const runId = `${snapshot.groupId}:${node.id}:${randomUUID().slice(0, 8)}`;
 
@@ -285,7 +317,7 @@ export class WorkGraphExecutor {
       tenant_id: snapshot.tenantId,
       group_id: snapshot.groupId,
       run_id: runId,
-      agent_id: snapshot.agentId,
+      agent_id: resolved.agentId,
       parent_run_id: null,
       spawn_depth: 1,
       parent_tainted: Boolean(node.tainted),
@@ -304,18 +336,21 @@ export class WorkGraphExecutor {
       return;
     }
 
-    const registry = new ToolRegistry(node.tools ?? []);
+    const registry = new ToolRegistry(resolved.tools);
     const outcome = await driveRun(
       {
         tenantId: snapshot.tenantId,
-        agentId: snapshot.agentId,
+        agentId: resolved.agentId,
         runId,
-        provider: this.opts.provider,
+        provider: resolved.provider,
         tools: registry,
         store: this.opts.store,
         blobStore: this.opts.blobStore,
-        riskClassifier: node.riskClassifier,
-        riskClassifierTimeoutMs: node.riskClassifierTimeoutMs,
+        riskClassifier: resolved.riskClassifier,
+        riskClassifierTimeoutMs: resolved.riskClassifierTimeoutMs,
+        onEvent: resolved.onEvent,
+        onMemoryProposal: resolved.onMemoryProposal,
+        lineage: { groupId: snapshot.groupId, depth: 1, agentId: resolved.agentId },
         tainted: Boolean(slot.Admitted?.tainted),
         now: this.nowFn,
       },
@@ -324,9 +359,11 @@ export class WorkGraphExecutor {
         config: {
           run_id: runId,
           goal: promptText,
-          system_prompt: sysPrompt,
+          system_prompt: resolved.systemPrompt,
+          directives: resolved.directives,
           tools: registry.schemas(),
-          governance: node.governance,
+          governance: resolved.governance,
+          budget: resolved.maxTurns ? { max_turns: resolved.maxTurns } : undefined,
         },
       },
     );

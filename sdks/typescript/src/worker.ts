@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { driveRun, type DriveRunMode } from "./driver.js";
 import type { RunEvent } from "./events.js";
+import type { AgentDefinition, AgentSpec } from "./facade.js";
 import {
   hostComputeStepDigest,
   hostDeriveWakeupRunId,
@@ -9,13 +10,19 @@ import {
   type AgentStore,
   type BlobStore,
 } from "./native.js";
+import { createSubagentTools, SubagentCoordinator } from "./subagents.js";
 import { createAlwaysOnTools, ToolRegistry } from "./tools.js";
 import type {
+  ControlPoller,
+  DelegationPolicy,
   GovernancePolicy,
   LLMProvider,
+  MemoryProposalHandler,
   OutboxMessageRecord,
   OutboxPolicy,
+  PreparedRequest,
   RiskClassifier,
+  RunLineage,
   RunOutcome,
   SkillMetadata,
   ToolDef,
@@ -46,6 +53,29 @@ export class FlowSuspendedError extends Error {
   }
 }
 
+/** Where a background loop failed. */
+export interface BackgroundErrorInfo {
+  /** `poll`: reading due timers, suspensions or wakeups; `run`: running a wakeup; `deliver`: delivering an outbox message. */
+  phase: "poll" | "run" | "deliver";
+  agentId?: string;
+  /** The outbox message, for `deliver`. */
+  messageId?: string;
+}
+
+/** Hands an error of a background loop to `onError`; an error thrown by `onError` itself is dropped. */
+export function reportBackgroundError(
+  onError: ((err: unknown, info: BackgroundErrorInfo) => void) | undefined,
+  err: unknown,
+  info: BackgroundErrorInfo,
+): void {
+  if (!onError) return;
+  try {
+    onError(err, info);
+  } catch {
+    // The loop must keep running.
+  }
+}
+
 export interface AlwaysOnWorkerOptions {
   tenantId?: string;
   agentId: string;
@@ -63,7 +93,22 @@ export interface AlwaysOnWorkerOptions {
   riskClassifierTimeoutMs?: number;
   defaultToolTimeoutMs?: number;
   maxRunWallMs?: number;
+  maxTurns?: number;
+  inlineLimitBytes?: number;
   onEvent?: (event: RunEvent) => void;
+  pollControl?: ControlPoller;
+  onMemoryProposal?: MemoryProposalHandler;
+  subagents?: Array<AgentDefinition | AgentSpec>;
+  delegation?: DelegationPolicy;
+  sharedMemoryAgentId?: string;
+  onChildRunsSuspended?: (info: {
+    runId: string;
+    suspensionId: string;
+    callId: string;
+    childRunIds: string[];
+    waitMode: "all" | "any";
+  }) => Promise<void> | void;
+  onWakeupComplete?: (info: { batch: WakeupBatch; outcome: RunOutcome }) => Promise<void> | void;
   cancelSignal?: AbortSignal;
   /** Optional 0-token Pre-Wake filter: return false to ack and stay asleep without invoking LLM. */
   shouldWake?: (batch: WakeupBatch) => Promise<boolean> | boolean;
@@ -75,6 +120,12 @@ export interface AlwaysOnWorkerOptions {
   pollIntervalMs?: number;
   approvalChannel?: string;
   now?: () => number;
+  /**
+   * Called when the background loop (`start()`) fails to run a wakeup, or `deliver` fails. The
+   * loop keeps going either way: a failed wakeup is retried, a failed delivery is retried after
+   * a minute. Without it these errors are not reported.
+   */
+  onError?: (err: unknown, info: BackgroundErrorInfo) => void;
 }
 
 /**
@@ -169,7 +220,18 @@ export class AlwaysOnWorker {
         });
       } else {
         outcome = await this.executeWakeupBatch(batch, ackedIds, clock, leaseGuard.signal);
-        if (outcome.status !== "suspended") {
+        if (outcome.status === "suspended") {
+          if (outcome.suspensionKind?.kind === "child_runs") {
+            await this.opts.onChildRunsSuspended?.({
+              runId: outcome.runId,
+              suspensionId: outcome.suspensionId ?? "",
+              callId: outcome.suspensionKind.call_id,
+              childRunIds: outcome.suspensionKind.child_run_ids,
+              waitMode: outcome.suspensionKind.wait_mode,
+            });
+          }
+        } else {
+          await this.opts.onWakeupComplete?.({ batch, outcome });
           await this.opts.store.completeRun({
             tenant_id: this.tenantId,
             run_id: outcome.runId,
@@ -223,7 +285,12 @@ export class AlwaysOnWorker {
           now_ms: clock(),
         });
         deliveredOutbox += 1;
-      } catch {
+      } catch (err) {
+        reportBackgroundError(this.opts.onError, err, {
+          phase: "deliver",
+          agentId: this.opts.agentId,
+          messageId: msg.id,
+        });
         await this.opts.store.markOutboxFailed({
           tenant_id: this.tenantId,
           message_id: msg.id,
@@ -264,13 +331,48 @@ export class AlwaysOnWorker {
       outboxPolicy: this.outboxPolicy,
       now: nowFn,
     });
-    const registry = new ToolRegistry([...(this.opts.tools ?? []), ...alwaysOnTools]);
+    const baseTools = [...(this.opts.tools ?? []), ...alwaysOnTools];
+    const baseRegistry = new ToolRegistry(baseTools);
 
     // Only a run that starts from scratch needs memory and skills for its prompt.
     const fresh = !checkpoint && !loaded;
-    const memoryIndex = fresh ? await this.opts.store.listMemoryIndex(this.tenantId, this.opts.agentId) : [];
+    const memoryDocs = fresh ? await this.opts.store.listMemoryDocuments(this.tenantId, this.opts.agentId) : [];
+    const sharedId = this.opts.sharedMemoryAgentId ?? this.opts.delegation?.sharedMemoryAgentId;
+    const sharedMemoryDocs =
+      fresh && sharedId ? await this.opts.store.listMemoryDocuments(this.tenantId, sharedId) : [];
     const storeSkills = fresh ? await this.opts.store.listSkillCatalog(this.tenantId, this.opts.agentId) : [];
     const skills = storeSkills.length > 0 ? storeSkills : (this.opts.skills ?? []);
+
+    // Compute preliminary schemas first; if subagents are attached we add their tools after plan/coordinator setup.
+    const payloadObj =
+      batch.primary.payload_json && typeof batch.primary.payload_json === "object"
+        ? (batch.primary.payload_json as Record<string, unknown>)
+        : {};
+    const groupId = typeof payloadObj.group_id === "string" ? payloadObj.group_id : `grp:${runId}`;
+    const depth = typeof payloadObj.spawn_depth === "number" ? payloadObj.spawn_depth : 0;
+
+    let coordinator: SubagentCoordinator | undefined;
+    let tools = baseTools;
+    let registry = baseRegistry;
+    if (this.opts.subagents?.length) {
+      coordinator = new SubagentCoordinator({
+        agents: this.opts.subagents,
+        parentRunId: runId,
+        parentAgentId: this.opts.agentId,
+        tenantId: this.tenantId,
+        groupId,
+        depth,
+        tainted: Boolean(loaded?.tainted ?? payloadObj.tainted ?? (batch.primary.source === "webhook" || batch.primary.source === "email")),
+        store: this.opts.store,
+        blobStore: this.opts.blobStore,
+        onEvent: this.opts.onEvent,
+        parentSignal: this.opts.cancelSignal,
+        delegation: this.opts.delegation,
+        now: nowFn,
+      });
+      tools = [...baseTools, ...createSubagentTools(coordinator)];
+      registry = new ToolRegistry(tools);
+    }
 
     const plan = hostPlanWakeup({
       tenant_id: this.tenantId,
@@ -280,10 +382,12 @@ export class AlwaysOnWorker {
       checkpoint,
       system_prompt: this.opts.systemPrompt ?? "You are an always-on assistant.",
       directives: this.opts.directives ?? [],
-      memory_index: memoryIndex,
+      memory_documents: memoryDocs,
+      shared_memory_documents: sharedMemoryDocs,
       skills,
       tools: registry.schemas(),
       governance: this.opts.governance ?? {},
+      ...(this.opts.maxTurns !== undefined ? { max_turns: this.opts.maxTurns } : {}),
       now_ms: nowFn(),
     });
 
@@ -298,31 +402,54 @@ export class AlwaysOnWorker {
       mode = { mode: "checkpoint", snapshot: plan.snapshot };
     }
 
-    return driveRun(
-      {
-        tenantId: this.tenantId,
-        agentId: this.opts.agentId,
-        runId: plan.run_id,
-        provider: this.opts.provider,
-        tools: registry,
-        store: this.opts.store,
-        blobStore: this.opts.blobStore,
-        riskClassifier: this.opts.riskClassifier,
-        riskClassifierTimeoutMs: this.opts.riskClassifierTimeoutMs,
-        defaultToolTimeoutMs: this.opts.defaultToolTimeoutMs,
-        maxRunWallMs: this.opts.maxRunWallMs,
-        onEvent: this.opts.onEvent,
-        triggerTrust: plan.trigger_trust,
-        tainted: plan.tainted,
-        lease: batch.lease,
-        ackedInboxIds: ackedIds,
-        approvalChannel: this.opts.approvalChannel,
-        now: nowFn,
-        signal,
-        cancelSignal: this.opts.cancelSignal,
-      },
-      mode,
-    );
+    const mergedPollControl: ControlPoller | undefined = coordinator
+      ? async (info) => {
+          const userCmds = this.opts.pollControl ? (await this.opts.pollControl(info)) ?? [] : [];
+          return [...userCmds, ...coordinator!.drainNotices()];
+        }
+      : this.opts.pollControl;
+
+    try {
+      return await driveRun(
+        {
+          tenantId: this.tenantId,
+          agentId: this.opts.agentId,
+          runId: plan.run_id,
+          provider: this.opts.provider,
+          tools: registry,
+          store: this.opts.store,
+          blobStore: this.opts.blobStore,
+          riskClassifier: this.opts.riskClassifier,
+          riskClassifierTimeoutMs: this.opts.riskClassifierTimeoutMs,
+          defaultToolTimeoutMs: this.opts.defaultToolTimeoutMs,
+          maxRunWallMs: this.opts.maxRunWallMs,
+          onEvent: this.opts.onEvent,
+          triggerTrust: plan.trigger_trust,
+          tainted: plan.tainted,
+          lease: batch.lease,
+          ackedInboxIds: ackedIds,
+          approvalChannel: this.opts.approvalChannel,
+          inlineLimitBytes: this.opts.inlineLimitBytes,
+          pollControl: mergedPollControl,
+          onMemoryProposal: this.opts.onMemoryProposal,
+          lineage: payloadObj.group_id
+            ? {
+                groupId,
+                ...(typeof payloadObj.parent_run_id === "string" ? { parentRunId: payloadObj.parent_run_id } : {}),
+                depth,
+                agentId: this.opts.agentId,
+              }
+            : undefined,
+          onPreparedRequest: coordinator ? (req: PreparedRequest) => coordinator!.recordParentRequest(req) : undefined,
+          now: nowFn,
+          signal,
+          cancelSignal: this.opts.cancelSignal,
+        },
+        mode,
+      );
+    } finally {
+      coordinator?.cancelAll("parent_finished");
+    }
   }
 
   start(): void {
@@ -332,8 +459,9 @@ export class AlwaysOnWorker {
       if (!this.running) return;
       try {
         await this.tickOnce();
-      } catch {
-        // Nack handles retries; loop keeps running
+      } catch (err) {
+        // The wakeup was nacked and will be retried; the loop keeps running.
+        reportBackgroundError(this.opts.onError, err, { phase: "run", agentId: this.opts.agentId });
       }
       if (this.running) {
         this.timerHandle = setTimeout(loop, this.opts.pollIntervalMs ?? 500);
@@ -373,6 +501,13 @@ export interface DurableFlowContext {
       tainted?: boolean;
     },
   ): Promise<{ output: string; memoHit: boolean }>;
+  /** Run a portable `AgentSpec` / `AgentDefinition` step with `RunGroup` + 0-token Step Memoization. */
+  run(
+    stepKey: string,
+    agent: AgentDefinition | AgentSpec,
+    prompt: string,
+    opts?: { tainted?: boolean; onEvent?: (event: RunEvent) => void },
+  ): Promise<{ output: string; memoHit: boolean; runId: string }>;
   parallel<T, R>(items: T[], fn: (item: T, index: number) => Promise<R>): Promise<R[]>;
 }
 
@@ -428,92 +563,146 @@ export async function durableFlow<R>(
     }
   };
 
+  const executeStep = async (params: {
+    stepKey: string;
+    prompt: string;
+    stepAgentId: string;
+    provider: LLMProvider;
+    systemPrompt: string;
+    directives?: string[];
+    tools: ToolDef[];
+    governance?: GovernancePolicy;
+    riskClassifier?: RiskClassifier;
+    maxTurns?: number;
+    onMemoryProposal?: MemoryProposalHandler;
+    onEvent?: (event: RunEvent) => void;
+    tainted?: boolean;
+  }): Promise<{ output: string; memoHit: boolean; runId: string }> => {
+    const registry = new ToolRegistry(params.tools);
+    const modelId =
+      (params.provider as { modelId?: string; model?: string }).modelId ??
+      (params.provider as { modelId?: string; model?: string }).model ??
+      "";
+    const digest = hostComputeStepDigest({
+      step_key: params.stepKey,
+      prompt: params.prompt,
+      system_prompt: params.systemPrompt,
+      tools: registry.schemas(),
+      governance: params.governance ?? {},
+      model_id: modelId,
+    });
+    const runId = `${opts.groupId}:${params.stepKey}:${randomUUID().slice(0, 6)}`;
+
+    return withSemaphore(async () => {
+      const slot = await opts.store.acquireGroupSlot({
+        tenant_id: tenantId,
+        group_id: opts.groupId,
+        run_id: runId,
+        agent_id: params.stepAgentId,
+        parent_run_id: null,
+        spawn_depth: 1,
+        parent_tainted: Boolean(params.tainted),
+        step_memo_key: params.stepKey,
+        input_digest: digest,
+        now_ms: nowFn(),
+      });
+
+      if (slot.MemoHit) {
+        const hit = slot.MemoHit.output_json as { output?: string };
+        return { output: hit?.output ?? "", memoHit: true, runId };
+      }
+
+      const lineage: RunLineage = { groupId: opts.groupId, depth: 1, agentId: params.stepAgentId };
+      const outcome = await driveRun(
+        {
+          tenantId,
+          agentId: params.stepAgentId,
+          runId,
+          provider: params.provider,
+          tools: registry,
+          store: opts.store,
+          blobStore: opts.blobStore,
+          riskClassifier: params.riskClassifier,
+          onEvent: params.onEvent,
+          onMemoryProposal: params.onMemoryProposal,
+          lineage,
+          tainted: Boolean(slot.Admitted?.tainted),
+          now: nowFn,
+        },
+        {
+          mode: "start",
+          config: {
+            run_id: runId,
+            goal: params.prompt,
+            system_prompt: params.systemPrompt,
+            directives: params.directives ?? [],
+            tools: registry.schemas(),
+            governance: params.governance,
+            budget: params.maxTurns ? { max_turns: params.maxTurns } : undefined,
+          },
+        },
+      );
+
+      const outText = outcome.output ?? "";
+      if (outcome.status === "suspended") {
+        throw new FlowSuspendedError({
+          runId,
+          suspensionId: outcome.suspensionId ?? "",
+          suspensionKind: outcome.suspensionKind,
+          stepKey: params.stepKey,
+          snapshot: outcome.snapshot,
+        });
+      }
+      await opts.store.completeRun({
+        tenant_id: tenantId,
+        run_id: runId,
+        status: outcome.status === "completed" ? "completed" : outcome.status === "cancelled" ? "cancelled" : "failed",
+        output_json: { output: outText },
+        tokens_used: Number((outcome.usage as { total_tokens?: number })?.total_tokens ?? 0),
+        cost_used_usd: 0,
+        lease: null,
+        acked_inbox_ids: [],
+        now_ms: nowFn(),
+      });
+
+      if (outcome.status !== "completed") {
+        throw new Error(`durableFlow step '${params.stepKey}' failed: ${outcome.reason ?? outcome.status}`);
+      }
+      return { output: outText, memoHit: false, runId };
+    });
+  };
+
   const ctx: DurableFlowContext = {
     async agent(stepKey, prompt, stepOpts) {
-      const registry = new ToolRegistry(stepOpts?.tools ?? []);
-      const modelId =
-        (opts.provider as { modelId?: string; model?: string }).modelId ??
-        (opts.provider as { modelId?: string; model?: string }).model ??
-        "";
-      const digest = hostComputeStepDigest({
-        step_key: stepKey,
+      const { output, memoHit } = await executeStep({
+        stepKey,
         prompt,
-        system_prompt: stepOpts?.systemPrompt ?? "You are a focused task agent.",
-        tools: registry.schemas(),
-        governance: stepOpts?.governance ?? {},
-        model_id: modelId,
+        stepAgentId: agentId,
+        provider: opts.provider,
+        systemPrompt: stepOpts?.systemPrompt ?? "You are a focused task agent.",
+        tools: stepOpts?.tools ?? [],
+        governance: stepOpts?.governance,
+        tainted: stepOpts?.tainted,
       });
-      const runId = `${opts.groupId}:${stepKey}:${randomUUID().slice(0, 6)}`;
-
-      return withSemaphore(async () => {
-        const slot = await opts.store.acquireGroupSlot({
-          tenant_id: tenantId,
-          group_id: opts.groupId,
-          run_id: runId,
-          agent_id: agentId,
-          parent_run_id: null,
-          spawn_depth: 1,
-          parent_tainted: Boolean(stepOpts?.tainted),
-          step_memo_key: stepKey,
-          input_digest: digest,
-          now_ms: nowFn(),
-        });
-
-        if (slot.MemoHit) {
-          const hit = slot.MemoHit.output_json as { output?: string };
-          return { output: hit?.output ?? "", memoHit: true };
-        }
-
-        const outcome = await driveRun(
-          {
-            tenantId,
-            agentId,
-            runId,
-            provider: opts.provider,
-            tools: registry,
-            store: opts.store,
-            blobStore: opts.blobStore,
-            tainted: Boolean(slot.Admitted?.tainted),
-            now: nowFn,
-          },
-          {
-            mode: "start",
-            config: {
-              run_id: runId,
-              goal: prompt,
-              system_prompt: stepOpts?.systemPrompt ?? "You are a focused task agent.",
-              tools: registry.schemas(),
-              governance: stepOpts?.governance,
-            },
-          },
-        );
-
-        const outText = outcome.output ?? "";
-        if (outcome.status === "suspended") {
-          throw new FlowSuspendedError({
-            runId,
-            suspensionId: outcome.suspensionId ?? "",
-            suspensionKind: outcome.suspensionKind,
-            stepKey,
-            snapshot: outcome.snapshot,
-          });
-        }
-        await opts.store.completeRun({
-          tenant_id: tenantId,
-          run_id: runId,
-          status: outcome.status === "completed" ? "completed" : outcome.status === "cancelled" ? "cancelled" : "failed",
-          output_json: { output: outText },
-          tokens_used: Number((outcome.usage as { total_tokens?: number })?.total_tokens ?? 0),
-          cost_used_usd: 0,
-          lease: null,
-          acked_inbox_ids: [],
-          now_ms: nowFn(),
-        });
-
-        if (outcome.status !== "completed") {
-          throw new Error(`durableFlow step '${stepKey}' failed: ${outcome.reason ?? outcome.status}`);
-        }
-        return { output: outText, memoHit: false };
+      return { output, memoHit };
+    },
+    async run(stepKey, specOrDef, prompt, stepOpts) {
+      const spec = "spec" in specOrDef ? specOrDef.spec : specOrDef;
+      const stepAgentId = "spec" in specOrDef ? specOrDef.id : (specOrDef.id ?? agentId);
+      return executeStep({
+        stepKey,
+        prompt,
+        stepAgentId,
+        provider: spec.model ?? opts.provider,
+        systemPrompt: spec.systemPrompt ?? "You are a focused task agent.",
+        directives: spec.directives,
+        tools: spec.tools ?? [],
+        governance: spec.governance,
+        riskClassifier: spec.riskClassifier,
+        maxTurns: spec.maxTurns,
+        onMemoryProposal: spec.onMemoryProposal,
+        onEvent: stepOpts?.onEvent ?? spec.onEvent,
+        tainted: stepOpts?.tainted,
       });
     },
     async parallel(items, mapper) {

@@ -69,6 +69,11 @@ def host_compute_step_digest(inp: dict[str, Any]) -> str:
     return str(_native.host_compute_step_digest(json.dumps(inp)))
 
 
+def count_tokens(text: str) -> int:
+    """Count tokens in ``text`` using the compiled kernel tokenizer."""
+    return int(_native.count_tokens(text))
+
+
 class BlobStore(Protocol):
     async def put(self, tenant_id: str, data: bytes) -> dict[str, Any]: ...
     async def read_range(self, blob_ref: str, offset: int, limit: int) -> dict[str, Any]: ...
@@ -123,7 +128,11 @@ class AgentStore(Protocol):
 
     async def load_run_checkpoint(self, tenant_id: str, run_id: str) -> dict[str, Any] | None: ...
     async def begin_tool_effect(self, cmd: dict[str, Any]) -> dict[str, Any]: ...
-    async def finish_tool_effect(self, cmd: dict[str, Any]) -> None: ...
+    async def finish_tool_effect(self, cmd: dict[str, Any]) -> None:
+        """Record a call's outcome. For ``failed``, ``result_envelope_json`` carries the error: a
+        retry of the call replays it instead of running the tool again."""
+        ...
+
     async def enqueue_outbox(self, cmd: dict[str, Any]) -> dict[str, Any]: ...
     async def claim_due_outbox(self, cmd: dict[str, Any]) -> list[dict[str, Any]]:
         """Claim this agent's due outbox messages (``sending`` until ``now_ms + claim_ttl_ms``).
@@ -232,6 +241,12 @@ class SqliteAgentStore:
 
     async def finish_tool_effect(self, cmd: dict[str, Any]) -> None:
         await asyncio.to_thread(self._raw.finish_tool_effect, json.dumps(cmd))
+
+    async def list_tool_effects(self, cmd: dict[str, Any]) -> list[dict[str, Any]]:
+        """Entries of the irreversible tool-effect journal, oldest first. ``cmd``: ``tenant_id``,
+        and optionally ``run_id``, ``status`` (``intent``, ``committed`` or ``failed``) and
+        ``limit`` (default 100)."""
+        return json.loads(await asyncio.to_thread(self._raw.list_tool_effects, json.dumps(cmd)))
 
     async def enqueue_outbox(self, cmd: dict[str, Any]) -> dict[str, Any]:
         return json.loads(await asyncio.to_thread(self._raw.enqueue_outbox, json.dumps(cmd)))

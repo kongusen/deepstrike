@@ -19,7 +19,6 @@ import {
   RemoteRpcBlobStore,
   RpcClientError,
   S3BlobStore,
-  StaleLeaseError,
 } from "../dist/index.js";
 
 test("AesGcmEnvelopeCodec, GzipCodec, and S3BlobStore encryption-at-rest + range reads", async () => {
@@ -64,7 +63,8 @@ test("AesGcmEnvelopeCodec, GzipCodec, and S3BlobStore encryption-at-rest + range
   assert.equal(slice.has_more, true);
 });
 
-test("Postgres DDL contains all 9 tables and PostgresAgentStore uses transactions, SKIP LOCKED, fencing, and codec", async () => {
+test("Postgres DDL contains every table and index", () => {
+  // The store itself runs against a real PostgreSQL in conformance.test.mjs.
   const ddl = getPgInitSql();
   for (const tbl of [
     "agent_leases",
@@ -76,139 +76,12 @@ test("Postgres DDL contains all 9 tables and PostgresAgentStore uses transaction
     "memory_documents",
     "skill_documents",
     "audit_events",
+    "tool_effect_journal",
+    "run_checkpoints",
     "idx_runs_memo",
   ]) {
     assert.ok(ddl.includes(tbl), `missing DDL object: ${tbl}`);
   }
-
-  const queries = [];
-  let leaseGen = 1;
-  let storedSnapshotBlob = null;
-
-  const mockPool = {
-    async query(sql, params = []) {
-      queries.push({ sql, params });
-      if (sql.includes("SELECT tenant_id, run_id")) {
-        return {
-          rows: [
-            {
-              tenant_id: "t1",
-              run_id: "run-1",
-              agent_id: "a1",
-              suspension_id: "susp-1",
-              suspension_meta_json: { kind: "approval", requests: [] },
-              suspension_expires_at: null,
-              snapshot_blob: storedSnapshotBlob,
-              tainted: false,
-            },
-          ],
-          rowCount: 1,
-        };
-      }
-      return { rows: [], rowCount: 0 };
-    },
-    async connect() {
-      return {
-        async query(sql, params = []) {
-          queries.push({ sql, params });
-          if (sql.includes("INSERT INTO agent_leases")) {
-            leaseGen = 1;
-            return { rows: [{ generation: leaseGen, worker_id: "w1", lease_expires_at: 999999 }], rowCount: 1 };
-          }
-          if (sql.includes("FOR UPDATE SKIP LOCKED") && sql.includes("FROM inbox_events")) {
-            if (sql.includes("LIMIT 1")) {
-              return {
-                rows: [
-                  {
-                    id: "ev-1",
-                    tenant_id: "t1",
-                    agent_id: "a1",
-                    source: "webhook",
-                    kind: "event",
-                    priority: 50,
-                    payload_json: { ok: true },
-                    status: "pending",
-                    attempts: 0,
-                    max_attempts: 5,
-                    available_at: 100,
-                    created_at: 100,
-                  },
-                ],
-                rowCount: 1,
-              };
-            }
-            return { rows: [], rowCount: 0 };
-          }
-          if (sql.includes("SELECT generation FROM agent_leases")) {
-            return { rows: [{ generation: leaseGen }], rowCount: 1 };
-          }
-          if (sql.includes("INSERT INTO runs_and_suspensions") && sql.includes("snapshot_blob")) {
-            storedSnapshotBlob = params[7];
-            return { rows: [], rowCount: 1 };
-          }
-          return { rows: [], rowCount: 1 };
-        },
-        release() {},
-      };
-    },
-  };
-
-  const codec = new AesGcmEnvelopeCodec({ keyId: "pg-k1", key: randomBytes(32) });
-  const pgStore = new PostgresAgentStore(mockPool, { codec, notifyOnPush: true });
-
-  await pgStore.pushInbox({
-    tenant_id: "t1",
-    agent_id: "a1",
-    source: "webhook",
-    kind: "event",
-    payload_json: { ping: 1 },
-    available_at_ms: 100,
-    now_ms: 100,
-  });
-  assert.ok(queries.some((q) => q.sql.includes("pg_notify('ds_agent_wakeup'")));
-
-  const batch = await pgStore.claimNextWakeup({
-    tenant_id: "t1",
-    agent_id: "a1",
-    worker_id: "w1",
-    lease_ms: 30_000,
-    now_ms: 100,
-  });
-  assert.ok(batch);
-  assert.equal(batch.lease.generation, 1);
-  assert.ok(queries.some((q) => q.sql.includes("FOR UPDATE SKIP LOCKED")));
-
-  // Encrypted snapshot write & read via StorageCodec
-  await pgStore.commitSuspension({
-    tenant_id: "t1",
-    run_id: "run-1",
-    agent_id: "a1",
-    lease: batch.lease,
-    suspension_id: "susp-1",
-    kind: { kind: "approval", requests: [] },
-    snapshot: { secretNote: "CONFIDENTIAL_SNAPSHOT_DATA" },
-    acked_inbox_ids: ["ev-1"],
-    now_ms: 150,
-  });
-  assert.ok(storedSnapshotBlob);
-  assert.equal(storedSnapshotBlob.toString("utf8").includes("CONFIDENTIAL_SNAPSHOT_DATA"), false);
-
-  const loaded = await pgStore.loadSuspension("t1", "susp-1");
-  assert.deepEqual(loaded.snapshot, { secretNote: "CONFIDENTIAL_SNAPSHOT_DATA" });
-
-  // Stale generation triggers 409 StaleLeaseError + ROLLBACK
-  leaseGen = 99;
-  await assert.rejects(
-    () =>
-      pgStore.ackWakeup({
-        lease: { tenant_id: "t1", agent_id: "a1", worker_id: "w1", generation: 1, expires_at_ms: 999999 },
-        event_ids: ["ev-1"],
-        release_lease: true,
-        now_ms: 200,
-      }),
-    (err) => err instanceof StaleLeaseError && err.status === 409,
-  );
-  assert.ok(queries.some((q) => q.sql === "ROLLBACK"));
 });
 
 test("8 concurrent Worker Pods over Database-Service RPC: single-flight, zero duplicate runs, 409 fencing, and 403 tenant isolation", async () => {
@@ -429,8 +302,8 @@ test("run checkpoints: Postgres upserts, decodes and clears them; suspending ins
   });
   const save = queries.find((q) => q.sql.includes("INSERT INTO run_checkpoints"));
   assert.match(save.sql, /ON CONFLICT \(tenant_id, run_id\) DO UPDATE/);
-  assert.deepEqual(save.params.slice(0, 4), ["t1", "run:inbox:e1", "a1", true]);
-  assert.deepEqual(JSON.parse(save.params[4].toString("utf8")), snapshot, "stored through the codec");
+  assert.deepEqual(save.params.slice(0, 5), ["t1", "run:inbox:e1", "a1", true, snapshot.schema_version]);
+  assert.deepEqual(JSON.parse(save.params[5].toString("utf8")), snapshot, "stored through the codec");
 
   const loaded = await pg.loadRunCheckpoint("t1", "run:inbox:e1");
   assert.deepEqual(loaded, {

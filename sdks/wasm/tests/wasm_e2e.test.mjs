@@ -11,6 +11,7 @@ import {
   loadWasmRuntime,
   normalizeProviderTurn,
   ReplayProvider,
+  toolResult,
   WasmRunKernelHandle,
 } from "../dist/index.js";
 
@@ -320,4 +321,135 @@ test("WASM cancelSignal transitions to cancelled and tool timeoutMs returns reco
   const timedRes = await timeoutAgent.run("Test tool timeout", "wasm-timeout-1");
   assert.equal(timedRes.status, "completed");
   assert.equal(timedRes.output, "recovered");
+});
+
+test("WASM SDK: history, goal and tool attachments, and provider deltas", async () => {
+  const runtime = await loadWasmRuntime(wasmBytes);
+  const image = { media_type: "image/png", data: "iVBORw0KGgo=" };
+  const history = [
+    { role: "user", content: "Earlier question" },
+    { role: "assistant", content: "Earlier answer" },
+  ];
+  const requests = [];
+  const provider = {
+    async complete(req, opts) {
+      requests.push(req);
+      opts?.onDelta?.({ type: "text", text: `turn ${req.turn}` });
+      return requests.length === 1
+        ? { content: "", tool_calls: [{ id: "s1", name: "shot", arguments: {} }] }
+        : { content: "done", tool_calls: [], usage: { input_tokens: 5, output_tokens: 1, cache_read_tokens: 2 } };
+    },
+  };
+  const shot = {
+    schema: { name: "shot", description: "screenshot", parameters: { type: "object", properties: {} } },
+    trustTier: "host_trusted",
+    sideEffect: "read_only",
+    execute: async () => toolResult({ content: "taken", attachments: [image] }),
+  };
+  const events = [];
+  const agent = createWasmAgent({ runtime, model: provider, tools: [shot], onEvent: (e) => events.push(e) });
+  const outcome = await agent.run("Now?", "wasm-media", { history, attachments: [image] });
+  assert.equal(outcome.status, "completed");
+
+  assert.equal(requests[0].turns[0].content, "Earlier question");
+  assert.equal(requests[0].turns[1].content, "Earlier answer");
+  assert.deepEqual(requests[0].state_attachments, [image]);
+  const toolMsg = requests[1].turns.find((m) => m.role === "tool");
+  assert.deepEqual(toolMsg.attachments, [image]);
+  assert.equal(toolMsg.content, "taken");
+
+  assert.deepEqual(
+    events.filter((e) => e.type === "provider_delta").map((e) => e.delta.text),
+    ["turn 1", "turn 2"],
+  );
+  assert.equal(events.find((e) => e.type === "provider_result" && e.turn === 2).cacheReadTokens, 2);
+});
+
+test("WASM maxRunWallMs cancels cleanly when provider rejects on signal abort", async () => {
+  const runtime = await loadWasmRuntime(wasmBytes);
+  let aborted = false;
+  const agent = createWasmAgent({
+    runtime,
+    model: {
+      async complete(_req, opts) {
+        return await new Promise((_resolve, reject) => {
+          opts?.signal?.addEventListener(
+            "abort",
+            () => {
+              aborted = true;
+              reject(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+            },
+            { once: true },
+          );
+        });
+      },
+    },
+  });
+  const outcome = await agent.run("Timeout", "wasm-wall-timeout", { maxRunWallMs: 300 });
+  assert.equal(aborted, true);
+  assert.equal(outcome.status, "cancelled");
+});
+
+test("WASM SDK: effectId, resource_op_start/end, and pollControl", async () => {
+  const runtime = await loadWasmRuntime(wasmBytes);
+  const blobStore = new InMemoryWasmBlobStore();
+  const requests = [];
+  const events = [];
+  let polled = false;
+  const fetchBlob = {
+    schema: { name: "fetch_blob", description: "Fetch big text", parameters: { type: "object", properties: {} } },
+    trustTier: "host_trusted",
+    sideEffect: "read_only",
+    execute: async () => `WASM_HEAD:${"X".repeat(200)}`,
+  };
+  const agent = createWasmAgent({
+    runtime,
+    tools: [fetchBlob],
+    blobStore,
+    inlineLimitBytes: 40,
+    onEvent: (ev) => events.push(ev),
+    model: {
+      async complete(req, opts) {
+        requests.push(req);
+        opts?.onDelta?.({ type: "text", text: `w-${req.turn}` });
+        if (req.turn === 1) {
+          return { content: "", tool_calls: [{ id: "wc1", name: "fetch_blob", arguments: {} }] };
+        }
+        if (req.turn === 2) {
+          return {
+            content: "",
+            tool_calls: [{ id: "wc2", name: "read_result", arguments: { call_id: "wc1", offset: 0, limit: 16 } }],
+          };
+        }
+        return { content: "done", tool_calls: [] };
+      },
+    },
+  });
+
+  const outcome = await agent.run("Check hooks", "wasm-hooks-1", {
+    pollControl: () => {
+      if (!polled) {
+        polled = true;
+        return [{ cmd: "inject_notice", text: "WASM_MID_NOTICE" }];
+      }
+      return [];
+    },
+  });
+  assert.equal(outcome.status, "completed");
+  const called1 = events.find((e) => e.type === "provider_called" && e.turn === 1);
+  const delta1 = events.find((e) => e.type === "provider_delta" && e.turn === 1);
+  const result1 = events.find((e) => e.type === "provider_result" && e.turn === 1);
+  assert.ok(called1?.effectId && called1.effectId === delta1?.effectId && called1.effectId === result1?.effectId);
+
+  assert.ok(events.some((e) => e.type === "resource_op_start" && e.op === "read_payload_page" && e.callId === "wc2"));
+  assert.ok(
+    events.some(
+      (e) => e.type === "resource_op_end" && e.op === "read_payload_page" && e.callId === "wc2" && e.isError === false,
+    ),
+  );
+
+  assert.ok(
+    requests[1].state_turn.includes("WASM_MID_NOTICE"),
+    `missing WASM injected notice in state_turn: ${requests[1].state_turn}`,
+  );
 });
