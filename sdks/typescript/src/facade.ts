@@ -5,7 +5,7 @@ import { childRunsPending, offloadPayloadAttachments } from "./attachments.js";
 import { driveRun } from "./driver.js";
 import type { DriveRunContext } from "./driver.js";
 import type { RunEvent } from "./events.js";
-import { hostDeriveWakeupRunId, hostMergeOutboxPolicy, LocalFsBlobStore, SqliteAgentStore } from "./native.js";
+import { hostMergeOutboxPolicy, LocalFsBlobStore, SqliteAgentStore } from "./native.js";
 import type { AgentStore, BlobStore, ToolEffectRecord } from "./native.js";
 import { createSubagentTools, SubagentCoordinator } from "./subagents.js";
 import { approvalResolution, buildApprovalDecisions, childRunsResolution, tool, ToolRegistry } from "./tools.js";
@@ -75,6 +75,8 @@ export interface AgentSpec {
   subagents?: Array<AgentDefinition | AgentSpec>;
   /** Budget, concurrency, approval bubbling, and shared memory settings for delegated sub-agents. */
   delegation?: DelegationPolicy;
+  /** Optional host cost estimator for computing `cost_used_usd` from provider `usage`. */
+  estimateCostUsd?: (usage: Record<string, unknown>) => number;
   schedules?: AgentScheduleSpec[];
   outbox?: Partial<OutboxPolicy> & {
     deliver?: (msg: OutboxMessageRecord) => Promise<void>;
@@ -425,6 +427,9 @@ export interface AgentRuntimeOptions {
   tenantId?: string;
   pollIntervalMs?: number;
   maxConcurrentRuns?: number;
+  maxCoalescedEvents?: number;
+  maxCoalescedBytes?: number;
+  maxCoalescedTokens?: number;
   /** Optional shared read-only memory agent id mounted into all agents on this runtime. */
   sharedMemoryAgentId?: string;
   now?: () => number;
@@ -444,6 +449,7 @@ export interface MountedAgentHandle {
     push(ev: {
       source: string;
       kind?: string;
+      triggerTrust?: "trusted" | "untrusted_external";
       dedupeKey?: string;
       coalesceKey?: string;
       priority?: number;
@@ -474,19 +480,14 @@ export class AgentRuntime {
   public readonly tenantId: string;
   private readonly pollIntervalMs: number;
   private readonly maxConcurrentRuns: number;
+  private readonly maxCoalescedEvents?: number;
+  private readonly maxCoalescedBytes?: number;
+  private readonly maxCoalescedTokens?: number;
   private readonly sharedMemoryAgentId?: string;
   private readonly nowFn: () => number;
   private readonly onError?: (err: unknown, info: BackgroundErrorInfo) => void;
   private readonly mounted = new Map<string, InternalMounted>();
   private readonly agentDescriptions = new Map<string, string>();
-  private readonly pendingPeerDispatches = new Map<
-    string,
-    Map<string, { targetAgentId: string; payload: Record<string, unknown>; dedupeKey: string }>
-  >();
-  private readonly peerReplyTargets = new Map<
-    string,
-    { replyToAgentId: string; replyToSuspensionId: string; replyToCallId: string }
-  >();
   private readonly schedulerWorkerId = `runtime-${randomUUID()}`;
   private schedulerRunning = false;
   private schedulerLoopPromise: Promise<void> | null = null;
@@ -499,6 +500,9 @@ export class AgentRuntime {
     this.tenantId = opts.tenantId ?? "default";
     this.pollIntervalMs = opts.pollIntervalMs ?? 500;
     this.maxConcurrentRuns = Math.max(1, opts.maxConcurrentRuns ?? 4);
+    this.maxCoalescedEvents = opts.maxCoalescedEvents;
+    this.maxCoalescedBytes = opts.maxCoalescedBytes;
+    this.maxCoalescedTokens = opts.maxCoalescedTokens;
     this.sharedMemoryAgentId = opts.sharedMemoryAgentId;
     this.nowFn = opts.now ?? Date.now;
     this.onError = opts.onError;
@@ -546,70 +550,19 @@ export class AgentRuntime {
       onMemoryProposal: spec.onMemoryProposal,
       subagents: spec.subagents,
       delegation: spec.delegation,
+      estimateCostUsd: spec.estimateCostUsd ?? spec.delegation?.estimateCostUsd,
       sharedMemoryAgentId: spec.delegation?.sharedMemoryAgentId ?? this.sharedMemoryAgentId,
-      onChildRunsSuspended: async (info) => {
-        const byCall = this.pendingPeerDispatches.get(info.runId);
-        const pending = byCall?.get(info.callId);
-        if (!pending) return;
-        byCall!.delete(info.callId);
-        if (byCall!.size === 0) this.pendingPeerDispatches.delete(info.runId);
-        const payload = { ...pending.payload, reply_to_suspension_id: info.suspensionId };
-        const pushed = await this.store.pushInbox({
-          tenant_id: this.tenantId,
-          agent_id: pending.targetAgentId,
-          source: "agent",
-          kind: "peer_request",
-          dedupe_key: pending.dedupeKey,
-          priority: 70,
-          payload_json: payload,
-          available_at_ms: this.nowFn(),
-          now_ms: this.nowFn(),
-        });
-        const peerRunId = hostDeriveWakeupRunId({
-          lease: { tenant_id: this.tenantId, agent_id: pending.targetAgentId, worker_id: "", generation: 0, expires_at_ms: 0 },
-          primary: {
-            id: pushed.event_id,
-            tenant_id: this.tenantId,
-            agent_id: pending.targetAgentId,
-            source: "agent",
-            kind: "peer_request",
-            priority: 70,
-            payload_json: payload,
-            status: "queued",
-            attempts: 0,
-            max_attempts: 5,
-            available_at_ms: 0,
-            created_at_ms: 0,
-          },
-          coalesced_items: [],
-          coalesced_count: 1,
-        });
-        this.peerReplyTargets.set(peerRunId, {
-          replyToAgentId: id,
-          replyToSuspensionId: info.suspensionId,
-          replyToCallId: info.callId,
-        });
+      onChildRunsSuspended: async () => {
         this.notifyWakeup();
       },
-      onWakeupComplete: async ({ batch, outcome }) => {
-        const mapped = this.peerReplyTargets.get(outcome.runId);
-        this.peerReplyTargets.delete(outcome.runId);
-        const p = batch.primary.payload_json as Record<string, unknown> | undefined;
-        const replyToAgent = mapped?.replyToAgentId ?? (typeof p?.reply_to_agent_id === "string" ? p.reply_to_agent_id : undefined);
-        const replyToSusp = mapped?.replyToSuspensionId ?? (typeof p?.reply_to_suspension_id === "string" ? p.reply_to_suspension_id : undefined);
-        const replyToCall = mapped?.replyToCallId ?? (typeof p?.reply_to_call_id === "string" ? p.reply_to_call_id : undefined);
-        if (replyToAgent && replyToSusp && replyToCall) {
-          await this.resolveChildRuns(
-            replyToAgent,
-            replyToSusp,
-            replyToCall,
-            outcome.output ?? outcome.reason ?? "",
-            outcome.status !== "completed",
-          );
-        }
+      onWakeupComplete: async () => {
+        this.notifyWakeup();
       },
       shouldWake: spec.shouldWake,
       deliver,
+      maxCoalescedEvents: this.maxCoalescedEvents,
+      maxCoalescedBytes: this.maxCoalescedBytes,
+      maxCoalescedTokens: this.maxCoalescedTokens,
       pollIntervalMs: this.pollIntervalMs,
       now: this.nowFn,
       onError: this.onError,
@@ -660,6 +613,7 @@ export class AgentRuntime {
             agent_id: id,
             source: ev.source,
             kind: ev.kind ?? "event",
+            ...(ev.triggerTrust !== undefined ? { trigger_trust: ev.triggerTrust } : {}),
             dedupe_key: ev.dedupeKey,
             coalesce_key: ev.coalesceKey,
             priority: ev.priority ?? 50,
@@ -672,8 +626,14 @@ export class AgentRuntime {
         },
       },
       resolveApproval: async (suspensionId, decision) => {
+        if (!decision.responder || !decision.responder.trim()) {
+          throw new Error("Approval responder must not be empty");
+        }
         const loaded = await this.store.loadSuspension(this.tenantId, suspensionId);
         if (!loaded) throw new Error(`No suspended run for '${suspensionId}'`);
+        if (loaded.agent_id !== id) {
+          throw new Error(`Suspension '${suspensionId}' belongs to agent '${loaded.agent_id}', not '${id}'`);
+        }
         if (loaded.kind.kind !== "approval") {
           throw new Error(`Suspension '${suspensionId}' is not an approval`);
         }
@@ -683,6 +643,7 @@ export class AgentRuntime {
           agent_id: id,
           source: "approval",
           kind: "suspension_resolved",
+          trigger_trust: "trusted",
           dedupe_key: `resolve:${suspensionId}`,
           priority: 90,
           payload_json: {
@@ -725,16 +686,19 @@ export class AgentRuntime {
     callId: string,
     output: string,
     isError = false,
+    runId?: string,
   ): Promise<unknown> {
     const res = await this.store.pushInbox({
       tenant_id: this.tenantId,
       agent_id: agentId,
       source: "agent",
       kind: "suspension_resolved",
+      trigger_trust: "trusted",
       dedupe_key: `child_res:${suspensionId}`,
       priority: 90,
       payload_json: {
         suspension_id: suspensionId,
+        ...(runId ? { run_id: runId } : {}),
         child_runs_result: {
           call_id: callId,
           output,
@@ -775,11 +739,13 @@ export class AgentRuntime {
       sideEffect: "write_irreversible",
       execute: async (args, ctx) => {
         const targetId = String(args.agent_id);
+        const effectiveTainted = Boolean(opts?.tainted) || Boolean(ctx.tainted);
         const res = await this.store.pushInbox({
           tenant_id: this.tenantId,
           agent_id: targetId,
           source: "agent",
           kind: "peer_message",
+          trigger_trust: effectiveTainted ? "untrusted_external" : "trusted",
           dedupe_key: `peer_msg:${callerAgentId}:${ctx.runId}:${ctx.callId}`,
           priority: 60,
           payload_json: {
@@ -787,7 +753,7 @@ export class AgentRuntime {
             from_agent_id: callerAgentId,
             group_id: opts?.groupId ?? `team:${ctx.runId}`,
             parent_run_id: ctx.runId,
-            tainted: Boolean(opts?.tainted),
+            tainted: effectiveTainted,
           },
           available_at_ms: this.nowFn(),
           now_ms: this.nowFn(),
@@ -812,26 +778,30 @@ export class AgentRuntime {
       sideEffect: "read_only",
       execute: async (args, ctx) => {
         const targetId = String(args.agent_id);
-        let byCall = this.pendingPeerDispatches.get(ctx.runId);
-        if (!byCall) {
-          byCall = new Map();
-          this.pendingPeerDispatches.set(ctx.runId, byCall);
-        }
-        byCall.set(ctx.callId, {
-          targetAgentId: targetId,
-          dedupeKey: `peer_req:${callerAgentId}:${ctx.runId}:${ctx.callId}`,
-          payload: {
-            goal: String(args.question),
-            from_agent_id: callerAgentId,
-            group_id: opts?.groupId ?? `team:${ctx.runId}`,
-            parent_run_id: ctx.runId,
-            spawn_depth: 1,
-            reply_to_agent_id: callerAgentId,
-            reply_to_call_id: ctx.callId,
-            tainted: Boolean(opts?.tainted),
+        const tainted = Boolean(opts?.tainted);
+        return childRunsPending({
+          childRunIds: [`peer:${targetId}:${ctx.callId}`],
+          waitMode: "all",
+          metadata: {
+            peer_dispatch: {
+              target_agent_id: targetId,
+              dedupe_key: `peer_req:${callerAgentId}:${ctx.runId}:${ctx.callId}`,
+              priority: 70,
+              ...(tainted ? { trigger_trust: "untrusted_external" as const } : {}),
+              payload: {
+                goal: String(args.question),
+                from_agent_id: callerAgentId,
+                group_id: opts?.groupId ?? `team:${ctx.runId}`,
+                parent_run_id: ctx.runId,
+                spawn_depth: 1,
+                reply_to_agent_id: callerAgentId,
+                reply_to_run_id: ctx.runId,
+                reply_to_call_id: ctx.callId,
+                tainted,
+              },
+            },
           },
         });
-        return childRunsPending({ childRunIds: [`peer:${targetId}:${ctx.callId}`], waitMode: "all" });
       },
     });
 
@@ -884,8 +854,8 @@ export class AgentRuntime {
       while (this.schedulerRunning) {
         try {
           const now = this.nowFn();
-          const timersFired = await this.store.pollDueTimers(now);
-          const expired = await this.store.pollExpiredSuspensions(now);
+          const timersFired = await this.store.pollDueTimers(now, this.tenantId);
+          const expired = await this.store.pollExpiredSuspensions(now, this.tenantId);
           if (timersFired.length > 0 || expired.length > 0) {
             this.notifyWakeup();
           }
@@ -898,6 +868,9 @@ export class AgentRuntime {
               worker_id: this.schedulerWorkerId,
               lease_ms: 30_000,
               now_ms: this.nowFn(),
+              ...(this.maxCoalescedEvents !== undefined ? { max_coalesced_events: this.maxCoalescedEvents } : {}),
+              ...(this.maxCoalescedBytes !== undefined ? { max_coalesced_bytes: this.maxCoalescedBytes } : {}),
+              ...(this.maxCoalescedTokens !== undefined ? { max_coalesced_tokens: this.maxCoalescedTokens } : {}),
             });
             if (!batch) break;
             const handle = this.mounted.get(batch.primary.agent_id);

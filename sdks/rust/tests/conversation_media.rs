@@ -720,14 +720,28 @@ async fn a_provider_without_streaming_still_runs_with_on_event() {
 
 #[tokio::test]
 async fn openai_max_tokens_field_follows_the_endpoint() {
-    assert_eq!(openai_max_tokens_param("https://api.openai.com/v1"), "max_completion_tokens");
-    assert_eq!(openai_max_tokens_param("https://api.deepseek.com/v1"), "max_tokens");
-    assert_eq!(openai_max_tokens_param("http://127.0.0.1:11434/v1"), "max_tokens");
+    assert_eq!(
+        openai_max_tokens_param("https://api.openai.com/v1"),
+        "max_completion_tokens"
+    );
+    assert_eq!(
+        openai_max_tokens_param("https://api.deepseek.com/v1"),
+        "max_tokens"
+    );
+    assert_eq!(
+        openai_max_tokens_param("http://127.0.0.1:11434/v1"),
+        "max_tokens"
+    );
 
     let ok = json!({ "choices": [{ "message": { "content": "ok" } }] }).to_string();
-    let (url, captured) =
-        serve(vec![("application/json", ok.clone()), ("application/json", ok)]).await;
-    let local = OpenAiProvider::new("k", "m").with_base_url(&url).with_max_tokens(50);
+    let (url, captured) = serve(vec![
+        ("application/json", ok.clone()),
+        ("application/json", ok),
+    ])
+    .await;
+    let local = OpenAiProvider::new("k", "m")
+        .with_base_url(&url)
+        .with_max_tokens(50);
     local.complete(media_request()).await.expect("plain");
     let forced = OpenAiProvider::new("k", "m")
         .with_base_url(&url)
@@ -755,7 +769,10 @@ async fn anthropic_caches_the_conversation_up_to_the_state_turn() {
 
     let mut thinking = media_request();
     thinking.turns = vec![
-        TurnMessage::User { content: "q".into(), attachments: vec![] },
+        TurnMessage::User {
+            content: "q".into(),
+            attachments: vec![],
+        },
         TurnMessage::Assistant {
             content: "a".into(),
             tool_calls: vec![],
@@ -779,16 +796,32 @@ async fn anthropic_caches_the_conversation_up_to_the_state_turn() {
     let marked: Vec<(usize, &Value)> = msgs
         .iter()
         .enumerate()
-        .flat_map(|(i, m)| m["content"].as_array().into_iter().flatten().map(move |b| (i, b)))
+        .flat_map(|(i, m)| {
+            m["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(move |b| (i, b))
+        })
         .filter(|(_, b)| b.get("cache_control").is_some())
         .collect();
     assert_eq!(marked.len(), 1, "one breakpoint in the messages");
-    assert_eq!(marked[0].0, msgs.len() - 2, "on the message before the state turn");
+    assert_eq!(
+        marked[0].0,
+        msgs.len() - 2,
+        "on the message before the state turn"
+    );
     assert_eq!(marked[0].1["type"], "tool_result");
-    assert_eq!(log[0].body["system"][0]["cache_control"], json!({ "type": "ephemeral" }));
+    assert_eq!(
+        log[0].body["system"][0]["cache_control"],
+        json!({ "type": "ephemeral" })
+    );
 
     let assistant = &log[1].body["messages"][1]["content"];
-    assert_eq!(assistant[0]["cache_control"], json!({ "type": "ephemeral" }));
+    assert_eq!(
+        assistant[0]["cache_control"],
+        json!({ "type": "ephemeral" })
+    );
     assert!(assistant[1].get("cache_control").is_none());
 
     assert!(!log[2].body.to_string().contains("cache_control"));
@@ -802,7 +835,8 @@ async fn openai_responses_replays_reasoning_and_streams() {
         { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Taking one." }] },
         { "type": "function_call", "id": "fc_1", "call_id": "call_9", "name": "shot", "arguments": "{\"z\":1}" }
     ]);
-    let plain_body = json!({ "output": output, "usage": { "input_tokens": 9, "output_tokens": 2 } }).to_string();
+    let plain_body =
+        json!({ "output": output, "usage": { "input_tokens": 9, "output_tokens": 2 } }).to_string();
     let streamed = sse(&[
         json!({ "type": "response.output_text.delta", "delta": "Taking " }),
         json!({ "type": "response.output_text.delta", "delta": "one." }),
@@ -826,10 +860,20 @@ async fn openai_responses_replays_reasoning_and_streams() {
     assert_eq!(plain.tool_calls[0].arguments, json!({ "z": 1 }));
 
     let (sink, seen) = collect_deltas();
-    let streamed = provider.complete_streaming(media_request(), sink).await.expect("stream");
+    let streamed = provider
+        .complete_streaming(media_request(), sink)
+        .await
+        .expect("stream");
     assert_eq!(streamed.content, "Taking one.");
     let usage = streamed.usage.expect("usage");
-    assert_eq!((usage.input_tokens, usage.output_tokens, usage.cache_read_tokens), (9, 2, 1));
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens
+        ),
+        (9, 2, 1)
+    );
     let calls: Vec<ProviderDelta> = seen
         .lock()
         .unwrap()
@@ -840,14 +884,27 @@ async fn openai_responses_replays_reasoning_and_streams() {
     assert_eq!(
         calls,
         vec![
-            ProviderDelta::ToolCall { index: 0, id: Some("call_9".into()), name: Some("shot".into()), arguments: None },
-            ProviderDelta::ToolCall { index: 0, id: None, name: None, arguments: Some("{\"z\":1}".into()) },
+            ProviderDelta::ToolCall {
+                index: 0,
+                id: Some("call_9".into()),
+                name: Some("shot".into()),
+                arguments: None
+            },
+            ProviderDelta::ToolCall {
+                index: 0,
+                id: None,
+                name: None,
+                arguments: Some("{\"z\":1}".into())
+            },
         ]
     );
 
     let mut next = media_request();
     next.turns = vec![
-        TurnMessage::User { content: "go".into(), attachments: vec![] },
+        TurnMessage::User {
+            content: "go".into(),
+            attachments: vec![],
+        },
         TurnMessage::Assistant {
             content: plain.content.clone(),
             tool_calls: plain.tool_calls.clone(),
@@ -897,16 +954,26 @@ async fn gemini_keeps_thought_signatures_and_replays_parts() {
             "usageMetadata": { "promptTokenCount": 12, "candidatesTokenCount": 4, "thoughtsTokenCount": 2, "cachedContentTokenCount": 3 }
         }),
     ]);
-    let (url, captured) = serve(vec![("text/event-stream", streamed.clone()), ("text/event-stream", streamed)]).await;
+    let (url, captured) = serve(vec![
+        ("text/event-stream", streamed.clone()),
+        ("text/event-stream", streamed),
+    ])
+    .await;
     let provider = GeminiProvider::new("gk", "gemini-x")
         .with_base_url(&url)
         .with_thinking(json!({ "includeThoughts": true }));
 
     let mut first = media_request();
-    first.turns = vec![TurnMessage::User { content: "hi".into(), attachments: vec![attachment("image/png", PNG)] }];
+    first.turns = vec![TurnMessage::User {
+        content: "hi".into(),
+        attachments: vec![attachment("image/png", PNG)],
+    }];
     first.state_attachments = vec![];
     let (sink, seen) = collect_deltas();
-    let turn = provider.complete_streaming(first, sink).await.expect("stream");
+    let turn = provider
+        .complete_streaming(first, sink)
+        .await
+        .expect("stream");
     assert_eq!(turn.content, "check.");
     assert_eq!(turn.tool_calls[0].id, "gemini-call-2-0");
     assert_eq!(turn.tool_calls[0].arguments, json!({ "n": 1 }));
@@ -920,7 +987,14 @@ async fn gemini_keeps_thought_signatures_and_replays_parts() {
         ])
     );
     let usage = turn.usage.clone().expect("usage");
-    assert_eq!((usage.input_tokens, usage.output_tokens, usage.cache_read_tokens), (12, 6, 3));
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens
+        ),
+        (12, 6, 3)
+    );
     let kinds: Vec<&str> = seen
         .lock()
         .unwrap()
@@ -936,7 +1010,10 @@ async fn gemini_keeps_thought_signatures_and_replays_parts() {
 
     let mut next = media_request();
     next.turns = vec![
-        TurnMessage::User { content: "hi".into(), attachments: vec![] },
+        TurnMessage::User {
+            content: "hi".into(),
+            attachments: vec![],
+        },
         TurnMessage::Assistant {
             content: turn.content.clone(),
             tool_calls: turn.tool_calls.clone(),
@@ -952,16 +1029,34 @@ async fn gemini_keeps_thought_signatures_and_replays_parts() {
     ];
     next.state_attachments = vec![];
     let (sink, _) = collect_deltas();
-    provider.complete_streaming(next, sink).await.expect("replay");
+    provider
+        .complete_streaming(next, sink)
+        .await
+        .expect("replay");
 
     let log = captured.lock().unwrap();
-    assert!(log[0].head.contains("models/gemini-x:streamgeneratecontent?alt=sse"), "{}", log[0].head);
+    assert!(
+        log[0]
+            .head
+            .contains("models/gemini-x:streamgeneratecontent?alt=sse"),
+        "{}",
+        log[0].head
+    );
     assert!(log[0].head.contains("x-goog-api-key: gk"));
     let body = &log[0].body;
-    assert_eq!(body["systemInstruction"], json!({ "parts": [{ "text": "You are careful." }] }));
-    assert_eq!(body["generationConfig"], json!({ "thinkingConfig": { "includeThoughts": true } }));
+    assert_eq!(
+        body["systemInstruction"],
+        json!({ "parts": [{ "text": "You are careful." }] })
+    );
+    assert_eq!(
+        body["generationConfig"],
+        json!({ "thinkingConfig": { "includeThoughts": true } })
+    );
     assert_eq!(body["contents"].as_array().unwrap().len(), 1);
-    assert_eq!(body["contents"][0]["parts"][1], json!({ "inlineData": { "mimeType": "image/png", "data": b64 } }));
+    assert_eq!(
+        body["contents"][0]["parts"][1],
+        json!({ "inlineData": { "mimeType": "image/png", "data": b64 } })
+    );
     let contents = &log[1].body["contents"];
     assert_eq!(contents[1], json!({ "role": "model", "parts": envelope }));
     assert_eq!(
@@ -993,13 +1088,19 @@ async fn openai_keeps_reasoning_content_and_sends_it_back() {
         ),
         ("text/event-stream", streamed),
         ("text/event-stream", only_reasoning),
-        ("application/json", json!({ "choices": [{ "message": { "content": "ok" } }] }).to_string()),
+        (
+            "application/json",
+            json!({ "choices": [{ "message": { "content": "ok" } }] }).to_string(),
+        ),
     ])
     .await;
     let p = OpenAiProvider::new("k", "m").with_base_url(url);
 
     let plain = p.complete(media_request()).await.unwrap();
-    assert_eq!(plain.replay_envelope, Some(json!({ "reasoning_content": "plan" })));
+    assert_eq!(
+        plain.replay_envelope,
+        Some(json!({ "reasoning_content": "plan" }))
+    );
 
     let (sink, _) = collect_deltas();
     let streamed = p.complete_streaming(media_request(), sink).await.unwrap();

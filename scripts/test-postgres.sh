@@ -18,6 +18,7 @@ NODE_OPTIONS="--import=$PWD/packages/store-postgres/tests/pg_swap.mjs" node --te
   sdks/typescript/tests/crash_recovery.test.mjs \
   sdks/typescript/tests/host_scenarios.test.mjs \
   sdks/typescript/tests/conversation_media.test.mjs \
+  sdks/typescript/tests/subagents.test.mjs \
   packages/evals/tests/evals_and_redteam.test.mjs \
   packages/store-postgres/tests/store_postgres.test.mjs \
   packages/workgraph/tests/workgraph.test.mjs \

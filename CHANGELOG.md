@@ -180,9 +180,42 @@ at v1. Some Rust code needs small edits; see "Changed".
   - **Form 3 (`@deepstrike/workgraph`)**: `WorkNodeSpec.agent` accepts an `AgentSpec` /
     `AgentDefinition` and attaches `RunLineage` to graph node runs.
   - **Persistent Role Teams**: `ds-runtime` `plan_wakeup` now supports `child_runs_result` resumes,
-    payload `group_id`/`parent_run_id`/`spawn_depth`/`tainted`, and `shared_memory_documents`; SDKs
-    add `childRunsPending` / `childRunsResolution` and `AgentRuntime.createTeamTools`
-    (`send_to_peer`, `ask_peer`) for lease-releasing cross-agent calls.
+    payload `group_id`/`parent_run_id`/`spawn_depth`/`tainted`, `RunConfig.host_metadata` (`peer_reply`),
+    and `shared_memory_documents`; SDKs add `childRunsPending` / `childRunsResolution` and
+    `AgentRuntime.createTeamTools` (`send_to_peer`, `ask_peer`) for lease-releasing cross-agent
+    calls. `ask_peer` persists `peer_dispatch` metadata inside `SuspensionKind::ChildRuns`,
+    dispatches the peer's inbox event atomically inside `commitSuspension`
+    (`follow_up_inbox_events`), persists `peer_reply` on the peer run across intermediate
+    suspensions/restarts to deliver the reply atomically inside `completeRun`, and propagates caller
+    taint one-way (`untrusted_external` / `tainted: true`) across peers.
+- **Explicit Inbox `trigger_trust` & fail-closed source allowlist.** `PushInboxCmd` and
+  `InboxEventRecord` carry an optional `trigger_trust` (`"trusted"` | `"untrusted_external"`,
+  exposed as `triggerTrust` on `mounted.inbox.push` in TS, `trigger_trust=` on `push_inbox` in
+  Python, and `push_inbox_with_trust` in Rust). When omitted, only known internal sources
+  (`user`, `timer`, `approval`, `agent`, `system`, `host`) default to `"trusted"`; all other
+  sources fail closed to `"untrusted_external"`. If any coalesced item in a `WakeupBatch` is
+  untrusted, the batch and run become `"untrusted_external"` and tainted.
+- **Bounded inbox coalescing.** `ClaimWakeupCmd` and `ClaimReadyWakeupCmd` enforce default
+  coalescing caps (`DEFAULT_MAX_COALESCED_EVENTS = 64`, `DEFAULT_MAX_COALESCED_BYTES = 65_536`,
+  `DEFAULT_MAX_COALESCED_TOKENS = 16_384`), configurable per claim or on `AgentRuntime` /
+  `AlwaysOnWorker`, leaving excess events `pending` in FIFO order for the next wakeup.
+- **Tenant-scoped timer/suspension polling & RPC scheduler auth boundary.** `AgentStore` adds
+  `poll_due_timers_for_tenant` / `poll_expired_suspensions_for_tenant` (and optional `tenantId` on
+  `PostgresAgentStore` / TypeScript / Python `pollDueTimers` & `pollExpiredSuspensions`), used by
+  single-tenant workers and `AgentRuntime`. `DatabaseServiceHandler` adds
+  `authorizeScheduler(bearerToken)` for global cross-tenant polls and rejects unprivileged
+  global polls with `403 forbidden_scheduler`.
+- **Rust SDK approval parity.** Adds `ApprovalInput`, `CallApprovalOverride`,
+  `build_approval_decisions`, `approval_resolution`, and `MountedAgent::resolve_approval_with`
+  matching TypeScript/Python `perCall` overrides and `abort_turn_on_deny`.
+- **Architecture Constitution (`INV-01` .. `INV-15`).** Codifies the 15 binding invariants
+  across kernel, runtime, stores, and SDKs in
+  [ARCHITECTURE-INVARIANTS.md](./docs/v0.3/ARCHITECTURE-INVARIANTS.md), enforced by
+  `scripts/check-invariants.mjs`.
+- **Outbox at-least-once delivery.** Outbox `deliver` callbacks execute with **at-least-once**
+  semantics (if a worker crashes after `deliver` before `markOutboxDelivered` commits, the claim
+  expires and the message is retried); host `deliver` functions must be idempotent (e.g., keying
+  external sends on `msg.id` or `msg.dedupe_key`).
 - **npm packages.** `@deepstrike/store-postgres` and `@deepstrike/workgraph` are published with
   the SDK.
   - They import `@deepstrike/sdk` by name (peer dependency `^0.3.1`), not by repository path.
@@ -207,7 +240,24 @@ Rust only: code that builds these types with struct literals, or matches them ex
 edits.
 
 - New fields:
-  - `RunConfig.goal_attachments` and `RunConfig.history`;
+  - `AgentStore::list_tool_effects` and `tool_effect_journal` now enforce effect identity validation
+    (`tool_name` and `args_sha256` must match on `call_id` retry) and terminal state protection
+    (cannot transition back to `intent` or overwrite `committed` / failed-with-envelope rows),
+    while `claimNextWakeup` / `ackWakeup` / `nackWakeup` / `commitSuspension` / `completeRun`
+    preserve `agent_leases.generation` (`lease_expires_at = 0`) so fencing tokens are never reused.
+  - `plan_wakeup` enforces one-way taint propagation across the entire `WakeupBatch` (including
+    `payload_json.tainted` on coalesced items), blocks default `propose_memory` on tainted runs,
+    checks `loaded.agent_id == input.agent_id` on suspension resume, and persists `peer_reply` in
+    `RunConfig.host_metadata`. `markOutboxDelivered` is idempotent on already-`sent` rows, and
+    `UpsertMemoryCmd` accepts an optional `lease` while forbidding `updated_by = "model"` with
+    `pinned = true`.
+  - `AgentSpec.estimate_cost_usd` / `DelegationPolicy.max_total_cost_usd` / `estimate_cost_usd`
+    enable real RunGroup cost budget enforcement across TS, Python, and Rust SDKs.
+  - New Rust fields:
+    `RunConfig.goal_attachments`, `RunConfig.history`, `ToolContext.tainted`,
+    `UpsertMemoryCmd.lease`, `DelegationPolicy.max_total_cost_usd`,
+    `DelegationPolicy.estimate_cost_usd`, `AgentSpec.estimate_cost_usd`,
+    `AlwaysOnWorkerOptions.estimate_cost_usd`, and `RunConfig.host_metadata`;
   - `attachments` on `TurnMessage::User`, `TurnMessage::Tool`, `ToolResultEnvelope::Inline`,
     `ToolResultEnvelope::External` and `StoredToolResult`;
   - `PreparedRequest.state_attachments`;
@@ -224,6 +274,12 @@ edits.
     `AlwaysOnWorkerOptions.on_child_runs_suspended`, and `AlwaysOnWorkerOptions.on_wakeup_complete`;
   - `PlanWakeupInput.initial_knowledge`, `PlanWakeupInput.memory_documents`,
     `PlanWakeupInput.shared_memory_documents`, and `PlanWakeupInput.max_turns`;
+  - `PushInboxCmd.trigger_trust`, `InboxEventRecord.trigger_trust`,
+    `ClaimWakeupCmd.max_coalesced_events` / `max_coalesced_bytes` / `max_coalesced_tokens`,
+    `ClaimReadyWakeupCmd.max_coalesced_events` / `max_coalesced_bytes` / `max_coalesced_tokens`,
+    `CommitSuspensionCmd.follow_up_inbox_events`, `CompleteRunCmd.follow_up_inbox_events`,
+    `RunConfig.host_metadata`, `ToolResultEnvelope::ChildRunsPending.metadata`,
+    `SuspensionKind::ChildRuns.metadata`, and `AlwaysOnWorkerOptions.max_coalesced_*`;
   - `RunEvent::ProviderCalled.effect_id`, `RunEvent::ProviderDelta.effect_id`,
     `RunEvent::ProviderResult.effect_id`, `.cache_read_tokens`, and `.cache_write_tokens`.
 
@@ -235,9 +291,12 @@ edits.
 - `SdkError` has a new variant, `ProviderCall(ProviderError)`, and is now `#[non_exhaustive]`: a
   `match` on it needs a `_` arm. The new `ProviderError`, `ProviderErrorKind`, `BackgroundPhase`,
   and `BackgroundErrorInfo` types are `#[non_exhaustive]` as well.
-- `AgentStore::list_tool_effects` has a default implementation returning
-  `RuntimeError::InvalidInput`, so existing custom Rust stores keep compiling without changes;
-  `ListToolEffectsCmd` and `ToolEffectRecord` are added to `ds_runtime`.
+- Custom Rust `AgentStore` implementations must now implement
+  `poll_due_timers_for_tenant` and `poll_expired_suspensions_for_tenant` (required trait methods
+  so cross-tenant polling failures are caught at compile time instead of runtime).
+  `AgentStore::list_tool_effects` still has a default implementation returning
+  `RuntimeError::InvalidInput`; `ListToolEffectsCmd` and `ToolEffectRecord` are added to
+  `ds_runtime`.
 - `format_tool_output_with_blob` keeps its signature. `format_tool_output_with_attachments` is
   new.
 

@@ -33,9 +33,7 @@ pub fn note_tool_schema(can_propose_memory: bool) -> ToolSchema {
     };
     ToolSchema {
         name: NOTE_TOOL_NAME.to_string(),
-        description: format!(
-            "Keep concise working notes for this task (never compacted).{extra}"
-        ),
+        description: format!("Keep concise working notes for this task (never compacted).{extra}"),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -111,7 +109,9 @@ pub fn skill_tool_schema(skills_xml: &str) -> ToolSchema {
 pub fn memory_read_tool_schema() -> ToolSchema {
     ToolSchema {
         name: MEMORY_READ_TOOL_NAME.to_string(),
-        description: "Read a durable memory record in full by record_id, or search memory by query.".to_string(),
+        description:
+            "Read a durable memory record in full by record_id, or search memory by query."
+                .to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -203,7 +203,11 @@ pub fn repeat_fuse_final_report_notice(streak: u32) -> String {
     )
 }
 
-pub fn compression_summary_line(archived_units: usize, approx_tokens: u32, tools: &[String]) -> String {
+pub fn compression_summary_line(
+    archived_units: usize,
+    approx_tokens: u32,
+    tools: &[String],
+) -> String {
     let tool_list = if tools.is_empty() {
         "none".to_string()
     } else {
@@ -220,7 +224,11 @@ pub fn micro_excerpt_marker(tool_name: &str, call_id: &str, original_tokens: u32
 
 /// Appended to a tool result whose attachments micro-compaction removed.
 pub fn attachments_removed_marker(count: usize) -> String {
-    let noun = if count == 1 { "attachment" } else { "attachments" };
+    let noun = if count == 1 {
+        "attachment"
+    } else {
+        "attachments"
+    };
     format!("\n[{count} {noun} removed to save context]")
 }
 

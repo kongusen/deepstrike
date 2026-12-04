@@ -40,7 +40,11 @@ Several workers can share one database. Claims take row locks, so one agent runs
 
 Options: `codec` encodes snapshots at rest, `notifyOnPush` (default `true`) sends `pg_notify('ds_agent_wakeup', ...)` for every new inbox event, and `timerLimits` bounds the follow-up timers the model creates (default 20 active, at least 60 s ahead).
 
-`migrate()` also upgrades a schema created by 0.3.0: it adds the `seq` columns that keep inbox and outbox order first-in, first-out.
+`migrate()` also upgrades a schema created by 0.3.0: it adds the `seq` columns that keep inbox and outbox order first-in, first-out, and `inbox_events.trigger_trust` for explicit inbox trust tracking.
+
+When exposing `DatabaseServiceHandler` / `DatabaseServiceServer` with `authorizeTenant`, pass `authorizeScheduler` if an internal scheduler performs global `pollDueTimers` / `pollExpiredSuspensions` across tenants; tenant tokens can only poll with an explicit matching `tenantId` (global polls without `authorizeScheduler` fail closed with `403 forbidden_scheduler`).
+
+Outbox delivery is **at-least-once**: if a worker crashes after calling `deliver` and before `markOutboxDelivered` commits, the claim expires after `claim_ttl_ms` and another worker retries it, so host `deliver` callbacks must be idempotent (e.g., keyed on `msg.id` or `msg.dedupe_key`).
 
 The package's conformance tests run the same calls against both stores. To run them on your database: `DEEPSTRIKE_PG_URL=postgres://... npm run test:pg` in the repository.
 

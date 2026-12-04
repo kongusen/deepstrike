@@ -101,6 +101,27 @@ async function scenario(store, snapshot, dirs) {
       return b && { goal: b.primary.payload_json, coalesced: b.coalesced_items.length, attempts: b.primary.attempts, gen: b.lease.generation };
     });
   }
+  // Explicit trigger_trust + coalescing cap parity
+  await step("push untrusted default", () => push({ agent_id: "a_cap", source: "slack_hook", payload_json: { n: 1 } }));
+  await step("push invalid trust [error-only]", () => push({ agent_id: "a_cap", source: "user", trigger_trust: "bogus", payload_json: {} }));
+  for (let i = 0; i < 4; i++) {
+    await step(`push cap ${i}`, () => push({ agent_id: "a_cap", source: "user", trigger_trust: "trusted", coalesce_key: "capk", payload_json: { i }, now_ms: 70_000 + i }));
+  }
+  await step("claim cap 2", async () => {
+    const b = await store.claimNextWakeup({ tenant_id: T, agent_id: "a_cap", worker_id: "wc", lease_ms: 1000, now_ms: 71_000, max_coalesced_events: 2 });
+    if (b) await store.ackWakeup({ lease: b.lease, event_ids: ids(b), release_lease: true, now_ms: 71_001 });
+    return b && { trust: b.primary.trigger_trust, count: b.coalesced_count };
+  });
+  await step("claim cap rest", async () => {
+    const b = await store.claimNextWakeup({ tenant_id: T, agent_id: "a_cap", worker_id: "wc", lease_ms: 1000, now_ms: 71_002, max_coalesced_events: 10 });
+    if (b) await store.ackWakeup({ lease: b.lease, event_ids: ids(b), release_lease: true, now_ms: 71_003 });
+    return b && { trust: b.primary.trigger_trust, count: b.coalesced_count };
+  });
+  await step("claim cap untrusted", async () => {
+    const b = await store.claimNextWakeup({ tenant_id: T, agent_id: "a_cap", worker_id: "wc", lease_ms: 1000, now_ms: 71_004 });
+    if (b) await store.ackWakeup({ lease: b.lease, event_ids: ids(b), release_lease: true, now_ms: 71_005 });
+    return b && { trust: b.primary.trigger_trust, source: b.primary.source };
+  });
   // Out of attempts: dead, after a nack and after a lease expiry.
   await step("push maxatt1", () => store.pushInbox({ tenant_id: T, agent_id: "a3", source: "s", kind: "k", payload_json: {}, max_attempts: 1, available_at_ms: 1, now_ms: 1 }));
   await step("claim maxatt1", async () => (ctx.b4 = await claim("a3", "w", 10, 1000)));
@@ -220,6 +241,21 @@ async function scenario(store, snapshot, dirs) {
   await step("begin c3", () => begin("c3"));
   await step("finish c3 failed with its error", () => store.finishToolEffect({ tenant_id: T, run_id: "run-s", call_id: "c3", status: "failed", result_envelope_json: { kind: "inline", call_id: "c3", content: "card declined", is_error: true, error_kind: "recoverable" }, lease: null, now_ms: 3400 }));
   await step("begin c3 replays the failure", () => begin("c3"));
+  await step("begin c1 mismatch tool [error-only]", () =>
+    store.beginToolEffect({ tenant_id: T, run_id: "run-s", call_id: "c1", tool_name: "other", args_sha256: "abc", side_effect: "write_irreversible", lease: null, now_ms: 3450 }),
+  );
+  await step("begin c1 mismatch args [error-only]", () =>
+    store.beginToolEffect({ tenant_id: T, run_id: "run-s", call_id: "c1", tool_name: "deploy", args_sha256: "zzz", side_effect: "write_irreversible", lease: null, now_ms: 3451 }),
+  );
+  await step("finish c1 terminal blocked [error-only]", () =>
+    store.finishToolEffect({ tenant_id: T, run_id: "run-s", call_id: "c1", status: "committed", result_envelope_json: { kind: "inline", call_id: "c1", content: "overwrite", is_error: false }, lease: null, now_ms: 3452 }),
+  );
+  await step("finish c3 terminal blocked [error-only]", () =>
+    store.finishToolEffect({ tenant_id: T, run_id: "run-s", call_id: "c3", status: "committed", result_envelope_json: { kind: "inline", call_id: "c3", content: "overwrite", is_error: false }, lease: null, now_ms: 3453 }),
+  );
+  await step("finish back to intent blocked [error-only]", () =>
+    store.finishToolEffect({ tenant_id: T, run_id: "run-s", call_id: "c2", status: "intent", lease: null, now_ms: 3454 }),
+  );
   await step("begin c4 left in flight", () => begin("c4"));
   await step("list tool effects", () => store.listToolEffects({ tenant_id: T }));
   await step("list unresolved", () => store.listToolEffects({ tenant_id: T, status: "intent" }));
@@ -242,6 +278,7 @@ async function scenario(store, snapshot, dirs) {
   await step("claim outbox", async () => (ctx.claimed = await store.claimDueOutbox({ tenant_id: T, agent_id: "a4", now_ms: 100_001, limit: 10, claim_ttl_ms: 60_000 })));
   await step("claim outbox again", () => store.claimDueOutbox({ tenant_id: T, agent_id: "a4", now_ms: 100_002, limit: 10, claim_ttl_ms: 60_000 }));
   await step("mark delivered 1", () => store.markOutboxDelivered({ tenant_id: T, message_id: ctx.claimed[0].id, now_ms: 100_010 }));
+  await step("mark delivered 1 idempotent", () => store.markOutboxDelivered({ tenant_id: T, message_id: ctx.claimed[0].id, now_ms: 100_011 }));
   await step("mark delivered 2", () => ctx.claimed[1] && store.markOutboxDelivered({ tenant_id: T, message_id: ctx.claimed[1].id, now_ms: 100_011 }));
   await step("mark failed 3", () => ctx.claimed[2] && store.markOutboxFailed({ tenant_id: T, message_id: ctx.claimed[2].id, retry_after_ms: 1000, now_ms: 100_012 }));
   await step("mark delivered missing", () => store.markOutboxDelivered({ tenant_id: T, message_id: "nope", now_ms: 100_013 }));
@@ -265,6 +302,11 @@ async function scenario(store, snapshot, dirs) {
   await step("mem upsert new with rev 3", () => mem({ name: "ghost", expected_revision: 3 }));
   await step("mem model writes instructions", () => mem({ name: "hack", updated_by: "model" }));
   await step("mem model writes comms", () => mem({ slot: "comms_history", name: "hack", updated_by: "model" }));
+  await step("mem model pinned blocked [error-only]", () => mem({ slot: "preferences", name: "pinhack", updated_by: "model", pinned: true }));
+  await step("mem stale lease blocked [error-only]", () => mem({ slot: "preferences", name: "leasehack", pinned: false, updated_by: "model", lease: { tenant_id: T, agent_id: "a5", worker_id: "w-stale", generation: 99, expires_at_ms: 999_999 } }));
+  await step("complete negative cost blocked [error-only]", () =>
+    store.completeRun({ tenant_id: T, run_id: "r-neg", status: "completed", output_json: {}, tokens_used: 0, cost_used_usd: -1, lease: null, acked_inbox_ids: [], now_ms: 5400 }),
+  );
   await step("mem other slot", () => mem({ slot: "preferences", name: "tz", summary: "Timezone", body_markdown: "UTC+8 100%_off", pinned: false, updated_by: "model" }));
   await step("mem active task", () => mem({ slot: "active_tasks", name: "ship", summary: "Ship it", body_markdown: "DEPLOY friday", pinned: false, now_ms: 5300 }));
   await step("mem get", () => store.getMemory(T, "a5", ctx.m1.id));
@@ -440,9 +482,10 @@ test("snapshots are encoded at rest; pushInbox notifies ds_agent_wakeup", { skip
 
 test("migrate is repeatable and upgrades a schema created before 0.3.1", { skip }, async () => {
   const { pool } = await freshSchema();
-  // The 0.3.0 tables had no `seq` column.
+  // The 0.3.0 tables had no `seq` or `trigger_trust` columns.
   const old = getPgInitSql()
     .replace(/^\s*seq\s+BIGSERIAL,?\n/gm, "")
+    .replace(/^\s*trigger_trust\s+TEXT,?\n/gm, "")
     .replace(/sent_at\s+BIGINT,\n\);/, "sent_at BIGINT\n);")
     .split("-- `seq` keeps insertion order")[0];
   await pool.query(old);
@@ -455,4 +498,99 @@ test("migrate is repeatable and upgrades a schema created before 0.3.1", { skip 
   await store.pushInbox({ tenant_id: "default", agent_id: "a", source: "s", kind: "k", payload_json: {}, available_at_ms: 1, now_ms: 1 });
   const first = await store.claimNextWakeup({ tenant_id: "default", agent_id: "a", worker_id: "w", lease_ms: 1000, now_ms: 2 });
   assert.equal(first.primary.id, "old", "rows from before the upgrade keep their place");
+});
+
+test("INV-11 and INV-14: monotonic taint and terminal run/effect stability", { skip }, async () => {
+  const { store } = await pgStore();
+  const snapshot = await realSnapshot();
+
+  await store.saveRunCheckpoint({
+    tenant_id: T,
+    run_id: "r-inv",
+    agent_id: "a",
+    tainted: true,
+    snapshot,
+    lease: null,
+    now_ms: 10,
+  });
+  await store.saveRunCheckpoint({
+    tenant_id: T,
+    run_id: "r-inv",
+    agent_id: "a",
+    tainted: false,
+    snapshot,
+    lease: null,
+    now_ms: 11,
+  });
+  assert.equal((await store.loadRunCheckpoint(T, "r-inv")).tainted, true);
+
+  await store.commitSuspension({
+    tenant_id: T,
+    run_id: "r-inv",
+    agent_id: "a",
+    lease: null,
+    suspension_id: "s-inv-1",
+    kind: { kind: "approval", requests: [] },
+    expires_at_ms: null,
+    snapshot,
+    acked_inbox_ids: [],
+    tainted: true,
+    now_ms: 12,
+  });
+  await store.commitSuspension({
+    tenant_id: T,
+    run_id: "r-inv",
+    agent_id: "a",
+    lease: null,
+    suspension_id: "s-inv-2",
+    kind: { kind: "approval", requests: [] },
+    expires_at_ms: null,
+    snapshot,
+    acked_inbox_ids: [],
+    tainted: false,
+    now_ms: 13,
+  });
+  assert.equal((await store.loadSuspension(T, "s-inv-2")).tainted, true);
+
+  await store.completeRun({
+    tenant_id: T,
+    run_id: "r-inv",
+    status: "completed",
+    output_json: { ok: 1 },
+    tokens_used: 5,
+    cost_used_usd: 0,
+    lease: null,
+    acked_inbox_ids: [],
+    now_ms: 14,
+  });
+  await assert.rejects(
+    () =>
+      store.commitSuspension({
+        tenant_id: T,
+        run_id: "r-inv",
+        agent_id: "a",
+        lease: null,
+        suspension_id: "s-inv-3",
+        kind: { kind: "approval", requests: [] },
+        expires_at_ms: null,
+        snapshot,
+        acked_inbox_ids: [],
+        tainted: true,
+        now_ms: 15,
+      }),
+    /terminal state/,
+  );
+  await assert.rejects(
+    () =>
+      store.saveRunCheckpoint({
+        tenant_id: T,
+        run_id: "r-inv",
+        agent_id: "a",
+        tainted: true,
+        snapshot,
+        lease: null,
+        now_ms: 16,
+      }),
+    /terminal state/,
+  );
 });

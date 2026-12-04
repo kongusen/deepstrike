@@ -1,17 +1,17 @@
 //! Deterministic, zero-I/O host planning logic shared across TypeScript, Python, Rust, and WASM.
 
 use ds_kernel::{
-    ApprovalDecision, Attachment, BudgetConfig, ContextConfig, GovernancePolicy, InitialKnowledgeItem,
-    KernelInput, MemoryIndexEntry, PromptBudgetConfig, RepeatFuseConfig, RunConfig, SkillMetadata,
-    SuspensionKind, SuspensionResolution, ToolErrorKind, ToolResultEnvelope, ToolSchema,
-    TurnMessage,
+    ApprovalDecision, Attachment, BudgetConfig, ContextConfig, GovernancePolicy,
+    InitialKnowledgeItem, KernelInput, MemoryIndexEntry, PromptBudgetConfig, RepeatFuseConfig,
+    RunConfig, SkillMetadata, SuspensionKind, SuspensionResolution, ToolErrorKind,
+    ToolResultEnvelope, ToolSchema, TurnMessage,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::types::{
-    BeginToolEffectCmd, ClaimWakeupCmd, CreateRunCmd, LoadedSuspension, MemoryDocument, OutboxPolicy,
-    PushInboxCmd, QuietHoursConfig, RunCheckpoint, RuntimeError, WakeupBatch,
+    BeginToolEffectCmd, ClaimWakeupCmd, CreateRunCmd, LoadedSuspension, MemoryDocument,
+    OutboxPolicy, PushInboxCmd, QuietHoursConfig, RunCheckpoint, RuntimeError, WakeupBatch,
 };
 
 /// Maximum total markdown bytes of `pinned` memory documents inlined into `initial_knowledge`
@@ -52,7 +52,12 @@ pub fn merge_outbox_policy(partial: Option<PartialOutboxPolicy>) -> OutboxPolicy
 /// a crash or lease expiry finds the interrupted run's checkpoint (see `RunCheckpoint`).
 pub fn derive_wakeup_run_id(batch: &WakeupBatch) -> String {
     if batch.primary.kind == "suspension_resolved" {
-        if let Some(rid) = batch.primary.payload_json.get("run_id").and_then(|v| v.as_str()) {
+        if let Some(rid) = batch
+            .primary
+            .payload_json
+            .get("run_id")
+            .and_then(|v| v.as_str())
+        {
             if !rid.trim().is_empty() {
                 return rid.to_string();
             }
@@ -62,7 +67,12 @@ pub fn derive_wakeup_run_id(batch: &WakeupBatch) -> String {
 }
 
 pub fn format_wakeup_goal(batch: &WakeupBatch) -> String {
-    if let Some(goal) = batch.primary.payload_json.get("goal").and_then(|v| v.as_str()) {
+    if let Some(goal) = batch
+        .primary
+        .payload_json
+        .get("goal")
+        .and_then(|v| v.as_str())
+    {
         return goal.to_string();
     }
     let timer_goal = batch
@@ -99,9 +109,8 @@ pub fn wakeup_conversation(
         return Ok((Vec::new(), Vec::new()));
     }
     let attachments = match payload.get("attachments") {
-        Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| {
-            RuntimeError::InvalidInput(format!("inbox payload 'attachments': {e}"))
-        })?,
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+            .map_err(|e| RuntimeError::InvalidInput(format!("inbox payload 'attachments': {e}")))?,
         _ => Vec::new(),
     };
     let history = match payload.get("history") {
@@ -179,13 +188,209 @@ pub enum WakeupPlan {
     },
 }
 
-pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
-    let untrusted = matches!(input.batch.primary.source.as_str(), "webhook" | "email");
-    let trigger_trust = if untrusted {
+/// Resolve the trust tier for one inbox event.
+///
+/// Explicit `trigger_trust` (`"trusted"` or `"untrusted_external"`) takes precedence; invalid
+/// values are rejected. When omitted, only known internal/user sources (`user`, `timer`,
+/// `approval`, `agent`, `system`, `host`) default to `"trusted"`; all other sources fail closed
+/// to `"untrusted_external"`.
+pub fn resolve_inbox_trigger_trust(
+    source: &str,
+    explicit: Option<&str>,
+) -> Result<&'static str, RuntimeError> {
+    if let Some(raw) = explicit {
+        return match raw {
+            "trusted" => Ok("trusted"),
+            "untrusted_external" => Ok("untrusted_external"),
+            other => Err(RuntimeError::InvalidInput(format!(
+                "invalid trigger_trust '{other}' (expected 'trusted' or 'untrusted_external')"
+            ))),
+        };
+    }
+    if matches!(
+        source,
+        "user" | "timer" | "approval" | "agent" | "system" | "host"
+    ) {
+        Ok("trusted")
+    } else {
+        Ok("untrusted_external")
+    }
+}
+
+/// Resolve the effective `trigger_trust` for a `WakeupBatch`: if the primary or ANY coalesced
+/// event is `"untrusted_external"`, the whole batch becomes `"untrusted_external"`.
+pub fn resolve_batch_trigger_trust(batch: &WakeupBatch) -> Result<&'static str, RuntimeError> {
+    let mut untrusted = resolve_inbox_trigger_trust(
+        &batch.primary.source,
+        batch.primary.trigger_trust.as_deref(),
+    )? == "untrusted_external";
+    for item in &batch.coalesced_items {
+        if resolve_inbox_trigger_trust(&item.source, item.trigger_trust.as_deref())?
+            == "untrusted_external"
+        {
+            untrusted = true;
+        }
+    }
+    if untrusted {
+        Ok("untrusted_external")
+    } else {
+        Ok("trusted")
+    }
+}
+
+/// Build atomic follow-up inbox events embedded in a suspension's metadata (e.g. `ask_peer`
+/// `peer_dispatch`), so `commit_suspension` persists the suspension and peer wakeup together.
+pub fn build_suspension_follow_up_inbox_events(
+    tenant_id: &str,
+    suspension_id: &str,
+    kind: &SuspensionKind,
+    tainted: bool,
+    now_ms: u64,
+) -> Vec<PushInboxCmd> {
+    let SuspensionKind::ChildRuns {
+        metadata: Some(meta),
+        ..
+    } = kind
+    else {
+        return Vec::new();
+    };
+    let Some(dispatch) = meta.get("peer_dispatch").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let Some(target_agent_id) = dispatch.get("target_agent_id").and_then(|v| v.as_str()) else {
+        return Vec::new();
+    };
+    let Some(payload_obj) = dispatch.get("payload").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let mut payload = payload_obj.clone();
+    payload.insert(
+        "reply_to_suspension_id".into(),
+        serde_json::Value::String(suspension_id.to_string()),
+    );
+    let payload_tainted = payload
+        .get("tainted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let dispatch_untrusted =
+        dispatch.get("trigger_trust").and_then(|v| v.as_str()) == Some("untrusted_external");
+    let effective_tainted = tainted || payload_tainted || dispatch_untrusted;
+    if effective_tainted {
+        payload.insert("tainted".into(), serde_json::Value::Bool(true));
+    }
+    let trust = if effective_tainted {
         "untrusted_external".to_string()
     } else {
-        "trusted".to_string()
+        dispatch
+            .get("trigger_trust")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "trusted".to_string())
     };
+    let dedupe_key = dispatch
+        .get("dedupe_key")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let priority = dispatch
+        .get("priority")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(70) as i32;
+
+    vec![PushInboxCmd {
+        tenant_id: tenant_id.to_string(),
+        agent_id: target_agent_id.to_string(),
+        source: "agent".into(),
+        kind: "peer_request".into(),
+        trigger_trust: Some(trust),
+        dedupe_key,
+        coalesce_key: None,
+        priority,
+        payload_json: serde_json::Value::Object(payload),
+        max_attempts: 5,
+        available_at_ms: now_ms,
+        now_ms,
+    }]
+}
+
+/// Build the atomic `child_runs_result` inbox event when a `peer_request` run reaches a
+/// terminal outcome. Reads `host_metadata["peer_reply"]` first so replies survive intermediate
+/// suspensions/restarts, falling back to legacy `reply_to_*` fields on `primary_payload`.
+pub fn build_peer_reply_follow_up_event(
+    tenant_id: &str,
+    host_metadata: Option<&serde_json::Value>,
+    primary_payload: &serde_json::Value,
+    output: &str,
+    is_error: bool,
+    now_ms: u64,
+) -> Option<PushInboxCmd> {
+    let reply_obj = host_metadata
+        .and_then(|m| m.get("peer_reply"))
+        .and_then(|v| v.as_object());
+    let (agent_id, suspension_id, call_id, run_id) = if let Some(r) = reply_obj {
+        (
+            r.get("agent_id").and_then(|v| v.as_str())?,
+            r.get("suspension_id").and_then(|v| v.as_str())?,
+            r.get("call_id").and_then(|v| v.as_str())?,
+            r.get("run_id").and_then(|v| v.as_str()),
+        )
+    } else {
+        (
+            primary_payload
+                .get("reply_to_agent_id")
+                .and_then(|v| v.as_str())?,
+            primary_payload
+                .get("reply_to_suspension_id")
+                .and_then(|v| v.as_str())?,
+            primary_payload
+                .get("reply_to_call_id")
+                .and_then(|v| v.as_str())?,
+            primary_payload
+                .get("reply_to_run_id")
+                .and_then(|v| v.as_str()),
+        )
+    };
+    if agent_id.is_empty() || suspension_id.is_empty() || call_id.is_empty() {
+        return None;
+    }
+    let mut payload = serde_json::json!({
+        "suspension_id": suspension_id,
+        "child_runs_result": {
+            "call_id": call_id,
+            "output": output,
+            "is_error": is_error,
+        }
+    });
+    if let (Some(rid), Some(obj)) = (run_id.filter(|s| !s.is_empty()), payload.as_object_mut()) {
+        obj.insert("run_id".into(), serde_json::Value::String(rid.to_string()));
+    }
+    Some(PushInboxCmd {
+        tenant_id: tenant_id.to_string(),
+        agent_id: agent_id.to_string(),
+        source: "agent".into(),
+        kind: "suspension_resolved".into(),
+        trigger_trust: Some("trusted".into()),
+        dedupe_key: Some(format!("child_res:{suspension_id}")),
+        coalesce_key: None,
+        priority: 90,
+        payload_json: payload,
+        max_attempts: 5,
+        available_at_ms: now_ms,
+        now_ms,
+    })
+}
+
+pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
+    let trigger_trust = resolve_batch_trigger_trust(&input.batch)?.to_string();
+    let untrusted = trigger_trust == "untrusted_external";
+    let batch_payload_tainted = std::iter::once(&input.batch.primary)
+        .chain(input.batch.coalesced_items.iter())
+        .any(|ev| {
+            ev.payload_json
+                .get("tainted")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        });
+    let batch_tainted = untrusted || batch_payload_tainted;
 
     if let Some(cp) = input.checkpoint {
         let expected = derive_wakeup_run_id(&input.batch);
@@ -200,7 +405,7 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
         return Ok(WakeupPlan::Checkpoint {
             run_id: cp.run_id,
             trigger_trust,
-            tainted: cp.tainted || untrusted,
+            tainted: cp.tainted || batch_tainted,
             snapshot: cp.snapshot,
         });
     }
@@ -212,15 +417,27 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
             .payload_json
             .get("suspension_id")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| RuntimeError::InvalidInput("suspension_resolved missing suspension_id".into()))?
+            .ok_or_else(|| {
+                RuntimeError::InvalidInput("suspension_resolved missing suspension_id".into())
+            })?
             .to_string();
         let loaded = input.suspension.ok_or_else(|| {
             RuntimeError::NotFound(format!(
                 "suspended run not found for suspension_id='{susp_id}'"
             ))
         })?;
+        if loaded.agent_id != input.agent_id {
+            return Err(RuntimeError::InvalidInput(format!(
+                "suspension '{}' belongs to agent '{}', not '{}'",
+                susp_id, loaded.agent_id, input.agent_id
+            )));
+        }
         let p = &input.batch.primary.payload_json;
-        let resolution = if p.get("timed_out").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let resolution = if p
+            .get("timed_out")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
             SuspensionResolution::TimedOut {
                 reason: "suspension expired".into(),
             }
@@ -243,7 +460,9 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
             let call_id = cr_val
                 .get("call_id")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| RuntimeError::InvalidInput("child_runs_result missing call_id".into()))?
+                .ok_or_else(|| {
+                    RuntimeError::InvalidInput("child_runs_result missing call_id".into())
+                })?
                 .to_string();
             let output = cr_val
                 .get("output")
@@ -269,7 +488,7 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
             run_id: loaded.run_id,
             suspension_id: susp_id.clone(),
             trigger_trust,
-            tainted: loaded.tainted,
+            tainted: loaded.tainted || batch_tainted,
             snapshot: loaded.snapshot,
             input: KernelInput::SuspensionResolved {
                 suspension_id: ds_kernel::SuspensionId(susp_id),
@@ -294,11 +513,46 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
         .get("spawn_depth")
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as u32;
-    let payload_tainted = payload
-        .get("tainted")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let effective_tainted = untrusted || payload_tainted;
+    let effective_tainted = batch_tainted;
+    let host_metadata = match (
+        payload.get("reply_to_agent_id").and_then(|v| v.as_str()),
+        payload
+            .get("reply_to_suspension_id")
+            .and_then(|v| v.as_str()),
+        payload.get("reply_to_call_id").and_then(|v| v.as_str()),
+    ) {
+        (Some(agent_id), Some(suspension_id), Some(call_id))
+            if !agent_id.is_empty() && !suspension_id.is_empty() && !call_id.is_empty() =>
+        {
+            let mut peer_reply = serde_json::Map::new();
+            peer_reply.insert(
+                "agent_id".into(),
+                serde_json::Value::String(agent_id.to_string()),
+            );
+            peer_reply.insert(
+                "suspension_id".into(),
+                serde_json::Value::String(suspension_id.to_string()),
+            );
+            peer_reply.insert(
+                "call_id".into(),
+                serde_json::Value::String(call_id.to_string()),
+            );
+            if let Some(reply_run_id) = payload
+                .get("reply_to_run_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                peer_reply.insert(
+                    "run_id".into(),
+                    serde_json::Value::String(reply_run_id.to_string()),
+                );
+            }
+            let mut root = serde_json::Map::new();
+            root.insert("peer_reply".into(), serde_json::Value::Object(peer_reply));
+            Some(serde_json::Value::Object(root))
+        }
+        _ => None,
+    };
 
     let create_run_cmd = CreateRunCmd {
         tenant_id: input.tenant_id,
@@ -353,7 +607,7 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
         directives: input.directives,
         initial_knowledge,
         memory_index,
-        memory_writes_enabled: true,
+        memory_writes_enabled: !effective_tainted,
         skills: input.skills,
         tools: input.tools,
         exposure_baseline: None,
@@ -362,6 +616,7 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
         budget,
         context: ContextConfig::default(),
         prompt_budget: PromptBudgetConfig::default(),
+        host_metadata,
     };
     Ok(WakeupPlan::Start {
         run_id,
@@ -415,6 +670,7 @@ pub fn plan_approval_resolution(input: PlanApprovalInput) -> Result<PushInboxCmd
         agent_id: input.suspension.agent_id,
         source: "approval".into(),
         kind: "suspension_resolved".into(),
+        trigger_trust: Some("trusted".into()),
         dedupe_key: Some(format!("resolve:{}", input.suspension.suspension_id)),
         coalesce_key: None,
         priority: 90,
@@ -521,6 +777,7 @@ mod tests {
                 agent_id: "ops".into(),
                 source: "webhook".into(),
                 kind: "event".into(),
+                trigger_trust: None,
                 dedupe_key: None,
                 coalesce_key: None,
                 priority: 50,
@@ -552,6 +809,7 @@ mod tests {
                 agent_id: "ops".into(),
                 source: source.into(),
                 kind: kind.into(),
+                trigger_trust: None,
                 dedupe_key: None,
                 coalesce_key: None,
                 priority: 50,
@@ -590,7 +848,12 @@ mod tests {
 
     fn checkpoint_for(run_id: &str, tainted: bool) -> RunCheckpoint {
         let started = plan_wakeup(plan_input(
-            batch("evt-0", "user", "event", serde_json::json!({ "goal": "Deploy" })),
+            batch(
+                "evt-0",
+                "user",
+                "event",
+                serde_json::json!({ "goal": "Deploy" }),
+            ),
             None,
         ))
         .unwrap();
@@ -611,9 +874,20 @@ mod tests {
 
     #[test]
     fn checkpoint_takes_precedence_over_start_and_resume() {
-        let fresh = batch("evt-1", "user", "event", serde_json::json!({ "goal": "Deploy" }));
-        let plan = plan_wakeup(plan_input(fresh, Some(checkpoint_for("run:inbox:evt-1", false)))).unwrap();
-        assert!(matches!(plan, WakeupPlan::Checkpoint { ref run_id, .. } if run_id == "run:inbox:evt-1"));
+        let fresh = batch(
+            "evt-1",
+            "user",
+            "event",
+            serde_json::json!({ "goal": "Deploy" }),
+        );
+        let plan = plan_wakeup(plan_input(
+            fresh,
+            Some(checkpoint_for("run:inbox:evt-1", false)),
+        ))
+        .unwrap();
+        assert!(
+            matches!(plan, WakeupPlan::Checkpoint { ref run_id, .. } if run_id == "run:inbox:evt-1")
+        );
 
         // The resolution was applied before the checkpoint: no suspension is needed (or used).
         let resolved = batch(
@@ -622,11 +896,22 @@ mod tests {
             "suspension_resolved",
             serde_json::json!({ "suspension_id": "s-1", "run_id": "run:inbox:evt-1", "decisions": [] }),
         );
-        let plan = plan_wakeup(plan_input(resolved, Some(checkpoint_for("run:inbox:evt-1", true)))).unwrap();
+        let plan = plan_wakeup(plan_input(
+            resolved,
+            Some(checkpoint_for("run:inbox:evt-1", true)),
+        ))
+        .unwrap();
         match plan {
-            WakeupPlan::Checkpoint { trigger_trust, tainted, .. } => {
+            WakeupPlan::Checkpoint {
+                trigger_trust,
+                tainted,
+                ..
+            } => {
                 assert_eq!(trigger_trust, "trusted");
-                assert!(tainted, "a run that read untrusted input stays tainted after a restore");
+                assert!(
+                    tainted,
+                    "a run that read untrusted input stays tainted after a restore"
+                );
             }
             other => panic!("expected a checkpoint plan, got {other:?}"),
         }
@@ -648,18 +933,32 @@ mod tests {
         };
         assert_eq!(config.goal, "What changed?");
         assert_eq!(config.goal_attachments.len(), 1);
-        assert_eq!(config.goal_attachments[0].blob_ref.as_deref(), Some("blob://a"));
+        assert_eq!(
+            config.goal_attachments[0].blob_ref.as_deref(),
+            Some("blob://a")
+        );
         assert_eq!(config.history.len(), 2);
 
         let bad = serde_json::json!({ "goal": "x", "history": [{ "role": "robot" }] });
         let err = plan_wakeup(plan_input(batch("evt-10", "user", "event", bad), None));
-        assert!(matches!(err, Err(RuntimeError::InvalidInput(ref m)) if m.contains("history")), "{err:?}");
+        assert!(
+            matches!(err, Err(RuntimeError::InvalidInput(ref m)) if m.contains("history")),
+            "{err:?}"
+        );
     }
 
     #[test]
     fn checkpoint_of_another_run_is_rejected() {
-        let fresh = batch("evt-2", "user", "event", serde_json::json!({ "goal": "Deploy" }));
-        let err = plan_wakeup(plan_input(fresh, Some(checkpoint_for("run:inbox:evt-1", false))));
+        let fresh = batch(
+            "evt-2",
+            "user",
+            "event",
+            serde_json::json!({ "goal": "Deploy" }),
+        );
+        let err = plan_wakeup(plan_input(
+            fresh,
+            Some(checkpoint_for("run:inbox:evt-1", false)),
+        ));
         assert!(matches!(err, Err(RuntimeError::InvalidInput(_))), "{err:?}");
     }
 
@@ -710,22 +1009,39 @@ mod tests {
             updated_at_ms: 1,
         };
         let mut inp = plan_input(
-            batch("evt-pin", "user", "event", serde_json::json!({ "goal": "Hi" })),
+            batch(
+                "evt-pin",
+                "user",
+                "event",
+                serde_json::json!({ "goal": "Hi" }),
+            ),
             None,
         );
         inp.max_turns = Some(7);
         inp.memory_documents = vec![
             doc("m1", "persona", true, "Always sign as Lin.".into()),
             doc("m2", "notes", false, "Non-pinned body.".into()),
-            doc("m3", "huge-pinned", true, "x".repeat(PINNED_MEMORY_INLINE_BUDGET_BYTES)),
+            doc(
+                "m3",
+                "huge-pinned",
+                true,
+                "x".repeat(PINNED_MEMORY_INLINE_BUDGET_BYTES),
+            ),
         ];
         let WakeupPlan::Start { config, .. } = plan_wakeup(inp).unwrap() else {
             panic!("expected start plan");
         };
         assert_eq!(config.budget.max_turns, 7);
         assert_eq!(config.initial_knowledge.len(), 1);
-        assert_eq!(config.initial_knowledge[0].key, "memory:instructions:persona");
-        assert!(config.initial_knowledge[0].content.contains("Always sign as Lin."));
+        assert_eq!(
+            config.initial_knowledge[0].key,
+            "memory:instructions:persona"
+        );
+        assert!(
+            config.initial_knowledge[0]
+                .content
+                .contains("Always sign as Lin.")
+        );
         assert!(config.initial_knowledge[0].pinned);
         assert_eq!(config.memory_index.len(), 2);
         assert_eq!(config.memory_index[0].name, "notes");
@@ -787,7 +1103,10 @@ mod tests {
         assert_eq!(create_run_cmd.parent_run_id.as_deref(), Some("run-parent"));
         assert_eq!(create_run_cmd.spawn_depth, 2);
         assert_eq!(config.initial_knowledge.len(), 1);
-        assert_eq!(config.initial_knowledge[0].key, "shared_memory:instructions:style");
+        assert_eq!(
+            config.initial_knowledge[0].key,
+            "shared_memory:instructions:style"
+        );
         assert_eq!(config.memory_index.len(), 1);
         assert_eq!(config.memory_index[0].name, "history");
 
@@ -803,6 +1122,7 @@ mod tests {
                 call_id: "call-1".into(),
                 child_run_ids: vec!["child-1".into()],
                 wait_mode: WaitMode::All,
+                metadata: None,
             },
             expires_at_ms: None,
             snapshot: snap,
@@ -835,5 +1155,178 @@ mod tests {
                 ..
             } if call_id == "call-1" && output == "peer approved"
         ));
+    }
+
+    #[test]
+    fn inbox_trigger_trust_is_allowlist_fail_closed_and_contaminates_batches() {
+        for trusted in ["user", "timer", "approval", "agent", "system", "host"] {
+            assert_eq!(
+                resolve_inbox_trigger_trust(trusted, None).unwrap(),
+                "trusted"
+            );
+        }
+        for external in ["webhook", "email", "github", "slack", "custom_http", ""] {
+            assert_eq!(
+                resolve_inbox_trigger_trust(external, None).unwrap(),
+                "untrusted_external"
+            );
+        }
+        assert_eq!(
+            resolve_inbox_trigger_trust("custom_http", Some("trusted")).unwrap(),
+            "trusted"
+        );
+        assert_eq!(
+            resolve_inbox_trigger_trust("user", Some("untrusted_external")).unwrap(),
+            "untrusted_external"
+        );
+        assert!(matches!(
+            resolve_inbox_trigger_trust("user", Some("bogus")),
+            Err(RuntimeError::InvalidInput(_))
+        ));
+
+        // Coalesced untrusted event contaminates a trusted primary event.
+        let mut b = batch(
+            "evt-p",
+            "user",
+            "event",
+            serde_json::json!({ "goal": "Go" }),
+        );
+        let mut coalesced = b.primary.clone();
+        coalesced.id = "evt-c".into();
+        coalesced.source = "slack".into();
+        b.coalesced_items.push(coalesced);
+        b.coalesced_count = 2;
+        assert_eq!(
+            resolve_batch_trigger_trust(&b).unwrap(),
+            "untrusted_external"
+        );
+        let WakeupPlan::Start {
+            trigger_trust,
+            tainted,
+            ..
+        } = plan_wakeup(plan_input(b, None)).unwrap()
+        else {
+            panic!("expected start plan");
+        };
+        assert_eq!(trigger_trust, "untrusted_external");
+        assert!(tainted);
+    }
+
+    #[test]
+    fn build_suspension_follow_up_inbox_events_extracts_peer_dispatch() {
+        let kind = SuspensionKind::ChildRuns {
+            call_id: "c1".into(),
+            child_run_ids: vec!["peer:reviewer:c1".into()],
+            wait_mode: ds_kernel::WaitMode::All,
+            metadata: Some(serde_json::json!({
+                "peer_dispatch": {
+                    "target_agent_id": "reviewer",
+                    "dedupe_key": "peer_req:pm:r1:c1",
+                    "priority": 70,
+                    "payload": {
+                        "goal": "Approve?",
+                        "reply_to_agent_id": "pm",
+                        "reply_to_call_id": "c1"
+                    }
+                }
+            })),
+        };
+        let events = build_suspension_follow_up_inbox_events("t1", "susp-42", &kind, true, 1234);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].tenant_id, "t1");
+        assert_eq!(events[0].agent_id, "reviewer");
+        assert_eq!(events[0].kind, "peer_request");
+        assert_eq!(
+            events[0].trigger_trust.as_deref(),
+            Some("untrusted_external")
+        );
+        assert_eq!(
+            events[0]
+                .payload_json
+                .get("reply_to_suspension_id")
+                .and_then(|v| v.as_str()),
+            Some("susp-42")
+        );
+    }
+
+    #[test]
+    fn peer_dispatch_taint_is_one_way_even_when_metadata_says_trusted() {
+        let kind = SuspensionKind::ChildRuns {
+            call_id: "c1".into(),
+            child_run_ids: vec!["peer:reviewer:c1".into()],
+            wait_mode: ds_kernel::WaitMode::All,
+            metadata: Some(serde_json::json!({
+                "peer_dispatch": {
+                    "target_agent_id": "reviewer",
+                    "trigger_trust": "trusted",
+                    "payload": {
+                        "goal": "Review external link",
+                        "tainted": false
+                    }
+                }
+            })),
+        };
+        let events = build_suspension_follow_up_inbox_events("t1", "susp-9", &kind, true, 5000);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].trigger_trust.as_deref(),
+            Some("untrusted_external")
+        );
+        assert_eq!(
+            events[0]
+                .payload_json
+                .get("tainted")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn plan_wakeup_persists_peer_reply_metadata_and_recovers_after_suspension() {
+        let mut b = batch(
+            "evt-peer",
+            "agent",
+            "peer_request",
+            serde_json::json!({
+                "goal": "Check prod",
+                "reply_to_agent_id": "pm",
+                "reply_to_suspension_id": "susp-pm-1",
+                "reply_to_run_id": "run-pm-1",
+                "reply_to_call_id": "call-ask-1"
+            }),
+        );
+        b.primary.trigger_trust = Some("trusted".into());
+        let WakeupPlan::Start { config, .. } = plan_wakeup(plan_input(b, None)).unwrap() else {
+            panic!("expected start");
+        };
+        let reply_ev = build_peer_reply_follow_up_event(
+            "t1",
+            config.host_metadata.as_ref(),
+            &serde_json::json!({ "suspension_id": "susp-peer-inner", "decisions": [] }),
+            "REVIEW_OK",
+            false,
+            9999,
+        )
+        .expect("should recover peer_reply from host_metadata");
+        assert_eq!(reply_ev.agent_id, "pm");
+        assert_eq!(reply_ev.kind, "suspension_resolved");
+        assert_eq!(
+            reply_ev
+                .payload_json
+                .pointer("/child_runs_result/output")
+                .and_then(|v| v.as_str()),
+            Some("REVIEW_OK")
+        );
+        assert_eq!(
+            reply_ev
+                .payload_json
+                .get("suspension_id")
+                .and_then(|v| v.as_str()),
+            Some("susp-pm-1")
+        );
+        assert_eq!(
+            reply_ev.payload_json.get("run_id").and_then(|v| v.as_str()),
+            Some("run-pm-1")
+        );
     }
 }

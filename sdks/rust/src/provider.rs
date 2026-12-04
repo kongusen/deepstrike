@@ -213,7 +213,9 @@ impl LlmProvider for ReplayProvider {
             .lock()
             .expect("lock")
             .pop_front()
-            .ok_or_else(|| SdkError::Provider(format!("ReplayProvider exhausted at turn {}", request.turn)))?;
+            .ok_or_else(|| {
+                SdkError::Provider(format!("ReplayProvider exhausted at turn {}", request.turn))
+            })?;
         let raw = match next {
             ReplayTurn::Static(t) => t,
             ReplayTurn::Dynamic(mut f) => f(request).await?,
@@ -246,7 +248,6 @@ impl LlmProvider for ReplayProvider {
     }
 }
 
-
 // ── Shared HTTP plumbing ────────────────────────────────────────────────────
 
 /// Settings every HTTP provider shares.
@@ -267,7 +268,13 @@ struct HttpConfig {
 }
 
 impl HttpConfig {
-    fn new(api_key: String, model: String, base_url: &str, id: &'static str, label: &'static str) -> Self {
+    fn new(
+        api_key: String,
+        model: String,
+        base_url: &str,
+        id: &'static str,
+        label: &'static str,
+    ) -> Self {
         Self {
             client: reqwest::Client::new(),
             api_key,
@@ -396,7 +403,10 @@ fn parse_sse_block(block: &str) -> Option<SseEvent> {
             continue;
         }
         let (field, value) = match line.find(':') {
-            Some(i) => (&line[..i], line[i + 1..].strip_prefix(' ').unwrap_or(&line[i + 1..])),
+            Some(i) => (
+                &line[..i],
+                line[i + 1..].strip_prefix(' ').unwrap_or(&line[i + 1..]),
+            ),
             None => (line, ""),
         };
         if field == "data" {
@@ -501,7 +511,11 @@ fn attachment_data(a: &Attachment) -> Result<&str, SdkError> {
 }
 
 fn data_url(a: &Attachment) -> Result<String, SdkError> {
-    Ok(format!("data:{};base64,{}", a.media_type, attachment_data(a)?))
+    Ok(format!(
+        "data:{};base64,{}",
+        a.media_type,
+        attachment_data(a)?
+    ))
 }
 
 fn is_image(a: &Attachment) -> bool {
@@ -638,7 +652,8 @@ fn openai_messages(req: &PreparedRequest) -> Result<Vec<Value>, SdkError> {
                 attachments,
                 ..
             } => {
-                messages.push(json!({ "role": "tool", "tool_call_id": call_id, "content": content }));
+                messages
+                    .push(json!({ "role": "tool", "tool_call_id": call_id, "content": content }));
                 if !attachments.is_empty() {
                     tool_parts.push(json!({
                         "type": "text",
@@ -673,7 +688,13 @@ fn openai_usage(u: &Value) -> Value {
 pub fn openai_max_tokens_param(base_url: &str) -> &'static str {
     let rest = base_url.split_once("://").map_or(base_url, |(_, r)| r);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority.rsplit('@').next().unwrap_or("").split(':').next().unwrap_or("");
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
     if host.eq_ignore_ascii_case("api.openai.com") {
         "max_completion_tokens"
     } else {
@@ -706,7 +727,11 @@ impl OpenAiProvider {
     /// Send `with_max_tokens` as `max_completion_tokens` (`true`) or `max_tokens` (`false`).
     /// Default: `max_completion_tokens` for api.openai.com, `max_tokens` for other endpoints.
     pub fn with_max_completion_tokens(mut self, yes: bool) -> Self {
-        self.max_tokens_param = Some(if yes { "max_completion_tokens" } else { "max_tokens" });
+        self.max_tokens_param = Some(if yes {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        });
         self
     }
 
@@ -891,7 +916,10 @@ impl OpenAiProvider {
 #[async_trait]
 impl LlmProvider for OpenAiProvider {
     async fn complete(&self, request: PreparedRequest) -> Result<ProviderTurnResult, SdkError> {
-        with_retry(self.http.retry.as_ref(), None, |sink| self.call(request.clone(), sink)).await
+        with_retry(self.http.retry.as_ref(), None, |sink| {
+            self.call(request.clone(), sink)
+        })
+        .await
     }
 
     async fn complete_streaming(
@@ -1004,7 +1032,11 @@ fn anthropic_turn(blocks: Vec<Value>, usage: Option<&Value>) -> ProviderTurnResu
     for b in &blocks {
         match b.get("type").and_then(Value::as_str) {
             Some("text") => {
-                if let Some(t) = b.get("text").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+                if let Some(t) = b
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                {
                     texts.push(t.to_string());
                 }
             }
@@ -1051,7 +1083,10 @@ fn mark_conversation_cache_breakpoint(messages: &mut [Value]) {
     };
     for block in blocks.iter_mut().rev() {
         let cacheable = match block.get("type").and_then(Value::as_str) {
-            Some("text") => block.get("text").and_then(Value::as_str).is_some_and(|t| !t.is_empty()),
+            Some("text") => block
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| !t.is_empty()),
             Some("tool_use" | "tool_result" | "image" | "document") => true,
             _ => false,
         };
@@ -1163,15 +1198,30 @@ impl AnthropicProvider {
                     }
                 }
                 Some("content_block_start") => {
-                    let block = data.get("content_block").cloned().unwrap_or_else(|| json!({}));
+                    let block = data
+                        .get("content_block")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
                     if block.get("type").and_then(Value::as_str) == Some("tool_use") {
                         let ordinal = tool_ordinal.len();
                         tool_ordinal.insert(index, ordinal);
                         tool_json.insert(index, String::new());
                         on_delta(ProviderDelta::ToolCall {
                             index: ordinal,
-                            id: Some(block.get("id").and_then(Value::as_str).unwrap_or("").to_string()),
-                            name: Some(block.get("name").and_then(Value::as_str).unwrap_or("").to_string()),
+                            id: Some(
+                                block
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                            ),
+                            name: Some(
+                                block
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                            ),
                             arguments: None,
                         });
                     }
@@ -1181,12 +1231,17 @@ impl AnthropicProvider {
                     blocks[index] = Some(block);
                 }
                 Some("content_block_delta") => {
-                    let (Some(Some(block)), Some(d)) = (blocks.get_mut(index), data.get("delta")) else {
+                    let (Some(Some(block)), Some(d)) = (blocks.get_mut(index), data.get("delta"))
+                    else {
                         continue;
                     };
-                    let piece = |key: &str| d.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+                    let piece =
+                        |key: &str| d.get(key).and_then(Value::as_str).unwrap_or("").to_string();
                     let append = |block: &mut Value, key: &str, more: &str| {
-                        let joined = format!("{}{more}", block.get(key).and_then(Value::as_str).unwrap_or(""));
+                        let joined = format!(
+                            "{}{more}",
+                            block.get(key).and_then(Value::as_str).unwrap_or("")
+                        );
                         block[key] = json!(joined);
                     };
                     match d.get("type").and_then(Value::as_str) {
@@ -1251,7 +1306,10 @@ impl AnthropicProvider {
 #[async_trait]
 impl LlmProvider for AnthropicProvider {
     async fn complete(&self, request: PreparedRequest) -> Result<ProviderTurnResult, SdkError> {
-        with_retry(self.http.retry.as_ref(), None, |sink| self.call(request.clone(), sink)).await
+        with_retry(self.http.retry.as_ref(), None, |sink| {
+            self.call(request.clone(), sink)
+        })
+        .await
     }
 
     async fn complete_streaming(
@@ -1324,7 +1382,9 @@ fn replay_response_items(items: &[Value], out: &mut Vec<Value>) {
                     .map(|parts| {
                         parts
                             .iter()
-                            .filter(|p| p.get("type").and_then(Value::as_str) == Some("output_text"))
+                            .filter(|p| {
+                                p.get("type").and_then(Value::as_str) == Some("output_text")
+                            })
                             .filter_map(|p| p.get("text").and_then(Value::as_str))
                             .collect()
                     })
@@ -1342,10 +1402,19 @@ fn responses_input(req: &PreparedRequest) -> Result<Vec<Value>, SdkError> {
     let mut input = Vec::new();
     for m in &req.turns {
         match m {
-            TurnMessage::User { content, attachments } => {
-                input.push(json!({ "role": "user", "content": responses_content(content, attachments)? }));
+            TurnMessage::User {
+                content,
+                attachments,
+            } => {
+                input.push(
+                    json!({ "role": "user", "content": responses_content(content, attachments)? }),
+                );
             }
-            TurnMessage::Assistant { content, tool_calls, replay_envelope } => {
+            TurnMessage::Assistant {
+                content,
+                tool_calls,
+                replay_envelope,
+            } => {
                 if let Some(Value::Array(items)) = replay_envelope {
                     replay_response_items(items, &mut input);
                 } else {
@@ -1362,7 +1431,12 @@ fn responses_input(req: &PreparedRequest) -> Result<Vec<Value>, SdkError> {
                     }
                 }
             }
-            TurnMessage::Tool { call_id, content, attachments, .. } => {
+            TurnMessage::Tool {
+                call_id,
+                content,
+                attachments,
+                ..
+            } => {
                 let output = if attachments.is_empty() {
                     json!(content)
                 } else {
@@ -1372,7 +1446,9 @@ fn responses_input(req: &PreparedRequest) -> Result<Vec<Value>, SdkError> {
                     }
                     Value::Array(parts)
                 };
-                input.push(json!({ "type": "function_call_output", "call_id": call_id, "output": output }));
+                input.push(
+                    json!({ "type": "function_call_output", "call_id": call_id, "output": output }),
+                );
             }
         }
     }
@@ -1384,7 +1460,11 @@ fn responses_input(req: &PreparedRequest) -> Result<Vec<Value>, SdkError> {
 }
 
 fn responses_turn(data: &Value) -> ProviderTurnResult {
-    let output = data.get("output").and_then(Value::as_array).cloned().unwrap_or_default();
+    let output = data
+        .get("output")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     let mut content = String::new();
     let mut tool_calls = Vec::new();
     for item in &output {
@@ -1506,27 +1586,47 @@ impl OpenAiResponsesProvider {
             }
             let data: Value = serde_json::from_str(&ev.data)
                 .map_err(|e| protocol_error("openai_responses", "OpenAI Responses", e))?;
-            let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+            let text = |key: &str| {
+                data.get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            };
             match data.get("type").and_then(Value::as_str) {
-                Some("response.output_text.delta") => on_delta(ProviderDelta::Text { text: text("delta") }),
+                Some("response.output_text.delta") => on_delta(ProviderDelta::Text {
+                    text: text("delta"),
+                }),
                 Some("response.reasoning_summary_text.delta" | "response.reasoning_text.delta") => {
-                    on_delta(ProviderDelta::Reasoning { text: text("delta") })
+                    on_delta(ProviderDelta::Reasoning {
+                        text: text("delta"),
+                    })
                 }
                 Some("response.output_item.added") => {
                     let item = data.get("item").cloned().unwrap_or(Value::Null);
                     if item.get("type").and_then(Value::as_str) == Some("function_call") {
                         let index = tool_index.len();
-                        tool_index.insert(data.get("output_index").and_then(Value::as_u64).unwrap_or(0), index);
+                        tool_index.insert(
+                            data.get("output_index")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            index,
+                        );
                         on_delta(ProviderDelta::ToolCall {
                             index,
-                            id: item.get("call_id").and_then(Value::as_str).map(str::to_string),
+                            id: item
+                                .get("call_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
                             name: item.get("name").and_then(Value::as_str).map(str::to_string),
                             arguments: None,
                         });
                     }
                 }
                 Some("response.function_call_arguments.delta") => {
-                    let at = data.get("output_index").and_then(Value::as_u64).unwrap_or(0);
+                    let at = data
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
                     on_delta(ProviderDelta::ToolCall {
                         index: tool_index.get(&at).copied().unwrap_or(0),
                         id: None,
@@ -1543,11 +1643,15 @@ impl OpenAiResponsesProvider {
                     let mut failure = stream_error("openai_responses", "OpenAI Responses", &err);
                     failure.message = format!(
                         "OpenAI Responses failed: {}",
-                        err.get("message").and_then(Value::as_str).unwrap_or("unknown error")
+                        err.get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown error")
                     );
                     return Err(failure.into());
                 }
-                Some("error") => return Err(stream_error("openai_responses", "OpenAI Responses", &data).into()),
+                Some("error") => {
+                    return Err(stream_error("openai_responses", "OpenAI Responses", &data).into());
+                }
                 _ => {}
             }
         }
@@ -1567,7 +1671,10 @@ impl OpenAiResponsesProvider {
 #[async_trait]
 impl LlmProvider for OpenAiResponsesProvider {
     async fn complete(&self, request: PreparedRequest) -> Result<ProviderTurnResult, SdkError> {
-        with_retry(self.http.retry.as_ref(), None, |sink| self.call(request.clone(), sink)).await
+        with_retry(self.http.retry.as_ref(), None, |sink| {
+            self.call(request.clone(), sink)
+        })
+        .await
     }
 
     async fn complete_streaming(
@@ -1618,8 +1725,15 @@ fn gemini_contents(req: &PreparedRequest) -> Result<Vec<Value>, SdkError> {
     };
     for m in &req.turns {
         match m {
-            TurnMessage::User { content, attachments } => push("user", gemini_parts(content, attachments)?),
-            TurnMessage::Assistant { content, tool_calls, replay_envelope } => {
+            TurnMessage::User {
+                content,
+                attachments,
+            } => push("user", gemini_parts(content, attachments)?),
+            TurnMessage::Assistant {
+                content,
+                tool_calls,
+                replay_envelope,
+            } => {
                 if let Some(Value::Array(parts)) = replay_envelope {
                     push("model", parts.clone());
                 } else {
@@ -1640,7 +1754,13 @@ fn gemini_contents(req: &PreparedRequest) -> Result<Vec<Value>, SdkError> {
                     push("model", parts);
                 }
             }
-            TurnMessage::Tool { call_id, tool_name, content, is_error, attachments } => {
+            TurnMessage::Tool {
+                call_id,
+                tool_name,
+                content,
+                is_error,
+                attachments,
+            } => {
                 let mut response = json!({
                     "name": tool_name,
                     "response": if *is_error { json!({ "error": content }) } else { json!({ "result": content }) }
@@ -1656,7 +1776,10 @@ fn gemini_contents(req: &PreparedRequest) -> Result<Vec<Value>, SdkError> {
             }
         }
     }
-    push("user", gemini_parts(&req.state_turn, &req.state_attachments)?);
+    push(
+        "user",
+        gemini_parts(&req.state_turn, &req.state_attachments)?,
+    );
     Ok(contents
         .into_iter()
         .map(|(role, parts)| json!({ "role": role, "parts": parts }))
@@ -1667,11 +1790,17 @@ fn gemini_contents(req: &PreparedRequest) -> Result<Vec<Value>, SdkError> {
 fn merge_gemini_parts(parts: Vec<Value>) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     for p in parts {
-        let is_text = |v: &Value| v.get("text").is_some_and(Value::is_string) && v.get("functionCall").is_none();
+        let is_text = |v: &Value| {
+            v.get("text").is_some_and(Value::is_string) && v.get("functionCall").is_none()
+        };
         let thought = |v: &Value| v.get("thought").and_then(Value::as_bool).unwrap_or(false);
         let signed = |v: &Value| v.get("thoughtSignature").is_some_and(|s| !s.is_null());
         if let Some(last) = out.last_mut() {
-            if is_text(&p) && is_text(last) && thought(last) == thought(&p) && !(signed(last) && signed(&p)) {
+            if is_text(&p)
+                && is_text(last)
+                && thought(last) == thought(&p)
+                && !(signed(last) && signed(&p))
+            {
                 let joined = format!(
                     "{}{}",
                     last["text"].as_str().unwrap_or(""),
@@ -1690,8 +1819,14 @@ fn merge_gemini_parts(parts: Vec<Value>) -> Vec<Value> {
 }
 
 fn gemini_turn(parts: Vec<Value>, data: &Value, turn: u32) -> Result<ProviderTurnResult, SdkError> {
-    let no_candidates = data.get("candidates").and_then(Value::as_array).is_none_or(Vec::is_empty);
-    if let Some(reason) = data.pointer("/promptFeedback/blockReason").and_then(Value::as_str) {
+    let no_candidates = data
+        .get("candidates")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    if let Some(reason) = data
+        .pointer("/promptFeedback/blockReason")
+        .and_then(Value::as_str)
+    {
         if no_candidates {
             return Err(ProviderError::new(
                 "gemini",
@@ -1810,7 +1945,10 @@ impl GeminiProvider {
         }
         let model = percent_encode_path_segment(&self.http.model);
         let url = if on_delta.is_some() {
-            format!("{}/models/{model}:streamGenerateContent?alt=sse", self.http.base_url)
+            format!(
+                "{}/models/{model}:streamGenerateContent?alt=sse",
+                self.http.base_url
+            )
         } else {
             format!("{}/models/{model}:generateContent", self.http.base_url)
         };
@@ -1833,8 +1971,8 @@ impl GeminiProvider {
         let mut calls = 0usize;
         let mut sse = self.http.sse(resp);
         while let Some(ev) = sse.next().await? {
-            let chunk: Value =
-                serde_json::from_str(&ev.data).map_err(|e| protocol_error("gemini", "Gemini", e))?;
+            let chunk: Value = serde_json::from_str(&ev.data)
+                .map_err(|e| protocol_error("gemini", "Gemini", e))?;
             if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
                 return Err(stream_error("gemini", "Gemini", err).into());
             }
@@ -1851,7 +1989,11 @@ impl GeminiProvider {
                 .cloned()
                 .unwrap_or_default()
             {
-                if let Some(text) = p.get("text").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+                if let Some(text) = p
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                {
                     let text = text.to_string();
                     if p.get("thought").and_then(Value::as_bool).unwrap_or(false) {
                         on_delta(ProviderDelta::Reasoning { text });
@@ -1868,23 +2010,37 @@ impl GeminiProvider {
                             fc.get("id")
                                 .and_then(Value::as_str)
                                 .map(str::to_string)
-                                .unwrap_or_else(|| format!("{GEMINI_CALL_PREFIX}{}-{index}", request.turn)),
+                                .unwrap_or_else(|| {
+                                    format!("{GEMINI_CALL_PREFIX}{}-{index}", request.turn)
+                                }),
                         ),
                         name: fc.get("name").and_then(Value::as_str).map(str::to_string),
-                        arguments: Some(fc.get("args").cloned().unwrap_or_else(|| json!({})).to_string()),
+                        arguments: Some(
+                            fc.get("args")
+                                .cloned()
+                                .unwrap_or_else(|| json!({}))
+                                .to_string(),
+                        ),
                     });
                 }
                 parts.push(p);
             }
         }
-        gemini_turn(merge_gemini_parts(parts), &Value::Object(last), request.turn)
+        gemini_turn(
+            merge_gemini_parts(parts),
+            &Value::Object(last),
+            request.turn,
+        )
     }
 }
 
 #[async_trait]
 impl LlmProvider for GeminiProvider {
     async fn complete(&self, request: PreparedRequest) -> Result<ProviderTurnResult, SdkError> {
-        with_retry(self.http.retry.as_ref(), None, |sink| self.call(request.clone(), sink)).await
+        with_retry(self.http.retry.as_ref(), None, |sink| {
+            self.call(request.clone(), sink)
+        })
+        .await
     }
 
     async fn complete_streaming(

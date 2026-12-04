@@ -173,6 +173,8 @@ pub enum ToolResultEnvelope {
         call_id: String,
         child_run_ids: Vec<String>,
         wait_mode: WaitMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<serde_json::Value>,
     },
 }
 
@@ -381,6 +383,8 @@ pub enum SuspensionKind {
         call_id: String,
         child_run_ids: Vec<String>,
         wait_mode: WaitMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<serde_json::Value>,
     },
 }
 
@@ -898,6 +902,9 @@ pub struct RunConfig {
     pub context: ContextConfig,
     #[serde(default)]
     pub prompt_budget: PromptBudgetConfig,
+    /// Opaque host metadata preserved across checkpoints/suspensions (e.g., Role Team reply targets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_metadata: Option<serde_json::Value>,
 }
 
 /// Portable logical snapshot of an active or suspended Run.
@@ -950,7 +957,9 @@ pub enum PendingEffectKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         risk_check_call_ids: Vec<String>,
     },
-    ResourceOp { call_id: String },
+    ResourceOp {
+        call_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

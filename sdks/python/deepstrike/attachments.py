@@ -48,13 +48,21 @@ def is_tool_result(raw: Any) -> bool:
 _CHILD_RUNS_PENDING_BRAND = "__ds_child_runs_pending"
 
 
-def child_runs_pending(child_run_ids: list[str], *, wait_mode: str = "all") -> dict[str, Any]:
+def child_runs_pending(
+    child_run_ids: list[str],
+    *,
+    wait_mode: str = "all",
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Branded tool return indicating execution delegated to child run(s) until resolved."""
-    return {
+    out: dict[str, Any] = {
         _CHILD_RUNS_PENDING_BRAND: True,
         "child_run_ids": list(child_run_ids),
         "wait_mode": wait_mode,
     }
+    if metadata is not None:
+        out["metadata"] = metadata
+    return out
 
 
 def is_child_runs_pending(raw: Any) -> bool:

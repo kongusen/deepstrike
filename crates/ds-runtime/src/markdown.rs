@@ -4,9 +4,7 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::store::AgentStore;
-use crate::types::{
-    MemoryDocument, MemorySlot, RuntimeError, UpsertMemoryCmd, UpsertSkillCmd,
-};
+use crate::types::{MemoryDocument, MemorySlot, RuntimeError, UpsertMemoryCmd, UpsertSkillCmd};
 
 /// Render a `MemoryDocument` as human-readable Markdown with YAML frontmatter.
 pub fn render_memory_markdown(doc: &MemoryDocument) -> String {
@@ -84,10 +82,7 @@ fn parse_string_list(raw: &str) -> Vec<String> {
 }
 
 /// Atomically mirror a `MemoryDocument` to `<base_dir>/<slot_dir>/<name>.md`.
-pub fn mirror_memory_doc_to_dir(
-    base_dir: &Path,
-    doc: &MemoryDocument,
-) -> Result<(), RuntimeError> {
+pub fn mirror_memory_doc_to_dir(base_dir: &Path, doc: &MemoryDocument) -> Result<(), RuntimeError> {
     let slot_dir = base_dir.join(doc.slot.dir_name());
     fs::create_dir_all(&slot_dir)?;
     let target = slot_dir.join(format!("{}.md", doc.name));
@@ -149,6 +144,7 @@ pub fn scan_memory_dir(
                 source_run_id: None,
                 updated_by: "human".into(),
                 expected_revision: None,
+                lease: None,
                 now_ms,
             });
         }

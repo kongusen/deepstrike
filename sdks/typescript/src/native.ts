@@ -38,6 +38,7 @@ interface NativeBinding {
   hostPlanApproval(inputJson: string): string;
   hostMergeOutboxPolicy(partialJson: string | null): string;
   hostComputeStepDigest(inputJson: string): string;
+  hostResolveInboxTriggerTrust(source: string, explicit?: string | null): string;
   countTokens(text: string): number;
   hostCronNextFireAfter(expr: string, timezone: string, afterMs: number): number;
   hostDecideOutbox(inputJson: string): string;
@@ -64,7 +65,7 @@ interface NativeRuntimeStoreRaw {
   upsertTimer(cmdJson: string): Promise<string>;
   cancelTimer(tenantId: string, agentId: string, name: string, nowMs: number): Promise<boolean>;
   listTimers(tenantId: string, agentId: string): Promise<string>;
-  pollDueTimers(nowMs: number): Promise<string>;
+  pollDueTimers(nowMs: number, tenantId?: string): Promise<string>;
   createRunGroup(cmdJson: string): Promise<string>;
   getRunGroup(tenantId: string, groupId: string): Promise<string | null>;
   acquireGroupSlot(cmdJson: string): Promise<string>;
@@ -72,7 +73,7 @@ interface NativeRuntimeStoreRaw {
   createRun(cmdJson: string): Promise<void>;
   commitSuspension(cmdJson: string): Promise<void>;
   loadSuspension(tenantId: string, suspensionId: string): Promise<string | null>;
-  pollExpiredSuspensions(nowMs: number): Promise<string>;
+  pollExpiredSuspensions(nowMs: number, tenantId?: string): Promise<string>;
   completeRun(cmdJson: string): Promise<void>;
   saveRunCheckpoint(cmdJson: string): Promise<void>;
   loadRunCheckpoint(tenantId: string, runId: string): Promise<string | null>;
@@ -304,6 +305,14 @@ export function hostComputeStepDigest(input: {
   return loadNative().hostComputeStepDigest(JSON.stringify(input));
 }
 
+/** Resolve the effective `trigger_trust` for an inbox event (`"trusted"` or `"untrusted_external"`). */
+export function hostResolveInboxTriggerTrust(
+  source: string,
+  explicit?: string | null,
+): "trusted" | "untrusted_external" {
+  return loadNative().hostResolveInboxTriggerTrust(source, explicit ?? null) as "trusted" | "untrusted_external";
+}
+
 /** Count tokens in `text` using the compiled kernel tokenizer (`cl100k` by default). */
 export function countTokens(text: string): number {
   return loadNative().countTokens(text);
@@ -486,26 +495,32 @@ export type BeginToolEffectOutcome =
   | { status: "already_committed"; result_envelope_json: unknown }
   | { status: "in_flight_unknown"; tool_name: string; started_at_ms: number };
 
+export interface PushInboxInput {
+  tenant_id: string;
+  agent_id: string;
+  source: string;
+  kind: string;
+  trigger_trust?: "trusted" | "untrusted_external";
+  dedupe_key?: string;
+  coalesce_key?: string;
+  priority?: number;
+  payload_json: unknown;
+  max_attempts?: number;
+  available_at_ms: number;
+  now_ms: number;
+}
+
 export interface AgentStore {
-  pushInbox(cmd: {
-    tenant_id: string;
-    agent_id: string;
-    source: string;
-    kind: string;
-    dedupe_key?: string;
-    coalesce_key?: string;
-    priority?: number;
-    payload_json: unknown;
-    max_attempts?: number;
-    available_at_ms: number;
-    now_ms: number;
-  }): Promise<{ event_id: string; deduplicated: boolean }>;
+  pushInbox(cmd: PushInboxInput): Promise<{ event_id: string; deduplicated: boolean }>;
   claimNextWakeup(cmd: {
     tenant_id: string;
     agent_id: string;
     worker_id: string;
     lease_ms: number;
     now_ms: number;
+    max_coalesced_events?: number;
+    max_coalesced_bytes?: number;
+    max_coalesced_tokens?: number;
   }): Promise<WakeupBatch | null>;
   claimNextReadyWakeup(cmd: {
     tenant_id: string;
@@ -513,6 +528,9 @@ export interface AgentStore {
     worker_id: string;
     lease_ms: number;
     now_ms: number;
+    max_coalesced_events?: number;
+    max_coalesced_bytes?: number;
+    max_coalesced_tokens?: number;
   }): Promise<WakeupBatch | null>;
   renewLease(cmd: { lease: LeaseToken; extend_ms: number; now_ms: number }): Promise<LeaseToken>;
   ackWakeup(cmd: { lease: LeaseToken; event_ids: string[]; release_lease: boolean; now_ms: number }): Promise<void>;
@@ -527,7 +545,7 @@ export interface AgentStore {
   upsertTimer(cmd: Record<string, unknown>): Promise<Record<string, unknown>>;
   cancelTimer(tenantId: string, agentId: string, name: string, nowMs: number): Promise<boolean>;
   listTimers(tenantId: string, agentId: string): Promise<Array<Record<string, unknown>>>;
-  pollDueTimers(nowMs: number): Promise<Array<Record<string, unknown>>>;
+  pollDueTimers(nowMs: number, tenantId?: string): Promise<Array<Record<string, unknown>>>;
   createRunGroup(cmd: Record<string, unknown>): Promise<Record<string, unknown>>;
   getRunGroup(tenantId: string, groupId: string): Promise<Record<string, unknown> | null>;
   acquireGroupSlot(cmd: Record<string, unknown>): Promise<{ MemoHit?: { output_json: unknown }; Admitted?: { tainted: boolean } }>;
@@ -544,6 +562,8 @@ export interface AgentStore {
     snapshot: unknown;
     acked_inbox_ids: string[];
     approval_channel?: string | null;
+    follow_up_inbox_events?: PushInboxInput[];
+    tainted?: boolean;
     now_ms: number;
   }): Promise<void>;
   loadSuspension(tenantId: string, suspensionId: string): Promise<{
@@ -556,7 +576,7 @@ export interface AgentStore {
     snapshot: unknown;
     tainted: boolean;
   } | null>;
-  pollExpiredSuspensions(nowMs: number): Promise<Array<Record<string, unknown>>>;
+  pollExpiredSuspensions(nowMs: number, tenantId?: string): Promise<Array<Record<string, unknown>>>;
   completeRun(cmd: {
     tenant_id: string;
     run_id: string;
@@ -566,6 +586,7 @@ export interface AgentStore {
     cost_used_usd: number;
     lease: LeaseToken | null;
     acked_inbox_ids: string[];
+    follow_up_inbox_events?: PushInboxInput[];
     now_ms: number;
   }): Promise<void>;
   /**
@@ -675,8 +696,8 @@ export class SqliteAgentStore implements AgentStore {
   async listTimers(tenantId: string, agentId: string) {
     return JSON.parse(await this.raw.listTimers(tenantId, agentId));
   }
-  async pollDueTimers(nowMs: number) {
-    return JSON.parse(await this.raw.pollDueTimers(nowMs));
+  async pollDueTimers(nowMs: number, tenantId?: string) {
+    return JSON.parse(await this.raw.pollDueTimers(nowMs, tenantId));
   }
   async createRunGroup(cmd: Record<string, unknown>) {
     return JSON.parse(await this.raw.createRunGroup(JSON.stringify(cmd)));
@@ -701,8 +722,8 @@ export class SqliteAgentStore implements AgentStore {
     const r = await this.raw.loadSuspension(tenantId, suspensionId);
     return r ? JSON.parse(r) : null;
   }
-  async pollExpiredSuspensions(nowMs: number) {
-    return JSON.parse(await this.raw.pollExpiredSuspensions(nowMs));
+  async pollExpiredSuspensions(nowMs: number, tenantId?: string) {
+    return JSON.parse(await this.raw.pollExpiredSuspensions(nowMs, tenantId));
   }
   async saveRunCheckpoint(cmd: SaveRunCheckpointCmd) {
     await this.raw.saveRunCheckpoint(JSON.stringify(cmd));

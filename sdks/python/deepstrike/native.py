@@ -69,6 +69,11 @@ def host_compute_step_digest(inp: dict[str, Any]) -> str:
     return str(_native.host_compute_step_digest(json.dumps(inp)))
 
 
+def host_resolve_inbox_trigger_trust(source: str, explicit: str | None = None) -> str:
+    """Resolve the effective ``trigger_trust`` for an inbox event."""
+    return str(_native.host_resolve_inbox_trigger_trust(source, explicit))
+
+
 def count_tokens(text: str) -> int:
     """Count tokens in ``text`` using the compiled kernel tokenizer."""
     return int(_native.count_tokens(text))
@@ -108,7 +113,7 @@ class AgentStore(Protocol):
     async def upsert_timer(self, cmd: dict[str, Any]) -> dict[str, Any]: ...
     async def cancel_timer(self, tenant_id: str, agent_id: str, name: str, ts_ms: int) -> bool: ...
     async def list_timers(self, tenant_id: str, agent_id: str) -> list[dict[str, Any]]: ...
-    async def poll_due_timers(self, ts_ms: int) -> list[dict[str, Any]]: ...
+    async def poll_due_timers(self, ts_ms: int, tenant_id: str | None = None) -> list[dict[str, Any]]: ...
     async def create_run_group(self, cmd: dict[str, Any]) -> dict[str, Any]: ...
     async def get_run_group(self, tenant_id: str, group_id: str) -> dict[str, Any] | None: ...
     async def acquire_group_slot(self, cmd: dict[str, Any]) -> dict[str, Any]: ...
@@ -116,7 +121,7 @@ class AgentStore(Protocol):
     async def create_run(self, cmd: dict[str, Any]) -> None: ...
     async def commit_suspension(self, cmd: dict[str, Any]) -> None: ...
     async def load_suspension(self, tenant_id: str, suspension_id: str) -> dict[str, Any] | None: ...
-    async def poll_expired_suspensions(self, ts_ms: int) -> list[dict[str, Any]]: ...
+    async def poll_expired_suspensions(self, ts_ms: int, tenant_id: str | None = None) -> list[dict[str, Any]]: ...
     async def complete_run(self, cmd: dict[str, Any]) -> None: ...
     async def save_run_checkpoint(self, cmd: dict[str, Any]) -> None:
         """Save (replace) the run's kernel checkpoint, fenced by ``cmd["lease"]`` when given.
@@ -197,8 +202,8 @@ class SqliteAgentStore:
     async def list_timers(self, tenant_id: str, agent_id: str) -> list[dict[str, Any]]:
         return json.loads(await asyncio.to_thread(self._raw.list_timers, tenant_id, agent_id))
 
-    async def poll_due_timers(self, ts_ms: int) -> list[dict[str, Any]]:
-        return json.loads(await asyncio.to_thread(self._raw.poll_due_timers, ts_ms))
+    async def poll_due_timers(self, ts_ms: int, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        return json.loads(await asyncio.to_thread(self._raw.poll_due_timers, ts_ms, tenant_id))
 
     async def create_run_group(self, cmd: dict[str, Any]) -> dict[str, Any]:
         return json.loads(await asyncio.to_thread(self._raw.create_run_group, json.dumps(cmd)))
@@ -223,8 +228,8 @@ class SqliteAgentStore:
         r = await asyncio.to_thread(self._raw.load_suspension, tenant_id, suspension_id)
         return json.loads(r) if r else None
 
-    async def poll_expired_suspensions(self, ts_ms: int) -> list[dict[str, Any]]:
-        return json.loads(await asyncio.to_thread(self._raw.poll_expired_suspensions, ts_ms))
+    async def poll_expired_suspensions(self, ts_ms: int, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        return json.loads(await asyncio.to_thread(self._raw.poll_expired_suspensions, ts_ms, tenant_id))
 
     async def complete_run(self, cmd: dict[str, Any]) -> None:
         await asyncio.to_thread(self._raw.complete_run, json.dumps(cmd))

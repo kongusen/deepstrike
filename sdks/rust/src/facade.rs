@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "sqlite")]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,24 +6,24 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ds_kernel::{
-    ApprovalDecision, Attachment, GovernancePolicy, InitialKnowledgeItem, KernelInput,
-    KernelSnapshot, MemoryIndexEntry, RunConfig, SuspensionId, SuspensionKind,
+    ApprovalDecision, ApprovalRequestItem, Attachment, GovernancePolicy, InitialKnowledgeItem,
+    KernelInput, KernelSnapshot, MemoryIndexEntry, RunConfig, SuspensionId, SuspensionKind,
     SuspensionResolution, ToolErrorKind, ToolResultEnvelope, TurnMessage, WaitMode,
 };
-use ds_runtime::host_plan::{PartialOutboxPolicy, derive_wakeup_run_id, merge_outbox_policy};
 #[cfg(feature = "sqlite")]
 use ds_runtime::LocalFsBlobStore;
+use ds_runtime::host_plan::{PartialOutboxPolicy, merge_outbox_policy};
 use ds_runtime::{
-    AgentStore, BlobStore, ClaimReadyWakeupCmd, FinishToolEffectCmd, LeaseToken,
-    ListToolEffectsCmd, MissedPolicy, NackWakeupCmd, OutboxPolicy, PushInboxCmd, PushInboxResult,
-    RuntimeError, TimerKind, ToolEffectRecord, ToolEffectStatus, UpsertTimerCmd, WakeupBatch,
+    AgentStore, BlobStore, ClaimReadyWakeupCmd, FinishToolEffectCmd, ListToolEffectsCmd,
+    MissedPolicy, NackWakeupCmd, OutboxPolicy, PushInboxCmd, PushInboxResult, RuntimeError,
+    TimerKind, ToolEffectRecord, ToolEffectStatus, UpsertTimerCmd,
 };
 #[cfg(feature = "sqlite")]
 use ds_store_sqlite::SqliteAgentStore;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::attachments::{child_runs_pending, offload_payload_attachments};
+use crate::attachments::{child_runs_pending_with_metadata, offload_payload_attachments};
 use crate::driver::{
     CancelToken, ControlPoller, DriveMode, DriveRunContext, MemoryProposalFn, NowFn,
     PreparedRequestFn, RunOutcome, default_now_fn, drive_run,
@@ -71,6 +71,7 @@ pub struct AgentSpec {
     pub subagent_policy: Option<SubagentPolicy>,
     pub subagents: Vec<AgentSpec>,
     pub delegation: Option<DelegationPolicy>,
+    pub estimate_cost_usd: Option<crate::subagents::CostEstimatorFn>,
     pub schedules: Vec<AgentScheduleSpec>,
     pub outbox_policy: OutboxPolicy,
     pub should_wake: Option<ShouldWakeFn>,
@@ -99,6 +100,7 @@ impl AgentSpec {
             subagent_policy: None,
             subagents: Vec::new(),
             delegation: None,
+            estimate_cost_usd: None,
             schedules: Vec::new(),
             outbox_policy: OutboxPolicy::default(),
             should_wake: None,
@@ -127,11 +129,7 @@ impl AgentSpec {
         self
     }
 
-    pub fn with_risk_classifier(
-        mut self,
-        clf: Arc<dyn RiskClassifier>,
-        timeout: Duration,
-    ) -> Self {
+    pub fn with_risk_classifier(mut self, clf: Arc<dyn RiskClassifier>, timeout: Duration) -> Self {
         self.risk_classifier = Some(clf);
         self.risk_classifier_timeout = timeout;
         self
@@ -144,6 +142,11 @@ impl AgentSpec {
 
     pub fn with_max_run_wall_ms(mut self, wall_ms: u64) -> Self {
         self.max_run_wall_ms = Some(wall_ms);
+        self
+    }
+
+    pub fn with_estimate_cost_usd(mut self, estimator: crate::subagents::CostEstimatorFn) -> Self {
+        self.estimate_cost_usd = Some(estimator);
         self
     }
 
@@ -182,7 +185,10 @@ impl AgentSpec {
         self
     }
 
-    pub fn with_schedules(mut self, schedules: impl IntoIterator<Item = AgentScheduleSpec>) -> Self {
+    pub fn with_schedules(
+        mut self,
+        schedules: impl IntoIterator<Item = AgentScheduleSpec>,
+    ) -> Self {
         self.schedules = schedules.into_iter().collect();
         self
     }
@@ -357,6 +363,7 @@ pub async fn run_agent(
         budget,
         context: Default::default(),
         prompt_budget: Default::default(),
+        host_metadata: None,
     };
     let mut ctx = run_context(spec, registry, run_id, opts);
     if let Some(ref coord) = coordinator {
@@ -419,7 +426,9 @@ fn run_context(
         blob_store: opts.blob_store,
         risk_classifier: spec.risk_classifier.clone(),
         risk_classifier_timeout: spec.risk_classifier_timeout,
-        default_tool_timeout_ms: opts.default_tool_timeout_ms.or(spec.default_tool_timeout_ms),
+        default_tool_timeout_ms: opts
+            .default_tool_timeout_ms
+            .or(spec.default_tool_timeout_ms),
         max_run_wall_ms: opts.max_run_wall_ms.or(spec.max_run_wall_ms),
         on_event,
         poll_control: opts.poll_control.or_else(|| spec.poll_control.clone()),
@@ -438,6 +447,114 @@ fn run_context(
         lease_guard: None,
         cancel_token: opts.cancel_token,
     }
+}
+
+/// Per-call override for [`ApprovalInput`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallApprovalOverride {
+    pub approved: bool,
+    pub reason: Option<String>,
+}
+
+/// Decision input for resolving an approval suspension (`resolve_approval_with` / `approval_resolution`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalInput {
+    pub approved: bool,
+    pub responder: String,
+    pub reason: Option<String>,
+    pub per_call: BTreeMap<String, CallApprovalOverride>,
+    pub abort_turn_on_deny: bool,
+}
+
+impl ApprovalInput {
+    pub fn new(approved: bool, responder: impl Into<String>) -> Self {
+        Self {
+            approved,
+            responder: responder.into(),
+            reason: None,
+            per_call: BTreeMap::new(),
+            abort_turn_on_deny: false,
+        }
+    }
+
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
+
+    pub fn with_per_call(
+        mut self,
+        call_id: impl Into<String>,
+        approved: bool,
+        reason: Option<String>,
+    ) -> Self {
+        self.per_call
+            .insert(call_id.into(), CallApprovalOverride { approved, reason });
+        self
+    }
+
+    pub fn with_abort_turn_on_deny(mut self, abort: bool) -> Self {
+        self.abort_turn_on_deny = abort;
+        self
+    }
+}
+
+/// Turn an [`ApprovalInput`] into one `ApprovalDecision` per pending request, rejecting unknown `per_call` ids.
+pub fn build_approval_decisions(
+    requests: &[ApprovalRequestItem],
+    input: &ApprovalInput,
+) -> Result<Vec<ApprovalDecision>, SdkError> {
+    let pending: BTreeSet<&str> = requests.iter().map(|r| r.call_id.as_str()).collect();
+    let unknown: Vec<&str> = input
+        .per_call
+        .keys()
+        .map(String::as_str)
+        .filter(|id| !pending.contains(id))
+        .collect();
+    if !unknown.is_empty() {
+        let pending_list: Vec<&str> = pending.into_iter().collect();
+        return Err(SdkError::Other(format!(
+            "per_call names calls not pending in this suspension: {} (pending: {})",
+            unknown.join(", "),
+            pending_list.join(", ")
+        )));
+    }
+    Ok(requests
+        .iter()
+        .map(|r| match input.per_call.get(&r.call_id) {
+            Some(ov) => ApprovalDecision {
+                call_id: r.call_id.clone(),
+                approved: ov.approved,
+                responder: input.responder.clone(),
+                reason: ov.reason.clone().or_else(|| input.reason.clone()),
+            },
+            None => ApprovalDecision {
+                call_id: r.call_id.clone(),
+                approved: input.approved,
+                responder: input.responder.clone(),
+                reason: input.reason.clone(),
+            },
+        })
+        .collect())
+}
+
+/// Build the [`SuspensionResolution`] for an approval suspension, for [`resume_agent`].
+pub fn approval_resolution(
+    suspension_kind: &SuspensionKind,
+    input: &ApprovalInput,
+) -> Result<SuspensionResolution, SdkError> {
+    let requests = match suspension_kind {
+        SuspensionKind::Approval { requests } => requests,
+        other => {
+            return Err(SdkError::Other(format!(
+                "Expected an approval suspension, got '{other:?}'"
+            )));
+        }
+    };
+    Ok(SuspensionResolution::Approval {
+        decisions: build_approval_decisions(requests, input)?,
+        abort_turn_on_deny: input.abort_turn_on_deny,
+    })
 }
 
 /// Build the resolution for a `child_runs` suspension.
@@ -514,7 +631,10 @@ pub struct ResolveToolEffect {
 /// Records the outcome of an irreversible call. A later retry of the call replays `content` (as
 /// an error when the outcome is `Failed`) instead of reporting an unknown outcome. Replaces any
 /// outcome already recorded for the call.
-pub fn resolve_tool_effect(store: &dyn AgentStore, input: ResolveToolEffect) -> Result<(), SdkError> {
+pub fn resolve_tool_effect(
+    store: &dyn AgentStore,
+    input: ResolveToolEffect,
+) -> Result<(), SdkError> {
     let failed = match input.outcome {
         ToolEffectStatus::Committed => false,
         ToolEffectStatus::Failed => true,
@@ -617,6 +737,19 @@ impl MountedAgent {
         kind: &str,
         payload_json: serde_json::Value,
     ) -> Result<PushInboxResult, SdkError> {
+        self.push_inbox_with_trust(source, kind, None, payload_json)
+    }
+
+    /// Queue a message for the agent with an explicit `trigger_trust` (`"trusted"` or
+    /// `"untrusted_external"`). When `None`, the store allows only known internal sources to
+    /// default to `"trusted"` and marks all other sources `"untrusted_external"`.
+    pub fn push_inbox_with_trust(
+        &self,
+        source: &str,
+        kind: &str,
+        trigger_trust: Option<&str>,
+        payload_json: serde_json::Value,
+    ) -> Result<PushInboxResult, SdkError> {
         let payload_json =
             offload_payload_attachments(payload_json, &self.tenant_id, self.blob_store.as_deref())?;
         let now = (self.now_fn)();
@@ -625,6 +758,7 @@ impl MountedAgent {
             agent_id: self.agent_id.clone(),
             source: source.into(),
             kind: kind.into(),
+            trigger_trust: trigger_trust.map(ToOwned::to_owned),
             dedupe_key: None,
             coalesce_key: None,
             priority: 50,
@@ -644,24 +778,40 @@ impl MountedAgent {
         responder: &str,
         reason: Option<&str>,
     ) -> Result<PushInboxResult, SdkError> {
+        let mut input = ApprovalInput::new(approved, responder);
+        if let Some(r) = reason {
+            input = input.with_reason(r);
+        }
+        self.resolve_approval_with(suspension_id, input)
+    }
+
+    /// Resolve an approval suspension with per-call overrides and `abort_turn_on_deny`.
+    pub fn resolve_approval_with(
+        &self,
+        suspension_id: &str,
+        input: ApprovalInput,
+    ) -> Result<PushInboxResult, SdkError> {
+        if input.responder.trim().is_empty() {
+            return Err(SdkError::Other(
+                "Approval responder must not be empty".into(),
+            ));
+        }
         let loaded = self
             .store
             .load_suspension(&self.tenant_id, suspension_id)?
             .ok_or_else(|| SdkError::Other(format!("No suspended run for '{suspension_id}'")))?;
-        let decisions: Vec<ApprovalDecision> = match loaded.kind {
-            SuspensionKind::Approval { requests } => requests
-                .into_iter()
-                .map(|r| ApprovalDecision {
-                    call_id: r.call_id,
-                    approved,
-                    responder: responder.to_string(),
-                    reason: reason.map(ToOwned::to_owned),
-                })
-                .collect(),
+        if loaded.agent_id != self.agent_id {
+            return Err(SdkError::Other(format!(
+                "Suspension '{}' belongs to agent '{}', not '{}'",
+                suspension_id, loaded.agent_id, self.agent_id
+            )));
+        }
+        let decisions = match &loaded.kind {
+            SuspensionKind::Approval { requests } => build_approval_decisions(requests, &input)?,
             _ => {
                 return Err(SdkError::Other(format!(
                     "Suspension '{suspension_id}' is not an approval"
-                )))
+                )));
             }
         };
         let now = (self.now_fn)();
@@ -670,6 +820,7 @@ impl MountedAgent {
             agent_id: self.agent_id.clone(),
             source: "approval".into(),
             kind: "suspension_resolved".into(),
+            trigger_trust: Some("trusted".into()),
             dedupe_key: Some(format!("resolve:{suspension_id}")),
             coalesce_key: None,
             priority: 90,
@@ -677,7 +828,7 @@ impl MountedAgent {
                 "suspension_id": suspension_id,
                 "run_id": loaded.run_id,
                 "decisions": decisions,
-                "abort_turn_on_deny": false
+                "abort_turn_on_deny": input.abort_turn_on_deny
             }),
             max_attempts: 5,
             available_at_ms: now,
@@ -693,20 +844,6 @@ impl MountedAgent {
     }
 }
 
-#[derive(Clone)]
-struct PendingPeerDispatch {
-    target_agent_id: String,
-    dedupe_key: String,
-    payload: Value,
-}
-
-#[derive(Clone)]
-struct PeerReplyTarget {
-    reply_to_agent_id: String,
-    reply_to_suspension_id: String,
-    reply_to_call_id: String,
-}
-
 /// Stateful host container owning storage adapters and hosting one or more stateless `AgentSpec`s.
 pub struct AgentRuntime {
     tenant_id: String,
@@ -714,12 +851,13 @@ pub struct AgentRuntime {
     blob_store: Option<Arc<dyn BlobStore>>,
     poll_interval: Duration,
     max_concurrent_runs: usize,
+    max_coalesced_events: Option<usize>,
+    max_coalesced_bytes: Option<usize>,
+    max_coalesced_tokens: Option<usize>,
     shared_memory_agent_id: Option<String>,
     now_fn: NowFn,
     mounted: Arc<Mutex<BTreeMap<String, Arc<MountedAgent>>>>,
     agent_descriptions: Arc<Mutex<BTreeMap<String, String>>>,
-    pending_peer_dispatches: Arc<Mutex<BTreeMap<String, BTreeMap<String, PendingPeerDispatch>>>>,
-    peer_reply_targets: Arc<Mutex<BTreeMap<String, PeerReplyTarget>>>,
     wake_notify: Arc<tokio::sync::Notify>,
     scheduler: Mutex<Option<(Arc<AtomicBool>, tokio::task::JoinHandle<()>)>>,
     on_error: Option<BackgroundErrorFn>,
@@ -733,12 +871,13 @@ impl AgentRuntime {
             blob_store: None,
             poll_interval: Duration::from_millis(500),
             max_concurrent_runs: 4,
+            max_coalesced_events: None,
+            max_coalesced_bytes: None,
+            max_coalesced_tokens: None,
             shared_memory_agent_id: None,
             now_fn: default_now_fn(),
             mounted: Arc::new(Mutex::new(BTreeMap::new())),
             agent_descriptions: Arc::new(Mutex::new(BTreeMap::new())),
-            pending_peer_dispatches: Arc::new(Mutex::new(BTreeMap::new())),
-            peer_reply_targets: Arc::new(Mutex::new(BTreeMap::new())),
             wake_notify: Arc::new(tokio::sync::Notify::new()),
             scheduler: Mutex::new(None),
             on_error: None,
@@ -779,6 +918,21 @@ impl AgentRuntime {
         self
     }
 
+    pub fn with_max_coalesced_events(mut self, limit: usize) -> Self {
+        self.max_coalesced_events = Some(limit);
+        self
+    }
+
+    pub fn with_max_coalesced_bytes(mut self, limit: usize) -> Self {
+        self.max_coalesced_bytes = Some(limit);
+        self
+    }
+
+    pub fn with_max_coalesced_tokens(mut self, limit: usize) -> Self {
+        self.max_coalesced_tokens = Some(limit);
+        self
+    }
+
     pub fn with_now_fn(mut self, now_fn: NowFn) -> Self {
         self.now_fn = now_fn;
         self
@@ -810,7 +964,8 @@ impl AgentRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .insert(spec.id.clone(), desc);
 
-        let mut opts = AlwaysOnWorkerOptions::new(spec.id.clone(), self.store.clone(), spec.provider);
+        let mut opts =
+            AlwaysOnWorkerOptions::new(spec.id.clone(), self.store.clone(), spec.provider);
         opts.tenant_id = self.tenant_id.clone();
         opts.blob_store = self.blob_store.clone();
         opts.system_prompt = spec.system_prompt;
@@ -833,162 +988,30 @@ impl AgentRuntime {
             .and_then(|d| d.shared_memory_agent_id.clone())
             .or_else(|| self.shared_memory_agent_id.clone());
         opts.subagents = spec.subagents;
+        opts.estimate_cost_usd = spec.estimate_cost_usd.or_else(|| {
+            spec.delegation
+                .as_ref()
+                .and_then(|d| d.estimate_cost_usd.clone())
+        });
         opts.delegation = spec.delegation;
+        opts.max_coalesced_events = self.max_coalesced_events;
+        opts.max_coalesced_bytes = self.max_coalesced_bytes;
+        opts.max_coalesced_tokens = self.max_coalesced_tokens;
 
-        let caller_id = spec.id.clone();
-        let tenant_id = self.tenant_id.clone();
-        let store_s = self.store.clone();
-        let pending_s = self.pending_peer_dispatches.clone();
-        let reply_s = self.peer_reply_targets.clone();
-        let now_s = self.now_fn.clone();
         let wake_s = self.wake_notify.clone();
-        opts.on_child_runs_suspended = Some(Arc::new(move |info: ChildRunsSuspendedInfo| {
-            let caller_id = caller_id.clone();
-            let tenant_id = tenant_id.clone();
-            let store = store_s.clone();
-            let pending = pending_s.clone();
-            let replies = reply_s.clone();
-            let now_fn = now_s.clone();
+        opts.on_child_runs_suspended = Some(Arc::new(move |_info: ChildRunsSuspendedInfo| {
             let wake = wake_s.clone();
             Box::pin(async move {
-                let entry = {
-                    let mut pmap = pending.lock().unwrap_or_else(|e| e.into_inner());
-                    let taken = pmap
-                        .get_mut(&info.run_id)
-                        .and_then(|by_call| by_call.remove(&info.call_id));
-                    if pmap.get(&info.run_id).is_some_and(|m| m.is_empty()) {
-                        pmap.remove(&info.run_id);
-                    }
-                    taken
-                };
-                let Some(dispatch) = entry else {
-                    return Ok(());
-                };
-                let mut payload = dispatch.payload;
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert(
-                        "reply_to_suspension_id".into(),
-                        Value::String(info.suspension_id.clone()),
-                    );
-                }
-                let now = now_fn();
-                let pushed = store.push_inbox(PushInboxCmd {
-                    tenant_id: tenant_id.clone(),
-                    agent_id: dispatch.target_agent_id.clone(),
-                    source: "agent".into(),
-                    kind: "peer_request".into(),
-                    dedupe_key: Some(dispatch.dedupe_key),
-                    coalesce_key: None,
-                    priority: 70,
-                    payload_json: payload.clone(),
-                    max_attempts: 5,
-                    available_at_ms: now,
-                    now_ms: now,
-                })?;
-                let peer_run_id = derive_wakeup_run_id(&WakeupBatch {
-                    lease: LeaseToken {
-                        tenant_id: tenant_id.clone(),
-                        agent_id: dispatch.target_agent_id.clone(),
-                        worker_id: String::new(),
-                        generation: 0,
-                        expires_at_ms: 0,
-                    },
-                    primary: ds_runtime::InboxEventRecord {
-                        id: pushed.event_id,
-                        tenant_id,
-                        agent_id: dispatch.target_agent_id,
-                        source: "agent".into(),
-                        kind: "peer_request".into(),
-                        dedupe_key: None,
-                        coalesce_key: None,
-                        priority: 70,
-                        payload_json: payload,
-                        status: "queued".into(),
-                        attempts: 0,
-                        max_attempts: 5,
-                        available_at_ms: 0,
-                        created_at_ms: 0,
-                    },
-                    coalesced_items: Vec::new(),
-                    coalesced_count: 1,
-                });
-                replies
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
-                        peer_run_id,
-                        PeerReplyTarget {
-                            reply_to_agent_id: caller_id,
-                            reply_to_suspension_id: info.suspension_id,
-                            reply_to_call_id: info.call_id,
-                        },
-                    );
                 wake.notify_one();
                 Ok(())
             })
         }));
 
-        let tenant_w = self.tenant_id.clone();
-        let store_w = self.store.clone();
-        let reply_w = self.peer_reply_targets.clone();
-        let now_w = self.now_fn.clone();
         let wake_w = self.wake_notify.clone();
-        opts.on_wakeup_complete = Some(Arc::new(move |batch, outcome| {
-            let tenant_id = tenant_w.clone();
-            let store = store_w.clone();
-            let replies = reply_w.clone();
-            let now_fn = now_w.clone();
+        opts.on_wakeup_complete = Some(Arc::new(move |_batch, outcome| {
             let wake = wake_w.clone();
             Box::pin(async move {
-                let (run_id, output, is_error) = match outcome {
-                    RunOutcome::Completed { run_id, output, .. } => (run_id, output, false),
-                    RunOutcome::Failed { run_id, output, reason, .. }
-                    | RunOutcome::Cancelled { run_id, output, reason, .. } => (
-                        run_id,
-                        if output.is_empty() { reason } else { output },
-                        true,
-                    ),
-                    RunOutcome::Suspended { .. } => return Ok(()),
-                };
-                let mapped = replies
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&run_id);
-                let p = &batch.primary.payload_json;
-                let reply_to_agent = mapped
-                    .as_ref()
-                    .map(|m| m.reply_to_agent_id.clone())
-                    .or_else(|| p.get("reply_to_agent_id").and_then(|v| v.as_str()).map(ToOwned::to_owned));
-                let reply_to_susp = mapped
-                    .as_ref()
-                    .map(|m| m.reply_to_suspension_id.clone())
-                    .or_else(|| p.get("reply_to_suspension_id").and_then(|v| v.as_str()).map(ToOwned::to_owned));
-                let reply_to_call = mapped
-                    .as_ref()
-                    .map(|m| m.reply_to_call_id.clone())
-                    .or_else(|| p.get("reply_to_call_id").and_then(|v| v.as_str()).map(ToOwned::to_owned));
-                if let (Some(a), Some(s), Some(c)) = (reply_to_agent, reply_to_susp, reply_to_call) {
-                    let now = now_fn();
-                    store.push_inbox(PushInboxCmd {
-                        tenant_id,
-                        agent_id: a,
-                        source: "agent".into(),
-                        kind: "suspension_resolved".into(),
-                        dedupe_key: Some(format!("child_res:{s}")),
-                        coalesce_key: None,
-                        priority: 90,
-                        payload_json: json!({
-                            "suspension_id": s,
-                            "child_runs_result": {
-                                "call_id": c,
-                                "output": output,
-                                "is_error": is_error,
-                            }
-                        }),
-                        max_attempts: 5,
-                        available_at_ms: now,
-                        now_ms: now,
-                    })?;
+                if !matches!(outcome, RunOutcome::Suspended { .. }) {
                     wake.notify_one();
                 }
                 Ok(())
@@ -1031,6 +1054,7 @@ impl AgentRuntime {
             agent_id: agent_id.to_string(),
             source: "agent".into(),
             kind: "suspension_resolved".into(),
+            trigger_trust: Some("trusted".into()),
             dedupe_key: Some(format!("child_res:{suspension_id}")),
             coalesce_key: None,
             priority: 90,
@@ -1086,7 +1110,9 @@ impl AgentRuntime {
         let wake_send = self.wake_notify.clone();
         let send_tool = fn_tool(
             "send_to_peer",
-            format!("Send an asynchronous fire-and-forget message to a peer agent's Inbox.{peer_hint}"),
+            format!(
+                "Send an asynchronous fire-and-forget message to a peer agent's Inbox.{peer_hint}"
+            ),
             json!({
                 "type": "object",
                 "properties": { "agent_id": { "type": "string" }, "message": { "type": "string" } },
@@ -1102,8 +1128,17 @@ impl AgentRuntime {
                 let now_fn = now_send.clone();
                 let wake = wake_send.clone();
                 async move {
-                    let target = args.get("agent_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let msg = args.get("message").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let target = args
+                        .get("agent_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let msg = args
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let effective_tainted = tainted || ctx.tainted;
                     let now = now_fn();
                     let res = store
                         .push_inbox(PushInboxCmd {
@@ -1111,7 +1146,15 @@ impl AgentRuntime {
                             agent_id: target.clone(),
                             source: "agent".into(),
                             kind: "peer_message".into(),
-                            dedupe_key: Some(format!("peer_msg:{caller}:{}:{}", ctx.run_id, ctx.call_id)),
+                            trigger_trust: Some(if effective_tainted {
+                                "untrusted_external".into()
+                            } else {
+                                "trusted".into()
+                            }),
+                            dedupe_key: Some(format!(
+                                "peer_msg:{caller}:{}:{}",
+                                ctx.run_id, ctx.call_id
+                            )),
                             coalesce_key: None,
                             priority: 60,
                             payload_json: json!({
@@ -1119,7 +1162,7 @@ impl AgentRuntime {
                                 "from_agent_id": caller,
                                 "group_id": gid.unwrap_or_else(|| format!("team:{}", ctx.run_id)),
                                 "parent_run_id": ctx.run_id,
-                                "tainted": tainted,
+                                "tainted": effective_tainted,
                             }),
                             max_attempts: 5,
                             available_at_ms: now,
@@ -1132,12 +1175,13 @@ impl AgentRuntime {
             },
         );
 
-        let pending_ask = self.pending_peer_dispatches.clone();
         let caller_ask = caller_agent_id.to_string();
         let group_ask = group_id.map(ToOwned::to_owned);
         let ask_tool = fn_tool(
             "ask_peer",
-            format!("Ask a persistent peer agent a question and suspend this run until the peer responds.{peer_hint}"),
+            format!(
+                "Ask a persistent peer agent a question and suspend this run until the peer responds.{peer_hint}"
+            ),
             json!({
                 "type": "object",
                 "properties": { "agent_id": { "type": "string" }, "question": { "type": "string" } },
@@ -1146,33 +1190,48 @@ impl AgentRuntime {
             TrustTier::HostTrusted,
             SideEffect::ReadOnly,
             move |args, ctx| {
-                let pending = pending_ask.clone();
                 let caller = caller_ask.clone();
                 let gid = group_ask.clone();
                 async move {
-                    let target = args.get("agent_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let question = args.get("question").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let dispatch = PendingPeerDispatch {
-                        target_agent_id: target.clone(),
-                        dedupe_key: format!("peer_req:{caller}:{}:{}", ctx.run_id, ctx.call_id),
-                        payload: json!({
+                    let target = args
+                        .get("agent_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let question = args
+                        .get("question")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let mut dispatch = json!({
+                        "target_agent_id": target,
+                        "dedupe_key": format!("peer_req:{caller}:{}:{}", ctx.run_id, ctx.call_id),
+                        "priority": 70,
+                        "payload": {
                             "goal": question,
                             "from_agent_id": caller,
                             "group_id": gid.unwrap_or_else(|| format!("team:{}", ctx.run_id)),
                             "parent_run_id": ctx.run_id,
                             "spawn_depth": 1,
                             "reply_to_agent_id": caller,
+                            "reply_to_run_id": ctx.run_id,
                             "reply_to_call_id": ctx.call_id,
                             "tainted": tainted,
-                        }),
-                    };
-                    pending
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .entry(ctx.run_id.clone())
-                        .or_default()
-                        .insert(ctx.call_id.clone(), dispatch);
-                    Ok(child_runs_pending(vec![format!("peer:{target}:{}", ctx.call_id)], WaitMode::All))
+                        }
+                    });
+                    if tainted {
+                        if let Some(obj) = dispatch.as_object_mut() {
+                            obj.insert(
+                                "trigger_trust".into(),
+                                Value::String("untrusted_external".into()),
+                            );
+                        }
+                    }
+                    Ok(child_runs_pending_with_metadata(
+                        vec![format!("peer:{target}:{}", ctx.call_id)],
+                        WaitMode::All,
+                        json!({ "peer_dispatch": dispatch }),
+                    ))
                 }
             },
         );
@@ -1204,30 +1263,42 @@ impl AgentRuntime {
         let wake_notify = self.wake_notify.clone();
         let poll_interval = self.poll_interval;
         let sem = Arc::new(tokio::sync::Semaphore::new(self.max_concurrent_runs));
+        let max_coalesced_events = self.max_coalesced_events;
+        let max_coalesced_bytes = self.max_coalesced_bytes;
+        let max_coalesced_tokens = self.max_coalesced_tokens;
         let worker_id = format!("runtime-{}", &Uuid::new_v4().to_string()[..8]);
         let on_error = self.on_error.clone();
 
         let handle = tokio::spawn(async move {
             let poll_failed = |err: RuntimeError| {
-                report_background_error(on_error.as_ref(), &err.into(), BackgroundPhase::Poll, None, None);
+                report_background_error(
+                    on_error.as_ref(),
+                    &err.into(),
+                    BackgroundPhase::Poll,
+                    None,
+                    None,
+                );
             };
             while run_flag.load(Ordering::SeqCst) {
                 let ts = now_fn();
-                let due_timers = store.poll_due_timers(ts).unwrap_or_else(|e| {
-                    poll_failed(e);
-                    Vec::new()
-                });
-                let expired = store.poll_expired_suspensions(ts).unwrap_or_else(|e| {
-                    poll_failed(e);
-                    Vec::new()
-                });
+                let due_timers = store
+                    .poll_due_timers_for_tenant(&tenant_id, ts)
+                    .unwrap_or_else(|e| {
+                        poll_failed(e);
+                        Vec::new()
+                    });
+                let expired = store
+                    .poll_expired_suspensions_for_tenant(&tenant_id, ts)
+                    .unwrap_or_else(|e| {
+                        poll_failed(e);
+                        Vec::new()
+                    });
                 if !due_timers.is_empty() || !expired.is_empty() {
                     wake_notify.notify_one();
                 }
 
-                let snapshot: BTreeMap<String, Arc<MountedAgent>> = {
-                    mounted.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                };
+                let snapshot: BTreeMap<String, Arc<MountedAgent>> =
+                    { mounted.lock().unwrap_or_else(|e| e.into_inner()).clone() };
                 let agent_ids: Vec<String> = snapshot.keys().cloned().collect();
                 while run_flag.load(Ordering::SeqCst) && !agent_ids.is_empty() {
                     let Ok(permit) = sem.clone().try_acquire_owned() else {
@@ -1239,6 +1310,9 @@ impl AgentRuntime {
                         worker_id: worker_id.clone(),
                         lease_ms: 30_000,
                         now_ms: now_fn(),
+                        max_coalesced_events,
+                        max_coalesced_bytes,
+                        max_coalesced_tokens,
                     });
                     let batch = match claimed {
                         Ok(Some(batch)) => batch,
@@ -1271,12 +1345,28 @@ impl AgentRuntime {
                     tokio::spawn(async move {
                         let _permit = permit;
                         let agent_id = batch.primary.agent_id.clone();
-                        if let Err(err) = agent_handle.worker.execute_claimed_batch(&batch, None).await {
+                        if let Err(err) = agent_handle
+                            .worker
+                            .execute_claimed_batch(&batch, None)
+                            .await
+                        {
                             // The wakeup was nacked, so it will be retried.
-                            report_background_error(on_error.as_ref(), &err, BackgroundPhase::Run, Some(&agent_id), None);
+                            report_background_error(
+                                on_error.as_ref(),
+                                &err,
+                                BackgroundPhase::Run,
+                                Some(&agent_id),
+                                None,
+                            );
                         }
                         if let Err(err) = agent_handle.worker.drain_outbox(None).await {
-                            report_background_error(on_error.as_ref(), &err, BackgroundPhase::Deliver, Some(&agent_id), None);
+                            report_background_error(
+                                on_error.as_ref(),
+                                &err,
+                                BackgroundPhase::Deliver,
+                                Some(&agent_id),
+                                None,
+                            );
                         }
                         notify.notify_one();
                     });
@@ -1284,7 +1374,13 @@ impl AgentRuntime {
 
                 for (agent_id, h) in &snapshot {
                     if let Err(err) = h.worker.drain_outbox(None).await {
-                        report_background_error(on_error.as_ref(), &err, BackgroundPhase::Deliver, Some(agent_id), None);
+                        report_background_error(
+                            on_error.as_ref(),
+                            &err,
+                            BackgroundPhase::Deliver,
+                            Some(agent_id),
+                            None,
+                        );
                     }
                 }
 

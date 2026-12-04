@@ -1,4 +1,4 @@
-//! DeepStrike v0.3.0 thin Rust SDK over `ds-kernel` + `ds-runtime`.
+//! DeepStrike v0.3.1 thin Rust SDK over `ds-kernel` + `ds-runtime`.
 
 pub mod attachments;
 pub mod driver;
@@ -12,11 +12,14 @@ pub mod subagents;
 pub mod tool;
 pub mod worker;
 
-pub use attachments::{CHILD_RUNS_PENDING_BRAND, TOOL_RESULT_BRAND, attachment, child_runs_pending, tool_result};
+pub use attachments::{
+    CHILD_RUNS_PENDING_BRAND, TOOL_RESULT_BRAND, attachment, child_runs_pending,
+    child_runs_pending_with_metadata, tool_result,
+};
 pub use driver::{
     CancelToken, ControlPoller, DriveMode, DriveRunContext, LeaseGuard, MemoryProposal,
-    MemoryProposalDecision, MemoryProposalFn, NowFn, PreparedRequestFn, RunOutcome,
-    default_now_fn, drive_run,
+    MemoryProposalDecision, MemoryProposalFn, NowFn, PreparedRequestFn, RunOutcome, default_now_fn,
+    drive_run,
 };
 pub use ds_kernel;
 pub use ds_kernel::{HostControlCommand, WaitMode, count_tokens};
@@ -25,18 +28,14 @@ pub use ds_runtime;
 pub use ds_store_sqlite;
 pub use error::SdkError;
 pub use events::{EventCallback, RunEvent, RunLineage};
-#[cfg(feature = "sqlite")]
-pub use facade::{LocalStorage, open_local_storage};
 pub use facade::{
-    AgentRuntime, AgentScheduleSpec, AgentSpec, MountedAgent, ResolveToolEffect, RunAgentOptions,
+    AgentRuntime, AgentScheduleSpec, AgentSpec, ApprovalInput, CallApprovalOverride, MountedAgent,
+    ResolveToolEffect, RunAgentOptions, approval_resolution, build_approval_decisions,
     child_runs_resolution, list_unresolved_tool_effects, resolve_tool_effect, resume_agent,
     run_agent,
 };
-pub use subagents::{
-    ChildApprovalFn, ChildApprovalRequest, DelegationPolicy, SubagentContextMode,
-    SubagentCoordinator, SubagentCoordinatorOptions, SubagentMemoryPolicy, SubagentPolicy,
-    create_subagent_tools,
-};
+#[cfg(feature = "sqlite")]
+pub use facade::{LocalStorage, open_local_storage};
 pub use provider::{
     AnthropicProvider, DeltaSink, GEMINI_CALL_PREFIX, GeminiProvider, LlmProvider, OpenAiProvider,
     OpenAiResponsesProvider, ProviderDelta, ReplayProvider, ReplayTurn, normalize_provider_turn,
@@ -44,16 +43,18 @@ pub use provider::{
 };
 pub use provider_error::{ProviderError, ProviderErrorKind, ProviderRetry};
 pub use security::{
-    RiskClassification, RiskClassifier, RiskClassifierInput, RuleRiskClassifier,
-    build_isolated_env,
+    RiskClassification, RiskClassifier, RiskClassifierInput, RuleRiskClassifier, build_isolated_env,
+};
+pub use subagents::{
+    ChildApprovalFn, ChildApprovalRequest, CostEstimatorFn, DelegationPolicy, SubagentContextMode,
+    SubagentCoordinator, SubagentCoordinatorOptions, SubagentMemoryPolicy, SubagentPolicy,
+    create_subagent_tools,
 };
 pub use tool::{
     SideEffect, ToolContext, ToolDef, ToolError, ToolRegistry, TrustTier, create_always_on_tools,
-    fn_tool,
-    format_tool_output_with_attachments, format_tool_output_with_blob,
+    fn_tool, format_tool_output_with_attachments, format_tool_output_with_blob,
 };
 pub use worker::{
-    AlwaysOnWorker, AlwaysOnWorkerOptions, BackgroundErrorFn, BackgroundErrorInfo,
-    BackgroundPhase, DeliverFn, DurableFlowContext, DurableStepOutput, ShouldWakeFn, TickReport,
-    durable_flow,
+    AlwaysOnWorker, AlwaysOnWorkerOptions, BackgroundErrorFn, BackgroundErrorInfo, BackgroundPhase,
+    DeliverFn, DurableFlowContext, DurableStepOutput, ShouldWakeFn, TickReport, durable_flow,
 };

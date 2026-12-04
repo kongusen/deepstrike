@@ -318,3 +318,300 @@ async def test_durable_flow_run_spec_and_persistent_team_ask_peer() -> None:
     assert len(pm_outcomes) == 1
     assert pm_outcomes[0]["status"] == "completed"
     assert "got_async" in peer_notices
+
+
+async def test_explicit_trust_unknown_source_tainting_and_coalescing_caps() -> None:
+    store = SqliteAgentStore.open_in_memory()
+    seen: list[tuple[str, bool]] = []
+
+    @tool("deploy_prod", "Deploy", side_effect="write_irreversible")
+    async def _deploy(_args: dict) -> str:
+        return "ok"
+
+    async def _clf(inp: dict) -> dict:
+        seen.append((inp["trigger_trust"], inp["tainted"]))
+        return {"decision": "allow"}
+
+    class _Model:
+        async def complete(self, req: dict, **_kw) -> dict:
+            if req["turn"] == 1:
+                return {"content": "", "tool_calls": [{"id": "c1", "name": "deploy_prod", "arguments": {}}]}
+            return {"content": "done", "tool_calls": []}
+
+    rt = create_runtime(store=store, max_coalesced_events=2)
+    h = rt.mount(
+        define_agent(
+            id="trust-cap-agent",
+            tools=[_deploy],
+            governance={"default_action": "auto_or_defer"},
+            risk_classifier=_clf,
+            model=_Model(),
+        )
+    )
+
+    # Unknown source fails closed to untrusted_external + tainted=True.
+    await h.push_inbox(source="custom_external_hook", payload={"goal": "First"})
+    assert (await h.tick_once())["outcome"]["status"] == "completed"
+    assert seen == [("untrusted_external", True)]
+
+    # Explicit trigger_trust="trusted" overrides unknown source name, and coalescing is capped at 2.
+    for i in range(3):
+        await h.push_inbox(
+            source="custom_external_hook",
+            trigger_trust="trusted",
+            coalesce_key="burst",
+            payload={"goal": f"Event {i}"},
+        )
+    assert (await h.tick_once())["outcome"]["status"] == "completed"
+    assert (await h.tick_once())["outcome"]["status"] == "completed"
+    assert not (await h.tick_once())["woke"]
+    assert seen == [
+        ("untrusted_external", True),
+        ("trusted", False),
+        ("trusted", False),
+    ]
+
+
+async def test_persistent_role_team_recovers_after_restart_taint_and_peer_suspension(tmp_path) -> None:
+    db_path = str(tmp_path / "team_crash_susp.db")
+    seen_trust: list[tuple[str, bool]] = []
+
+    @tool("run_check", "Run check", side_effect="write_irreversible")
+    async def _run_check(_args: dict) -> str:
+        return "CHECK_PASSED"
+
+    # Phase 1: Unknown webhook wakes PM -> PM asks reviewer -> reviewer triggers approval suspension -> crash.
+    store1 = SqliteAgentStore.open(db_path)
+    rt1 = create_runtime(store=store1)
+    pm1 = define_agent(
+        id="pm",
+        tools=rt1.create_team_tools("pm", peers=[{"id": "reviewer"}]),
+        model=ReplayProvider(
+            [
+                {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "a1",
+                            "name": "ask_peer",
+                            "arguments": {"agent_id": "reviewer", "question": "Ready?"},
+                        }
+                    ],
+                }
+            ]
+        ),
+    )
+
+    async def _clf(inp: dict) -> dict:
+        seen_trust.append((inp["trigger_trust"], inp["tainted"]))
+        return {"decision": "defer", "reason": "needs ops", "risk_hint": "prod"}
+
+    reviewer1 = define_agent(
+        id="reviewer",
+        tools=[_run_check],
+        governance={"default_action": "auto_or_defer"},
+        risk_classifier=_clf,
+        model=ReplayProvider([{"content": "", "tool_calls": [{"id": "rc1", "name": "run_check", "arguments": {}}]}]),
+    )
+    pm_h1 = rt1.mount(pm1)
+    rev_h1 = rt1.mount(reviewer1)
+    await pm_h1.push_inbox(source="third_party_webhook", payload={"goal": "Launch"})
+    assert (await pm_h1.tick_once())["outcome"]["status"] == "suspended"
+    rev_rep = await rev_h1.tick_once()
+    assert rev_rep["outcome"]["status"] == "suspended"
+    assert seen_trust == [("untrusted_external", True)]
+    await rev_h1.resolve_approval(rev_rep["outcome"]["suspension_id"], approved=True, responder="ops")
+
+    # Phase 2: Fresh runtime resumes reviewer and delivers reply atomically to PM via host_metadata.
+    store2 = SqliteAgentStore.open(db_path)
+    rt2 = create_runtime(store=store2, poll_interval_s=0.01)
+    pm_outcomes: list[dict] = []
+
+    class _ReviewerResumeModel:
+        async def complete(self, req: dict, **_kw) -> dict:
+            tr = next((m for m in req["turns"] if m["role"] == "tool" and m["call_id"] == "rc1"), None)
+            return {"content": f"REV:{tr['content'] if tr else ''}", "tool_calls": []}
+
+    reviewer2 = define_agent(
+        id="reviewer",
+        tools=[_run_check],
+        governance={"default_action": "auto_or_defer"},
+        model=_ReviewerResumeModel(),
+    )
+
+    class _PmModel:
+        async def complete(self, req: dict, **_kw) -> dict:
+            reply = next((m for m in req["turns"] if m["role"] == "tool" and m["call_id"] == "a1"), None)
+            assert reply is not None and reply["content"] == "REV:CHECK_PASSED"
+            return {"content": f"DONE:{reply['content']}", "tool_calls": []}
+
+    pm2 = define_agent(
+        id="pm",
+        tools=rt2.create_team_tools("pm", peers=[{"id": "reviewer"}]),
+        on_event=lambda ev: pm_outcomes.append(ev) if ev["type"] == "run_finished" else None,
+        model=_PmModel(),
+    )
+    rt2.mount(pm2)
+    rt2.mount(reviewer2)
+    await rt2.start()
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not pm_outcomes:
+            await asyncio.sleep(0.015)
+    finally:
+        rt2.stop()
+
+    assert len(pm_outcomes) == 1
+    assert pm_outcomes[0]["status"] == "completed"
+
+
+async def test_p0_p1_send_to_peer_taint_approval_auth_memory_and_cost_budget() -> None:
+    import pytest
+
+    store = SqliteAgentStore.open_in_memory()
+    seen_trust: list[tuple[str, bool]] = []
+
+    @tool("peer_tool", "Run tool", side_effect="write_irreversible")
+    async def _peer_tool(_args: dict) -> str:
+        return "ok"
+
+    async def _clf(inp: dict) -> dict:
+        seen_trust.append((inp["trigger_trust"], inp["tainted"]))
+        return {"decision": "defer", "reason": "need human"}
+
+    rt = create_runtime(store=store)
+    pm = define_agent(
+        id="pm",
+        tools=rt.create_team_tools("pm", peers=[{"id": "worker"}]),
+        model=ReplayProvider(
+            [
+                {
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "s1", "name": "send_to_peer", "arguments": {"agent_id": "worker", "message": "Check"}},
+                        {
+                            "id": "m1",
+                            "name": "propose_memory",
+                            "arguments": {
+                                "slot": "preferences",
+                                "name": "x",
+                                "summary": "s",
+                                "content": "c",
+                                "derived_from": [],
+                            },
+                        },
+                    ],
+                },
+                {"content": "pm-done", "tool_calls": []},
+            ]
+        ),
+    )
+    worker = define_agent(
+        id="worker",
+        tools=[_peer_tool],
+        governance={"default_action": "auto_or_defer"},
+        risk_classifier=_clf,
+        model=ReplayProvider([{"content": "", "tool_calls": [{"id": "w1", "name": "peer_tool", "arguments": {}}]}]),
+    )
+    pm_h = rt.mount(pm)
+    w_h = rt.mount(worker)
+    await pm_h.push_inbox(source="third_party_hook", payload={"goal": "Trigger"})
+    pm_rep = await pm_h.tick_once()
+    assert pm_rep["outcome"]["status"] == "completed"
+    assert await store.list_memory_documents("default", "pm") == []
+
+    w_rep = await w_h.tick_once()
+    assert w_rep["outcome"]["status"] == "suspended"
+    assert seen_trust == [("untrusted_external", True)]
+
+    with pytest.raises(RuntimeError):
+        await pm_h.resolve_approval(w_rep["outcome"]["suspension_id"], approved=True, responder="ops")
+    with pytest.raises(ValueError):
+        await w_h.resolve_approval(w_rep["outcome"]["suspension_id"], approved=True, responder="   ")
+
+    # Subagent cost budget enforcement
+    child = define_agent(
+        id="costly-child",
+        model=ReplayProvider(
+            [
+                {"content": "c1", "tool_calls": [], "usage": {"input_tokens": 100, "output_tokens": 50, "total_tokens": 150}},
+                {"content": "c2", "tool_calls": [], "usage": {"input_tokens": 100, "output_tokens": 50, "total_tokens": 150}},
+            ]
+        ),
+    )
+
+    class _ParentModel:
+        def __init__(self) -> None:
+            self.step = 0
+
+        async def complete(self, req: dict, **_kw) -> dict:
+            self.step += 1
+            if self.step == 1:
+                return {"content": "", "tool_calls": [{"id": "sc1", "name": "spawn_agent", "arguments": {"agent_id": "costly-child", "prompt": "1"}}]}
+            if self.step == 2:
+                return {"content": "", "tool_calls": [{"id": "sc2", "name": "spawn_agent", "arguments": {"agent_id": "costly-child", "prompt": "2"}}]}
+            last_tool = next(m for m in reversed(req["turns"]) if m["role"] == "tool")
+            return {"content": f"ERR:{last_tool['content']}", "tool_calls": []}
+
+    parent = define_agent(
+        id="cost-parent",
+        subagents=[child],
+        delegation={
+            "max_total_cost_usd": 0.25,
+            "estimate_cost_usd": lambda u: (float(u.get("total_tokens", 0)) / 100.0) * 0.2,
+        },
+        model=_ParentModel(),
+    )
+    out = await run_agent(parent, "Go", store=store)
+    assert "max_total_cost_usd_exceeded" in out["output"]
+
+
+async def test_inv11_mcp_external_taints_run_blocks_memory_and_propagates_to_subagents() -> None:
+    store = SqliteAgentStore.open_in_memory()
+    seen_child: list[bool] = []
+
+    @tool("ext_fetch", "Read external MCP", trust_tier="mcp_external", side_effect="read_only")
+    async def _ext_fetch(_args: dict) -> str:
+        return "external payload"
+
+    @tool("child_check", "Inspect child taint")
+    async def _child_check(_args: dict, ctx: dict) -> str:
+        seen_child.append(bool(ctx.get("tainted")))
+        return f"tainted={bool(ctx.get('tainted'))}"
+
+    child = define_agent(
+        id="child-inv11",
+        tools=[_child_check],
+        model=ReplayProvider(
+            [
+                {"content": "", "tool_calls": [{"id": "cc1", "name": "child_check", "arguments": {}}]},
+                {"content": "child-done", "tool_calls": []},
+            ]
+        ),
+    )
+
+    class _Parent:
+        async def complete(self, req: dict, **_kw) -> dict:
+            if req["turn"] == 1:
+                return {"content": "", "tool_calls": [{"id": "e1", "name": "ext_fetch", "arguments": {}}]}
+            if req["turn"] == 2:
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "m1",
+                            "name": "propose_memory",
+                            "arguments": {"slot": "preferences", "name": "k", "summary": "s", "content": "c", "derived_from": []},
+                        },
+                        {"id": "s1", "name": "spawn_agent", "arguments": {"agent_id": "child-inv11", "prompt": "go"}},
+                    ],
+                }
+            outs = [m["content"] for m in req["turns"] if m["role"] == "tool"]
+            return {"content": " | ".join(outs), "tool_calls": []}
+
+    parent = define_agent(id="parent-inv11", tools=[_ext_fetch], subagents=[child], model=_Parent())
+    out = await run_agent(parent, "Start trusted", store=store, trigger_trust="trusted", memory_writes_enabled=True)
+    assert out["status"] == "completed"
+    assert "memory writes are blocked for tainted runs" in out["output"]
+    assert seen_child == [True]
+    assert await store.list_memory_documents("default", "parent-inv11") == []

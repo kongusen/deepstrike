@@ -42,10 +42,10 @@ impl LlmProvider for SlowModel {
 
 #[tokio::test]
 async fn rust_sdk_passes_cross_language_host_scenarios() {
-    let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/host_scenario_cases.json");
-    let raw: Value = serde_json::from_str(&fs::read_to_string(fixture_path).expect("fixture"))
-        .expect("json");
+    let fixture_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/host_scenario_cases.json");
+    let raw: Value =
+        serde_json::from_str(&fs::read_to_string(fixture_path).expect("fixture")).expect("json");
     let scenarios = raw["scenarios"].as_array().expect("scenarios");
 
     for sc in scenarios {
@@ -126,14 +126,19 @@ async fn rust_sdk_passes_cross_language_host_scenarios() {
                 .await
                 .expect("run");
                 match out {
-                    RunOutcome::Completed { output, .. } => assert_eq!(output, final_output, "{name}"),
+                    RunOutcome::Completed { output, .. } => {
+                        assert_eq!(output, final_output, "{name}")
+                    }
                     other => panic!("{name}: unexpected {other:?}"),
                 }
                 assert_eq!(exec_cnt.load(Ordering::SeqCst), 1, "{name}");
                 let captured = events.lock().unwrap();
                 for exp in sc["expected_events"].as_array().unwrap() {
                     let s = exp.as_str().unwrap();
-                    assert!(captured.contains(&s.to_string()), "{name} missing event {s}");
+                    assert!(
+                        captured.contains(&s.to_string()),
+                        "{name} missing event {s}"
+                    );
                 }
             }
             "defer_resume" => {
@@ -231,7 +236,9 @@ async fn rust_sdk_passes_cross_language_host_scenarios() {
                 .await
                 .expect("resume");
                 match done {
-                    RunOutcome::Completed { output, .. } => assert_eq!(output, final_output, "{name}"),
+                    RunOutcome::Completed { output, .. } => {
+                        assert_eq!(output, final_output, "{name}")
+                    }
                     other => panic!("{name}: expected completed, got {other:?}"),
                 }
                 assert_eq!(exec_cnt.load(Ordering::SeqCst), 1, "{name}");
@@ -367,7 +374,10 @@ async fn rust_sdk_passes_cross_language_host_scenarios() {
                 )
                 .await
                 .expect("run");
-                assert!(matches!(out, RunOutcome::Cancelled { .. }), "{name}: {out:?}");
+                assert!(
+                    matches!(out, RunOutcome::Cancelled { .. }),
+                    "{name}: {out:?}"
+                );
             }
             "tool_timeout" => {
                 let delay_ms = sc["tool"]["delay_ms"].as_u64().unwrap();

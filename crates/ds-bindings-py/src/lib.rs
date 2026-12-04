@@ -4,8 +4,9 @@ use std::path::Path;
 use ds_kernel::{KernelInput, KernelSnapshot, RunConfig, RunKernel, RunPhase, StepOutput};
 use ds_runtime::blob::{BlobStore, LocalFsBlobStore};
 use ds_runtime::host_plan::{
-    compute_step_digest, derive_wakeup_run_id, merge_outbox_policy, plan_approval_resolution,
-    plan_wakeup, PartialOutboxPolicy, PlanApprovalInput, PlanWakeupInput, StepDigestInput,
+    PartialOutboxPolicy, PlanApprovalInput, PlanWakeupInput, StepDigestInput, compute_step_digest,
+    derive_wakeup_run_id, merge_outbox_policy, plan_approval_resolution, plan_wakeup,
+    resolve_inbox_trigger_trust,
 };
 #[cfg(feature = "sqlite")]
 use ds_runtime::markdown::{load_skills_from_dir, sync_memory_dir_to_store};
@@ -15,9 +16,9 @@ use ds_runtime::store::AgentStore;
 use ds_runtime::{
     AckWakeupCmd, AcquireGroupSlotCmd, AuditEventInput, BeginToolEffectCmd, ClaimOutboxCmd,
     ClaimReadyWakeupCmd, ClaimWakeupCmd, CommitSuspensionCmd, CompleteRunCmd, CreateRunCmd,
-    CreateRunGroupCmd, EnqueueOutboxCmd, FinishToolEffectCmd, ListToolEffectsCmd, MarkOutboxDeliveredCmd,
-    MarkOutboxFailedCmd, MemorySlot, NackWakeupCmd, PushInboxCmd, RenewLeaseCmd,
-    SaveRunCheckpointCmd, UpsertMemoryCmd, UpsertSkillCmd, UpsertTimerCmd,
+    CreateRunGroupCmd, EnqueueOutboxCmd, FinishToolEffectCmd, ListToolEffectsCmd,
+    MarkOutboxDeliveredCmd, MarkOutboxFailedCmd, MemorySlot, NackWakeupCmd, PushInboxCmd,
+    RenewLeaseCmd, SaveRunCheckpointCmd, UpsertMemoryCmd, UpsertSkillCmd, UpsertTimerCmd,
 };
 #[cfg(feature = "sqlite")]
 use ds_store_sqlite::SqliteAgentStore;
@@ -160,6 +161,14 @@ fn host_compute_step_digest(input_json: &str) -> PyResult<String> {
     Ok(compute_step_digest(input))
 }
 
+#[pyfunction]
+#[pyo3(signature = (source, explicit=None))]
+fn host_resolve_inbox_trigger_trust(source: &str, explicit: Option<&str>) -> PyResult<String> {
+    resolve_inbox_trigger_trust(source, explicit)
+        .map(str::to_string)
+        .map_err(to_py_err)
+}
+
 #[cfg(feature = "sqlite")]
 #[pyclass]
 pub struct NativeRuntimeStore {
@@ -262,9 +271,18 @@ impl NativeRuntimeStore {
         serde_json::to_string(&res).map_err(to_py_err)
     }
 
-    fn poll_due_timers(&self, py: Python<'_>, now_ms: u64) -> PyResult<String> {
+    #[pyo3(signature = (now_ms, tenant_id=None))]
+    fn poll_due_timers(
+        &self,
+        py: Python<'_>,
+        now_ms: u64,
+        tenant_id: Option<&str>,
+    ) -> PyResult<String> {
         let res = py
-            .allow_threads(|| self.inner.poll_due_timers(now_ms))
+            .allow_threads(|| match tenant_id {
+                Some(tid) => self.inner.poll_due_timers_for_tenant(tid, now_ms),
+                None => self.inner.poll_due_timers(now_ms),
+            })
             .map_err(to_py_err)?;
         serde_json::to_string(&res).map_err(to_py_err)
     }
@@ -277,7 +295,12 @@ impl NativeRuntimeStore {
         serde_json::to_string(&res).map_err(to_py_err)
     }
 
-    fn get_run_group(&self, py: Python<'_>, tenant_id: &str, group_id: &str) -> PyResult<Option<String>> {
+    fn get_run_group(
+        &self,
+        py: Python<'_>,
+        tenant_id: &str,
+        group_id: &str,
+    ) -> PyResult<Option<String>> {
         match py
             .allow_threads(|| self.inner.get_run_group(tenant_id, group_id))
             .map_err(to_py_err)?
@@ -303,8 +326,11 @@ impl NativeRuntimeStore {
         reason: &str,
         now_ms: u64,
     ) -> PyResult<usize> {
-        py.allow_threads(|| self.inner.cancel_run_group(tenant_id, group_id, reason, now_ms))
-            .map_err(to_py_err)
+        py.allow_threads(|| {
+            self.inner
+                .cancel_run_group(tenant_id, group_id, reason, now_ms)
+        })
+        .map_err(to_py_err)
     }
 
     fn create_run(&self, py: Python<'_>, cmd_json: &str) -> PyResult<()> {
@@ -355,9 +381,18 @@ impl NativeRuntimeStore {
         }
     }
 
-    fn poll_expired_suspensions(&self, py: Python<'_>, now_ms: u64) -> PyResult<String> {
+    #[pyo3(signature = (now_ms, tenant_id=None))]
+    fn poll_expired_suspensions(
+        &self,
+        py: Python<'_>,
+        now_ms: u64,
+        tenant_id: Option<&str>,
+    ) -> PyResult<String> {
         let res = py
-            .allow_threads(|| self.inner.poll_expired_suspensions(now_ms))
+            .allow_threads(|| match tenant_id {
+                Some(tid) => self.inner.poll_expired_suspensions_for_tenant(tid, now_ms),
+                None => self.inner.poll_expired_suspensions(now_ms),
+            })
             .map_err(to_py_err)?;
         serde_json::to_string(&res).map_err(to_py_err)
     }
@@ -449,7 +484,12 @@ impl NativeRuntimeStore {
         }
     }
 
-    fn list_memory_index(&self, py: Python<'_>, tenant_id: &str, agent_id: &str) -> PyResult<String> {
+    fn list_memory_index(
+        &self,
+        py: Python<'_>,
+        tenant_id: &str,
+        agent_id: &str,
+    ) -> PyResult<String> {
         let res = py
             .allow_threads(|| self.inner.list_memory_index(tenant_id, agent_id))
             .map_err(to_py_err)?;
@@ -483,7 +523,10 @@ impl NativeRuntimeStore {
             None => None,
         };
         let res = py
-            .allow_threads(|| self.inner.list_memory_documents(tenant_id, agent_id, parsed))
+            .allow_threads(|| {
+                self.inner
+                    .list_memory_documents(tenant_id, agent_id, parsed)
+            })
             .map_err(to_py_err)?;
         serde_json::to_string(&res).map_err(to_py_err)
     }
@@ -496,7 +539,12 @@ impl NativeRuntimeStore {
         serde_json::to_string(&res).map_err(to_py_err)
     }
 
-    fn list_skill_catalog(&self, py: Python<'_>, tenant_id: &str, agent_id: &str) -> PyResult<String> {
+    fn list_skill_catalog(
+        &self,
+        py: Python<'_>,
+        tenant_id: &str,
+        agent_id: &str,
+    ) -> PyResult<String> {
         let res = py
             .allow_threads(|| self.inner.list_skill_catalog(tenant_id, agent_id))
             .map_err(to_py_err)?;
@@ -548,7 +596,13 @@ impl NativeRuntimeStore {
         now_ms: u64,
     ) -> PyResult<usize> {
         py.allow_threads(|| {
-            sync_memory_dir_to_store(&self.inner, tenant_id, agent_id, Path::new(dir_path), now_ms)
+            sync_memory_dir_to_store(
+                &self.inner,
+                tenant_id,
+                agent_id,
+                Path::new(dir_path),
+                now_ms,
+            )
         })
         .map_err(to_py_err)
     }
@@ -562,7 +616,13 @@ impl NativeRuntimeStore {
         now_ms: u64,
     ) -> PyResult<usize> {
         py.allow_threads(|| {
-            load_skills_from_dir(&self.inner, tenant_id, scope_id, Path::new(dir_path), now_ms)
+            load_skills_from_dir(
+                &self.inner,
+                tenant_id,
+                scope_id,
+                Path::new(dir_path),
+                now_ms,
+            )
         })
         .map_err(to_py_err)
     }
@@ -620,6 +680,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(host_plan_approval, m)?)?;
     m.add_function(wrap_pyfunction!(host_merge_outbox_policy, m)?)?;
     m.add_function(wrap_pyfunction!(host_compute_step_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(host_resolve_inbox_trigger_trust, m)?)?;
     m.add_function(wrap_pyfunction!(count_tokens, m)?)?;
     Ok(())
 }

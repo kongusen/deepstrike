@@ -64,9 +64,9 @@ pub fn parse_blob_ref(blob_ref: &str) -> Result<(&str, &str), RuntimeError> {
     let rest = blob_ref.strip_prefix("blob://").ok_or_else(|| {
         RuntimeError::InvalidInput(format!("blob_ref must start with 'blob://': {blob_ref}"))
     })?;
-    let (tenant, sha) = rest.split_once('/').ok_or_else(|| {
-        RuntimeError::InvalidInput(format!("malformed blob_ref '{blob_ref}'"))
-    })?;
+    let (tenant, sha) = rest
+        .split_once('/')
+        .ok_or_else(|| RuntimeError::InvalidInput(format!("malformed blob_ref '{blob_ref}'")))?;
     validate_segment(tenant, "tenant_id")?;
     validate_segment(sha, "sha256")?;
     if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -126,7 +126,9 @@ impl BlobStore for LocalFsBlobStore {
         let (tenant, sha) = parse_blob_ref(blob_ref)?;
         let path = self.path_for(tenant, sha);
         if !path.exists() {
-            return Err(RuntimeError::NotFound(format!("blob not found: {blob_ref}")));
+            return Err(RuntimeError::NotFound(format!(
+                "blob not found: {blob_ref}"
+            )));
         }
         let mut f = File::open(&path)?;
         let total_bytes = f.metadata()?.len();

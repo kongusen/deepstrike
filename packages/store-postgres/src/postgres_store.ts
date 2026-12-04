@@ -5,8 +5,10 @@
 // this store takes row locks (FOR UPDATE, SKIP LOCKED) or an advisory lock instead.
 import { createHash, randomUUID } from "node:crypto";
 import {
+  countTokens,
   hostCronNextFireAfter,
   hostDecideOutbox,
+  hostResolveInboxTriggerTrust,
   hostScanMemoryDir,
   hostScanSkillsDir,
   type AgentStore,
@@ -83,6 +85,9 @@ export interface TimerLimits {
 }
 
 export const DEFAULT_TIMER_LIMITS: TimerLimits = { max_active_followups: 20, min_followup_delay_ms: 60_000 };
+export const DEFAULT_MAX_COALESCED_EVENTS = 64;
+export const DEFAULT_MAX_COALESCED_BYTES = 65_536;
+export const DEFAULT_MAX_COALESCED_TOKENS = 16_384;
 
 const fencing = (detail: string) =>
   new StaleLeaseError(`fencing rejected: lease generation mismatch or lease expired (${detail})`);
@@ -141,7 +146,7 @@ function dayKeyUtc(tsMs: number): string {
 }
 
 function mapInboxRow(r: Record<string, unknown>): InboxEventRecord {
-  return {
+  const rec: Record<string, unknown> = {
     id: String(r.id),
     tenant_id: String(r.tenant_id),
     agent_id: String(r.agent_id),
@@ -156,7 +161,10 @@ function mapInboxRow(r: Record<string, unknown>): InboxEventRecord {
     max_attempts: num(r.max_attempts),
     available_at_ms: num(r.available_at),
     created_at_ms: num(r.created_at),
-  } as unknown as InboxEventRecord;
+  };
+  const trust = optStr(r.trigger_trust);
+  if (trust !== null) rec.trigger_trust = trust;
+  return rec as unknown as InboxEventRecord;
 }
 
 function mapTimerRow(r: Record<string, unknown>): Record<string, unknown> {
@@ -255,7 +263,7 @@ function mapSkillRow(r: Record<string, unknown>): Record<string, unknown> {
   };
 }
 
-const INBOX_COLS = `id, tenant_id, agent_id, source, kind, dedupe_key, coalesce_key, payload_json, priority,
+const INBOX_COLS = `id, tenant_id, agent_id, source, kind, trigger_trust, dedupe_key, coalesce_key, payload_json, priority,
   status, attempts, max_attempts, available_at, created_at`;
 const TIMER_COLS = `id, tenant_id, agent_id, kind, name, cron_expr, timezone, next_fire_at, payload_json,
   missed_policy, enabled, created_by, created_at, updated_at`;
@@ -331,6 +339,7 @@ interface UpsertMemoryCmd {
   source_run_id?: string | null;
   updated_by: string;
   expected_revision?: number | null;
+  lease?: LeaseToken | null;
   now_ms: number;
 }
 
@@ -412,6 +421,7 @@ export class PostgresAgentStore implements AgentStore {
     const workerId = String(row.worker_id);
     const generation = num(row.generation);
     const expiresAt = num(row.lease_expires_at);
+    if (expiresAt === 0) throw fencing("no active lease found for agent");
     if (workerId !== lease.worker_id || generation !== Number(lease.generation)) {
       throw fencing(
         `expected worker='${lease.worker_id}' gen=${lease.generation}, found worker='${workerId}' gen=${generation}`,
@@ -420,12 +430,18 @@ export class PostgresAgentStore implements AgentStore {
     if (expiresAt <= nowMs) throw fencing(`lease expired at ${expiresAt} <= ${nowMs}`);
   }
 
-  private async deleteLease(client: PgClientLike, lease: LeaseToken): Promise<void> {
-    await client.query("DELETE FROM agent_leases WHERE tenant_id = $1 AND agent_id = $2 AND generation = $3", [
-      lease.tenant_id,
-      lease.agent_id,
-      lease.generation,
-    ]);
+  /** Marks a lease released (`lease_expires_at = 0`) while keeping `generation` monotonic. */
+  private async releaseLease(
+    client: PgClientLike,
+    tenantId: string,
+    agentId: string,
+    generation: number,
+    nowMs: number,
+  ): Promise<void> {
+    await client.query(
+      "UPDATE agent_leases SET lease_expires_at = 0, updated_at = $1 WHERE tenant_id = $2 AND agent_id = $3 AND generation = $4",
+      [nowMs, tenantId, agentId, generation],
+    );
   }
 
   private async notifyWakeup(client: PgClientLike, tenantId: string, agentId: string, eventId: string): Promise<void> {
@@ -463,45 +479,71 @@ export class PostgresAgentStore implements AgentStore {
 
   // ── Inbox and leases ──────────────────────────────────────────────────────
 
-  async pushInbox(cmd: Parameters<AgentStore["pushInbox"]>[0]) {
+  private async insertInboxTx(
+    client: PgClientLike,
+    cmd: Parameters<AgentStore["pushInbox"]>[0],
+  ): Promise<{ event_id: string; deduplicated: boolean }> {
+    let resolvedTrust: string;
+    try {
+      resolvedTrust = hostResolveInboxTriggerTrust(cmd.source, cmd.trigger_trust ?? null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new StoreError(msg, "invalid_input");
+    }
     const eventId = randomUUID();
-    return this.withTx(async (client) => {
-      const ins = await client.query(
-        `INSERT INTO inbox_events (
-           id, tenant_id, agent_id, source, kind, dedupe_key, coalesce_key,
-           priority, payload_json, status, max_attempts, available_at, created_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,'pending',$10,$11,$12)
-         ON CONFLICT (tenant_id, agent_id, dedupe_key) DO NOTHING
-         RETURNING id`,
-        [
-          eventId,
-          cmd.tenant_id,
-          cmd.agent_id,
-          cmd.source,
-          cmd.kind,
-          cmd.dedupe_key ?? null,
-          cmd.coalesce_key ?? null,
-          cmd.priority ?? 50,
-          JSON.stringify(cmd.payload_json ?? null),
-          cmd.max_attempts ?? 5,
-          cmd.available_at_ms,
-          cmd.now_ms,
-        ],
+    const ins = await client.query(
+      `INSERT INTO inbox_events (
+         id, tenant_id, agent_id, source, kind, trigger_trust, dedupe_key, coalesce_key,
+         priority, payload_json, status, max_attempts, available_at, created_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,'pending',$11,$12,$13)
+       ON CONFLICT (tenant_id, agent_id, dedupe_key) DO NOTHING
+       RETURNING id`,
+      [
+        eventId,
+        cmd.tenant_id,
+        cmd.agent_id,
+        cmd.source,
+        cmd.kind,
+        resolvedTrust,
+        cmd.dedupe_key ?? null,
+        cmd.coalesce_key ?? null,
+        cmd.priority ?? 50,
+        JSON.stringify(cmd.payload_json ?? null),
+        cmd.max_attempts ?? 5,
+        cmd.available_at_ms,
+        cmd.now_ms,
+      ],
+    );
+    if (ins.rows.length === 0 && cmd.dedupe_key != null) {
+      const existing = await client.query<{ id: string }>(
+        "SELECT id FROM inbox_events WHERE tenant_id = $1 AND agent_id = $2 AND dedupe_key = $3",
+        [cmd.tenant_id, cmd.agent_id, cmd.dedupe_key],
       );
-      if (ins.rows.length === 0 && cmd.dedupe_key != null) {
-        const existing = await client.query<{ id: string }>(
-          "SELECT id FROM inbox_events WHERE tenant_id = $1 AND agent_id = $2 AND dedupe_key = $3",
-          [cmd.tenant_id, cmd.agent_id, cmd.dedupe_key],
-        );
-        if (existing.rows[0]) return { event_id: String(existing.rows[0].id), deduplicated: true };
-      }
-      if (ins.rows.length > 0) await this.notifyWakeup(client, cmd.tenant_id, cmd.agent_id, eventId);
-      return { event_id: eventId, deduplicated: false };
-    });
+      if (existing.rows[0]) return { event_id: String(existing.rows[0].id), deduplicated: true };
+    }
+    if (ins.rows.length > 0) await this.notifyWakeup(client, cmd.tenant_id, cmd.agent_id, eventId);
+    return { event_id: eventId, deduplicated: false };
+  }
+
+  async pushInbox(cmd: Parameters<AgentStore["pushInbox"]>[0]) {
+    return this.withTx((client) => this.insertInboxTx(client, cmd));
   }
 
   async claimNextWakeup(cmd: Parameters<AgentStore["claimNextWakeup"]>[0]): Promise<WakeupBatch | null> {
     if (!(Number(cmd.lease_ms) > 0)) throw invalid("lease_ms must be > 0");
+    if (cmd.max_coalesced_events !== undefined && !(Number(cmd.max_coalesced_events) >= 1)) {
+      throw invalid("max_coalesced_events must be >= 1");
+    }
+    if (cmd.max_coalesced_bytes !== undefined && !(Number(cmd.max_coalesced_bytes) >= 1)) {
+      throw invalid("max_coalesced_bytes must be >= 1");
+    }
+    if (cmd.max_coalesced_tokens !== undefined && !(Number(cmd.max_coalesced_tokens) >= 1)) {
+      throw invalid("max_coalesced_tokens must be >= 1");
+    }
+    const maxEvents = cmd.max_coalesced_events ?? DEFAULT_MAX_COALESCED_EVENTS;
+    const maxBytes = cmd.max_coalesced_bytes ?? DEFAULT_MAX_COALESCED_BYTES;
+    const maxTokens = cmd.max_coalesced_tokens ?? DEFAULT_MAX_COALESCED_TOKENS;
+
     return this.withTx(async (client) => {
       const cur = await client.query<Record<string, unknown>>(
         "SELECT generation, lease_expires_at FROM agent_leases WHERE tenant_id = $1 AND agent_id = $2 FOR UPDATE",
@@ -554,25 +596,37 @@ export class PostgresAgentStore implements AgentStore {
         [cmd.tenant_id, cmd.agent_id, cmd.now_ms],
       );
       if (primaryRes.rows.length === 0) {
-        await client.query("DELETE FROM agent_leases WHERE tenant_id = $1 AND agent_id = $2 AND generation = $3", [
-          cmd.tenant_id,
-          cmd.agent_id,
-          newGen,
-        ]);
+        await this.releaseLease(client, cmd.tenant_id, cmd.agent_id, newGen, cmd.now_ms);
         return null;
       }
       const primary = mapInboxRow(primaryRes.rows[0]);
 
       let coalesced: InboxEventRecord[] = [];
-      if (primary.coalesce_key != null) {
+      if (primary.coalesce_key != null && maxEvents > 1) {
+        const primaryJson = canonicalJson(primary.payload_json);
+        let usedBytes = Buffer.byteLength(primaryJson, "utf8");
+        let usedTokens = countTokens(primaryJson);
+
         const res = await client.query<Record<string, unknown>>(
           `SELECT ${INBOX_COLS} FROM inbox_events
            WHERE tenant_id = $1 AND agent_id = $2 AND status = 'pending'
              AND coalesce_key = $3 AND available_at <= $4 AND id <> $5
-           ORDER BY created_at ASC, seq ASC`,
-          [cmd.tenant_id, cmd.agent_id, primary.coalesce_key, cmd.now_ms, primary.id],
+           ORDER BY created_at ASC, seq ASC
+           LIMIT $6`,
+          [cmd.tenant_id, cmd.agent_id, primary.coalesce_key, cmd.now_ms, primary.id, maxEvents - 1],
         );
-        coalesced = res.rows.map(mapInboxRow);
+        for (const row of res.rows) {
+          const item = mapInboxRow(row);
+          const itemJson = canonicalJson(item.payload_json);
+          const itemBytes = Buffer.byteLength(itemJson, "utf8");
+          const itemTokens = countTokens(itemJson);
+          if (usedBytes + itemBytes > maxBytes || usedTokens + itemTokens > maxTokens) {
+            break;
+          }
+          usedBytes += itemBytes;
+          usedTokens += itemTokens;
+          coalesced.push(item);
+        }
       }
 
       const ids = [primary.id, ...coalesced.map((e) => e.id)];
@@ -601,8 +655,17 @@ export class PostgresAgentStore implements AgentStore {
   }
 
   async claimNextReadyWakeup(cmd: Parameters<AgentStore["claimNextReadyWakeup"]>[0]): Promise<WakeupBatch | null> {
-    if (cmd.agent_ids.length === 0) return null;
     if (!(Number(cmd.lease_ms) > 0)) throw invalid("lease_ms must be > 0");
+    if (cmd.max_coalesced_events !== undefined && !(Number(cmd.max_coalesced_events) >= 1)) {
+      throw invalid("max_coalesced_events must be >= 1");
+    }
+    if (cmd.max_coalesced_bytes !== undefined && !(Number(cmd.max_coalesced_bytes) >= 1)) {
+      throw invalid("max_coalesced_bytes must be >= 1");
+    }
+    if (cmd.max_coalesced_tokens !== undefined && !(Number(cmd.max_coalesced_tokens) >= 1)) {
+      throw invalid("max_coalesced_tokens must be >= 1");
+    }
+    if (cmd.agent_ids.length === 0) return null;
     for (let i = 0; i < cmd.agent_ids.length; i++) {
       const picked = await this.pool.query<{ agent_id: string }>(
         `SELECT i.agent_id
@@ -626,6 +689,9 @@ export class PostgresAgentStore implements AgentStore {
         worker_id: cmd.worker_id,
         lease_ms: cmd.lease_ms,
         now_ms: cmd.now_ms,
+        ...(cmd.max_coalesced_events !== undefined ? { max_coalesced_events: cmd.max_coalesced_events } : {}),
+        ...(cmd.max_coalesced_bytes !== undefined ? { max_coalesced_bytes: cmd.max_coalesced_bytes } : {}),
+        ...(cmd.max_coalesced_tokens !== undefined ? { max_coalesced_tokens: cmd.max_coalesced_tokens } : {}),
       });
       if (batch) return batch;
     }
@@ -655,7 +721,7 @@ export class PostgresAgentStore implements AgentStore {
           [cmd.now_ms, cmd.lease.tenant_id, cmd.lease.agent_id, cmd.lease.generation, cmd.event_ids],
         );
       }
-      if (cmd.release_lease) await this.deleteLease(client, cmd.lease);
+      if (cmd.release_lease) await this.releaseLease(client, cmd.lease.tenant_id, cmd.lease.agent_id, cmd.lease.generation, cmd.now_ms);
     });
   }
 
@@ -682,7 +748,7 @@ export class PostgresAgentStore implements AgentStore {
           ],
         );
       }
-      if (cmd.release_lease) await this.deleteLease(client, cmd.lease);
+      if (cmd.release_lease) await this.releaseLease(client, cmd.lease.tenant_id, cmd.lease.agent_id, cmd.lease.generation, cmd.now_ms);
     });
   }
 
@@ -776,13 +842,17 @@ export class PostgresAgentStore implements AgentStore {
     return res.rows.map(mapTimerRow);
   }
 
-  async pollDueTimers(nowMs: number) {
+  async pollDueTimers(nowMs: number, tenantId?: string) {
     return this.withTx(async (client) => {
       const due = await client.query<Record<string, unknown>>(
-        `SELECT ${TIMER_COLS} FROM timers WHERE enabled AND next_fire_at <= $1
-         ORDER BY next_fire_at ASC, created_at ASC, name COLLATE "C" ASC
-         FOR UPDATE SKIP LOCKED`,
-        [nowMs],
+        tenantId !== undefined
+          ? `SELECT ${TIMER_COLS} FROM timers WHERE enabled AND next_fire_at <= $1 AND tenant_id = $2
+             ORDER BY next_fire_at ASC, created_at ASC, name COLLATE "C" ASC
+             FOR UPDATE SKIP LOCKED`
+          : `SELECT ${TIMER_COLS} FROM timers WHERE enabled AND next_fire_at <= $1
+             ORDER BY next_fire_at ASC, created_at ASC, name COLLATE "C" ASC
+             FOR UPDATE SKIP LOCKED`,
+        tenantId !== undefined ? [nowMs, tenantId] : [nowMs],
       );
       const fired: Array<Record<string, unknown>> = [];
       for (const row of due.rows) {
@@ -794,9 +864,9 @@ export class PostgresAgentStore implements AgentStore {
         const evtId = randomUUID();
         const ins = await client.query(
           `INSERT INTO inbox_events (
-             id, tenant_id, agent_id, source, kind, dedupe_key, coalesce_key,
+             id, tenant_id, agent_id, source, kind, trigger_trust, dedupe_key, coalesce_key,
              priority, payload_json, status, max_attempts, available_at, created_at
-           ) VALUES ($1,$2,$3,'timer','timer_fired',$4,$5,60,$6::jsonb,'pending',5,$7,$7)
+           ) VALUES ($1,$2,$3,'timer','timer_fired','trusted',$4,$5,60,$6::jsonb,'pending',5,$7,$7)
            ON CONFLICT (tenant_id, agent_id, dedupe_key) DO NOTHING
            RETURNING id`,
           [
@@ -1008,12 +1078,20 @@ export class PostgresAgentStore implements AgentStore {
     const encodedSnapshot = this.codec.encode(Buffer.from(JSON.stringify(cmd.snapshot), "utf8"));
     await this.withTx(async (client) => {
       if (cmd.lease) await this.verifyLease(client, cmd.lease, cmd.now_ms);
+      const prev = await client.query<{ status: string }>(
+        "SELECT status FROM runs_and_suspensions WHERE tenant_id = $1 AND run_id = $2 FOR UPDATE",
+        [cmd.tenant_id, cmd.run_id],
+      );
+      const existingStatus = prev.rows[0]?.status;
+      if (existingStatus === "completed" || existingStatus === "failed" || existingStatus === "cancelled") {
+        throw revisionConflict(`run '${cmd.run_id}' is already in terminal state '${existingStatus}'`);
+      }
       // Upsert: `runAgent` never calls `createRun`, so its run has no row until it first suspends.
       await client.query(
         `INSERT INTO runs_and_suspensions (
            tenant_id, run_id, agent_id, status, suspension_id, suspension_kind, suspension_meta_json,
-           suspension_expires_at, snapshot_schema_ver, snapshot_blob, created_at, updated_at
-         ) VALUES ($1,$2,$3,'suspended',$4,$5,$6::jsonb,$7,$8,$9,$10,$10)
+           suspension_expires_at, snapshot_schema_ver, snapshot_blob, tainted, created_at, updated_at
+         ) VALUES ($1,$2,$3,'suspended',$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$11)
          ON CONFLICT (tenant_id, run_id) DO UPDATE SET
            status = 'suspended',
            suspension_id = EXCLUDED.suspension_id,
@@ -1022,6 +1100,7 @@ export class PostgresAgentStore implements AgentStore {
            suspension_expires_at = EXCLUDED.suspension_expires_at,
            snapshot_schema_ver = EXCLUDED.snapshot_schema_ver,
            snapshot_blob = EXCLUDED.snapshot_blob,
+           tainted = runs_and_suspensions.tainted OR EXCLUDED.tainted,
            updated_at = EXCLUDED.updated_at`,
         [
           cmd.tenant_id,
@@ -1033,6 +1112,7 @@ export class PostgresAgentStore implements AgentStore {
           cmd.expires_at_ms ?? null,
           snapshot?.schema_version ?? 1,
           encodedSnapshot,
+          Boolean((cmd as { tainted?: unknown }).tainted),
           cmd.now_ms,
         ],
       );
@@ -1067,6 +1147,12 @@ export class PostgresAgentStore implements AgentStore {
         cmd.tenant_id,
         cmd.run_id,
       ]);
+      for (const ev of cmd.follow_up_inbox_events ?? []) {
+        if (ev.tenant_id !== cmd.tenant_id) {
+          throw invalid("follow_up_inbox_events tenant_id mismatch");
+        }
+        await this.insertInboxTx(client, ev);
+      }
       await this.insertAudit(client, {
         tenant_id: cmd.tenant_id,
         agent_id: cmd.agent_id,
@@ -1077,7 +1163,7 @@ export class PostgresAgentStore implements AgentStore {
         kind: "run_suspended",
         payload_json: { suspension_id: cmd.suspension_id, suspension_kind: kindName },
       });
-      if (cmd.lease) await this.deleteLease(client, cmd.lease);
+      if (cmd.lease) await this.releaseLease(client, cmd.lease.tenant_id, cmd.lease.agent_id, cmd.lease.generation, cmd.now_ms);
     });
   }
 
@@ -1104,24 +1190,31 @@ export class PostgresAgentStore implements AgentStore {
     };
   }
 
-  async pollExpiredSuspensions(nowMs: number) {
+  async pollExpiredSuspensions(nowMs: number, tenantId?: string) {
     return this.withTx(async (client) => {
       const due = await client.query<Record<string, unknown>>(
-        `SELECT tenant_id, run_id, agent_id, suspension_id
-         FROM runs_and_suspensions
-         WHERE status = 'suspended' AND suspension_expires_at IS NOT NULL AND suspension_expires_at <= $1
-         ORDER BY suspension_expires_at ASC, created_at ASC, run_id COLLATE "C" ASC
-         FOR UPDATE SKIP LOCKED`,
-        [nowMs],
+        tenantId !== undefined
+          ? `SELECT tenant_id, run_id, agent_id, suspension_id
+             FROM runs_and_suspensions
+             WHERE status = 'suspended' AND suspension_expires_at IS NOT NULL AND suspension_expires_at <= $1
+               AND tenant_id = $2
+             ORDER BY suspension_expires_at ASC, created_at ASC, run_id COLLATE "C" ASC
+             FOR UPDATE SKIP LOCKED`
+          : `SELECT tenant_id, run_id, agent_id, suspension_id
+             FROM runs_and_suspensions
+             WHERE status = 'suspended' AND suspension_expires_at IS NOT NULL AND suspension_expires_at <= $1
+             ORDER BY suspension_expires_at ASC, created_at ASC, run_id COLLATE "C" ASC
+             FOR UPDATE SKIP LOCKED`,
+        tenantId !== undefined ? [nowMs, tenantId] : [nowMs],
       );
       const out: Array<Record<string, unknown>> = [];
       for (const s of due.rows) {
         const evtId = randomUUID();
         const ins = await client.query(
           `INSERT INTO inbox_events (
-             id, tenant_id, agent_id, source, kind, dedupe_key,
+             id, tenant_id, agent_id, source, kind, trigger_trust, dedupe_key,
              priority, payload_json, status, max_attempts, available_at, created_at
-           ) VALUES ($1,$2,$3,'timer','suspension_resolved',$4,80,$5::jsonb,'pending',5,$6,$6)
+           ) VALUES ($1,$2,$3,'timer','suspension_resolved','trusted',$4,80,$5::jsonb,'pending',5,$6,$6)
            ON CONFLICT (tenant_id, agent_id, dedupe_key) DO NOTHING
            RETURNING id`,
           [
@@ -1155,6 +1248,9 @@ export class PostgresAgentStore implements AgentStore {
   }
 
   async completeRun(cmd: Parameters<AgentStore["completeRun"]>[0]): Promise<void> {
+    if (!Number.isFinite(cmd.cost_used_usd) || cmd.cost_used_usd < 0) {
+      throw invalid("cost_used_usd must be finite and >= 0");
+    }
     await this.withTx(async (client) => {
       if (cmd.lease) await this.verifyLease(client, cmd.lease, cmd.now_ms);
       const prev = await client.query<{ group_id: string | null; status: string }>(
@@ -1162,9 +1258,9 @@ export class PostgresAgentStore implements AgentStore {
         [cmd.tenant_id, cmd.run_id],
       );
       const row = prev.rows[0];
-      if (row) {
+      if (row && (row.status === "running" || row.status === "suspended")) {
         await client.query(
-          `UPDATE runs_and_suspensions SET status = $1, output_json = $2::jsonb, updated_at = $3
+          `UPDATE runs_and_suspensions SET status = $1, output_json = $2::jsonb, suspension_expires_at = NULL, updated_at = $3
            WHERE tenant_id = $4 AND run_id = $5`,
           [cmd.status, JSON.stringify(cmd.output_json ?? null), cmd.now_ms, cmd.tenant_id, cmd.run_id],
         );
@@ -1185,7 +1281,13 @@ export class PostgresAgentStore implements AgentStore {
         );
       }
       await this.ackInbox(client, cmd.tenant_id, cmd.acked_inbox_ids ?? [], cmd.now_ms);
-      if (cmd.lease) await this.deleteLease(client, cmd.lease);
+      for (const ev of cmd.follow_up_inbox_events ?? []) {
+        if (ev.tenant_id !== cmd.tenant_id) {
+          throw invalid("follow_up_inbox_events tenant_id mismatch");
+        }
+        await this.insertInboxTx(client, ev);
+      }
+      if (cmd.lease) await this.releaseLease(client, cmd.lease.tenant_id, cmd.lease.agent_id, cmd.lease.generation, cmd.now_ms);
     });
   }
 
@@ -1194,12 +1296,20 @@ export class PostgresAgentStore implements AgentStore {
     const encodedSnapshot = this.codec.encode(Buffer.from(JSON.stringify(cmd.snapshot), "utf8"));
     await this.withTx(async (client) => {
       if (cmd.lease) await this.verifyLease(client, cmd.lease, cmd.now_ms);
+      const prev = await client.query<{ status: string }>(
+        "SELECT status FROM runs_and_suspensions WHERE tenant_id = $1 AND run_id = $2 FOR UPDATE",
+        [cmd.tenant_id, cmd.run_id],
+      );
+      const existingStatus = prev.rows[0]?.status;
+      if (existingStatus === "completed" || existingStatus === "failed" || existingStatus === "cancelled") {
+        throw revisionConflict(`run '${cmd.run_id}' is already in terminal state '${existingStatus}'`);
+      }
       await client.query(
         `INSERT INTO run_checkpoints (
            tenant_id, run_id, agent_id, tainted, snapshot_schema_ver, snapshot_blob, created_at, updated_at
          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$7)
          ON CONFLICT (tenant_id, run_id) DO UPDATE SET
-           tainted = EXCLUDED.tainted,
+           tainted = run_checkpoints.tainted OR EXCLUDED.tainted,
            snapshot_schema_ver = EXCLUDED.snapshot_schema_ver,
            snapshot_blob = EXCLUDED.snapshot_blob,
            updated_at = EXCLUDED.updated_at`,
@@ -1212,6 +1322,15 @@ export class PostgresAgentStore implements AgentStore {
           encodedSnapshot,
           cmd.now_ms,
         ],
+      );
+      await client.query(
+        `UPDATE runs_and_suspensions
+         SET status = CASE WHEN status = 'suspended' THEN 'running' ELSE status END,
+             suspension_expires_at = NULL,
+             tainted = tainted OR $4,
+             updated_at = $1
+         WHERE tenant_id = $2 AND run_id = $3`,
+        [cmd.now_ms, cmd.tenant_id, cmd.run_id, Boolean(cmd.tainted)],
       );
     });
   }
@@ -1252,12 +1371,19 @@ export class PostgresAgentStore implements AgentStore {
       if (ins.rows.length > 0) return { status: "proceed" };
 
       const res = await client.query<Record<string, unknown>>(
-        `SELECT status, result_envelope_json, tool_name, created_at FROM tool_effect_journal
+        `SELECT status, result_envelope_json, tool_name, args_sha256, created_at FROM tool_effect_journal
          WHERE tenant_id = $1 AND run_id = $2 AND call_id = $3 FOR UPDATE`,
         [cmd.tenant_id, cmd.run_id, cmd.call_id],
       );
       const row = res.rows[0];
       if (!row) throw notFound("tool_effect_journal row vanished");
+      const existingTool = String(row.tool_name);
+      const existingArgsHash = String(row.args_sha256);
+      if (existingTool !== cmd.tool_name || existingArgsHash !== cmd.args_sha256) {
+        throw invalid(
+          `tool effect identity mismatch for call_id '${cmd.call_id}': expected tool '${existingTool}' (${existingArgsHash}), got '${cmd.tool_name}' (${cmd.args_sha256})`,
+        );
+      }
       const status = String(row.status);
       if (status === "committed") {
         const env = row.result_envelope_json;
@@ -1283,17 +1409,30 @@ export class PostgresAgentStore implements AgentStore {
   }
 
   async finishToolEffect(cmd: Parameters<AgentStore["finishToolEffect"]>[0]): Promise<void> {
-    if (cmd.status !== "committed" && cmd.status !== "failed" && (cmd.status as string) !== "intent") {
+    if (cmd.status !== "committed" && cmd.status !== "failed") {
+      if ((cmd.status as string) === "intent") {
+        throw invalid("cannot transition tool effect back to intent");
+      }
       throw invalid(`invalid tool effect status '${String(cmd.status)}'`);
     }
     await this.withTx(async (client) => {
       if (cmd.lease) await this.verifyLease(client, cmd.lease, cmd.now_ms);
-      const res = await client.query(
+      const cur = await client.query<Record<string, unknown>>(
+        `SELECT status, result_envelope_json FROM tool_effect_journal
+         WHERE tenant_id = $1 AND run_id = $2 AND call_id = $3 FOR UPDATE`,
+        [cmd.tenant_id, cmd.run_id, cmd.call_id],
+      );
+      const row = cur.rows[0];
+      if (!row) throw notFound(`tool effect '${cmd.run_id}:${cmd.call_id}' not found`);
+      const curStatus = String(row.status);
+      if (curStatus === "committed" || (curStatus === "failed" && row.result_envelope_json != null)) {
+        throw revisionConflict(`tool effect '${cmd.run_id}:${cmd.call_id}' is already in terminal state '${curStatus}'`);
+      }
+      await client.query(
         `UPDATE tool_effect_journal SET status = $1, result_envelope_json = $2::jsonb, updated_at = $3
          WHERE tenant_id = $4 AND run_id = $5 AND call_id = $6`,
         [cmd.status, jsonParam(cmd.result_envelope_json), cmd.now_ms, cmd.tenant_id, cmd.run_id, cmd.call_id],
       );
-      if ((res.rowCount ?? 0) === 0) throw notFound(`tool effect '${cmd.run_id}:${cmd.call_id}' not found`);
     });
   }
 
@@ -1417,6 +1556,9 @@ export class PostgresAgentStore implements AgentStore {
   }
 
   async claimDueOutbox(cmd: ClaimOutboxCmd): Promise<OutboxMessageRecord[]> {
+    if (cmd.claim_ttl_ms !== undefined && !(Number(cmd.claim_ttl_ms) > 0)) {
+      throw invalid("claim_ttl_ms must be > 0");
+    }
     // A `queued` row is due at `not_before`; a `sending` row keeps its claim expiry there, so a
     // claim whose deliverer died becomes claimable again.
     const claimUntil = cmd.now_ms + (cmd.claim_ttl_ms ?? 60_000);
@@ -1445,12 +1587,17 @@ export class PostgresAgentStore implements AgentStore {
   async markOutboxDelivered(cmd: Parameters<AgentStore["markOutboxDelivered"]>[0]): Promise<void> {
     await this.withTx(async (client) => {
       const res = await client.query<Record<string, unknown>>(
-        `SELECT agent_id, channel, subject, dedupe_key, run_id FROM outbox_messages
+        `SELECT agent_id, channel, subject, dedupe_key, run_id, status FROM outbox_messages
          WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
         [cmd.tenant_id, cmd.message_id],
       );
       const msg = res.rows[0];
       if (!msg) throw notFound(`outbox message '${cmd.message_id}' not found`);
+      const curStatus = String(msg.status);
+      if (curStatus === "sent") return;
+      if (curStatus !== "queued" && curStatus !== "sending") {
+        throw invalid(`outbox message '${cmd.message_id}' cannot be marked delivered from status '${curStatus}'`);
+      }
       await client.query(
         `UPDATE outbox_messages SET status = 'sent', sent_at = $1, attempts = attempts + 1
          WHERE tenant_id = $2 AND id = $3`,
@@ -1524,7 +1671,11 @@ export class PostgresAgentStore implements AgentStore {
     if (cmd.updated_by === "model" && (cmd.slot === "instructions" || cmd.slot === "comms_history")) {
       throw readOnlySlot(`slot '${cmd.slot}' is read-only to the model`);
     }
+    if (cmd.updated_by === "model" && Boolean(cmd.pinned)) {
+      throw readOnlySlot("model cannot set pinned=true on memory documents");
+    }
     return this.withTx(async (client) => {
+      if (cmd.lease) await this.verifyLease(client, cmd.lease, cmd.now_ms);
       const cur = await client.query<{ id: string; revision: string }>(
         `SELECT id, revision FROM memory_documents
          WHERE tenant_id = $1 AND agent_id = $2 AND slot = $3 AND name = $4 AND deleted_at IS NULL

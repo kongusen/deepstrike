@@ -91,7 +91,7 @@ export class SubagentCoordinator {
   public readonly parentRunId: string;
   public readonly parentAgentId: string;
   public readonly depth: number;
-  public readonly tainted: boolean;
+  public tainted: boolean;
 
   private readonly agents = new Map<string, { id: string; spec: AgentSpec }>();
   private readonly children = new Map<string, ChildRunRecord>();
@@ -105,6 +105,7 @@ export class SubagentCoordinator {
   private activeCount = 0;
   private totalStarted = 0;
   private totalTokens = 0;
+  private totalCostUsd = 0;
   private readonly waiters: Array<() => void> = [];
 
   constructor(private readonly opts: SubagentCoordinatorOptions) {
@@ -126,6 +127,11 @@ export class SubagentCoordinator {
   recordParentRequest(req: PreparedRequest): void {
     this.lastParentStateTurn = req.state_turn;
     this.lastParentTurns = req.turns;
+  }
+
+  /** Latch taint monotonically when an already-active run becomes tainted mid-flight (INV-11). */
+  markTainted(): void {
+    this.tainted = true;
   }
 
   /** Drain queued `[SUBAGENT_EVENT]` notices for injection via `pollControl`. */
@@ -189,7 +195,7 @@ export class SubagentCoordinator {
               max_concurrent: Math.max(1, this.delegation.maxConcurrent ?? 4),
               max_spawn_depth: Math.max(1, this.delegation.maxDepth ?? 3),
               max_total_tokens: this.delegation.maxTotalTokens ?? null,
-              max_total_cost_usd: null,
+              max_total_cost_usd: this.delegation.maxTotalCostUsd ?? null,
               tainted: this.tainted,
               now_ms: this.nowFn(),
             });
@@ -332,6 +338,11 @@ export class SubagentCoordinator {
         if (this.delegation.maxTotalTokens !== undefined && this.totalTokens >= this.delegation.maxTotalTokens) {
           record.status = "failed";
           record.error = "max_total_tokens_exceeded";
+          return { status: "error", child_run_id: childRunId, error: record.error };
+        }
+        if (this.delegation.maxTotalCostUsd !== undefined && this.totalCostUsd >= this.delegation.maxTotalCostUsd) {
+          record.status = "failed";
+          record.error = "max_total_cost_usd_exceeded";
           return { status: "error", child_run_id: childRunId, error: record.error };
         }
 
@@ -484,6 +495,11 @@ export class SubagentCoordinator {
 
         const tokensUsed = Number((outcome.usage as { total_tokens?: number } | undefined)?.total_tokens ?? 0);
         this.totalTokens += tokensUsed;
+        const costUsedUsd =
+          this.delegation.estimateCostUsd && outcome.usage
+            ? Math.max(0, Number(this.delegation.estimateCostUsd(outcome.usage) || 0))
+            : 0;
+        this.totalCostUsd += costUsedUsd;
 
         if (this.opts.store && outcome.status !== "suspended") {
           await this.opts.store
@@ -493,7 +509,7 @@ export class SubagentCoordinator {
               status: outcome.status,
               output_json: { output: outcome.output ?? "", reason: outcome.reason },
               tokens_used: tokensUsed,
-              cost_used_usd: 0,
+              cost_used_usd: costUsedUsd,
               lease: null,
               acked_inbox_ids: [],
               now_ms: this.nowFn(),
@@ -833,6 +849,7 @@ export function createSubagentTools(coordinator: SubagentCoordinator): ToolDef[]
     },
     sideEffect: "read_only",
     execute: async (args, ctx) => {
+      if (ctx.tainted) coordinator.markTainted();
       const res = await coordinator.spawn({
         agentId: String(args.agent_id),
         prompt: String(args.prompt),
@@ -860,6 +877,7 @@ export function createSubagentTools(coordinator: SubagentCoordinator): ToolDef[]
     },
     sideEffect: "read_only",
     execute: async (args, ctx) => {
+      if (ctx.tainted) coordinator.markTainted();
       const res = await coordinator.sendToChild({
         childRunId: String(args.child_run_id),
         message: String(args.message),

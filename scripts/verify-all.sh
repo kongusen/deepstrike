@@ -15,11 +15,17 @@ echo "Compiling all TypeScript packages..."
 ./node_modules/.bin/tsc -p packages/workgraph/tsconfig.json
 ./node_modules/.bin/tsc -p benchmarks/tsconfig.json
 
+echo "Checking version sync, formatting, and architecture invariants..."
+node scripts/sync-release-version.mjs --check
+cargo fmt --all -- --check
+node scripts/check-invariants.mjs
+
 echo "Running Rust workspace tests..."
 cargo test --workspace --offline
 cargo test -p deepstrike-tokenizer --features o200k --offline
 cargo test -p deepstrike-tokenizer --no-default-features --offline
 cargo check -p deepstrike-kernel --no-default-features --offline
+cargo check -p deepstrike-runtime --no-default-features --offline
 cargo check -p ds-bindings-node --no-default-features --offline
 cargo check -p ds-bindings-py --no-default-features --offline
 cargo check -p deepstrike-sdk --no-default-features --offline

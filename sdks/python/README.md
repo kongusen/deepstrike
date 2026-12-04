@@ -79,7 +79,7 @@ With a blob store, attachment bytes go to the blob store and runs keep only refe
 
 ## Capabilities
 
-- **Host `AgentRuntime` & Pluggable Storage**: `storage = open_local_storage("./.deepstrike")` + `runtime = create_runtime(store=storage.store, blob_store=storage.blob_store)` + `mounted = runtime.mount(editor)` cleanly decouples stateless `AgentSpec` definitions from `SqliteAgentStore` / `LocalFsBlobStore` lifecycle, plus `durable_flow(...)`.
+- **Host `AgentRuntime` & Pluggable Storage**: `storage = open_local_storage("./.deepstrike")` + `runtime = create_runtime(store=storage.store, blob_store=storage.blob_store)` + `mounted = runtime.mount(editor)` cleanly decouples stateless `AgentSpec` definitions from `SqliteAgentStore` / `LocalFsBlobStore` lifecycle, plus `durable_flow(...)`. Outbox `deliver(msg)` callbacks are **at-least-once** and must be idempotent (key external sends on `msg["id"]` or `msg["dedupe_key"]`).
 - **Execution Security Plane**: `build_isolated_env()`, `McpStdioClient`, `create_sandboxed_exec_tool()`, `EgressPolicyEngine`, `InMemoryCredentialVault`, and fail-closed `create_composite_risk_classifier()`.
 - **Offline Test Suite**:
 

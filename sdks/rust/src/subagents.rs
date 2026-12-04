@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ds_kernel::{
@@ -8,8 +9,7 @@ use ds_kernel::{
     KernelInput, MemoryIndexEntry, RunConfig, SuspensionKind, SuspensionResolution, TurnMessage,
 };
 use ds_runtime::{
-    AcquireGroupSlotCmd, AgentStore, BlobStore, CompleteRunCmd, CreateRunGroupCmd,
-    GroupSlotOutcome,
+    AcquireGroupSlotCmd, AgentStore, BlobStore, CompleteRunCmd, CreateRunGroupCmd, GroupSlotOutcome,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore, watch};
@@ -89,12 +89,16 @@ pub type ChildApprovalFn = Arc<
         + Sync,
 >;
 
+pub type CostEstimatorFn = Arc<dyn Fn(&ds_kernel::BudgetUsage) -> f64 + Send + Sync>;
+
 #[derive(Clone)]
 pub struct DelegationPolicy {
     pub max_concurrent: usize,
     pub max_depth: u32,
     pub max_total_runs: Option<u32>,
     pub max_total_tokens: Option<u64>,
+    pub max_total_cost_usd: Option<f64>,
+    pub estimate_cost_usd: Option<CostEstimatorFn>,
     pub allow_background: bool,
     pub shared_memory_agent_id: Option<String>,
     pub on_child_approval: Option<ChildApprovalFn>,
@@ -107,6 +111,8 @@ impl Default for DelegationPolicy {
             max_depth: 3,
             max_total_runs: None,
             max_total_tokens: None,
+            max_total_cost_usd: None,
+            estimate_cost_usd: None,
             allow_background: true,
             shared_memory_agent_id: None,
             on_child_approval: None,
@@ -170,7 +176,7 @@ pub struct SubagentCoordinator {
     pub parent_agent_id: String,
     pub group_id: String,
     pub depth: u32,
-    pub tainted: bool,
+    tainted: AtomicBool,
     store: Option<Arc<dyn AgentStore>>,
     blob_store: Option<Arc<dyn BlobStore>>,
     on_event: Option<EventCallback>,
@@ -186,6 +192,7 @@ pub struct SubagentCoordinator {
     group_ensured: Mutex<bool>,
     total_started: Mutex<u32>,
     total_tokens: Mutex<u64>,
+    total_cost_usd: Mutex<f64>,
     bg_notify: Arc<Notify>,
 }
 
@@ -208,7 +215,7 @@ impl SubagentCoordinator {
             parent_agent_id: opts.parent_agent_id,
             group_id,
             depth: opts.depth,
-            tainted: opts.tainted,
+            tainted: AtomicBool::new(opts.tainted),
             store: opts.store,
             blob_store: opts.blob_store,
             on_event: opts.on_event,
@@ -224,6 +231,7 @@ impl SubagentCoordinator {
             group_ensured: Mutex::new(false),
             total_started: Mutex::new(0),
             total_tokens: Mutex::new(0),
+            total_cost_usd: Mutex::new(0.0),
             bg_notify: Arc::new(Notify::new()),
         })
     }
@@ -237,6 +245,15 @@ impl SubagentCoordinator {
             .last_parent_turns
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = req.turns.clone();
+    }
+
+    /// Monotonically mark this coordinator tainted when the parent becomes tainted mid-run (INV-11).
+    pub fn mark_tainted(&self) {
+        self.tainted.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_tainted(&self) -> bool {
+        self.tainted.load(Ordering::SeqCst)
     }
 
     pub fn drain_notices(&self) -> Vec<HostControlCommand> {
@@ -286,7 +303,10 @@ impl SubagentCoordinator {
         if *guard {
             return Ok(());
         }
-        if store.get_run_group(&self.tenant_id, &self.group_id)?.is_none() {
+        if store
+            .get_run_group(&self.tenant_id, &self.group_id)?
+            .is_none()
+        {
             store.create_run_group(CreateRunGroupCmd {
                 tenant_id: self.tenant_id.clone(),
                 group_id: self.group_id.clone(),
@@ -295,8 +315,8 @@ impl SubagentCoordinator {
                 max_concurrent: self.delegation.max_concurrent.max(1) as u32,
                 max_spawn_depth: self.delegation.max_depth.max(1),
                 max_total_tokens: self.delegation.max_total_tokens,
-                max_total_cost_usd: None,
-                tainted: self.tainted,
+                max_total_cost_usd: self.delegation.max_total_cost_usd,
+                tainted: self.is_tainted(),
                 now_ms: (self.now_fn)(),
             })?;
         }
@@ -465,9 +485,19 @@ impl SubagentCoordinator {
                         }));
                     }
                 }
+                if let Some(max_cost) = self.delegation.max_total_cost_usd {
+                    let used = *self.total_cost_usd.lock().unwrap_or_else(|e| e.into_inner());
+                    if used >= max_cost {
+                        return Ok::<Value, SdkError>(json!({
+                            "status": "error",
+                            "child_run_id": child_run_id,
+                            "error": "max_total_cost_usd_exceeded"
+                        }));
+                    }
+                }
 
                 let child_depth = self.depth + 1;
-                let child_tainted = self.tainted;
+                let child_tainted = self.is_tainted();
                 if let Some(ref store) = self.store {
                     self.ensure_group()?;
                     if let GroupSlotOutcome::MemoHit { output_json } =
@@ -619,6 +649,7 @@ impl SubagentCoordinator {
                     budget,
                     context: Default::default(),
                     prompt_budget: Default::default(),
+                    host_metadata: None,
                 };
 
                 let ctx = DriveRunContext {
@@ -696,13 +727,22 @@ impl SubagentCoordinator {
                     nc.cancel_all("parent_finished");
                 }
 
-                let tokens_used = match &outcome {
+                let (tokens_used, cost_used_usd) = match &outcome {
                     RunOutcome::Completed { usage, .. }
                     | RunOutcome::Failed { usage, .. }
-                    | RunOutcome::Cancelled { usage, .. } => usage.total_tokens,
-                    RunOutcome::Suspended { .. } => 0,
+                    | RunOutcome::Cancelled { usage, .. } => {
+                        let c = self
+                            .delegation
+                            .estimate_cost_usd
+                            .as_ref()
+                            .map(|f| f(usage).max(0.0))
+                            .unwrap_or(0.0);
+                        (usage.total_tokens, if c.is_finite() { c } else { 0.0 })
+                    }
+                    RunOutcome::Suspended { .. } => (0, 0.0),
                 };
                 *self.total_tokens.lock().unwrap_or_else(|e| e.into_inner()) += tokens_used;
+                *self.total_cost_usd.lock().unwrap_or_else(|e| e.into_inner()) += cost_used_usd;
 
                 if let Some(ref store) = self.store {
                     if !matches!(outcome, RunOutcome::Suspended { .. }) {
@@ -718,9 +758,10 @@ impl SubagentCoordinator {
                             status: status_s.into(),
                             output_json: json!({ "output": out_s, "reason": reason_opt }),
                             tokens_used,
-                            cost_used_usd: 0.0,
+                            cost_used_usd,
                             lease: None,
                             acked_inbox_ids: Vec::new(),
+                            follow_up_inbox_events: Vec::new(),
                             now_ms: (self.now_fn)(),
                         });
                     }
@@ -1044,7 +1085,8 @@ impl SubagentCoordinator {
 
     pub async fn wait_children(&self, run_ids: &[String], timeout_ms: Option<u64>) -> Value {
         let mut results = serde_json::Map::new();
-        let deadline = timeout_ms.map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms));
+        let deadline =
+            timeout_ms.map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms));
         loop {
             let mut pending = false;
             {
@@ -1085,7 +1127,10 @@ impl SubagentCoordinator {
                 if tokio::time::Instant::now() >= dl {
                     for rid in run_ids {
                         if !results.contains_key(rid) {
-                            results.insert(rid.clone(), json!({ "status": "running", "child_run_id": rid }));
+                            results.insert(
+                                rid.clone(),
+                                json!({ "status": "running", "child_run_id": rid }),
+                            );
                         }
                     }
                     break;
@@ -1149,14 +1194,35 @@ pub fn create_subagent_tools(coordinator: Arc<SubagentCoordinator>) -> Vec<ToolD
         move |args, ctx| {
             let coord = c1.clone();
             async move {
-                let agent_id = args.get("agent_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let bg = args.get("run_in_background").and_then(|v| v.as_bool()).unwrap_or(false);
-                let ctx_mode = args.get("context_mode").and_then(|v| v.as_str()).map(ToOwned::to_owned);
+                if ctx.tainted {
+                    coord.mark_tainted();
+                }
+                let agent_id = args
+                    .get("agent_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let prompt = args
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let bg = args
+                    .get("run_in_background")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let ctx_mode = args
+                    .get("context_mode")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
                 let refs: Vec<String> = args
                     .get("artifact_refs")
                     .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(ToOwned::to_owned)).collect())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let res = coord
                     .spawn(
@@ -1191,10 +1257,27 @@ pub fn create_subagent_tools(coordinator: Arc<SubagentCoordinator>) -> Vec<ToolD
         move |args, ctx| {
             let coord = c2.clone();
             async move {
-                let cid = args.get("child_run_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let msg = args.get("message").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let bg = args.get("run_in_background").and_then(|v| v.as_bool()).unwrap_or(false);
-                Ok(coord.send_to_child(&cid, &msg, &ctx.call_id, bg).await.to_string())
+                if ctx.tainted {
+                    coord.mark_tainted();
+                }
+                let cid = args
+                    .get("child_run_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let msg = args
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let bg = args
+                    .get("run_in_background")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                Ok(coord
+                    .send_to_child(&cid, &msg, &ctx.call_id, bg)
+                    .await
+                    .to_string())
             }
         },
     );
@@ -1219,7 +1302,11 @@ pub fn create_subagent_tools(coordinator: Arc<SubagentCoordinator>) -> Vec<ToolD
                 let ids: Vec<String> = args
                     .get("run_ids")
                     .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(ToOwned::to_owned)).collect())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64());
                 Ok(coord.wait_children(&ids, timeout_ms).await.to_string())

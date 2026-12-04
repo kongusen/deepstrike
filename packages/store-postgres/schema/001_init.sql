@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS inbox_events (
     agent_id         TEXT NOT NULL,
     source           TEXT NOT NULL,
     kind             TEXT NOT NULL,
+    trigger_trust    TEXT,
     dedupe_key       TEXT,
     coalesce_key     TEXT,
     priority         INTEGER NOT NULL DEFAULT 50,
@@ -198,6 +199,10 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM information_schema.columns
                    WHERE table_schema = current_schema() AND table_name = 'outbox_messages' AND column_name = 'seq') THEN
         ALTER TABLE outbox_messages ADD COLUMN seq BIGSERIAL;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = current_schema() AND table_name = 'inbox_events' AND column_name = 'trigger_trust') THEN
+        ALTER TABLE inbox_events ADD COLUMN trigger_trust TEXT;
     END IF;
 END $$;
 

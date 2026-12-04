@@ -46,9 +46,16 @@ pub fn next_allowed_time_ms(now_ms: u64, qh: &QuietHoursConfig) -> Option<u64> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutboxGateDecision {
-    Suppressed { reason: String },
-    Queued { not_before_ms: u64 },
-    Batched { batch_key: String, not_before_ms: u64 },
+    Suppressed {
+        reason: String,
+    },
+    Queued {
+        not_before_ms: u64,
+    },
+    Batched {
+        batch_key: String,
+        not_before_ms: u64,
+    },
 }
 
 /// Evaluate the 5 Start-Quiet Outbox gates deterministically:

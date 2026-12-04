@@ -20,9 +20,9 @@ impl CronField {
         for part in trimmed.split(',') {
             let part = part.trim();
             let (range_part, step) = if let Some((l, r)) = part.split_once('/') {
-                let s: u8 = r.parse().map_err(|_| {
-                    RuntimeError::InvalidInput(format!("invalid cron step '{r}'"))
-                })?;
+                let s: u8 = r
+                    .parse()
+                    .map_err(|_| RuntimeError::InvalidInput(format!("invalid cron step '{r}'")))?;
                 if s == 0 {
                     return Err(RuntimeError::InvalidInput("cron step must be > 0".into()));
                 }
@@ -96,7 +96,8 @@ pub fn parse_timezone_offset_minutes(tz: &str) -> Result<i32, RuntimeError> {
     if t.is_empty() || t.eq_ignore_ascii_case("UTC") || t.eq_ignore_ascii_case("Z") {
         return Ok(0);
     }
-    if t == "Asia/Shanghai" || t == "Asia/Singapore" || t == "Asia/Hong_Kong" || t == "Asia/Taipei" {
+    if t == "Asia/Shanghai" || t == "Asia/Singapore" || t == "Asia/Hong_Kong" || t == "Asia/Taipei"
+    {
         return Ok(8 * 60);
     }
     if t == "Asia/Tokyo" || t == "Asia/Seoul" {
@@ -124,7 +125,9 @@ pub fn parse_timezone_offset_minutes(tz: &str) -> Result<i32, RuntimeError> {
             .parse()
             .map_err(|_| RuntimeError::InvalidInput(format!("invalid timezone '{tz}'")))?;
         if h > 23 || m > 59 {
-            return Err(RuntimeError::InvalidInput(format!("invalid timezone '{tz}'")));
+            return Err(RuntimeError::InvalidInput(format!(
+                "invalid timezone '{tz}'"
+            )));
         }
         return Ok(sign * (h * 60 + m));
     }

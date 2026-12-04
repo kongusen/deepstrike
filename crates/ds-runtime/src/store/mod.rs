@@ -5,10 +5,11 @@ use crate::types::{
     BeginToolEffectOutcome, ClaimOutboxCmd, ClaimReadyWakeupCmd, ClaimWakeupCmd,
     CommitSuspensionCmd, CompleteRunCmd, CreateRunCmd, CreateRunGroupCmd, EnqueueOutboxCmd,
     ExpiredSuspension, FinishToolEffectCmd, FiredTimer, GroupSlotOutcome, LeaseToken,
-    ListToolEffectsCmd, LoadedSuspension, MarkOutboxDeliveredCmd, MarkOutboxFailedCmd, MemoryDocument, MemorySlot,
-    NackWakeupCmd, OutboxEnqueueResult, OutboxMessageRecord, PushInboxCmd, PushInboxResult,
-    RenewLeaseCmd, RunCheckpoint, RunGroupRecord, RuntimeError, SaveRunCheckpointCmd,
-    SkillDocument, TimerRecord, ToolEffectRecord, UpsertMemoryCmd, UpsertSkillCmd, UpsertTimerCmd, WakeupBatch,
+    ListToolEffectsCmd, LoadedSuspension, MarkOutboxDeliveredCmd, MarkOutboxFailedCmd,
+    MemoryDocument, MemorySlot, NackWakeupCmd, OutboxEnqueueResult, OutboxMessageRecord,
+    PushInboxCmd, PushInboxResult, RenewLeaseCmd, RunCheckpoint, RunGroupRecord, RuntimeError,
+    SaveRunCheckpointCmd, SkillDocument, TimerRecord, ToolEffectRecord, UpsertMemoryCmd,
+    UpsertSkillCmd, UpsertTimerCmd, WakeupBatch,
 };
 
 /// Coarse-grained, atomic business-command contract for durable storage.
@@ -30,6 +31,9 @@ pub trait AgentStore: Send + Sync {
                 worker_id: cmd.worker_id.clone(),
                 lease_ms: cmd.lease_ms,
                 now_ms: cmd.now_ms,
+                max_coalesced_events: cmd.max_coalesced_events,
+                max_coalesced_bytes: cmd.max_coalesced_bytes,
+                max_coalesced_tokens: cmd.max_coalesced_tokens,
             })? {
                 return Ok(Some(batch));
             }
@@ -55,6 +59,12 @@ pub trait AgentStore: Send + Sync {
         agent_id: &str,
     ) -> Result<Vec<TimerRecord>, RuntimeError>;
     fn poll_due_timers(&self, now_ms: u64) -> Result<Vec<FiredTimer>, RuntimeError>;
+    /// Tenant-scoped due-timer poll so a tenant worker never triggers other tenants' timers.
+    fn poll_due_timers_for_tenant(
+        &self,
+        tenant_id: &str,
+        now_ms: u64,
+    ) -> Result<Vec<FiredTimer>, RuntimeError>;
 
     // ── RunGroup, Step Memoization, Suspensions & Effect Journal ────────────
     fn create_run_group(&self, cmd: CreateRunGroupCmd) -> Result<RunGroupRecord, RuntimeError>;
@@ -99,8 +109,12 @@ pub trait AgentStore: Send + Sync {
         tenant_id: &str,
         suspension_id: &str,
     ) -> Result<Option<LoadedSuspension>, RuntimeError>;
-    fn poll_expired_suspensions(
+    fn poll_expired_suspensions(&self, now_ms: u64)
+    -> Result<Vec<ExpiredSuspension>, RuntimeError>;
+    /// Tenant-scoped expired-suspension poll so a tenant worker never touches other tenants.
+    fn poll_expired_suspensions_for_tenant(
         &self,
+        tenant_id: &str,
         now_ms: u64,
     ) -> Result<Vec<ExpiredSuspension>, RuntimeError>;
     fn complete_run(&self, cmd: CompleteRunCmd) -> Result<(), RuntimeError>;

@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ds_kernel::{Attachment, ExternalHandle, ToolErrorKind, ToolResultEnvelope, ToolSchema};
 use ds_runtime::{
-    AgentStore, BlobStore, EnqueueOutboxCmd, MissedPolicy, OutboxPolicy, OutboxPriority,
-    TimerKind, UpsertTimerCmd,
+    AgentStore, BlobStore, EnqueueOutboxCmd, MissedPolicy, OutboxPolicy, OutboxPriority, TimerKind,
+    UpsertTimerCmd,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -94,6 +94,7 @@ impl From<ToolError> for String {
 pub struct ToolContext {
     pub run_id: String,
     pub call_id: String,
+    pub tainted: bool,
 }
 
 pub type ToolExecFn = Arc<
@@ -266,9 +267,20 @@ pub fn create_always_on_tools(
             let aid = a1.clone();
             let now = c1();
             async move {
-                let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let delay = args.get("delay_seconds").and_then(|v| v.as_u64()).unwrap_or(60);
-                let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let delay = args
+                    .get("delay_seconds")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(60);
+                let reason = args
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let rec = s
                     .upsert_timer(UpsertTimerCmd {
                         tenant_id: tid,
@@ -310,7 +322,9 @@ pub fn create_always_on_tools(
             let now = c2();
             async move {
                 let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let ok = s.cancel_timer(&tid, &aid, name, now).map_err(|e| e.to_string())?;
+                let ok = s
+                    .cancel_timer(&tid, &aid, name, now)
+                    .map_err(|e| e.to_string())?;
                 Ok(json!({ "cancelled": ok }).to_string())
             }
         },
@@ -371,12 +385,27 @@ pub fn create_always_on_tools(
                         tenant_id: tid,
                         agent_id: aid,
                         run_id: Some(rid),
-                        channel: args.get("channel").and_then(|v| v.as_str()).unwrap_or("default").to_string(),
+                        channel: args
+                            .get("channel")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("default")
+                            .to_string(),
                         priority,
-                        dedupe_key: args.get("dedupe_key").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+                        dedupe_key: args
+                            .get("dedupe_key")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned),
                         batch_key: None,
-                        subject: args.get("subject").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        body: args.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        subject: args
+                            .get("subject")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        body: args
+                            .get("body")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
                         metadata_json: None,
                         policy: pol,
                         now_ms: now,

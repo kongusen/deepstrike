@@ -92,6 +92,7 @@ class SubagentCoordinator:
         self._sem = asyncio.Semaphore(max(1, int(self._delegation.get("max_concurrent", 4))))
         self._total_started = 0
         self._total_tokens = 0
+        self._total_cost_usd = 0.0
 
     def record_parent_request(self, req: dict[str, Any]) -> None:
         self._last_parent_state_turn = str(req.get("state_turn", ""))
@@ -103,6 +104,10 @@ class SubagentCoordinator:
         drained = list(self._pending_notices)
         self._pending_notices.clear()
         return drained
+
+    def mark_tainted(self) -> None:
+        """Monotonically mark this coordinator tainted (INV-11)."""
+        self.tainted = True
 
     def list_available_agents(self) -> list[dict[str, str]]:
         return [
@@ -145,7 +150,7 @@ class SubagentCoordinator:
                             "max_concurrent": max(1, int(self._delegation.get("max_concurrent", 4))),
                             "max_spawn_depth": max(1, int(self._delegation.get("max_depth", 3))),
                             "max_total_tokens": self._delegation.get("max_total_tokens"),
-                            "max_total_cost_usd": None,
+                            "max_total_cost_usd": self._delegation.get("max_total_cost_usd"),
                             "tainted": self.tainted,
                             "now_ms": self._now_fn(),
                         }
@@ -279,6 +284,11 @@ class SubagentCoordinator:
                 if max_tokens is not None and self._total_tokens >= int(max_tokens):
                     record.status = "failed"
                     record.error = "max_total_tokens_exceeded"
+                    return {"status": "error", "child_run_id": child_run_id, "error": record.error}
+                max_cost = self._delegation.get("max_total_cost_usd")
+                if max_cost is not None and self._total_cost_usd >= float(max_cost):
+                    record.status = "failed"
+                    record.error = "max_total_cost_usd_exceeded"
                     return {"status": "error", "child_run_id": child_run_id, "error": record.error}
 
                 child_tainted = self.tainted
@@ -450,6 +460,12 @@ class SubagentCoordinator:
                 usage = outcome.get("usage") or {}
                 tokens_used = int(usage.get("total_tokens", 0))
                 self._total_tokens += tokens_used
+                est_fn = self._delegation.get("estimate_cost_usd")
+                cost_used = 0.0
+                if callable(est_fn) and usage:
+                    raw_cost = float(est_fn(usage) or 0.0)
+                    cost_used = max(0.0, raw_cost) if raw_cost == raw_cost else 0.0
+                self._total_cost_usd += cost_used
 
                 if self._store is not None and outcome["status"] != "suspended":
                     try:
@@ -463,7 +479,7 @@ class SubagentCoordinator:
                                     "reason": outcome.get("reason"),
                                 },
                                 "tokens_used": tokens_used,
-                                "cost_used_usd": 0.0,
+                                "cost_used_usd": cost_used,
                                 "lease": None,
                                 "acked_inbox_ids": [],
                                 "now_ms": self._now_fn(),
@@ -767,7 +783,9 @@ def create_subagent_tools(coordinator: SubagentCoordinator) -> list[ToolDef]:
         },
         side_effect="read_only",
     )
-    async def spawn_agent(args: dict[str, Any], ctx: dict[str, str]) -> str:
+    async def spawn_agent(args: dict[str, Any], ctx: dict[str, Any]) -> str:
+        if ctx.get("tainted"):
+            coordinator.mark_tainted()
         res = await coordinator.spawn(
             agent_id=str(args["agent_id"]),
             prompt=str(args["prompt"]),
@@ -792,7 +810,9 @@ def create_subagent_tools(coordinator: SubagentCoordinator) -> list[ToolDef]:
         },
         side_effect="read_only",
     )
-    async def send_to_agent(args: dict[str, Any], ctx: dict[str, str]) -> str:
+    async def send_to_agent(args: dict[str, Any], ctx: dict[str, Any]) -> str:
+        if ctx.get("tainted"):
+            coordinator.mark_tainted()
         res = await coordinator.send_to_child(
             child_run_id=str(args["child_run_id"]),
             message=str(args["message"]),
