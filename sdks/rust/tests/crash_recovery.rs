@@ -1,7 +1,7 @@
 //! A worker that dies mid-run must not repeat irreversible effects when another worker retries.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -10,10 +10,11 @@ use ds_kernel::{
     ToolCall, TurnMessage,
 };
 use ds_runtime::host_plan::{PlanApprovalInput, plan_approval_resolution};
-use ds_runtime::{AgentStore, PushInboxCmd};
+use ds_runtime::{AgentStore, PushInboxCmd, ToolEffectStatus};
 use ds_sdk::{
-    AlwaysOnWorker, AlwaysOnWorkerOptions, LlmProvider, RunOutcome, SdkError, SideEffect, ToolDef,
-    TrustTier, fn_tool,
+    AlwaysOnWorker, AlwaysOnWorkerOptions, LlmProvider, ResolveToolEffect, RunOutcome, SdkError,
+    SideEffect, ToolDef, ToolError, TrustTier, fn_tool, list_unresolved_tool_effects,
+    resolve_tool_effect,
 };
 use ds_store_sqlite::SqliteAgentStore;
 use serde_json::json;
@@ -28,12 +29,19 @@ const LEASE_MS: u64 = 30_000;
 struct ModelFollowing {
     plan: Vec<&'static str>,
     fail_first: bool,
+    /// When set, the second request waits for this gate: the process "dies" in the model call.
+    stall_second: Option<Arc<Notify>>,
     requests: AtomicUsize,
 }
 
 impl ModelFollowing {
     fn new(plan: Vec<&'static str>) -> Arc<Self> {
-        Arc::new(Self { plan, fail_first: false, requests: AtomicUsize::new(0) })
+        Arc::new(Self {
+            plan,
+            fail_first: false,
+            stall_second: None,
+            requests: AtomicUsize::new(0),
+        })
     }
 
     /// Answered requests, not counting a deliberately failed one.
@@ -45,8 +53,12 @@ impl ModelFollowing {
 #[async_trait]
 impl LlmProvider for ModelFollowing {
     async fn complete(&self, request: PreparedRequest) -> Result<ProviderTurnResult, SdkError> {
-        if self.requests.fetch_add(1, Ordering::SeqCst) == 0 && self.fail_first {
+        let n = self.requests.fetch_add(1, Ordering::SeqCst);
+        if n == 0 && self.fail_first {
             return Err(SdkError::Other("529 overloaded".into()));
+        }
+        if let (1, Some(gate)) = (n, &self.stall_second) {
+            gate.notified().await;
         }
         let results: Vec<String> = request
             .turns
@@ -64,8 +76,17 @@ impl LlmProvider for ModelFollowing {
             }],
             None => Vec::new(),
         };
-        let content = if tool_calls.is_empty() { results.join(" | ") } else { String::new() };
-        Ok(ProviderTurnResult { content, tool_calls, usage: None, replay_envelope: None })
+        let content = if tool_calls.is_empty() {
+            results.join(" | ")
+        } else {
+            String::new()
+        };
+        Ok(ProviderTurnResult {
+            content,
+            tool_calls,
+            usage: None,
+            replay_envelope: None,
+        })
     }
 }
 
@@ -129,6 +150,7 @@ impl Harness {
                 agent_id: "ops".into(),
                 source: "user".into(),
                 kind: "event".into(),
+                trigger_trust: None,
                 dedupe_key: None,
                 coalesce_key: None,
                 priority: 50,
@@ -168,12 +190,16 @@ async fn wakeup_that_failed_before_any_checkpoint_starts_over_on_retry() {
     let provider = Arc::new(ModelFollowing {
         plan: vec![],
         fail_first: true,
+        stall_second: None,
         requests: AtomicUsize::new(0),
     });
     let worker = h.worker("w-a", provider.clone(), vec![], GovernancePolicy::default());
     h.push_event();
 
-    assert!(worker.tick_once(None).await.is_err(), "the provider failure surfaces");
+    assert!(
+        worker.tick_once(None).await.is_err(),
+        "the provider failure surfaces"
+    );
     h.advance(10 * 60_000); // past the nack backoff
     completed_output(worker.tick_once(None).await.expect("retry").outcome);
     assert_eq!(provider.answered(), 1);
@@ -188,17 +214,41 @@ async fn crash_inside_irreversible_tool_does_not_run_it_again_when_another_worke
     let tools = || vec![irreversible("charge", charges.clone(), Some(gate.clone()))];
     h.push_event();
 
-    let a = h.worker("w-a", provider.clone(), tools(), GovernancePolicy::default());
+    let a = h.worker(
+        "w-a",
+        provider.clone(),
+        tools(),
+        GovernancePolicy::default(),
+    );
     let crashed = tokio::spawn(async move { a.tick_once(None).await });
     until(|| charges.load(Ordering::SeqCst) == 1).await;
 
     h.advance(5 * 60_000); // w-a's lease has long expired
-    let b = h.worker("w-b", provider.clone(), tools(), GovernancePolicy::default());
+    let b = h.worker(
+        "w-b",
+        provider.clone(),
+        tools(),
+        GovernancePolicy::default(),
+    );
     let (run_id, output) = completed_output(b.tick_once(None).await.expect("retry").outcome);
-    assert_eq!(charges.load(Ordering::SeqCst), 1, "the charge must not run twice");
-    assert_eq!(provider.answered(), 2, "the retry resumes at the checkpoint instead of asking the model again");
+    assert_eq!(
+        charges.load(Ordering::SeqCst),
+        1,
+        "the charge must not run twice"
+    );
+    assert_eq!(
+        provider.answered(),
+        2,
+        "the retry resumes at the checkpoint instead of asking the model again"
+    );
     assert!(output.contains("EFFECT_OUTCOME_UNKNOWN"), "{output}");
-    assert!(h.store.load_run_checkpoint("default", &run_id).unwrap().is_none(), "cleared on completion");
+    assert!(
+        h.store
+            .load_run_checkpoint("default", &run_id)
+            .unwrap()
+            .is_none(),
+        "cleared on completion"
+    );
 
     // The crashed worker finally returns: it is fenced off and changes nothing.
     gate.notify_one();
@@ -215,7 +265,10 @@ async fn crash_later_in_resumed_run_repeats_neither_the_approved_call_nor_the_in
     let provider = ModelFollowing::new(vec!["deploy", "notify"]);
     let governance = GovernancePolicy {
         default_action: PermissionAction::Allow,
-        rules: vec![PermissionRule { tool_pattern: "deploy".into(), action: PermissionAction::Defer }],
+        rules: vec![PermissionRule {
+            tool_pattern: "deploy".into(),
+            action: PermissionAction::Defer,
+        }],
         ..Default::default()
     };
     let tools = || {
@@ -231,7 +284,11 @@ async fn crash_later_in_resumed_run_repeats_neither_the_approved_call_nor_the_in
         Some(RunOutcome::Suspended { spec, .. }) => spec.suspension_id.0,
         other => panic!("expected a suspension, got {other:?}"),
     };
-    let suspension = h.store.load_suspension("default", &suspension_id).unwrap().expect("suspension");
+    let suspension = h
+        .store
+        .load_suspension("default", &suspension_id)
+        .unwrap()
+        .expect("suspension");
     h.store
         .push_inbox(
             plan_approval_resolution(PlanApprovalInput {
@@ -257,10 +314,143 @@ async fn crash_later_in_resumed_run_repeats_neither_the_approved_call_nor_the_in
     let (_, output) = completed_output(b.tick_once(None).await.expect("retry").outcome);
     assert_eq!(deploys.load(Ordering::SeqCst), 1);
     assert_eq!(notifies.load(Ordering::SeqCst), 1);
-    assert_eq!(provider.answered(), 3, "the turn that asked for notify is not asked again");
+    assert_eq!(
+        provider.answered(),
+        3,
+        "the turn that asked for notify is not asked again"
+    );
     assert!(output.contains("EFFECT_OUTCOME_UNKNOWN"), "{output}");
 
     gate.notify_one();
     assert!(crashed.await.expect("join").is_err());
-    assert_eq!((deploys.load(Ordering::SeqCst), notifies.load(Ordering::SeqCst)), (1, 1));
+    assert_eq!(
+        (
+            deploys.load(Ordering::SeqCst),
+            notifies.load(Ordering::SeqCst)
+        ),
+        (1, 1)
+    );
+}
+
+#[tokio::test]
+async fn failed_irreversible_call_is_replayed_not_run_again_when_another_worker_retries() {
+    let h = Harness::new();
+    let charges = Arc::new(AtomicUsize::new(0));
+    let stall = Arc::new(Notify::new());
+    // The model call after the failed charge never returns on the first worker: the process dies
+    // after the failure was recorded but before the run moved on.
+    let provider = Arc::new(ModelFollowing {
+        plan: vec!["charge"],
+        fail_first: false,
+        stall_second: Some(stall.clone()),
+        requests: AtomicUsize::new(0),
+    });
+    let declined = || {
+        let charges = charges.clone();
+        vec![fn_tool(
+            "charge",
+            "Charge the card",
+            json!({ "type": "object" }),
+            TrustTier::HostTrusted,
+            SideEffect::WriteIrreversible,
+            move |_args, _ctx| {
+                let charges = charges.clone();
+                async move {
+                    charges.fetch_add(1, Ordering::SeqCst);
+                    Err(ToolError::new("card declined")
+                        .with_code("card_declined")
+                        .with_hint("ask for another card")
+                        .into())
+                }
+            },
+        )]
+    };
+    h.push_event();
+
+    let a = h.worker(
+        "w-a",
+        provider.clone(),
+        declined(),
+        GovernancePolicy::default(),
+    );
+    let crashed = tokio::spawn(async move { a.tick_once(None).await });
+    until(|| provider.requests.load(Ordering::SeqCst) == 2).await;
+    assert_eq!(charges.load(Ordering::SeqCst), 1);
+
+    h.advance(5 * 60_000);
+    let b = h.worker(
+        "w-b",
+        provider.clone(),
+        declined(),
+        GovernancePolicy::default(),
+    );
+    let (_, output) = completed_output(b.tick_once(None).await.expect("retry").outcome);
+    assert_eq!(
+        charges.load(Ordering::SeqCst),
+        1,
+        "the failed charge must not run again under the same call id"
+    );
+    assert_eq!(
+        output,
+        r#"{"message":"card declined","code":"card_declined","hint":"ask for another card"}"#
+    );
+
+    stall.notify_one();
+    assert!(crashed.await.expect("join").is_err());
+    assert_eq!(charges.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn resolve_tool_effect_records_an_unknown_outcome_and_the_retry_replays_it() {
+    let h = Harness::new();
+    let charges = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(Notify::new());
+    let provider = ModelFollowing::new(vec!["charge"]);
+    let tools = || vec![irreversible("charge", charges.clone(), Some(gate.clone()))];
+    h.push_event();
+
+    let a = h.worker(
+        "w-a",
+        provider.clone(),
+        tools(),
+        GovernancePolicy::default(),
+    );
+    let crashed = tokio::spawn(async move { a.tick_once(None).await });
+    until(|| charges.load(Ordering::SeqCst) == 1).await;
+
+    // An operator finds the call, checks the payment system, and records what happened.
+    let unresolved = list_unresolved_tool_effects(h.store.as_ref(), "default", None, 100).unwrap();
+    assert_eq!(unresolved.len(), 1);
+    assert_eq!(unresolved[0].tool_name, "charge");
+    resolve_tool_effect(
+        h.store.as_ref(),
+        ResolveToolEffect {
+            tenant_id: "default".into(),
+            run_id: unresolved[0].run_id.clone(),
+            call_id: unresolved[0].call_id.clone(),
+            outcome: ToolEffectStatus::Committed,
+            content: "charged $5 (verified with the payment provider)".into(),
+            now_ms: h.now.load(Ordering::SeqCst),
+        },
+    )
+    .unwrap();
+    assert!(
+        list_unresolved_tool_effects(h.store.as_ref(), "default", None, 100)
+            .unwrap()
+            .is_empty()
+    );
+
+    h.advance(5 * 60_000);
+    let b = h.worker(
+        "w-b",
+        provider.clone(),
+        tools(),
+        GovernancePolicy::default(),
+    );
+    let (_, output) = completed_output(b.tick_once(None).await.expect("retry").outcome);
+    assert_eq!(output, "charged $5 (verified with the payment provider)");
+    assert_eq!(charges.load(Ordering::SeqCst), 1);
+
+    gate.notify_one();
+    assert!(crashed.await.expect("join").is_err());
 }

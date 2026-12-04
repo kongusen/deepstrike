@@ -121,7 +121,10 @@ impl GovernancePipeline {
                 reason: format!("tool '{}' requires human approval", call.name),
             },
             PermissionAction::AutoOrDefer => GovernanceVerdict::AutoOrDefer {
-                reason: format!("tool '{}' requires risk classification or approval", call.name),
+                reason: format!(
+                    "tool '{}' requires risk classification or approval",
+                    call.name
+                ),
             },
         }
     }
@@ -149,7 +152,10 @@ impl GovernancePipeline {
                     if missing {
                         return GovernanceVerdict::Deny {
                             stage: "constraint",
-                            reason: format!("missing required argument '{path}' for '{}'", call.name),
+                            reason: format!(
+                                "missing required argument '{path}' for '{}'",
+                                call.name
+                            ),
                         };
                     }
                 }
@@ -158,7 +164,9 @@ impl GovernancePipeline {
                         if !values.contains(val) {
                             return GovernanceVerdict::Deny {
                                 stage: "constraint",
-                                reason: format!("argument '{path}' value {val} not in allowed enum"),
+                                reason: format!(
+                                    "argument '{path}' value {val} not in allowed enum"
+                                ),
                             };
                         }
                     }

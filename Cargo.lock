@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "deepstrike-kernel"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "compact_str",
  "deepstrike-tokenizer",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "deepstrike-runtime"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "deepstrike-kernel",
  "pretty_assertions",
@@ -238,9 +238,10 @@ dependencies = [
 
 [[package]]
 name = "deepstrike-sdk"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "deepstrike-kernel",
  "deepstrike-runtime",
  "deepstrike-store-sqlite",
@@ -255,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "deepstrike-store-sqlite"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "deepstrike-kernel",
  "deepstrike-runtime",
@@ -270,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "deepstrike-tokenizer"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "pretty_assertions",
  "tiktoken-rs",
@@ -311,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "ds-bindings-node"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "deepstrike-kernel",
  "deepstrike-runtime",
@@ -324,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "ds-bindings-py"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "deepstrike-kernel",
  "deepstrike-runtime",
@@ -335,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "ds-bindings-wasm"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "deepstrike-kernel",
  "serde_json",

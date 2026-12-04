@@ -13,10 +13,10 @@
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT%20%2B%20Commercial-374151?style=for-the-badge&labelColor=111827"></a>
 </p>
 
-DeepStrike **v0.3.0** is a **dual-timescale Agent OS microkernel & durable Always-On runtime** powered by a single shared Rust core (`ds-kernel` + `ds-runtime`) and thin SDKs across **TypeScript**, **Python**, **Rust**, and **WebAssembly**.
+DeepStrike **v0.3.1** is a **dual-timescale Agent OS microkernel & durable Always-On runtime** powered by a single shared Rust core (`ds-kernel` + `ds-runtime`) and thin SDKs across **TypeScript**, **Python**, **Rust**, and **WebAssembly**.
 
 - **Axiom 1 — Dual-Timescale Separation (`Run ≠ Agent`)**: Short-lived bounded `Run`s execute in `ds-kernel` (seconds to minutes); long-lived Always-On `Agent`s sleep at **zero tokens** in `ds-runtime` and wake only on actionable events or schedules.
-- **Axiom 2 — Semantics to Model, Mechanics to Kernel, World to Host (`DEC-13`)**: The model writes `note`s, proposes `propose_memory`, and pulls detail via handles (`skill`, `memory`, `read_result`). The microkernel stays pure, deterministic, and I/O-free (`wasm32`-clean).
+- **Axiom 2 — Semantics to Model, Mechanics to Kernel, World to Host (`DEC-13`)**: The model writes `note`s, proposes `propose_memory`, and pulls detail via handles (`skill`, `memory_read`, `read_result`). The microkernel stays pure, deterministic, and I/O-free (`wasm32`-clean).
 - **Axiom 3 — Zero-Token Waiting (`Suspend / Restore`)**: Every deferred human approval, slow callback, or child wait persists a `2,285 B` snapshot to disk and frees processes cleanly across restarts.
 - **Axiom 4 — Security & Restraint First-Class**: Out-of-sandbox credential injection (`EgressProxy`), fail-closed `RiskClassifier` gating, and a 5-gate Start-Quiet `Outbox`.
 
@@ -29,9 +29,9 @@ DeepStrike **v0.3.0** is a **dual-timescale Agent OS microkernel & durable Alway
 DeepStrike separates pure state transitions from host persistence and side effects:
 
 - **`crates/ds-kernel` (Layer 1)**: Zero-I/O deterministic run microkernel compiled to native (`napi-rs` + `PyO3`) and `wasm32-unknown-unknown` (`3.9 MB`).
-- **`crates/ds-runtime` (Layer 0+2)**: Multi-tenant 9-table SQLite WAL runtime, `BlobStore` offload, and the 5 Always-On primitives (`Inbox`, `Timers`, `Memory`, `Suspension`, `Outbox`), plus `RunGroup + Step Memoization`.
+- **`crates/ds-runtime` (Layer 0+2)**: Multi-tenant 11-table SQLite WAL runtime, `BlobStore` offload, and the 5 Always-On primitives (`Inbox`, `Timers`, `Memory`, `Suspension`, `Outbox`), plus `RunGroup + Step Memoization`.
 - **`crates/ds-tokenizer`**: Deterministic `cl100k` / `o200k` BPE & heuristic token counter with UTF-8 safe budget truncation.
-- **`packages/*`**: Optional out-of-sandbox `@deepstrike/egress-proxy`, `@deepstrike/store-postgres` (9-table PG + AES-GCM S3 + HTTP RPC), `@deepstrike/workgraph` (declarative DAG + 0-token `reduce`), and Dual-Track `@deepstrike/evals`.
+- **`packages/*`**: Optional out-of-sandbox `@deepstrike/egress-proxy`, `@deepstrike/store-postgres` (11-table PG + AES-GCM S3 + HTTP RPC), `@deepstrike/workgraph` (declarative DAG + 0-token `reduce`), and Dual-Track `@deepstrike/evals`.
 
 ---
 
@@ -112,7 +112,7 @@ For Always-On durable scheduling, `Pre-Wake` filtering, overnight approvals, and
 | **Rust SDK** | `deepstrike-sdk` (`use ds_sdk`) | Direct async `ds-kernel` + `ds-runtime` Tokio facade (`AgentSpec`, `AgentRuntime`) · [sdks/rust/README.md](./sdks/rust/README.md) |
 | **WebAssembly SDK** | `@deepstrike/wasm` | Zero-dependency C-ABI (`3.9 MB` `.wasm`), `driveWasmRun`, browser/edge ready · [sdks/wasm/README.md](./sdks/wasm/README.md) |
 | **Egress Proxy** | `@deepstrike/egress-proxy` | Out-of-sandbox vault secret injection, `403` smuggling blocks, reflection scrubbing · [packages/egress-proxy](./packages/egress-proxy/) |
-| **Postgres & S3 Store** | `@deepstrike/store-postgres` | 9-table PG DDL, `FOR UPDATE SKIP LOCKED`, AES-GCM S3 codec, HTTP RPC · [packages/store-postgres](./packages/store-postgres/) |
+| **Postgres & S3 Store** | `@deepstrike/store-postgres` | 11-table PG DDL, `FOR UPDATE SKIP LOCKED`, AES-GCM S3 codec, HTTP RPC · [packages/store-postgres](./packages/store-postgres/) |
 | **WorkGraph** | `@deepstrike/workgraph` | Optional declarative DAG planner over `RunGroup + Step Memo` + Mermaid · [packages/workgraph](./packages/workgraph/) |
 | **CI Dual-Track Evals** | `@deepstrike/evals` | Fast CI release gate (`Track A` + `Track B`) · [packages/evals](./packages/evals/) |
 | **Benchmarks** | `@deepstrike/benchmarks` | System, Paired DEC-13 LLM A/B, and 30-day endurance + red-team suite · [benchmarks/README.md](./benchmarks/README.md) |
@@ -134,7 +134,7 @@ deepstrike/  (branch: v0.3)
 ```
 
 - [Architecture Overview (RFC-000)](./docs/v0.3/RFC-000-architecture-overview.md) · [Run Microkernel (RFC-001)](./docs/v0.3/RFC-001-ds-kernel.md) · [Unified Durable Runtime (RFC-002)](./docs/v0.3/RFC-002-ds-runtime.md)
-- [Thin SDKs & Security Plane (RFC-003)](./docs/v0.3/RFC-003-sdk-and-security.md) · [Dual-Track Evals & Roadmap (RFC-004)](./docs/v0.3/RFC-004-evals-and-roadmap.md) · [v0.3 Release Readiness](./docs/v0.3/V0.3-RELEASE-READINESS.md)
+- [Thin SDKs & Security Plane (RFC-003)](./docs/v0.3/RFC-003-sdk-and-security.md) · [Dual-Track Evals & Roadmap (RFC-004)](./docs/v0.3/RFC-004-evals-and-roadmap.md) · [Architecture Invariants (`INV-01`..`INV-15`)](./docs/v0.3/ARCHITECTURE-INVARIANTS.md) · [v0.3 Release Readiness](./docs/v0.3/V0.3-RELEASE-READINESS.md)
 - [Changelog](./CHANGELOG.md) · [Contributing](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md)
 
 ## Quick Offline Build & Verification

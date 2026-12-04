@@ -11,6 +11,7 @@ import {
 } from "../../store-postgres/dist/index.js";
 import {
   createRuleRiskClassifier,
+  defineAgent,
   SqliteAgentStore,
   tool,
 } from "../../../sdks/typescript/dist/index.js";
@@ -270,4 +271,33 @@ test("WorkGraph Step Memoization re-run hits cache at 0 tokens and cancel propag
   assert.equal(cancelled.status, "cancelled");
   const grp = await store.getRunGroup("default", "wg:memo-dag");
   assert.equal(grp.status, "cancelled");
+});
+
+test("WorkGraph runs WorkNodeSpec backed by defineAgent and attaches RunLineage", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  const seenEvents = [];
+  const analyzer = defineAgent({
+    id: "analyzer",
+    systemPrompt: "ANALYZER_PROMPT",
+    model: {
+      async complete(req) {
+        return { content: `ANALYZED:${req.system_stable}`, tool_calls: [], usage: { input_tokens: 5, output_tokens: 2 } };
+      },
+    },
+  });
+  const exec = new WorkGraphExecutor({
+    store,
+    provider: analyzer.spec.model,
+    onEvent: (ev) => seenEvents.push(ev),
+  });
+  const res = await exec.run({
+    graphId: "agent-spec-dag",
+    nodes: [
+      { id: "analyze", kind: "agent", deps: [], agent: analyzer, prompt: "Inspect repo" },
+      { id: "wrap", kind: "reduce", deps: ["analyze"], reducer: (d) => `[WRAP] ${d.analyze}` },
+    ],
+  });
+  assert.equal(res.status, "completed");
+  assert.equal(res.outputs.wrap, "[WRAP] ANALYZED:ANALYZER_PROMPT");
+  assert.ok(seenEvents.some((e) => e.lineage?.agentId === "analyzer" && e.lineage?.groupId === "wg:agent-spec-dag"));
 });

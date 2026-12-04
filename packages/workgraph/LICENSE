@@ -1,0 +1,106 @@
+DeepStrike License (Dual License)
+Version 1.0 — 2026-09-01
+
+Copyright (c) 2025-2026 DeepStrike Contributors
+Project: https://github.com/kongusen/deepstrike
+
+======================================================================
+中文摘要（便于理解，不具有法律效力；以下英文条款为准）
+======================================================================
+
+本软件采用双授权模式：
+
+1. 个人，以及上一财年总营收低于 1,000,000 美元的组织（含其关联方），
+   可按 MIT 条款免费使用本软件（见第 2 节），包括使用、复制、修改、
+   合并、发布、分发、再授权及销售的权利。
+2. 上一财年总营收达到或超过 1,000,000 美元的组织（含其关联方），
+   在使用本软件之前（包括内部使用、基于本软件开发的项目、以及对外
+   分发此类产品或服务）须向作者获取商业授权（见第 3 节）。
+   获取方式：发送邮件至 wanghaishan0210@gmail.com，或通过
+   https://github.com/kongusen/deepstrike 提交 Issue / Discussion
+   联系作者。出于评估目的的试用不超过 30 天除外。
+3. 当组织的年营收增长至达到或超过该阈值时，自该时点起第 2 节的免费
+   授权终止，须获取商业授权后方可继续使用。
+4. v0.2.62 及之前已经以 MIT 协议发布的版本继续适用 MIT 协议，不受
+   本协议影响。本协议仅适用于随其一同分发的版本。
+
+======================================================================
+TERMS AND CONDITIONS
+======================================================================
+
+1. DEFINITIONS
+
+"Software" means the DeepStrike software and associated documentation
+files distributed by the Licensor, including all copies and substantial
+portions thereof.
+
+"Licensor" means the copyright holders of the Software (the DeepStrike
+Contributors), represented by the project maintainer at
+https://github.com/kongusen/deepstrike.
+
+"You" (or "Licensee") means the individual or legal entity exercising
+permissions granted by this License, including, where that entity is an
+organization, all entities that control, are controlled by, or are under
+common control with that entity ("Affiliates"). "Control" means ownership
+of more than fifty percent (50%) of the equity or voting interests, or
+the power to direct management and policies.
+
+"Annual Revenue" means the total gross revenue of You and Your Affiliates
+for the most recently completed fiscal year, expressed in US dollars or
+converted into US dollars at prevailing exchange rates.
+
+2. FREE LICENSE FOR INDIVIDUALS AND SMALL ORGANIZATIONS
+
+If You are an individual, or a legal entity whose Annual Revenue is less
+than one million US dollars (USD 1,000,000), the Licensor hereby grants
+You, free of charge, permission to deal in the Software without
+restriction, including without limitation the rights to use, copy, modify,
+merge, publish, distribute, sublicense, and/or sell copies of the
+Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+(a) The above copyright notice and this License shall be included in all
+    copies or substantial portions of the Software.
+
+(b) If Your Annual Revenue reaches or exceeds USD 1,000,000, the grant in
+    this Section 2 terminates for You, and Section 3 applies from that
+    point on.
+
+3. COMMERCIAL LICENSE REQUIRED (ANNUAL REVENUE >= USD 1,000,000)
+
+If Your Annual Revenue equals or exceeds one million US dollars
+(USD 1,000,000), You must obtain a commercial license from the Licensor
+before using the Software. This applies to every form of use, including
+internal use, use within products or services developed based on the
+Software, and distribution or provision of such products or services to
+third parties.
+
+Exception: You may use the Software without a commercial license solely
+for evaluation purposes, for a period of up to thirty (30) days.
+
+To obtain a commercial license, contact the Licensor at
+wanghaishan0210@gmail.com, or via the project repository at
+https://github.com/kongusen/deepstrike (open an issue or discussion).
+Commercial terms, including fees, are set by individual agreement with
+the Licensor.
+
+Any use of the Software requiring a commercial license under this
+Section 3 without one is unlicensed use and constitutes copyright
+infringement.
+
+4. PRIOR VERSIONS
+
+Versions of the Software released before this License took effect (up to
+and including version 0.2.62) were released under the MIT License and
+remain available under the terms of the MIT License. This License applies
+only to versions of the Software distributed together with it.
+
+5. NO WARRANTY
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.

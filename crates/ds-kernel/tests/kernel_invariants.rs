@@ -4,8 +4,8 @@ use ds_kernel::{
     InitialKnowledgeItem, KernelEffect, KernelFault, KernelInput, KernelObservation,
     KernelSnapshot, MemoryIndexEntry, PermissionAction, PermissionRule, ProviderTurnResult,
     RepeatFuseConfig, ResourceOpRequest, ResourceOpResult, RunConfig, RunKernel, RunPhase,
-    SkillMetadata, StepOutput, SuspensionKind, SuspensionResolution, TerminationReason,
-    TokenUsage, ToolCall, ToolResultEnvelope, ToolSchema, TurnMessage,
+    SkillMetadata, StepOutput, SuspensionKind, SuspensionResolution, TerminationReason, TokenUsage,
+    ToolCall, ToolResultEnvelope, ToolSchema, TurnMessage,
 };
 use pretty_assertions::assert_eq;
 use serde_json::json;
@@ -23,6 +23,8 @@ fn tool_schema(name: &str) -> ToolSchema {
 
 fn base_config() -> RunConfig {
     RunConfig {
+        goal_attachments: Vec::new(),
+        history: Vec::new(),
         run_id: "run-1".into(),
         goal: "Verify kernel invariants".into(),
         system_prompt: "You are a precise assistant.".into(),
@@ -70,6 +72,7 @@ fn base_config() -> RunConfig {
         budget: BudgetConfig::default(),
         context: ContextConfig::default(),
         prompt_budget: Default::default(),
+        host_metadata: None,
     }
 }
 
@@ -146,7 +149,11 @@ fn mixed_turn_parallel_effects_commit_in_exact_call_order() {
     assert_eq!(out2.phase, RunPhase::AwaitingHost);
     // Should emit 2 ResourceOps (propose_memory, skill) and 1 ExecuteTools (search), NO CallProvider yet!
     assert_eq!(out2.effects.len(), 3);
-    assert!(out2.effects.iter().all(|e| !matches!(e.effect, KernelEffect::CallProvider(_))));
+    assert!(
+        out2.effects
+            .iter()
+            .all(|e| !matches!(e.effect, KernelEffect::CallProvider(_)))
+    );
 
     let mut eff_propose = None;
     let mut eff_skill = None;
@@ -190,6 +197,7 @@ fn mixed_turn_parallel_effects_commit_in_exact_call_order() {
             KernelInput::ToolResults {
                 effect_id: eff_exec.unwrap(),
                 results: vec![ToolResultEnvelope::Inline {
+                    attachments: Vec::new(),
                     call_id: "c3".into(),
                     content: "R17 shipped".into(),
                     is_error: false,
@@ -576,6 +584,7 @@ fn suspend_restore_differential_produces_byte_identical_provider_request() {
         suspension_id: susp_a.suspension_id,
         resolution: SuspensionResolution::ExternalToolResult {
             result: ToolResultEnvelope::Inline {
+                attachments: Vec::new(),
                 call_id: "c_job".into(),
                 content: "CI green".into(),
                 is_error: false,
@@ -725,6 +734,7 @@ fn read_result_monotonic_k1_k2_k3_and_compaction_unit_atomicity() {
             KernelInput::ToolResults {
                 effect_id: eff1,
                 results: vec![ToolResultEnvelope::External {
+                    attachments: Vec::new(),
                     call_id: "c_big".into(),
                     handle: ExternalHandle {
                         blob_ref: "blob://default/abc".into(),
@@ -787,6 +797,7 @@ fn read_result_monotonic_k1_k2_k3_and_compaction_unit_atomicity() {
             KernelInput::ToolResults {
                 effect_id: eff2,
                 results: vec![ToolResultEnvelope::Inline {
+                    attachments: Vec::new(),
                     call_id: "c_heavy".into(),
                     content: "heavy payload ".repeat(120),
                     is_error: false,
@@ -830,10 +841,12 @@ fn read_result_monotonic_k1_k2_k3_and_compaction_unit_atomicity() {
 #[test]
 fn constraint_rate_limit_and_cancel_invariants() {
     let mut cfg = base_config();
-    cfg.governance.constraints.push(GovernanceConstraint::Required {
-        tool: "search".into(),
-        path: "x".into(),
-    });
+    cfg.governance
+        .constraints
+        .push(GovernanceConstraint::Required {
+            tool: "search".into(),
+            path: "x".into(),
+        });
     cfg.governance.rate_limits.push(GovernanceRateLimit {
         tool: "search".into(),
         max_calls: 1,
@@ -940,6 +953,7 @@ fn suspend_after_reported_usage() -> (RunKernel, ds_kernel::SuspensionId) {
             KernelInput::ToolResults {
                 effect_id: o2.effects[0].effect_id.clone(),
                 results: vec![ToolResultEnvelope::Inline {
+                    attachments: Vec::new(),
                     call_id: "c_search".into(),
                     content: "log line ".repeat(300),
                     is_error: false,
@@ -1003,6 +1017,7 @@ fn approve_and_finish_tools(k: &mut RunKernel, susp_id: ds_kernel::SuspensionId)
         KernelInput::ToolResults {
             effect_id: exec.effects[0].effect_id.clone(),
             results: vec![ToolResultEnvelope::Inline {
+                attachments: Vec::new(),
                 call_id: "c_mail".into(),
                 content: "sent".into(),
                 is_error: false,
@@ -1035,13 +1050,19 @@ fn suspend_restore_keeps_provider_reported_usage_for_compaction() {
 
     let turns_a = provider_turns(&final_a);
     let compacted = turns_a.iter().any(|m| match m {
-        TurnMessage::Tool { call_id, content, .. } => {
-            call_id == "c_search" && !content.starts_with("log line")
-        }
+        TurnMessage::Tool {
+            call_id, content, ..
+        } => call_id == "c_search" && !content.starts_with("log line"),
         _ => false,
     });
-    assert!(compacted, "reported usage should have compacted the old search result");
-    assert_eq!(final_a, final_b, "restored run must render the same request as the uninterrupted one");
+    assert!(
+        compacted,
+        "reported usage should have compacted the old search result"
+    );
+    assert_eq!(
+        final_a, final_b,
+        "restored run must render the same request as the uninterrupted one"
+    );
 }
 
 #[test]
@@ -1049,7 +1070,10 @@ fn snapshot_without_observed_usage_field_still_restores() {
     let (k, _) = suspend_after_reported_usage();
     let mut value = serde_json::to_value(k.snapshot()).unwrap();
     assert_eq!(value["last_observed_input_tokens"], json!(3_000));
-    value.as_object_mut().unwrap().remove("last_observed_input_tokens");
+    value
+        .as_object_mut()
+        .unwrap()
+        .remove("last_observed_input_tokens");
 
     let legacy: KernelSnapshot = serde_json::from_value(value).unwrap();
     assert_eq!(legacy.last_observed_input_tokens, None);
@@ -1101,21 +1125,23 @@ fn settle_mixed_turn(k: &mut RunKernel, dispatched: &StepOutput) -> StepOutput {
     let mut last = None;
     for env in &dispatched.effects {
         let input = match &env.effect {
-            KernelEffect::ResourceOp(ResourceOpRequest::ReadSkillBody { call_id, skill_name }) => {
-                KernelInput::ResourceResult {
-                    effect_id: env.effect_id.clone(),
-                    result: ResourceOpResult::SkillBody {
-                        call_id: call_id.clone(),
-                        skill_name: skill_name.clone(),
-                        body: "Checklist: verify IDs.".into(),
-                    },
-                }
-            }
+            KernelEffect::ResourceOp(ResourceOpRequest::ReadSkillBody {
+                call_id,
+                skill_name,
+            }) => KernelInput::ResourceResult {
+                effect_id: env.effect_id.clone(),
+                result: ResourceOpResult::SkillBody {
+                    call_id: call_id.clone(),
+                    skill_name: skill_name.clone(),
+                    body: "Checklist: verify IDs.".into(),
+                },
+            },
             KernelEffect::ExecuteTools { calls } => KernelInput::ToolResults {
                 effect_id: env.effect_id.clone(),
                 results: calls
                     .iter()
                     .map(|c| ToolResultEnvelope::Inline {
+                        attachments: Vec::new(),
                         call_id: c.call.id.clone(),
                         content: format!("{} done", c.call.name),
                         is_error: false,
@@ -1133,7 +1159,11 @@ fn settle_mixed_turn(k: &mut RunKernel, dispatched: &StepOutput) -> StepOutput {
 #[test]
 fn checkpoint_before_dispatch_reissues_the_same_effects_and_continues_identically() {
     let (mut uninterrupted, dispatched) = dispatch_mixed_turn();
-    assert_eq!(dispatched.effects.len(), 2, "one resource op and one ExecuteTools");
+    assert_eq!(
+        dispatched.effects.len(),
+        2,
+        "one resource op and one ExecuteTools"
+    );
     match &dispatched.effects[1].effect {
         KernelEffect::ExecuteTools { calls } => {
             let flags: Vec<(&str, bool)> = calls
@@ -1151,7 +1181,10 @@ fn checkpoint_before_dispatch_reissues_the_same_effects_and_continues_identicall
     let mut restored = RunKernel::restore(serde_json::from_str(&json).unwrap()).unwrap();
     let reissued = restored.outstanding_effects().unwrap();
     assert_eq!(reissued.phase, RunPhase::AwaitingHost);
-    assert_eq!(reissued.effects, dispatched.effects, "same effect ids, call ids and risk flags");
+    assert_eq!(
+        reissued.effects, dispatched.effects,
+        "same effect ids, call ids and risk flags"
+    );
 
     let next_a = settle_mixed_turn(&mut uninterrupted, &dispatched);
     let next_b = settle_mixed_turn(&mut restored, &reissued);
@@ -1186,11 +1219,42 @@ fn outstanding_effects_only_reissues_host_effects() {
 fn snapshot_without_risk_check_ids_still_restores() {
     let (k, _) = dispatch_mixed_turn();
     let mut snap = serde_json::to_value(k.snapshot()).unwrap();
-    let pending = snap["turn_settlement"]["pending_effects"].as_object_mut().unwrap();
+    let pending = snap["turn_settlement"]["pending_effects"]
+        .as_object_mut()
+        .unwrap();
     for kind in pending.values_mut() {
         kind.as_object_mut().unwrap().remove("risk_check_call_ids");
     }
     let mut restored = RunKernel::restore(serde_json::from_value(snap).unwrap()).unwrap();
     let reissued = restored.outstanding_effects().unwrap();
-    assert!(reissued.effects.iter().any(|e| matches!(e.effect, KernelEffect::ExecuteTools { .. })));
+    assert!(
+        reissued
+            .effects
+            .iter()
+            .any(|e| matches!(e.effect, KernelEffect::ExecuteTools { .. }))
+    );
+}
+
+#[test]
+fn inv02_bounded_run_rejects_zero_execution_limits() {
+    let mut cfg = base_config();
+    cfg.budget.max_turns = 0;
+    assert!(matches!(
+        RunKernel::start(cfg, 1_000),
+        Err(KernelFault::InvalidConfig(_))
+    ));
+
+    let mut cfg = base_config();
+    cfg.budget.max_tokens = Some(0);
+    assert!(matches!(
+        RunKernel::start(cfg, 1_000),
+        Err(KernelFault::InvalidConfig(_))
+    ));
+
+    let mut cfg = base_config();
+    cfg.budget.max_wall_clock_ms = Some(0);
+    assert!(matches!(
+        RunKernel::start(cfg, 1_000),
+        Err(KernelFault::InvalidConfig(_))
+    ));
 }

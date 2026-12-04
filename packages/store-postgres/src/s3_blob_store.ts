@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { BlobStore } from "../../../sdks/typescript/dist/index.js";
+import type { BlobStore } from "@deepstrike/sdk";
 import { PassthroughCodec, type StorageCodec } from "./codec.js";
 
 export interface S3ClientLike {

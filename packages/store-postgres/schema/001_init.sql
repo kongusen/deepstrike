@@ -1,4 +1,4 @@
--- DeepStrike v0.3.0 PostgreSQL Unified AgentStore Schema (RFC-002)
+-- DeepStrike v0.3 PostgreSQL Unified AgentStore Schema (RFC-002)
 
 CREATE TABLE IF NOT EXISTS agent_leases (
     tenant_id        TEXT NOT NULL DEFAULT 'default',
@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS inbox_events (
     agent_id         TEXT NOT NULL,
     source           TEXT NOT NULL,
     kind             TEXT NOT NULL,
+    trigger_trust    TEXT,
     dedupe_key       TEXT,
     coalesce_key     TEXT,
     priority         INTEGER NOT NULL DEFAULT 50,
@@ -28,6 +29,7 @@ CREATE TABLE IF NOT EXISTS inbox_events (
     created_at       BIGINT NOT NULL,
     processed_at     BIGINT,
     last_error       TEXT,
+    seq              BIGSERIAL,
     UNIQUE (tenant_id, agent_id, dedupe_key)
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_ready
@@ -117,7 +119,8 @@ CREATE TABLE IF NOT EXISTS outbox_messages (
     not_before         BIGINT NOT NULL,
     attempts           INTEGER NOT NULL DEFAULT 0,
     created_at         BIGINT NOT NULL,
-    sent_at            BIGINT
+    sent_at            BIGINT,
+    seq                BIGSERIAL
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_due ON outbox_messages(status, not_before);
 CREATE INDEX IF NOT EXISTS idx_outbox_claim ON outbox_messages(tenant_id, agent_id, status, not_before);
@@ -184,6 +187,24 @@ CREATE TABLE IF NOT EXISTS tool_effect_journal (
     updated_at           BIGINT NOT NULL,
     PRIMARY KEY (tenant_id, run_id, call_id)
 );
+
+-- `seq` keeps insertion order, so rows created in the same millisecond are claimed first-in,
+-- first-out, as the SQLite store's rowid order does. Added here for schemas created before 0.3.1.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = current_schema() AND table_name = 'inbox_events' AND column_name = 'seq') THEN
+        ALTER TABLE inbox_events ADD COLUMN seq BIGSERIAL;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = current_schema() AND table_name = 'outbox_messages' AND column_name = 'seq') THEN
+        ALTER TABLE outbox_messages ADD COLUMN seq BIGSERIAL;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = current_schema() AND table_name = 'inbox_events' AND column_name = 'trigger_trust') THEN
+        ALTER TABLE inbox_events ADD COLUMN trigger_trust TEXT;
+    END IF;
+END $$;
 
 -- Kernel snapshot of a running run, saved before it dispatches irreversible effects.
 -- Deleted when the run completes or suspends.

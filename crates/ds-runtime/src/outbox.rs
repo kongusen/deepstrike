@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime, UtcOffset};
 
 use crate::types::{OutboxPolicy, OutboxPriority, QuietHoursConfig};
@@ -45,9 +46,16 @@ pub fn next_allowed_time_ms(now_ms: u64, qh: &QuietHoursConfig) -> Option<u64> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutboxGateDecision {
-    Suppressed { reason: String },
-    Queued { not_before_ms: u64 },
-    Batched { batch_key: String, not_before_ms: u64 },
+    Suppressed {
+        reason: String,
+    },
+    Queued {
+        not_before_ms: u64,
+    },
+    Batched {
+        batch_key: String,
+        not_before_ms: u64,
+    },
 }
 
 /// Evaluate the 5 Start-Quiet Outbox gates deterministically:
@@ -99,4 +107,71 @@ pub fn evaluate_outbox_decision(
     }
 
     OutboxGateDecision::Queued { not_before_ms }
+}
+
+/// What a store needs to decide how to enqueue one outbox message: the message's priority and
+/// batch key, the policy, and the counts the store read from its own tables.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxDecisionInput {
+    pub priority: OutboxPriority,
+    pub now_ms: u64,
+    pub policy: OutboxPolicy,
+    /// A message with the same dedupe key is queued, sending, batched or sent within
+    /// `policy.dedupe_window_ms`.
+    #[serde(default)]
+    pub is_duplicate_in_window: bool,
+    /// Non-critical messages queued, sending or sent in the last hour.
+    #[serde(default)]
+    pub sent_or_queued_last_hour: u32,
+    /// Non-critical messages queued, sending or sent in the last 24 hours.
+    #[serde(default)]
+    pub sent_or_queued_last_day: u32,
+    #[serde(default)]
+    pub batch_key: Option<String>,
+}
+
+/// The row a store writes for an enqueued outbox message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxDecision {
+    /// `queued`, `batched` or `suppressed`.
+    pub status: String,
+    pub suppression_reason: Option<String>,
+    pub batch_key: Option<String>,
+    pub not_before_ms: u64,
+}
+
+/// [`evaluate_outbox_decision`] mapped to the stored status, batch key and `not_before`, so every
+/// store writes the same row for the same input.
+pub fn decide_outbox(input: &OutboxDecisionInput) -> OutboxDecision {
+    match evaluate_outbox_decision(
+        input.priority,
+        input.now_ms,
+        &input.policy,
+        input.is_duplicate_in_window,
+        input.sent_or_queued_last_hour,
+        input.sent_or_queued_last_day,
+        input.batch_key.as_deref(),
+    ) {
+        OutboxGateDecision::Suppressed { reason } => OutboxDecision {
+            status: "suppressed".into(),
+            suppression_reason: Some(reason),
+            batch_key: input.batch_key.clone(),
+            not_before_ms: input.now_ms,
+        },
+        OutboxGateDecision::Queued { not_before_ms } => OutboxDecision {
+            status: "queued".into(),
+            suppression_reason: None,
+            batch_key: input.batch_key.clone(),
+            not_before_ms,
+        },
+        OutboxGateDecision::Batched {
+            batch_key,
+            not_before_ms,
+        } => OutboxDecision {
+            status: "batched".into(),
+            suppression_reason: None,
+            batch_key: Some(batch_key),
+            not_before_ms,
+        },
+    }
 }

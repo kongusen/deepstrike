@@ -48,9 +48,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Conversations, Images and Streaming (since 0.3.1)
+
+```rust
+use ds_kernel::TurnMessage;
+use ds_sdk::{ProviderDelta, RunAgentOptions, RunEvent, attachment, run_agent, tool_result};
+
+let outcome = run_agent(
+    &spec,
+    "Does this screenshot match the release note?",
+    RunAgentOptions {
+        // Continue an earlier conversation.
+        history: vec![
+            TurnMessage::User { content: "What shipped in R17?".into(), attachments: vec![] },
+            TurnMessage::Assistant {
+                content: "Offline search, on May 8.".into(),
+                tool_calls: vec![],
+                replay_envelope: None,
+            },
+        ],
+        // Send an image with the goal.
+        attachments: vec![attachment("image/png", &std::fs::read("screen.png")?)],
+        // With an event callback, the provider streams: `ProviderDelta` carries text as it arrives.
+        on_event: Some(Arc::new(|ev| {
+            if let RunEvent::ProviderDelta { delta: ProviderDelta::Text { text }, .. } = ev {
+                print!("{text}");
+            }
+        })),
+        ..Default::default()
+    },
+)
+.await?;
+```
+
+A tool returns images or PDFs next to its text by returning `Ok(tool_result("Captured.", vec![attachment("image/png", &png)]))`. With a blob store, attachment bytes go to the blob store and runs keep only references. The built-in providers are `OpenAiProvider` (Chat Completions and compatible endpoints), `OpenAiResponsesProvider`, `AnthropicProvider` and `GeminiProvider`. All take `with_max_tokens`, `with_extra_body`, `with_header`, `with_client`, `with_retry` and `without_retry`. `OpenAiProvider` sends the token cap as `max_completion_tokens` to api.openai.com (`with_max_completion_tokens` overrides it). It also sends a thinking model's `reasoning_content` (DeepSeek, Kimi, GLM, Qwen) back with the turn that produced it. `AnthropicProvider` caches the system prompt and the conversation so far (`with_prompt_cache(false)` turns it off). A custom `LlmProvider` streams by implementing `complete_streaming`. Its default calls `complete`.
+
 ## Host `AgentRuntime` & Security Primitives
 
-- **`AgentRuntime::new(store).with_blob_store(blob_store)`**: Owns storage (or use `open_local_storage(dir)`) and mounts stateless `AgentSpec`s via `runtime.mount(spec)` or `runtime.run(&spec, goal)`.
+- **`AgentRuntime::new(store).with_blob_store(blob_store)`**: Owns storage (or use `open_local_storage(dir)`) and mounts stateless `AgentSpec`s via `runtime.mount(spec)` or `runtime.run(&spec, goal)`. Outbox `deliver` hooks run with **at-least-once** semantics and must be idempotent (key external sends on `msg.id` or `msg.dedupe_key`).
 - **`durable_flow`**: Deterministic `RunGroup` + `Step Memoization` for host-level Rust workflows.
 - **Security**: `RuleRiskClassifier`, `build_isolated_env()`, and shared fixture normalization (`fixtures/provider_protocol_cases.json`).
 

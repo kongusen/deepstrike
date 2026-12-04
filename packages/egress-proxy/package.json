@@ -1,6 +1,6 @@
 {
   "name": "@deepstrike/egress-proxy",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Out-of-sandbox credential-injecting HTTP egress proxy for DeepStrike v0.3",
   "type": "module",
   "main": "./dist/index.js",

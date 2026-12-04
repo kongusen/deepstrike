@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 repository = "https://github.com/kongusen/deepstrike"
 license-file = "LICENSE"
@@ -27,6 +27,7 @@ tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 async-trait = "0.1"
 sha2 = "0.10"
+base64 = "0.22"
 time = { version = "0.3", features = ["parsing", "formatting"] }
 
 [profile.release]

@@ -1,9 +1,18 @@
 import asyncio
+import json
 import uuid
 
 import pytest
 
-from deepstrike import AlwaysOnWorker, SqliteAgentStore, host_plan_approval, tool
+from deepstrike import (
+    AlwaysOnWorker,
+    SqliteAgentStore,
+    ToolError,
+    host_plan_approval,
+    list_unresolved_tool_effects,
+    resolve_tool_effect,
+    tool,
+)
 
 LEASE_MS = 30_000
 
@@ -188,3 +197,106 @@ async def test_crash_later_in_resumed_run_repeats_neither_the_approved_call_nor_
     with pytest.raises(Exception):
         await crashed
     assert counts == {"deploy": 1, "notify": 1}
+
+
+async def test_failed_irreversible_call_is_replayed_not_run_again_when_another_worker_retries():
+    store = SqliteAgentStore.open_in_memory()
+    now = [1_000_000]
+    charges = [0]
+
+    @tool(name="charge", description="Charge the card", side_effect="write_irreversible")
+    async def charge(_: dict) -> str:
+        charges[0] += 1
+        raise ToolError("card declined", code="card_declined", hint="ask for another card")
+
+    # The model call after the failed charge never returns on the first worker: the process dies
+    # after the failure was recorded but before the run moved on.
+    model = ModelFollowing(["charge"])
+    stuck = asyncio.Event()
+
+    class StuckOnSecondCall:
+        calls = 0
+
+        async def complete(self, req):
+            StuckOnSecondCall.calls += 1
+            if StuckOnSecondCall.calls == 2:
+                await stuck.wait()
+            return await model.complete(req)
+
+    provider = StuckOnSecondCall()
+
+    def worker(worker_id):
+        return AlwaysOnWorker(
+            agent_id="ops",
+            worker_id=worker_id,
+            store=store,
+            provider=provider,
+            tools=[charge],
+            lease_ms=LEASE_MS,
+            now_fn=lambda: now[0],
+        )
+
+    await push_event(store, now[0])
+    crashed = asyncio.create_task(worker("w-a").tick_once())
+    await until(lambda: StuckOnSecondCall.calls == 2)
+    assert charges[0] == 1
+
+    now[0] += 5 * 60_000
+    retried = await worker("w-b").tick_once()
+    assert retried["outcome"]["status"] == "completed"
+    assert charges[0] == 1, "the failed charge must not run again under the same call id"
+    assert json.loads(retried["outcome"]["output"]) == {
+        "message": "card declined",
+        "code": "card_declined",
+        "hint": "ask for another card",
+    }
+
+    stuck.set()
+    with pytest.raises(Exception):
+        await crashed
+    assert charges[0] == 1
+
+
+async def test_resolve_tool_effect_records_an_unknown_outcome_and_the_retry_replays_it():
+    store = SqliteAgentStore.open_in_memory()
+    now = [1_000_000]
+    counts: dict[str, int] = {}
+    charge, release = crash_on_first_run("charge", counts)
+    provider = ModelFollowing(["charge"])
+
+    def worker(worker_id):
+        return AlwaysOnWorker(
+            agent_id="ops",
+            worker_id=worker_id,
+            store=store,
+            provider=provider,
+            tools=[charge],
+            lease_ms=LEASE_MS,
+            now_fn=lambda: now[0],
+        )
+
+    await push_event(store, now[0])
+    crashed = asyncio.create_task(worker("w-a").tick_once())
+    await until(lambda: counts["charge"] == 1)
+
+    # An operator finds the call, checks the payment system, and records what happened.
+    unresolved = await list_unresolved_tool_effects(store)
+    assert [(e["tool_name"], e["status"]) for e in unresolved] == [("charge", "intent")]
+    await resolve_tool_effect(
+        store,
+        run_id=unresolved[0]["run_id"],
+        call_id=unresolved[0]["call_id"],
+        outcome="committed",
+        content="charged $5 (verified with the payment provider)",
+    )
+    assert await list_unresolved_tool_effects(store) == []
+
+    now[0] += 5 * 60_000
+    retried = await worker("w-b").tick_once()
+    assert retried["outcome"]["status"] == "completed"
+    assert retried["outcome"]["output"] == "charged $5 (verified with the payment provider)"
+    assert counts["charge"] == 1
+
+    release()
+    with pytest.raises(Exception):
+        await crashed

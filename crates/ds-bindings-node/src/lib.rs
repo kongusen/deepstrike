@@ -3,23 +3,27 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ds_kernel::{KernelInput, KernelSnapshot, RunConfig, RunKernel, RunPhase, StepOutput};
+use ds_runtime::RuntimeError;
 use ds_runtime::blob::{BlobRangePage, BlobStore, LocalFsBlobStore};
+use ds_runtime::cron::next_fire_after;
 use ds_runtime::host_plan::{
-    compute_step_digest, derive_wakeup_run_id, merge_outbox_policy, plan_approval_resolution,
-    plan_wakeup, PartialOutboxPolicy, PlanApprovalInput, PlanWakeupInput, StepDigestInput,
+    PartialOutboxPolicy, PlanApprovalInput, PlanWakeupInput, StepDigestInput, compute_step_digest,
+    derive_wakeup_run_id, merge_outbox_policy, plan_approval_resolution, plan_wakeup,
+    resolve_inbox_trigger_trust,
 };
 #[cfg(feature = "sqlite")]
 use ds_runtime::markdown::{load_skills_from_dir, sync_memory_dir_to_store};
+use ds_runtime::markdown::{scan_memory_dir, scan_skills_dir};
+use ds_runtime::outbox::{OutboxDecisionInput, decide_outbox};
 #[cfg(feature = "sqlite")]
 use ds_runtime::store::AgentStore;
-use ds_runtime::RuntimeError;
 #[cfg(feature = "sqlite")]
 use ds_runtime::{
     AckWakeupCmd, AcquireGroupSlotCmd, AuditEventInput, BeginToolEffectCmd, ClaimOutboxCmd,
     ClaimReadyWakeupCmd, ClaimWakeupCmd, CommitSuspensionCmd, CompleteRunCmd, CreateRunCmd,
-    CreateRunGroupCmd, EnqueueOutboxCmd, FinishToolEffectCmd, MarkOutboxDeliveredCmd,
-    MarkOutboxFailedCmd, MemorySlot, NackWakeupCmd, PushInboxCmd, RenewLeaseCmd,
-    SaveRunCheckpointCmd, UpsertMemoryCmd, UpsertSkillCmd, UpsertTimerCmd,
+    CreateRunGroupCmd, EnqueueOutboxCmd, FinishToolEffectCmd, ListToolEffectsCmd,
+    MarkOutboxDeliveredCmd, MarkOutboxFailedCmd, MemorySlot, NackWakeupCmd, PushInboxCmd,
+    RenewLeaseCmd, SaveRunCheckpointCmd, UpsertMemoryCmd, UpsertSkillCmd, UpsertTimerCmd,
 };
 #[cfg(feature = "sqlite")]
 use ds_store_sqlite::SqliteAgentStore;
@@ -233,6 +237,65 @@ pub fn host_compute_step_digest(input_json: String) -> Result<String> {
     Ok(compute_step_digest(input))
 }
 
+#[napi]
+pub fn host_resolve_inbox_trigger_trust(
+    source: String,
+    explicit: Option<String>,
+) -> Result<String> {
+    resolve_inbox_trigger_trust(&source, explicit.as_deref())
+        .map(str::to_string)
+        .map_err(to_napi_err)
+}
+
+#[napi]
+pub fn count_tokens(text: String) -> u32 {
+    ds_kernel::count_tokens(&text)
+}
+
+/// The next fire time of a cron timer strictly after `after_ms`, in UTC ms. Errors with the
+/// store's `invalid input: ...` message when the expression or timezone is invalid.
+#[napi]
+pub fn host_cron_next_fire_after(expr: String, timezone: String, after_ms: i64) -> Result<i64> {
+    let after = u64::try_from(after_ms).map_err(to_napi_err)?;
+    let next = next_fire_after(&expr, &timezone, after).map_err(to_napi_err)?;
+    i64::try_from(next).map_err(to_napi_err)
+}
+
+/// How a store enqueues one outbox message: `{status, suppression_reason, batch_key, not_before_ms}`.
+#[napi]
+pub fn host_decide_outbox(input_json: String) -> Result<String> {
+    let input: OutboxDecisionInput = serde_json::from_str(&input_json).map_err(to_napi_err)?;
+    serde_json::to_string(&decide_outbox(&input)).map_err(to_napi_err)
+}
+
+/// The memory upserts a store applies to sync `<dir>/{instructions,preferences,...}/*.md`.
+#[napi]
+pub fn host_scan_memory_dir(
+    tenant_id: String,
+    agent_id: String,
+    dir_path: String,
+    now_ms: i64,
+) -> Result<String> {
+    let now = u64::try_from(now_ms).map_err(to_napi_err)?;
+    let cmds = scan_memory_dir(&tenant_id, &agent_id, std::path::Path::new(&dir_path), now)
+        .map_err(to_napi_err)?;
+    serde_json::to_string(&cmds).map_err(to_napi_err)
+}
+
+/// The skill upserts a store applies to load `<dir>/*/SKILL.md`.
+#[napi]
+pub fn host_scan_skills_dir(
+    tenant_id: String,
+    scope_id: String,
+    dir_path: String,
+    now_ms: i64,
+) -> Result<String> {
+    let now = u64::try_from(now_ms).map_err(to_napi_err)?;
+    let cmds = scan_skills_dir(&tenant_id, &scope_id, std::path::Path::new(&dir_path), now)
+        .map_err(to_napi_err)?;
+    serde_json::to_string(&cmds).map_err(to_napi_err)
+}
+
 #[cfg(feature = "sqlite")]
 #[napi]
 pub struct NativeRuntimeStore {
@@ -365,12 +428,19 @@ impl NativeRuntimeStore {
     }
 
     #[napi]
-    pub fn poll_due_timers(&self, now_ms: f64) -> AsyncTask<BlockingTask<String>> {
+    pub fn poll_due_timers(
+        &self,
+        now_ms: f64,
+        tenant_id: Option<String>,
+    ) -> AsyncTask<BlockingTask<String>> {
         let store = Arc::clone(&self.inner);
         spawn_blocking(move || {
-            let res = store
-                .poll_due_timers(now_ms.max(0.0) as u64)
-                .map_err(to_napi_err)?;
+            let now = now_ms.max(0.0) as u64;
+            let res = match tenant_id.as_deref() {
+                Some(tid) => store.poll_due_timers_for_tenant(tid, now),
+                None => store.poll_due_timers(now),
+            }
+            .map_err(to_napi_err)?;
             serde_json::to_string(&res).map_err(to_napi_err)
         })
     }
@@ -465,7 +535,10 @@ impl NativeRuntimeStore {
     ) -> AsyncTask<BlockingTask<Option<String>>> {
         let store = Arc::clone(&self.inner);
         spawn_blocking(move || {
-            match store.load_run_checkpoint(&tenant_id, &run_id).map_err(to_napi_err)? {
+            match store
+                .load_run_checkpoint(&tenant_id, &run_id)
+                .map_err(to_napi_err)?
+            {
                 Some(cp) => Ok(Some(serde_json::to_string(&cp).map_err(to_napi_err)?)),
                 None => Ok(None),
             }
@@ -491,12 +564,19 @@ impl NativeRuntimeStore {
     }
 
     #[napi]
-    pub fn poll_expired_suspensions(&self, now_ms: f64) -> AsyncTask<BlockingTask<String>> {
+    pub fn poll_expired_suspensions(
+        &self,
+        now_ms: f64,
+        tenant_id: Option<String>,
+    ) -> AsyncTask<BlockingTask<String>> {
         let store = Arc::clone(&self.inner);
         spawn_blocking(move || {
-            let res = store
-                .poll_expired_suspensions(now_ms.max(0.0) as u64)
-                .map_err(to_napi_err)?;
+            let now = now_ms.max(0.0) as u64;
+            let res = match tenant_id.as_deref() {
+                Some(tid) => store.poll_expired_suspensions_for_tenant(tid, now),
+                None => store.poll_expired_suspensions(now),
+            }
+            .map_err(to_napi_err)?;
             serde_json::to_string(&res).map_err(to_napi_err)
         })
     }
@@ -530,6 +610,16 @@ impl NativeRuntimeStore {
     }
 
     #[napi]
+    pub fn list_tool_effects(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
+        let store = Arc::clone(&self.inner);
+        spawn_blocking(move || {
+            let cmd: ListToolEffectsCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
+            let res = store.list_tool_effects(cmd).map_err(to_napi_err)?;
+            serde_json::to_string(&res).map_err(to_napi_err)
+        })
+    }
+
+    #[napi]
     pub fn enqueue_outbox(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
         let store = Arc::clone(&self.inner);
         spawn_blocking(move || {
@@ -553,7 +643,8 @@ impl NativeRuntimeStore {
     pub fn mark_outbox_delivered(&self, cmd_json: String) -> AsyncTask<VoidTask> {
         let store = Arc::clone(&self.inner);
         spawn_void(move || {
-            let cmd: MarkOutboxDeliveredCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
+            let cmd: MarkOutboxDeliveredCmd =
+                serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             store.mark_outbox_delivered(cmd).map_err(to_napi_err)
         })
     }

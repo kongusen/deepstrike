@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   approvalResolution,
+  countTokens,
   createOtelEventSink,
   createRuntime,
   defineAgent,
@@ -13,6 +15,7 @@ import {
   FlowSuspendedError,
   hostComputeStepDigest,
   hostMergeOutboxPolicy,
+  LocalFsBlobStore,
   ReplayProvider,
   resumeAgent,
   runAgent,
@@ -327,4 +330,367 @@ test("streamAgent + createOtelEventSink + partial outbox policy merge + durableF
     ),
     (err) => err instanceof FlowSuspendedError && Boolean(err.suspensionId),
   );
+});
+
+test("runAgent with triggerTrust untrusted_external: the risk classifier sees a tainted run", async () => {
+  const seen = [];
+  const send = tool({ name: "send", description: "send", sideEffect: "write_irreversible", execute: async () => "sent" });
+  const agent = defineAgent({
+    id: "trust",
+    model: new ReplayProvider([
+      { content: "", tool_calls: [{ id: "s1", name: "send", arguments: {} }] },
+      { content: "done" },
+      { content: "", tool_calls: [{ id: "s2", name: "send", arguments: {} }] },
+      { content: "done" },
+    ]),
+    tools: [send],
+    governance: { rules: [{ tool_pattern: "send", action: "auto_or_defer" }] },
+    riskClassifier: async (input) => {
+      seen.push({ triggerTrust: input.triggerTrust, tainted: input.tainted });
+      return { decision: "allow" };
+    },
+  });
+  assert.equal((await runAgent(agent, "Reply to this email.", { triggerTrust: "untrusted_external" })).status, "completed");
+  assert.equal((await runAgent(agent, "Reply to the boss.")).status, "completed");
+  assert.deepEqual(seen, [
+    { triggerTrust: "untrusted_external", tainted: true },
+    { triggerTrust: "trusted", tainted: false },
+  ]);
+});
+
+test("the runtime scheduler reports background failures to onError and keeps running", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  const errors = [];
+  const runtime = createRuntime({
+    store,
+    pollIntervalMs: 10,
+    onError: (err, info) => errors.push({ message: err.message, ...info }),
+  });
+  const failing = {
+    async complete() {
+      throw new Error("model down");
+    },
+  };
+  const agent = defineAgent({
+    id: "flaky",
+    model: failing,
+    deliver: async () => {
+      throw new Error("smtp refused");
+    },
+  });
+  const handle = runtime.mount(agent);
+  await store.enqueueOutbox({
+    tenant_id: "default",
+    agent_id: "flaky",
+    run_id: null,
+    channel: "email",
+    priority: "high",
+    dedupe_key: null,
+    subject: "s",
+    body: "b",
+    policy: hostMergeOutboxPolicy({}),
+    now_ms: Date.now(),
+  });
+  await handle.inbox.push({ source: "user", payload: { goal: "hi" } });
+  await runtime.start();
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline && !(errors.some((e) => e.phase === "run") && errors.some((e) => e.phase === "deliver"))) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  await runtime.stop();
+  const run = errors.find((e) => e.phase === "run");
+  assert.ok(run, JSON.stringify(errors));
+  assert.equal(run.agentId, "flaky");
+  assert.match(run.message, /model down/);
+  const delivery = errors.find((e) => e.phase === "deliver");
+  assert.ok(delivery);
+  assert.equal(delivery.message, "smtp refused");
+  assert.ok(delivery.messageId);
+});
+
+test("AgentRuntime inlines pinned memory bodies and forwards maxTurns and inlineLimitBytes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ds-host-pinned-"));
+  try {
+    const store = SqliteAgentStore.openInMemory();
+    const blobStore = new LocalFsBlobStore(join(dir, "blobs"));
+    await store.upsertMemory({
+      tenant_id: "default",
+      agent_id: "mem-worker",
+      slot: "instructions",
+      name: "persona",
+      summary: "Persona rule",
+      body_markdown: "PINNED_PERSONA_SECRET_BODY",
+      pinned: true,
+      updated_by: "human",
+      now_ms: 1_000,
+    });
+    await store.upsertMemory({
+      tenant_id: "default",
+      agent_id: "mem-worker",
+      slot: "preferences",
+      name: "style",
+      summary: "Style index summary",
+      body_markdown: "UNPINNED_PREF_SECRET_BODY",
+      pinned: false,
+      updated_by: "human",
+      now_ms: 1_000,
+    });
+
+    const bigTool = tool({
+      name: "big_tool",
+      description: "Returns 300 bytes",
+      execute: async () => "X".repeat(300),
+    });
+
+    const requests = [];
+    const agent = defineAgent({
+      id: "mem-worker",
+      maxTurns: 2,
+      inlineLimitBytes: 100,
+      tools: [bigTool],
+      model: {
+        async complete(req) {
+          requests.push(req);
+          if (req.turn === 1) {
+            return { content: "", tool_calls: [{ id: "b1", name: "big_tool", arguments: {} }] };
+          }
+          return { content: "", tool_calls: [{ id: "b2", name: "big_tool", arguments: {} }] };
+        },
+      },
+    });
+
+    const runtime = createRuntime({ store, blobStore });
+    const handle = runtime.mount(agent);
+    await handle.inbox.push({ source: "user", payload: { goal: "Run" } });
+    const tick = await handle.tickOnce();
+    assert.equal(tick.woke, true);
+    // maxTurns: 2 stopped the tool loop after 2 turns!
+    assert.equal(tick.outcome?.status, "failed");
+    assert.equal(requests.length, 2);
+
+    const sysKnow = requests[0].system_knowledge;
+    assert.ok(sysKnow.includes("PINNED_PERSONA_SECRET_BODY"), "pinned memory body should be inlined");
+    assert.ok(sysKnow.includes("Style index summary"), "unpinned memory summary should appear in index");
+    assert.ok(!sysKnow.includes("UNPINNED_PREF_SECRET_BODY"), "unpinned memory body must stay lazy");
+
+    const turn1ToolMsg = requests[1].turns.find((m) => m.role === "tool");
+    assert.ok(
+      turn1ToolMsg?.content.includes("preview_bytes="),
+      `inlineLimitBytes=100 should externalize 300-byte output: ${turn1ToolMsg?.content}`,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("countTokens, effectId/OTel resource spans, pollControl, and onMemoryProposal hooks", async () => {
+  assert.equal(countTokens(""), 0);
+  const shortCount = countTokens("hello world");
+  const longCount = countTokens("hello world ".repeat(20));
+  assert.ok(shortCount > 0 && longCount > shortCount, `unexpected counts: ${shortCount}, ${longCount}`);
+
+  // pollControl + effectId + streaming + OTel sink
+  const seenTurns = [];
+  const pollRequests = [];
+  const otelSpans = [];
+  const rawEvents = [];
+  const otel = createOtelEventSink({
+    onSpan(span) {
+      otelSpans.push(span);
+    },
+  });
+
+  const pingTool = tool({
+    name: "ping",
+    description: "ping",
+    execute: async () => "pong",
+  });
+
+  let polled = false;
+  const outcome = await runAgent(
+    defineAgent({
+      id: "hooks-ts",
+      tools: [pingTool],
+      model: {
+        async complete(req, opts) {
+          seenTurns.push(req);
+          opts?.onDelta?.({ type: "text", text: `delta-t${req.turn}` });
+          if (req.turn === 1) {
+            return { content: "", tool_calls: [{ id: "p1", name: "ping", arguments: {} }] };
+          }
+          return { content: "done", tool_calls: [], usage: { input_tokens: 10, output_tokens: 3 } };
+        },
+      },
+    }),
+    "Ping once",
+    {
+      onEvent(ev) {
+        rawEvents.push(ev);
+        otel(ev);
+      },
+      pollControl(info) {
+        pollRequests.push(info);
+        if (!polled) {
+          polled = true;
+          return [{ cmd: "inject_notice", text: "MID_RUN_HOST_NOTICE" }];
+        }
+        return [];
+      },
+    },
+  );
+  assert.equal(outcome.status, "completed");
+  assert.equal(seenTurns.length, 2);
+  assert.ok(
+    pollRequests.length >= 1 && pollRequests[0].turn === 1,
+    `expected pollControl called at turn 1: ${JSON.stringify(pollRequests)}`,
+  );
+  assert.ok(
+    seenTurns[1].state_turn.includes("MID_RUN_HOST_NOTICE"),
+    `missing injected notice in turn 2 state_turn: ${seenTurns[1].state_turn}`,
+  );
+
+  const called1 = rawEvents.find((e) => e.type === "provider_called" && e.turn === 1);
+  const delta1 = rawEvents.find((e) => e.type === "provider_delta" && e.turn === 1);
+  const result1 = rawEvents.find((e) => e.type === "provider_result" && e.turn === 1);
+  assert.ok(called1?.effectId && called1.effectId === delta1?.effectId && called1.effectId === result1?.effectId);
+  const providerSpan1 = otelSpans.find((s) => s.name === "ds.provider.complete" && s.attributes["ds.turn"] === 1);
+  assert.equal(providerSpan1?.attributes["ds.effect_id"], called1.effectId);
+
+  // onMemoryProposal + resource_op_start/end + ds.resource.<op> span
+  const store = SqliteAgentStore.openInMemory();
+  const proposalsSeen = [];
+  const modes = ["reject", "external", "persist"];
+  const workerRequests = [];
+  const workerEvents = [];
+  const workerSpans = [];
+  const workerOtel = createOtelEventSink({
+    onSpan(span) {
+      workerSpans.push(span);
+    },
+  });
+
+  const memAgent = defineAgent({
+    id: "mem-hook-ts",
+    onEvent(ev) {
+      workerEvents.push(ev);
+      workerOtel(ev);
+    },
+    async onMemoryProposal(proposal) {
+      proposalsSeen.push(proposal);
+      const mode = modes.shift();
+      if (mode === "reject") {
+        return { accepted: false, message: "deferred by host policy" };
+      }
+      if (mode === "external") {
+        return { accepted: true, persist: false, recordId: "ext-rec-9", message: "stored externally" };
+      }
+      return { accepted: true };
+    },
+    model: {
+      async complete(req) {
+        workerRequests.push(req);
+        if (req.turn === 1) {
+          return {
+            content: "",
+            tool_calls: [
+              {
+                id: `pm-${workerRequests.length}`,
+                name: "propose_memory",
+                arguments: {
+                  slot: "preferences",
+                  name: "tone",
+                  summary: "Prefer terse replies",
+                  content: "Keep replies brief.",
+                },
+              },
+            ],
+          };
+        }
+        return { content: "noted", tool_calls: [] };
+      },
+    },
+  });
+
+  const runtime = createRuntime({ store });
+  const handle = runtime.mount(memAgent);
+  for (let i = 0; i < 3; i += 1) {
+    await handle.inbox.push({ source: "user", payload: { goal: `Mem ${i}` } });
+    const tick = await handle.tickOnce();
+    assert.equal(tick.outcome?.status, "completed");
+  }
+
+  assert.equal(proposalsSeen.length, 3);
+  const toolReplies = workerRequests.filter((r) => r.turn === 2).map((r) => r.turns.find((m) => m.role === "tool")?.content ?? "");
+  assert.ok(toolReplies[0].includes("deferred by host policy"), toolReplies[0]);
+  assert.ok(toolReplies[1].includes("ext-rec-9") && toolReplies[1].includes("stored externally"), toolReplies[1]);
+  assert.ok(toolReplies[2].includes("memory persisted"), toolReplies[2]);
+
+  const stored = await store.searchMemory("default", "mem-hook-ts", "", 10);
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].name, "tone");
+
+  assert.ok(workerEvents.some((e) => e.type === "resource_op_start" && e.op === "propose_memory"));
+  assert.ok(workerEvents.some((e) => e.type === "resource_op_end" && e.op === "propose_memory" && e.isError === false));
+  assert.ok(workerSpans.some((s) => s.name === "ds.resource.propose_memory"));
+});
+
+test("Inbox explicit triggerTrust, unknown source fail-closed tainting, and coalescing caps", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  const seen = [];
+  const riskyTool = tool({
+    name: "deploy_prod",
+    description: "Deploy",
+    sideEffect: "write_irreversible",
+    execute: async () => "ok",
+  });
+  const agent = defineAgent({
+    id: "trust-cap-agent",
+    tools: [riskyTool],
+    governance: { default_action: "auto_or_defer" },
+    riskClassifier: async (inp) => {
+      seen.push({ triggerTrust: inp.triggerTrust, tainted: inp.tainted });
+      return { decision: "allow" };
+    },
+    model: {
+      async complete(req) {
+        if (req.turn === 1) {
+          return { content: "", tool_calls: [{ id: "c1", name: "deploy_prod", arguments: {} }] };
+        }
+        return { content: "done", tool_calls: [] };
+      },
+    },
+  });
+
+  const rt = createRuntime({ store, maxCoalescedEvents: 2 });
+  const handle = rt.mount(agent);
+
+  // Unknown source defaults fail-closed to untrusted_external
+  await handle.inbox.push({ source: "custom_webhook", payload: { goal: "Run 1" } });
+  await handle.tickOnce();
+  // Explicit triggerTrust: "trusted" overrides unknown source
+  await handle.inbox.push({ source: "custom_webhook", triggerTrust: "trusted", payload: { goal: "Run 2" } });
+  await handle.tickOnce();
+  // Explicit triggerTrust: "untrusted_external" taints even "user" source
+  await handle.inbox.push({ source: "user", triggerTrust: "untrusted_external", payload: { goal: "Run 3" } });
+  await handle.tickOnce();
+
+  assert.deepEqual(seen, [
+    { triggerTrust: "untrusted_external", tainted: true },
+    { triggerTrust: "trusted", tainted: false },
+    { triggerTrust: "untrusted_external", tainted: true },
+  ]);
+
+  // Coalescing cap of 2 on runtime limits burst to 2 items per wakeup
+  for (let i = 0; i < 4; i++) {
+    await handle.inbox.push({ source: "user", coalesceKey: "burst", payload: { i } });
+  }
+  const b1 = await store.claimNextWakeup({
+    tenant_id: "default",
+    agent_id: "trust-cap-agent",
+    worker_id: "w1",
+    lease_ms: 10_000,
+    now_ms: Date.now() + 1_000,
+    max_coalesced_events: 2,
+  });
+  assert.equal(b1?.coalesced_count, 2);
 });

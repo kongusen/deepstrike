@@ -10,13 +10,14 @@ use ds_kernel::{
     ToolCall, TurnMessage,
 };
 use ds_runtime::{AgentStore, InMemoryBlobStore, MemorySlot, OutboxPolicy};
-use ds_store_sqlite::SqliteAgentStore;
 use ds_sdk::{
-    AgentRuntime, AgentSpec, ReplayProvider, ReplayTurn, RiskClassification, RiskClassifier,
-    RiskClassifierInput, RuleRiskClassifier, RunAgentOptions, RunOutcome, SideEffect, TrustTier,
-    build_isolated_env, durable_flow, fn_tool, normalize_provider_turn_json, open_local_storage,
-    resume_agent, run_agent,
+    AgentRuntime, AgentSpec, HostControlCommand, MemoryProposalDecision, ReplayProvider,
+    ReplayTurn, RiskClassification, RiskClassifier, RiskClassifierInput, RuleRiskClassifier,
+    RunAgentOptions, RunEvent, RunOutcome, SideEffect, TrustTier, build_isolated_env, count_tokens,
+    durable_flow, fn_tool, normalize_provider_turn_json, open_local_storage, resume_agent,
+    run_agent,
 };
+use ds_store_sqlite::SqliteAgentStore;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -37,7 +38,10 @@ async fn cross_restart_deferred_approval_and_comms_history() {
             let cnt = deploy_exec.clone();
             async move {
                 cnt.fetch_add(1, Ordering::SeqCst);
-                Ok(format!("deployed:{}", args.get("tag").and_then(|v| v.as_str()).unwrap_or("")))
+                Ok(format!(
+                    "deployed:{}",
+                    args.get("tag").and_then(|v| v.as_str()).unwrap_or("")
+                ))
             }
         },
     );
@@ -149,7 +153,10 @@ async fn cross_restart_deferred_approval_and_comms_history() {
         let mounted = runtime.mount(spec);
 
         mounted
-            .resolve_approval(&susp_id, true, "alice", Some("ship it"))
+            .resolve_approval_with(
+                &susp_id,
+                ds_sdk::ApprovalInput::new(true, "alice").with_reason("ship it"),
+            )
             .expect("resolve");
         let rep2 = mounted.tick_once(None).await.expect("tick2");
         assert_eq!(executed.load(Ordering::SeqCst), 1);
@@ -158,10 +165,194 @@ async fn cross_restart_deferred_approval_and_comms_history() {
         let comms = store_ref
             .list_memory_documents("default", "ops-rs", Some(MemorySlot::CommsHistory))
             .expect("comms");
-        assert!(comms.iter().any(|d| d.body_markdown.contains("Rust Deploy OK")));
+        assert!(
+            comms
+                .iter()
+                .any(|d| d.body_markdown.contains("Rust Deploy OK"))
+        );
     }
 
     let _ = std::fs::remove_dir_all(&storage_dir);
+}
+
+#[tokio::test]
+async fn approval_input_per_call_and_abort_turn_on_deny_work_in_rust() {
+    let store = Arc::new(SqliteAgentStore::open_in_memory().expect("mem"));
+    let runtime = AgentRuntime::new(store.clone());
+
+    let deploy_calls = Arc::new(AtomicUsize::new(0));
+    let cleanup_calls = Arc::new(AtomicUsize::new(0));
+    let ping_calls = Arc::new(AtomicUsize::new(0));
+    let dc = deploy_calls.clone();
+    let cc = cleanup_calls.clone();
+    let pc = ping_calls.clone();
+
+    let deploy = fn_tool(
+        "deploy",
+        "Deploy",
+        json!({ "type": "object" }),
+        TrustTier::HostTrusted,
+        SideEffect::WriteIrreversible,
+        move |_, _| {
+            let dc = dc.clone();
+            async move {
+                dc.fetch_add(1, Ordering::SeqCst);
+                Ok("deployed".into())
+            }
+        },
+    );
+    let cleanup = fn_tool(
+        "cleanup",
+        "Cleanup",
+        json!({ "type": "object" }),
+        TrustTier::HostTrusted,
+        SideEffect::WriteIrreversible,
+        move |_, _| {
+            let cc = cc.clone();
+            async move {
+                cc.fetch_add(1, Ordering::SeqCst);
+                Ok("cleaned".into())
+            }
+        },
+    );
+    let ping = fn_tool(
+        "ping",
+        "Ping",
+        json!({ "type": "object" }),
+        TrustTier::HostTrusted,
+        SideEffect::ReadOnly,
+        move |_, _| {
+            let pc = pc.clone();
+            async move {
+                pc.fetch_add(1, Ordering::SeqCst);
+                Ok("pong".into())
+            }
+        },
+    );
+
+    let gov = GovernancePolicy {
+        default_action: PermissionAction::Allow,
+        rules: vec![
+            PermissionRule {
+                tool_pattern: "deploy".into(),
+                action: PermissionAction::Defer,
+            },
+            PermissionRule {
+                tool_pattern: "cleanup".into(),
+                action: PermissionAction::Defer,
+            },
+        ],
+        ..Default::default()
+    };
+
+    // 1) per_call override + abort_turn_on_deny=true skips parked non-deferred sibling calls.
+    let provider = Arc::new(ReplayProvider::new([
+        ReplayTurn::Static(ProviderTurnResult {
+            content: String::new(),
+            tool_calls: vec![
+                ToolCall {
+                    id: "c_dep".into(),
+                    name: "deploy".into(),
+                    arguments: json!({}),
+                },
+                ToolCall {
+                    id: "c_cln".into(),
+                    name: "cleanup".into(),
+                    arguments: json!({}),
+                },
+                ToolCall {
+                    id: "c_png".into(),
+                    name: "ping".into(),
+                    arguments: json!({}),
+                },
+            ],
+            usage: None,
+            replay_envelope: None,
+        }),
+        ReplayTurn::from_fn(|req| {
+            let ping_msg = req
+                .turns
+                .iter()
+                .find_map(|m| match m {
+                    TurnMessage::Tool {
+                        call_id, content, ..
+                    } if call_id == "c_png" => Some(content.as_str()),
+                    _ => None,
+                })
+                .expect("c_png tool message");
+            assert!(
+                ping_msg.contains("turn aborted after approval denial"),
+                "{ping_msg}"
+            );
+            Ok(ProviderTurnResult {
+                content: "ABORTED_PARKED".into(),
+                tool_calls: Vec::new(),
+                usage: None,
+                replay_envelope: None,
+            })
+        }),
+    ]));
+    let spec = AgentSpec::new("par-app", provider)
+        .with_tools([deploy, cleanup, ping])
+        .with_governance(gov);
+    let mounted = runtime.mount(spec);
+    mounted
+        .push_inbox(
+            "user",
+            "event",
+            json!({ "goal": "Deploy, cleanup, and ping" }),
+        )
+        .expect("push");
+
+    let t1 = mounted.tick_once(None).await.expect("tick1");
+    let Some(RunOutcome::Suspended {
+        spec: susp_spec, ..
+    }) = t1.outcome
+    else {
+        panic!("expected suspended");
+    };
+
+    // Unknown call_id is rejected before writing to inbox.
+    let bad = mounted.resolve_approval_with(
+        &susp_spec.suspension_id.0,
+        ds_sdk::ApprovalInput::new(true, "bob").with_per_call("missing_call", false, None),
+    );
+    assert!(bad.is_err());
+
+    // Approve cleanup, deny deploy, and abort parked sibling calls on deny.
+    mounted
+        .resolve_approval_with(
+            &susp_spec.suspension_id.0,
+            ds_sdk::ApprovalInput::new(true, "bob")
+                .with_per_call("c_dep", false, Some("hold prod".into()))
+                .with_abort_turn_on_deny(true),
+        )
+        .expect("resolve_with");
+
+    let t2 = mounted.tick_once(None).await.expect("tick2");
+    assert!(matches!(
+        t2.outcome,
+        Some(RunOutcome::Completed { ref output, .. }) if output == "ABORTED_PARKED"
+    ));
+    assert_eq!(deploy_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ping_calls.load(Ordering::SeqCst), 0);
+
+    // Direct approval_resolution helper parity
+    let res = ds_sdk::approval_resolution(
+        &susp_spec.kind,
+        &ds_sdk::ApprovalInput::new(false, "alice")
+            .with_per_call("c_cln", true, None)
+            .with_abort_turn_on_deny(true),
+    )
+    .expect("approval_resolution");
+    assert!(matches!(
+        res,
+        ds_kernel::SuspensionResolution::Approval {
+            abort_turn_on_deny: true,
+            ..
+        }
+    ));
 }
 
 struct HangingClassifier;
@@ -313,7 +504,12 @@ async fn pre_wake_zero_token_and_durable_flow_step_memo() {
 
     let mut opts = ds_sdk::AlwaysOnWorkerOptions::new("quiet-rs", store.clone(), provider);
     opts.should_wake = Some(Arc::new(|batch| {
-        batch.primary.payload_json.get("etag").and_then(|v| v.as_str()) != Some("unchanged")
+        batch
+            .primary
+            .payload_json
+            .get("etag")
+            .and_then(|v| v.as_str())
+            != Some("unchanged")
     }));
     let worker = ds_sdk::AlwaysOnWorker::new(opts);
     store
@@ -322,6 +518,7 @@ async fn pre_wake_zero_token_and_durable_flow_step_memo() {
             agent_id: "quiet-rs".into(),
             source: "poll".into(),
             kind: "event".into(),
+            trigger_trust: None,
             dedupe_key: None,
             coalesce_key: None,
             priority: 50,
@@ -367,24 +564,48 @@ async fn pre_wake_zero_token_and_durable_flow_step_memo() {
         }),
     ]));
 
-    let err_res = durable_flow(store.clone(), None, flow_provider.clone(), "default", "grp-rs-1", "flow", |ctx| async move {
-        let s1 = ctx.agent("s1", "Do step 1", Vec::new(), GovernancePolicy::default()).await?;
-        assert!(!s1.memo_hit);
-        let _ = ctx.agent("s2", "Do step 2", Vec::new(), GovernancePolicy::default()).await?;
-        Ok(())
-    })
+    let err_res = durable_flow(
+        store.clone(),
+        None,
+        flow_provider.clone(),
+        "default",
+        "grp-rs-1",
+        "flow",
+        |ctx| async move {
+            let s1 = ctx
+                .agent("s1", "Do step 1", Vec::new(), GovernancePolicy::default())
+                .await?;
+            assert!(!s1.memo_hit);
+            let _ = ctx
+                .agent("s2", "Do step 2", Vec::new(), GovernancePolicy::default())
+                .await?;
+            Ok(())
+        },
+    )
     .await;
     assert!(err_res.is_err());
 
-    let ok_res = durable_flow(store, None, flow_provider, "default", "grp-rs-1", "flow", |ctx| async move {
-        let s1 = ctx.agent("s1", "Do step 1", Vec::new(), GovernancePolicy::default()).await?;
-        assert!(s1.memo_hit);
-        assert_eq!(s1.output, "step-1-done");
-        let s2 = ctx.agent("s2", "Do step 2", Vec::new(), GovernancePolicy::default()).await?;
-        assert!(!s2.memo_hit);
-        assert_eq!(s2.output, "step-2-done");
-        Ok(())
-    })
+    let ok_res = durable_flow(
+        store,
+        None,
+        flow_provider,
+        "default",
+        "grp-rs-1",
+        "flow",
+        |ctx| async move {
+            let s1 = ctx
+                .agent("s1", "Do step 1", Vec::new(), GovernancePolicy::default())
+                .await?;
+            assert!(s1.memo_hit);
+            assert_eq!(s1.output, "step-1-done");
+            let s2 = ctx
+                .agent("s2", "Do step 2", Vec::new(), GovernancePolicy::default())
+                .await?;
+            assert!(!s2.memo_hit);
+            assert_eq!(s2.output, "step-2-done");
+            Ok(())
+        },
+    )
     .await;
     assert!(ok_res.is_ok());
     assert_eq!(flow_calls.load(Ordering::SeqCst), 3);
@@ -403,7 +624,10 @@ async fn security_isolated_env_and_shared_provider_fixtures() {
         Some(&parent),
     );
     assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
-    assert_eq!(env.get("GITHUB_TOKEN").map(String::as_str), Some("ds_ph_github_ro"));
+    assert_eq!(
+        env.get("GITHUB_TOKEN").map(String::as_str),
+        Some("ds_ph_github_ro")
+    );
     assert!(!env.contains_key("AWS_SECRET_ACCESS_KEY"));
 
     let clf = RuleRiskClassifier::new().with_high_risk_tools(["drop_db".into()]);
@@ -437,7 +661,10 @@ async fn security_isolated_env_and_shared_provider_fixtures() {
             .collect();
         assert_eq!(got_ids, exp_ids, "ids mismatch for {}", case["name"]);
         let got_args: Vec<Value> = out.tool_calls.into_iter().map(|t| t.arguments).collect();
-        let exp_args = case["expected_arguments"].as_array().expect("exp_args").clone();
+        let exp_args = case["expected_arguments"]
+            .as_array()
+            .expect("exp_args")
+            .clone();
         assert_eq!(got_args, exp_args, "args mismatch for {}", case["name"]);
     }
 }
@@ -595,13 +822,35 @@ async fn each_mounted_agent_delivers_only_its_own_outbox_messages() {
     enqueue_outbox(&store, "sales", "quote", 1_000);
     enqueue_outbox(&store, "ops", "pager", 1_000);
 
-    assert_eq!(ops.tick_once(Some(10_000)).await.expect("ops tick").delivered_outbox, 1);
-    assert_eq!(sales.tick_once(Some(10_000)).await.expect("sales tick").delivered_outbox, 1);
+    assert_eq!(
+        ops.tick_once(Some(10_000))
+            .await
+            .expect("ops tick")
+            .delivered_outbox,
+        1
+    );
+    assert_eq!(
+        sales
+            .tick_once(Some(10_000))
+            .await
+            .expect("sales tick")
+            .delivered_outbox,
+        1
+    );
     assert_eq!(
         *got.lock().expect("lock"),
-        vec!["ops delivered ops:pager".to_string(), "sales delivered sales:quote".to_string()]
+        vec![
+            "ops delivered ops:pager".to_string(),
+            "sales delivered sales:quote".to_string()
+        ]
     );
-    assert_eq!(ops.tick_once(Some(20_000)).await.expect("ops tick").delivered_outbox, 0);
+    assert_eq!(
+        ops.tick_once(Some(20_000))
+            .await
+            .expect("ops tick")
+            .delivered_outbox,
+        0
+    );
 }
 
 #[tokio::test]
@@ -648,7 +897,11 @@ async fn worker_that_loses_its_lease_stops_the_run_before_the_next_tool() {
     );
     let call = |id: &str, name: &str| ProviderTurnResult {
         content: String::new(),
-        tool_calls: vec![ToolCall { id: id.into(), name: name.into(), arguments: json!({}) }],
+        tool_calls: vec![ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: json!({}),
+        }],
         usage: None,
         replay_envelope: None,
     };
@@ -678,6 +931,7 @@ async fn worker_that_loses_its_lease_stops_the_run_before_the_next_tool() {
             agent_id: "ops".into(),
             source: "user".into(),
             kind: "event".into(),
+            trigger_trust: None,
             dedupe_key: None,
             coalesce_key: None,
             priority: 50,
@@ -694,5 +948,353 @@ async fn worker_that_loses_its_lease_stops_the_run_before_the_next_tool() {
         Ok(_) => panic!("expected LeaseLost, got a finished tick"),
     }
     assert_eq!(inspected.load(Ordering::SeqCst), 1);
-    assert_eq!(deployed.load(Ordering::SeqCst), 0, "no tool may start after the lease is lost");
+    assert_eq!(
+        deployed.load(Ordering::SeqCst),
+        0,
+        "no tool may start after the lease is lost"
+    );
+}
+
+struct RecordingClassifier(Arc<Mutex<Vec<(String, bool)>>>);
+
+#[async_trait]
+impl RiskClassifier for RecordingClassifier {
+    async fn classify(&self, input: RiskClassifierInput) -> Result<RiskClassification, String> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((input.trigger_trust, input.tainted));
+        Ok(RiskClassification::Allow)
+    }
+}
+
+#[tokio::test]
+async fn run_agent_with_an_untrusted_trigger_marks_the_run_tainted() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let send = fn_tool(
+        "send",
+        "send",
+        json!({ "type": "object" }),
+        TrustTier::HostTrusted,
+        SideEffect::WriteIrreversible,
+        |_args, _ctx| async move { Ok("sent".to_string()) },
+    );
+    let call = |id: &str| ProviderTurnResult {
+        content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: id.into(),
+            name: "send".into(),
+            arguments: json!({}),
+        }],
+        usage: None,
+        replay_envelope: None,
+    };
+    let done = ProviderTurnResult {
+        content: "done".into(),
+        tool_calls: vec![],
+        usage: None,
+        replay_envelope: None,
+    };
+    let spec = AgentSpec::new(
+        "trust",
+        Arc::new(ReplayProvider::from_results([
+            call("s1"),
+            done.clone(),
+            call("s2"),
+            done,
+        ])),
+    )
+    .with_tools([send])
+    .with_governance(GovernancePolicy {
+        rules: vec![PermissionRule {
+            tool_pattern: "send".into(),
+            action: PermissionAction::AutoOrDefer,
+        }],
+        ..Default::default()
+    })
+    .with_risk_classifier(
+        Arc::new(RecordingClassifier(seen.clone())),
+        Duration::from_secs(5),
+    );
+
+    let untrusted = RunAgentOptions {
+        trigger_trust: "untrusted_external".into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        run_agent(&spec, "Reply to this email.", untrusted)
+            .await
+            .unwrap(),
+        RunOutcome::Completed { .. }
+    ));
+    assert!(matches!(
+        run_agent(&spec, "Reply to the boss.", RunAgentOptions::default())
+            .await
+            .unwrap(),
+        RunOutcome::Completed { .. }
+    ));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            ("untrusted_external".to_string(), true),
+            ("trusted".to_string(), false)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_runtime_scheduler_reports_background_failures_to_on_error() {
+    use ds_sdk::{BackgroundErrorInfo, BackgroundPhase};
+
+    let store: Arc<dyn AgentStore> = Arc::new(SqliteAgentStore::open_in_memory().expect("mem"));
+    let errors = Arc::new(Mutex::new(Vec::<(String, BackgroundErrorInfo)>::new()));
+    let sink = errors.clone();
+    let runtime = AgentRuntime::new(store.clone())
+        .with_poll_interval(Duration::from_millis(10))
+        .with_on_error(Arc::new(move |err, info| {
+            sink.lock().unwrap().push((err.to_string(), info.clone()))
+        }));
+    // The provider has no replies: the run fails.
+    let handle = runtime.mount(
+        AgentSpec::new("flaky", Arc::new(ReplayProvider::from_results([]))).with_deliver(Arc::new(
+            |_msg| Box::pin(async { Err("smtp refused".to_string()) }),
+        )),
+    );
+    enqueue_outbox(&store, "flaky", "s", ds_sdk::default_now_fn()());
+    handle
+        .push_inbox("user", "event", json!({ "goal": "hi" }))
+        .expect("push");
+    runtime.start().await.expect("start");
+    let has = |phase: BackgroundPhase| errors.lock().unwrap().iter().any(|(_, i)| i.phase == phase);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline
+        && !(has(BackgroundPhase::Run) && has(BackgroundPhase::Deliver))
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    runtime.stop();
+    let errors = errors.lock().unwrap();
+    let (message, run) = errors
+        .iter()
+        .find(|(_, i)| i.phase == BackgroundPhase::Run)
+        .expect("a run error");
+    assert_eq!(run.agent_id.as_deref(), Some("flaky"));
+    assert!(message.contains("exhausted"), "{message}");
+    let (message, delivery) = errors
+        .iter()
+        .find(|(_, i)| i.phase == BackgroundPhase::Deliver)
+        .expect("a delivery error");
+    assert_eq!(message, "smtp refused");
+    assert!(delivery.message_id.is_some());
+}
+
+#[tokio::test]
+async fn count_tokens_effect_id_poll_control_and_memory_proposal_hooks() {
+    assert_eq!(count_tokens(""), 0);
+    let short_cnt = count_tokens("hello world");
+    let long_cnt = count_tokens(&"hello world ".repeat(20));
+    assert!(
+        short_cnt > 0 && long_cnt > short_cnt,
+        "{short_cnt} {long_cnt}"
+    );
+
+    let ping = fn_tool(
+        "ping",
+        "ping",
+        json!({ "type": "object" }),
+        TrustTier::HostTrusted,
+        SideEffect::ReadOnly,
+        |_args, _ctx| async move { Ok("pong".to_string()) },
+    );
+
+    let provider = Arc::new(
+        ReplayProvider::from_results([
+            ProviderTurnResult {
+                content: "calling ping".into(),
+                tool_calls: vec![ToolCall {
+                    id: "p1".into(),
+                    name: "ping".into(),
+                    arguments: json!({}),
+                }],
+                usage: None,
+                replay_envelope: None,
+            },
+            ProviderTurnResult {
+                content: "done".into(),
+                tool_calls: Vec::new(),
+                usage: None,
+                replay_envelope: None,
+            },
+        ])
+        .with_stream_deltas(true),
+    );
+
+    let events = Arc::new(Mutex::new(Vec::<RunEvent>::new()));
+    let ev_sink = events.clone();
+    let polled = Arc::new(AtomicUsize::new(0));
+    let polled_c = polled.clone();
+
+    let spec = AgentSpec::new("hooks-rs", provider.clone()).with_tools([ping]);
+    let opts = RunAgentOptions {
+        on_event: Some(Arc::new(move |ev| ev_sink.lock().unwrap().push(ev))),
+        poll_control: Some(Arc::new(move || {
+            let p = polled_c.clone();
+            Box::pin(async move {
+                if p.fetch_add(1, Ordering::SeqCst) == 0 {
+                    vec![HostControlCommand::InjectNotice {
+                        text: "RS_MID_NOTICE".into(),
+                    }]
+                } else {
+                    Vec::new()
+                }
+            })
+        })),
+        ..Default::default()
+    };
+
+    let outcome = run_agent(&spec, "Ping", opts).await.expect("run");
+    assert!(matches!(outcome, RunOutcome::Completed { .. }));
+
+    let reqs = provider.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    assert!(
+        reqs[1].state_turn.contains("RS_MID_NOTICE"),
+        "missing RS_MID_NOTICE in {}",
+        reqs[1].state_turn
+    );
+
+    let evs = events.lock().unwrap();
+    let eid_called = evs.iter().find_map(|e| match e {
+        RunEvent::ProviderCalled {
+            turn: 1, effect_id, ..
+        } => effect_id.clone(),
+        _ => None,
+    });
+    let eid_delta = evs.iter().find_map(|e| match e {
+        RunEvent::ProviderDelta {
+            turn: 1, effect_id, ..
+        } => effect_id.clone(),
+        _ => None,
+    });
+    let eid_result = evs.iter().find_map(|e| match e {
+        RunEvent::ProviderResult {
+            turn: 1, effect_id, ..
+        } => effect_id.clone(),
+        _ => None,
+    });
+    assert!(eid_called.is_some());
+    assert_eq!(eid_called, eid_delta);
+    assert_eq!(eid_called, eid_result);
+    drop(evs);
+
+    // Test on_memory_proposal + ResourceOpStart / ResourceOpEnd via AlwaysOnWorker
+    let store: Arc<dyn AgentStore> = Arc::new(SqliteAgentStore::open_in_memory().expect("mem"));
+    let proposals = Arc::new(Mutex::new(Vec::<String>::new()));
+    let modes = Arc::new(Mutex::new(vec!["reject", "persist"]));
+    let w_events = Arc::new(Mutex::new(Vec::<RunEvent>::new()));
+
+    let propose_turn = || ProviderTurnResult {
+        content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: format!("pm-{}", Uuid::new_v4()),
+            name: "propose_memory".into(),
+            arguments: json!({
+                "slot": "preferences",
+                "name": "tone",
+                "summary": "Keep replies brief",
+                "content": "Concise style."
+            }),
+        }],
+        usage: None,
+        replay_envelope: None,
+    };
+    let done_turn = || ProviderTurnResult {
+        content: "noted".into(),
+        tool_calls: Vec::new(),
+        usage: None,
+        replay_envelope: None,
+    };
+    let w_provider = Arc::new(ReplayProvider::from_results([
+        propose_turn(),
+        done_turn(),
+        propose_turn(),
+        done_turn(),
+    ]));
+
+    let mut w_opts =
+        ds_sdk::AlwaysOnWorkerOptions::new("mem-hook-rs", store.clone(), w_provider.clone());
+    let ev_w = w_events.clone();
+    w_opts.on_event = Some(Arc::new(move |ev| ev_w.lock().unwrap().push(ev)));
+    let p_log = proposals.clone();
+    let m_queue = modes.clone();
+    w_opts.on_memory_proposal = Some(Arc::new(move |prop| {
+        p_log.lock().unwrap().push(prop.name);
+        let mode = m_queue.lock().unwrap().remove(0);
+        Box::pin(async move {
+            if mode == "reject" {
+                Ok(MemoryProposalDecision::rejected("deferred in rust host"))
+            } else {
+                Ok(MemoryProposalDecision::accepted())
+            }
+        })
+    }));
+
+    let worker = ds_sdk::AlwaysOnWorker::new(w_opts);
+    for idx in 0..2 {
+        store
+            .push_inbox(ds_runtime::PushInboxCmd {
+                tenant_id: "default".into(),
+                agent_id: "mem-hook-rs".into(),
+                source: "user".into(),
+                kind: "event".into(),
+                trigger_trust: None,
+                dedupe_key: None,
+                coalesce_key: None,
+                priority: 50,
+                payload_json: json!({ "goal": format!("Mem {idx}") }),
+                max_attempts: 5,
+                available_at_ms: 100 + idx,
+                now_ms: 100 + idx,
+            })
+            .expect("push");
+        let rep = worker.tick_once(Some(200 + idx)).await.expect("tick");
+        assert!(matches!(rep.outcome, Some(RunOutcome::Completed { .. })));
+    }
+
+    assert_eq!(*proposals.lock().unwrap(), vec!["tone", "tone"]);
+    let w_reqs = w_provider.recorded_requests();
+    let first_reply = w_reqs[1]
+        .turns
+        .iter()
+        .find_map(|m| match m {
+            TurnMessage::Tool { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        first_reply.contains("deferred in rust host"),
+        "{first_reply}"
+    );
+    let second_reply = w_reqs[3]
+        .turns
+        .iter()
+        .find_map(|m| match m {
+            TurnMessage::Tool { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(second_reply.contains("memory persisted"), "{second_reply}");
+
+    let stored = store
+        .search_memory("default", "mem-hook-rs", "", 10)
+        .expect("search");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].name, "tone");
+
+    let wevs = w_events.lock().unwrap();
+    assert!(
+        wevs.iter()
+            .any(|e| matches!(e, RunEvent::ResourceOpStart { op, .. } if op == "propose_memory"))
+    );
+    assert!(wevs.iter().any(|e| matches!(e, RunEvent::ResourceOpEnd { op, is_error: false, .. } if op == "propose_memory")));
 }

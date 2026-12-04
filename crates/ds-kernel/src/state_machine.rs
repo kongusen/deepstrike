@@ -9,10 +9,10 @@ use crate::abi::{
     SuspensionSpec, TerminationReason, ToolCall, ToolResultEnvelope, TurnSettlementSnapshot,
     compiled_tokenizer_id,
 };
-use crate::context::{
-    Authority, ContextManager, TaskUpdateInput, validate_context_config,
+use crate::context::{Authority, ContextManager, TaskUpdateInput, validate_context_config};
+use crate::governance::{
+    GovernancePipeline, GovernanceVerdict, RepeatFuseOutcome, RepeatFuseState,
 };
-use crate::governance::{GovernancePipeline, GovernanceVerdict, RepeatFuseOutcome, RepeatFuseState};
 use crate::voice;
 
 #[derive(Debug, Clone)]
@@ -129,18 +129,34 @@ pub struct RunKernel {
 }
 
 impl RunKernel {
-    pub fn start(config: RunConfig, now_ms: u64) -> Result<(Self, StepOutput), KernelFault> {
+    pub fn start(mut config: RunConfig, now_ms: u64) -> Result<(Self, StepOutput), KernelFault> {
         if config.run_id.trim().is_empty() {
-            return Err(KernelFault::InvalidConfig("run_id must not be empty".into()));
+            return Err(KernelFault::InvalidConfig(
+                "run_id must not be empty".into(),
+            ));
         }
         if config.budget.max_turns == 0 {
             return Err(KernelFault::InvalidConfig(
                 "budget.max_turns must be > 0".into(),
             ));
         }
+        if config.budget.max_tokens == Some(0) {
+            return Err(KernelFault::InvalidConfig(
+                "budget.max_tokens must be > 0 when set".into(),
+            ));
+        }
+        if config.budget.max_wall_clock_ms == Some(0) {
+            return Err(KernelFault::InvalidConfig(
+                "budget.max_wall_clock_ms must be > 0 when set".into(),
+            ));
+        }
         validate_context_config(&config.context)?;
+        for a in &config.goal_attachments {
+            a.validate()
+                .map_err(|e| KernelFault::InvalidConfig(format!("goal_attachments: {e}")))?;
+        }
 
-        let ctx = ContextManager::new(
+        let mut ctx = ContextManager::new(
             config.context.clone(),
             config.prompt_budget,
             config.system_prompt.clone(),
@@ -151,6 +167,11 @@ impl RunKernel {
             config.memory_writes_enabled,
             config.skills.clone(),
         );
+        ctx.set_goal_attachments(config.goal_attachments.clone());
+        // Seeded history lives on in the context's turn units; drop it from the config so a
+        // snapshot does not carry it twice.
+        ctx.seed_history(std::mem::take(&mut config.history))
+            .map_err(KernelFault::InvalidConfig)?;
         let governance = GovernancePipeline::from_policy(&config.governance);
         let repeat_fuse = RepeatFuseState::new(config.repeat_fuse);
         let budget_used = BudgetUsage {
@@ -204,7 +225,8 @@ impl RunKernel {
             snapshot.config.skills.clone(),
             snapshot.context,
         );
-        let repeat_fuse = RepeatFuseState::restore(snapshot.config.repeat_fuse, snapshot.repeat_fuse);
+        let repeat_fuse =
+            RepeatFuseState::restore(snapshot.config.repeat_fuse, snapshot.repeat_fuse);
         let runtime_tok = compiled_tokenizer_id();
         let mut pending_observations = Vec::new();
         if snapshot.tokenizer_id != runtime_tok {
@@ -227,9 +249,7 @@ impl RunKernel {
             repeat_fuse,
             budget_used: snapshot.budget_used,
             pending_provider_effect: snapshot.pending_provider_effect,
-            turn_settlement: snapshot
-                .turn_settlement
-                .map(TurnSettlement::from_snapshot),
+            turn_settlement: snapshot.turn_settlement.map(TurnSettlement::from_snapshot),
             final_report_turn: snapshot.final_report_turn,
             terminal: snapshot.terminal,
             pending_observations,
@@ -248,7 +268,10 @@ impl RunKernel {
             last_observed_input_tokens: self.last_observed_input_tokens,
             tokenizer_id: compiled_tokenizer_id().to_string(),
             context: self.ctx.snapshot(),
-            turn_settlement: self.turn_settlement.as_ref().map(TurnSettlement::to_snapshot),
+            turn_settlement: self
+                .turn_settlement
+                .as_ref()
+                .map(TurnSettlement::to_snapshot),
             budget_used: self.budget_used,
             repeat_fuse: self.repeat_fuse.snapshot(),
             rate_limit_windows: self.governance.snapshot_rate_windows(),
@@ -300,7 +323,10 @@ impl RunKernel {
             settlement.pending_effects.iter().collect();
         // Effect ids are "eff-<seq>": re-issue in allocation order, not string order.
         pending.sort_by_key(|(id, _)| {
-            id.0.rsplit('-').next().and_then(|n| n.parse::<u64>().ok()).unwrap_or(u64::MAX)
+            id.0.rsplit('-')
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(u64::MAX)
         });
 
         let mut effects = Vec::with_capacity(pending.len());
@@ -426,7 +452,8 @@ impl RunKernel {
                 content,
                 pinned,
             } => {
-                self.ctx.append_or_defer_knowledge(key, content, pinned, false);
+                self.ctx
+                    .append_or_defer_knowledge(key, content, pinned, false);
             }
             HostControlCommand::RemoveKnowledge { key } => {
                 self.ctx.remove_knowledge(&key);
@@ -537,8 +564,7 @@ impl RunKernel {
             &self.governance,
             true,
         );
-        let exposed_names: BTreeSet<String> =
-            exposed_schemas.into_iter().map(|s| s.name).collect();
+        let exposed_names: BTreeSet<String> = exposed_schemas.into_iter().map(|s| s.name).collect();
 
         let mut settlement = TurnSettlement::from_turn(turn);
 
@@ -582,6 +608,7 @@ impl RunKernel {
                                 content: voice::repeat_fuse_denied_message(streak, &signature),
                                 is_error: true,
                                 external_handle: None,
+                                attachments: Vec::new(),
                             },
                         );
                     }
@@ -617,6 +644,7 @@ impl RunKernel {
                                 content: voice::repeat_fuse_denied_message(streak, &signature),
                                 is_error: true,
                                 external_handle: None,
+                                attachments: Vec::new(),
                             },
                         );
                     }
@@ -642,6 +670,7 @@ impl RunKernel {
                         content: voice::unexposed_tool_refusal(&call.name),
                         is_error: true,
                         external_handle: None,
+                        attachments: Vec::new(),
                     },
                 );
                 continue;
@@ -675,6 +704,7 @@ impl RunKernel {
                             content: voice::governance_denied_message(&reason),
                             is_error: true,
                             external_handle: None,
+                            attachments: Vec::new(),
                         },
                     );
                 }
@@ -739,6 +769,7 @@ impl RunKernel {
                                 content: err_msg,
                                 is_error: true,
                                 external_handle: None,
+                                attachments: Vec::new(),
                             },
                         );
                     }
@@ -903,6 +934,7 @@ impl RunKernel {
                 call_id,
                 content,
                 is_error,
+                attachments,
                 ..
             } => {
                 settlement.settled.insert(
@@ -913,6 +945,7 @@ impl RunKernel {
                         content,
                         is_error,
                         external_handle: None,
+                        attachments,
                     },
                 );
             }
@@ -920,6 +953,7 @@ impl RunKernel {
                 call_id,
                 handle,
                 is_error,
+                attachments,
             } => {
                 let preview =
                     voice::external_result_preview(&call_id, handle.byte_len, &handle.preview);
@@ -932,6 +966,7 @@ impl RunKernel {
                         content: preview,
                         is_error,
                         external_handle: Some(handle),
+                        attachments,
                     },
                 );
             }
@@ -953,23 +988,29 @@ impl RunKernel {
                 external_job_id,
                 summary,
             } => {
-                settlement.queued_suspensions.push(SuspensionKind::ExternalTool {
-                    call_id,
-                    tool_name,
-                    external_job_id,
-                    summary,
-                });
+                settlement
+                    .queued_suspensions
+                    .push(SuspensionKind::ExternalTool {
+                        call_id,
+                        tool_name,
+                        external_job_id,
+                        summary,
+                    });
             }
             ToolResultEnvelope::ChildRunsPending {
                 call_id,
                 child_run_ids,
                 wait_mode,
+                metadata,
             } => {
-                settlement.queued_suspensions.push(SuspensionKind::ChildRuns {
-                    call_id,
-                    child_run_ids,
-                    wait_mode,
-                });
+                settlement
+                    .queued_suspensions
+                    .push(SuspensionKind::ChildRuns {
+                        call_id,
+                        child_run_ids,
+                        wait_mode,
+                        metadata,
+                    });
             }
         }
     }
@@ -1034,6 +1075,7 @@ impl RunKernel {
                 content: format!("{content}\n[total_bytes={total_bytes}, has_more={has_more}]"),
                 is_error: false,
                 external_handle: None,
+                attachments: Vec::new(),
             },
             ResourceOpResult::SkillBody {
                 call_id,
@@ -1052,6 +1094,7 @@ impl RunKernel {
                     content: format!("[skill:{skill_name} activated]\n{body}"),
                     is_error: false,
                     external_handle: None,
+                    attachments: Vec::new(),
                 }
             }
             ResourceOpResult::MemoryContent { call_id, content } => StoredToolResult {
@@ -1060,6 +1103,7 @@ impl RunKernel {
                 content,
                 is_error: false,
                 external_handle: None,
+                attachments: Vec::new(),
             },
             ResourceOpResult::MemoryProposed {
                 call_id,
@@ -1074,6 +1118,7 @@ impl RunKernel {
                 ),
                 is_error: !accepted,
                 external_handle: None,
+                attachments: Vec::new(),
             },
             ResourceOpResult::Error { call_id, message } => StoredToolResult {
                 call_id,
@@ -1081,6 +1126,7 @@ impl RunKernel {
                 content: message,
                 is_error: true,
                 external_handle: None,
+                attachments: Vec::new(),
             },
         };
 
@@ -1099,14 +1145,12 @@ impl RunKernel {
                 phase: self.phase_label().into(),
             });
         }
-        let mut settlement = self
-            .turn_settlement
-            .take()
-            .ok_or_else(|| KernelFault::CorruptSnapshot("missing turn_settlement while suspended".into()))?;
-        let spec = settlement
-            .active_suspension
-            .take()
-            .ok_or_else(|| KernelFault::CorruptSnapshot("missing active_suspension while suspended".into()))?;
+        let mut settlement = self.turn_settlement.take().ok_or_else(|| {
+            KernelFault::CorruptSnapshot("missing turn_settlement while suspended".into())
+        })?;
+        let spec = settlement.active_suspension.take().ok_or_else(|| {
+            KernelFault::CorruptSnapshot("missing active_suspension while suspended".into())
+        })?;
 
         if spec.suspension_id != suspension_id {
             settlement.active_suspension = Some(spec.clone());
@@ -1157,6 +1201,7 @@ impl RunKernel {
                                     ),
                                     is_error: true,
                                     external_handle: None,
+                                    attachments: Vec::new(),
                                 },
                             );
                         }
@@ -1173,6 +1218,7 @@ impl RunKernel {
                                     ),
                                     is_error: true,
                                     external_handle: None,
+                                    attachments: Vec::new(),
                                 },
                             );
                         }
@@ -1191,6 +1237,7 @@ impl RunKernel {
                                 content: "call skipped: turn aborted after approval denial".into(),
                                 is_error: true,
                                 external_handle: None,
+                                attachments: Vec::new(),
                             },
                         );
                     } else {
@@ -1237,6 +1284,7 @@ impl RunKernel {
                         content: output,
                         is_error,
                         external_handle: None,
+                        attachments: Vec::new(),
                     },
                 );
             }
@@ -1262,6 +1310,7 @@ impl RunKernel {
                             content: format!("suspension timed out: {reason}"),
                             is_error: true,
                             external_handle: None,
+                            attachments: Vec::new(),
                         },
                     );
                 }
@@ -1274,6 +1323,7 @@ impl RunKernel {
                             content: format!("skipped due to suspension timeout: {reason}"),
                             is_error: true,
                             external_handle: None,
+                            attachments: Vec::new(),
                         },
                     );
                 }
@@ -1503,6 +1553,7 @@ impl RunKernel {
                 content: "note requires non-empty string 'id'".into(),
                 is_error: true,
                 external_handle: None,
+                attachments: Vec::new(),
             };
         }
 
@@ -1521,6 +1572,7 @@ impl RunKernel {
                         content: "note upsert requires string 'content'".into(),
                         is_error: true,
                         external_handle: None,
+                        attachments: Vec::new(),
                     };
                 };
                 let derived_from = call
@@ -1549,6 +1601,7 @@ impl RunKernel {
                 content: msg,
                 is_error: false,
                 external_handle: None,
+                attachments: Vec::new(),
             },
             Err(err) => StoredToolResult {
                 call_id: call.id.clone(),
@@ -1556,6 +1609,7 @@ impl RunKernel {
                 content: err,
                 is_error: true,
                 external_handle: None,
+                attachments: Vec::new(),
             },
         }
     }
@@ -1609,6 +1663,7 @@ impl RunKernel {
                 content: "plan updated".into(),
                 is_error: false,
                 external_handle: None,
+                attachments: Vec::new(),
             },
             Err(err) => StoredToolResult {
                 call_id: call.id.clone(),
@@ -1616,6 +1671,7 @@ impl RunKernel {
                 content: err,
                 is_error: true,
                 external_handle: None,
+                attachments: Vec::new(),
             },
         }
     }
