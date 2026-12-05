@@ -14,9 +14,9 @@ default = ["sqlite"]
 sqlite = ["dep:ds-store-sqlite"]
 
 [dependencies]
-ds-kernel = { package = "deepstrike-kernel", path = "../../crates/ds-kernel", version = "0.3.1" }
-ds-runtime = { package = "deepstrike-runtime", path = "../../crates/ds-runtime", version = "0.3.1" }
-ds-store-sqlite = { package = "deepstrike-store-sqlite", path = "../../crates/ds-store-sqlite", version = "0.3.1", optional = true }
+ds-kernel = { package = "deepstrike-kernel", path = "../../crates/ds-kernel", version = "0.3.2" }
+ds-runtime = { package = "deepstrike-runtime", path = "../../crates/ds-runtime", version = "0.3.2" }
+ds-store-sqlite = { package = "deepstrike-store-sqlite", path = "../../crates/ds-store-sqlite", version = "0.3.2", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -28,4 +28,4 @@ uuid.workspace = true
 reqwest.workspace = true
 
 [dev-dependencies]
-ds-store-sqlite = { package = "deepstrike-store-sqlite", path = "../../crates/ds-store-sqlite", version = "0.3.1" }
+ds-store-sqlite = { package = "deepstrike-store-sqlite", path = "../../crates/ds-store-sqlite", version = "0.3.2" }

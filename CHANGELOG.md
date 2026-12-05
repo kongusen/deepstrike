@@ -6,7 +6,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-Two fixes driven by the agent benchmark (`bench run agent`) on a local 32K model.
+## [0.3.2] - 2026-12-05
+
+Two fixes driven by the new agent benchmark (`bench run agent`) on a local 32K model: a default
+taint guard for irreversible and sensitive tool calls, and findings that survive context
+compaction.
 
 ### Added
 
@@ -32,6 +36,11 @@ Two fixes driven by the agent benchmark (`bench run agent`) on a local 32K model
   an archive carries a one-time notice to save needed facts with `note` instead of re-fetching.
   Before this, a model that summarised in prose but never called `note` lost its findings at
   every compaction and re-read the same data in a loop.
+
+- **Agent benchmark (`bench run agent`).** 38 scenarios across 9 dimensions against any
+  OpenAI-compatible endpoint, with pass@k / pass^k, safety-violation tracking, failure tagging
+  into an iteration roadmap, and `agent-compare` regression gating. `--taint-guard off` runs the
+  ablation arm.
 
 ### Changed
 

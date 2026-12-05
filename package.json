@@ -1,6 +1,6 @@
 {
   "name": "deepstrike-workspace",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "description": "DeepStrike v0.3 Agent OS microkernel, durable runtime, 4-target SDKs, and evaluation suite",
   "workspaces": [

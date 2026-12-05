@@ -17,7 +17,7 @@ sqlite = ["dep:ds-store-sqlite"]
 
 [dependencies]
 pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310", "generate-import-lib"] }
-ds-kernel = { package = "deepstrike-kernel", path = "../ds-kernel", version = "0.3.1" }
-ds-runtime = { package = "deepstrike-runtime", path = "../ds-runtime", version = "0.3.1" }
-ds-store-sqlite = { package = "deepstrike-store-sqlite", path = "../ds-store-sqlite", version = "0.3.1", optional = true }
+ds-kernel = { package = "deepstrike-kernel", path = "../ds-kernel", version = "0.3.2" }
+ds-runtime = { package = "deepstrike-runtime", path = "../ds-runtime", version = "0.3.2" }
+ds-store-sqlite = { package = "deepstrike-store-sqlite", path = "../ds-store-sqlite", version = "0.3.2", optional = true }
 serde_json.workspace = true

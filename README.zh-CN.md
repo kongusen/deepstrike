@@ -13,7 +13,7 @@
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT%20%2B%20Commercial-374151?style=for-the-badge&labelColor=111827"></a>
 </p>
 
-DeepStrike **v0.3.1** 是基于共享 Rust 内核（`ds-kernel` + `ds-runtime`）构建的**双时间尺度 Agent OS 微内核与 Always-On 持久化运行时**，提供 **TypeScript / Python / Rust / WebAssembly** 四端统一薄 SDK 及全套安全、云存储与双轨评测扩展。
+DeepStrike **v0.3.2** 是基于共享 Rust 内核（`ds-kernel` + `ds-runtime`）构建的**双时间尺度 Agent OS 微内核与 Always-On 持久化运行时**，提供 **TypeScript / Python / Rust / WebAssembly** 四端统一薄 SDK 及全套安全、云存储与双轨评测扩展。
 
 - **公理一 · 双时间尺度分离（`Run ≠ Agent`）**：短命有界 `Run`（秒~分钟级）在 `ds-kernel` 中运行；长周期常驻 `Agent`（天~月级）平时在 `ds-runtime` 中**零 Token 休眠**，仅在有效事件或定时器到达时唤醒。
 - **公理二 · 语义归模型，力学归内核，世界归宿主（`DEC-13`）**：模型负责记笔记 `note`、提议记忆 `propose_memory` 与按需拉取 `skill` / `memory_read` / `read_result`；微内核只做纯确定性状态迁移，零 I/O 且原生兼容 `wasm32`。
