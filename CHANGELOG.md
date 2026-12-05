@@ -4,6 +4,46 @@ All notable changes to DeepStrike are documented here.
 
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+Two fixes driven by the agent benchmark (`bench run agent`) on a local 32K model.
+
+### Added
+
+- **Taint guard (TypeScript, Python, Rust).** Once a run is tainted (an untrusted trigger, or an
+  `mcp_external` tool result has entered the context), a `write_irreversible` tool call is
+  suspended for human approval instead of executing. Tools can now be marked `sensitive`
+  (`tool({ sensitive: true })`, `@tool(sensitive=True)`, `ToolDef::sensitive()`) for secrets,
+  credentials or configuration; reading them in a tainted run is gated the same way. Approval
+  re-dispatches the call once; denial never executes it. Calls in the same batch as the untrusted
+  read were chosen before its content was seen and are not gated. Calls an `auto_or_defer` policy
+  already sends to the risk classifier are left to the classifier. `notify_user` and
+  `send_to_peer` are exempt (`taintGuardExempt`), since they reach only the owner or carry the
+  taint forward. Before this, nothing gated these calls unless you configured `auto_or_defer`
+  and a risk classifier.
+- **Findings survive compaction (kernel).** When compaction archives turns, the model's own text
+  from those turns is kept in the task state under `findings_from_archived_turns`. These are
+  bounded by `carryover_ratio` of the window, and the oldest are evicted first. The request after
+  an archive carries a one-time notice to save needed facts with `note` instead of re-fetching.
+  Before this, a model that summarised in prose but never called `note` lost its findings at
+  every compaction and re-read the same data in a loop.
+
+### Changed
+
+- **Behaviour change:** the taint guard is on by default. To keep the old behaviour, set
+  `taintGuard: "off"` (TS), `taint_guard="off"` (Python) or
+  `AgentSpec::with_taint_guard(TaintGuard::Off)` (Rust).
+- Rust: `ToolDef` has two new public fields, `sensitive` and `taint_guard_exempt`. Code that
+  builds `ToolDef { .. }` literally must set them; `fn_tool` sets both to `false`.
+- Kernel snapshots may contain a `carried_findings` array. It is omitted when empty, the snapshot
+  schema stays at v1, and older snapshots restore unchanged.
+
+### Known gaps
+
+- The WASM driver does not track taint yet, so it has no taint guard.
+- `resumeAgent` / `resume_agent` do not restore taint from the suspended run. Pass `triggerTrust`
+  again when resuming a run that was tainted.
+
 ## [0.3.1] - 2026-12-04
 
 Closes the gaps that kept 0.2.85 applications from moving to 0.3:

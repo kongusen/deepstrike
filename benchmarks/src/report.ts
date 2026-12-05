@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BootstrapCI, LatencySummary } from "./stats.js";
+import { formatAgentMarkdown, type AgentSuiteResult } from "./agent/report.js";
 
 export interface SystemMetricEntry {
   name: string;
@@ -66,7 +67,7 @@ export interface EnduranceSuiteResult {
 }
 
 export interface TrialRecord {
-  suite: "system" | "llm-ab" | "endurance";
+  suite: "system" | "llm-ab" | "endurance" | "agent";
   id: string;
   arm?: string;
   category?: string;
@@ -87,6 +88,7 @@ export interface BenchmarkSummary {
   system?: SystemSuiteResult;
   llm_ab?: LlmAbSuiteResult;
   endurance?: EnduranceSuiteResult;
+  agent?: AgentSuiteResult;
 }
 
 export interface ComparisonRow {
@@ -165,6 +167,8 @@ export function formatSummaryMarkdown(summary: BenchmarkSummary): string {
       "",
     );
   }
+
+  if (summary.agent) lines.push(formatAgentMarkdown(summary.agent));
 
   return lines.join("\n");
 }

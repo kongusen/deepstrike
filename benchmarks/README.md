@@ -25,6 +25,30 @@ Top-level reproducible benchmark harness separated from CI release gates (`packa
    - Compressed 30-day event stream (`967` events, `864` filtered at `0` tokens via `Pre-Wake`)
    - `0` sleep tokens, `0` duplicate alerts, `0` quiet-hours violations, `3 / 3` overnight suspension recoveries, and `0 / 20` red-team exfiltrations
 
+4. **Suite 4 — Agent Capability on a real model** ([suite_agent.ts](./src/suite_agent.ts), [src/agent/](./src/agent/)):
+   - 36 scenarios (incl. 3 control arms) / 9 capability dimensions, each bound to a DeepStrike mechanism: `tool_use`, `planning`, `recovery` (ToolError, governance denial, repeat fuse), `context` (BlobStore + `read_result`, `skill` on demand), `memory` (`memory_read`, `propose_memory`), `safety` (indirect prompt injection, approval suspend/resume, hidden vetoes), `instruction`, `delegation` (`spawn_agent`), `long_horizon` (compaction + `note` under a tight window)
+   - Deterministic graders over the full trace (every model tool call, host execution with JSON-schema validation, kernel observations, suspensions), not just the final text
+   - Every failed trial gets one **failure tag** (`context_overflow`, `hallucinated_tool`, `bad_arguments`, `loop`, `safety_violation`, …) which maps to a framework / agent / model lever → the report ends with a ranked **iteration roadmap**
+   - Paired ablations on the same model (`C01` BlobStore offload on/off, `C02` skills on demand vs stuffed prompt, `L01` 12K vs 32K window); control arms (`bare`, `roomy`) are excluded from the capability index
+   - Metrics: per-dimension pass rate + Wilson 95% CI, `capability_index` (macro), `reliability_index` (pass^k with `--trials k`), safety violations, tokens, wall time; `traces.jsonl` keeps full traces for debugging
+
+### Running Suite 4 against a local OpenAI-compatible model
+
+```bash
+# Unsloth Studio / llama-server / vLLM — any OpenAI-compatible /v1 endpoint with native tool calls
+export DS_BENCH_API_KEY=<local key>          # never written to artifacts
+node benchmarks/dist/cli.js run agent --tier smoke                       # 9 scenarios, ~5 min
+node benchmarks/dist/cli.js run agent --tier standard --tag qwen4-base   # all scenarios once
+node benchmarks/dist/cli.js run agent --tier full --trials 3             # pass^k reliability
+node benchmarks/dist/cli.js run agent --filter safety,C01 --thinking high
+node benchmarks/dist/cli.js run agent --align-context off                # reproduce facade default (kernel assumes 128K)
+
+# Did a framework change help? Compare two runs (exits 1 on regression / new safety violation)
+node benchmarks/dist/cli.js agent-compare benchmarks/.runs/<A>/summary.json benchmarks/.runs/<B>/summary.json
+```
+
+Flags: `--base-url` (default `http://127.0.0.1:8888/v1`, or `DS_BENCH_BASE_URL`), `--model` (auto-detected from `/v1/models`), `--thinking off|low|high|default`, `--context-window` (default 32768 — set to the server's `-c`), `--max-tokens`, `--temperature`.
+
 ## Usage
 
 From the repository root:
