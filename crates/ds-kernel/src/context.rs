@@ -446,6 +446,9 @@ pub struct ContextSnapshot {
     pub active_skills: BTreeMap<String, ActiveSkill>,
     pub notices: Vec<String>,
     pub compression_history: Vec<String>,
+    /// The model's own text from archived turns, kept so its conclusions survive compaction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carried_findings: Vec<String>,
     pub last_knowledge_budget_alert_gen: Option<String>,
 }
 
@@ -474,6 +477,7 @@ pub struct ContextManager {
     active_skills: BTreeMap<String, ActiveSkill>,
     notices: Vec<String>,
     compression_history: Vec<String>,
+    carried_findings: Vec<String>,
     memory_writes_enabled: bool,
     has_memory_store: bool,
     last_knowledge_budget_alert_gen: Option<String>,
@@ -508,6 +512,7 @@ impl ContextManager {
             active_skills: BTreeMap::new(),
             notices: Vec::new(),
             compression_history: Vec::new(),
+            carried_findings: Vec::new(),
             memory_writes_enabled,
             has_memory_store: !memory_index.is_empty() || memory_writes_enabled,
             last_knowledge_budget_alert_gen: None,
@@ -547,6 +552,7 @@ impl ContextManager {
             active_skills: snap.active_skills,
             notices: snap.notices,
             compression_history: snap.compression_history,
+            carried_findings: snap.carried_findings,
             memory_writes_enabled,
             has_memory_store: has_memory_index || memory_writes_enabled,
             last_knowledge_budget_alert_gen: snap.last_knowledge_budget_alert_gen,
@@ -567,6 +573,7 @@ impl ContextManager {
             active_skills: self.active_skills.clone(),
             notices: self.notices.clone(),
             compression_history: self.compression_history.clone(),
+            carried_findings: self.carried_findings.clone(),
             last_knowledge_budget_alert_gen: self.last_knowledge_budget_alert_gen.clone(),
         }
     }
@@ -1008,7 +1015,32 @@ impl ContextManager {
             &self.notes.render_items(),
             &self.notices,
             &self.compression_history,
+            &self.carried_findings,
         )
+    }
+
+    /// Keep the assistant's own text from units about to be archived. Tool results are dropped
+    /// with the unit, but what the model concluded from them is usually short and is what it
+    /// needs to continue; without it a model that never calls `note` re-fetches everything.
+    /// Bounded by `carryover_ratio` of the window, oldest findings evicted first.
+    fn carry_findings(&mut self, units: &[TurnUnit]) {
+        let budget =
+            ((self.config.max_tokens as f64 * self.config.carryover_ratio) as u32).max(100);
+        let entry_cap = ((self.config.max_tokens as f64 * self.config.snip_per_msg_ratio) as u32)
+            .clamp(50, budget);
+        for u in units {
+            let text = voice::strip_reasoning_tags(&u.assistant_content);
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            self.carried_findings
+                .push(voice::truncate_to_tokens(text, entry_cap));
+        }
+        let mut used: u32 = self.carried_findings.iter().map(|f| count_tokens(f)).sum();
+        while used > budget && !self.carried_findings.is_empty() {
+            used = used.saturating_sub(count_tokens(&self.carried_findings.remove(0)));
+        }
     }
 
     pub fn render_request(
@@ -1189,6 +1221,8 @@ impl ContextManager {
                 let summary_line =
                     voice::compression_summary_line(removed.len(), approx_tokens, &tool_vec);
                 self.compression_history.push(summary_line.clone());
+                self.carry_findings(&removed);
+                self.push_notice(voice::compaction_notice(self.notes.is_enabled()));
 
                 report.tier = Some(if rho2 >= self.config.auto_threshold {
                     "auto"
@@ -1243,6 +1277,8 @@ impl ContextManager {
                 let summary_line =
                     voice::compression_summary_line(dropped.len(), approx_tokens, &tool_vec);
                 self.compression_history.push(summary_line.clone());
+                self.carry_findings(&dropped);
+                self.push_notice(voice::compaction_notice(self.notes.is_enabled()));
                 report.tier = Some("renewal");
                 report.tokens_freed = report.tokens_freed.saturating_add(approx_tokens);
                 report.archive_batch = Some(ArchiveBatch {
