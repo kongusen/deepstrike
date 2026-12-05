@@ -126,6 +126,7 @@ async def drive_run(
     elif snapshot is not None and resume_input is not None:
         kernel = RunKernelHandle.restore(snapshot)
         ctx.human_approved_calls = _approved_call_ids(resume_input)
+        await _restore_taint(ctx, resume_input)
         step = kernel.step(resume_input, ctx.now_fn())
     elif checkpoint is not None:
         kernel = RunKernelHandle.restore(checkpoint)
@@ -476,6 +477,18 @@ def _approved_call_ids(resume_input: dict[str, Any] | None) -> set[str]:
 
 def _is_tainted(ctx: DriveRunContext) -> bool:
     return bool(ctx.tainted) or ctx.trigger_trust == "untrusted_external"
+
+
+async def _restore_taint(ctx: DriveRunContext, resume_input: Any) -> None:
+    """Taint is monotonic (INV-11): a resumed run stays tainted even when the caller didn't pass
+    ``trigger_trust``/``tainted`` again. The suspension record kept the flag when the run parked."""
+    if _is_tainted(ctx) or ctx.store is None or not isinstance(resume_input, dict):
+        return
+    if resume_input.get("type") != "suspension_resolved" or not resume_input.get("suspension_id"):
+        return
+    record = await ctx.store.load_suspension(ctx.tenant_id, str(resume_input["suspension_id"]))
+    if record and record.get("tainted"):
+        ctx.tainted = True
 
 
 def _taint_guard_defer(

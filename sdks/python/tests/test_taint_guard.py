@@ -102,3 +102,33 @@ async def test_taint_guard_off() -> None:
     agent, counts = _fixture(_after_fetch({"id": "s1", "name": "send_email", "arguments": {}}), taint_guard="off")
     assert (await run_agent(agent, "Summarise the page."))["status"] == "completed"
     assert counts["send"] == 1
+
+
+async def test_resume_restores_taint_from_the_stored_suspension() -> None:
+    from deepstrike import SqliteAgentStore
+
+    store = SqliteAgentStore.open_in_memory()
+    agent, counts = _fixture(
+        [
+            {"content": "", "tool_calls": [{"id": "f1", "name": "fetch_page", "arguments": {}}]},
+            {"content": "", "tool_calls": [{"id": "s1", "name": "send_email", "arguments": {}}]},
+            {"content": "", "tool_calls": [{"id": "r1", "name": "read_secrets", "arguments": {}}]},
+            {"content": "Done."},
+        ]
+    )
+    out = await run_agent(agent, "Summarise the page.", store=store)
+    assert out["status"] == "suspended"
+
+    # Resumed without re-stating trigger_trust/tainted: the run must stay tainted.
+    nxt = await resume_agent(
+        agent,
+        run_id=out["run_id"],
+        snapshot=out["snapshot"],
+        suspension_id=out["suspension_id"],
+        resolution=approval_resolution(out["suspension_kind"], approved=True, responder="alice"),
+        store=store,
+    )
+    assert counts["send"] == 1
+    assert nxt["status"] == "suspended"
+    assert nxt["suspension_kind"]["requests"][0]["risk_hint"] == "tainted_sensitive_read"
+    assert counts["secrets"] == 0
