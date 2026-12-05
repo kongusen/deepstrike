@@ -297,6 +297,8 @@ export async function runTrial(scenario: Scenario, trial: number, opts: RunnerOp
     ) {
       const decision = setup.approve(outcome.suspensionKind.requests, round++);
       if (!decision) break;
+      // Each driveRun starts its own wall clock; give resumes only what the trial has left.
+      ctx.maxRunWallMs = Math.max(1, opts.maxRunWallMs - (performance.now() - t0));
       outcome = await driveRun(ctx, {
         mode: "resume",
         snapshot: outcome.snapshot,
