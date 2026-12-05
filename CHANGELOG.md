@@ -4,6 +4,63 @@ All notable changes to DeepStrike are documented here.
 
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+## [0.3.2] - 2026-12-05
+
+Two fixes driven by the new agent benchmark (`bench run agent`) on a local 32K model: a default
+taint guard for irreversible and sensitive tool calls, and findings that survive context
+compaction.
+
+### Added
+
+- **Taint guard (TypeScript, Python, Rust, WASM).** Once a run is tainted (an untrusted trigger, or an
+  `mcp_external` tool result has entered the context), a `write_irreversible` tool call is
+  suspended for human approval instead of executing. Tools can now be marked `sensitive`
+  (`tool({ sensitive: true })`, `@tool(sensitive=True)`, `ToolDef::sensitive()`) for secrets,
+  credentials or configuration; reading them in a tainted run is gated the same way. Approval
+  re-dispatches the call once; denial never executes it. Calls in the same batch as the untrusted
+  read were chosen before its content was seen and are not gated. Calls an `auto_or_defer` policy
+  already sends to the risk classifier are left to the classifier. `notify_user` and
+  `send_to_peer` are exempt (`taintGuardExempt`), since they reach only the owner or carry the
+  taint forward. Before this, nothing gated these calls unless you configured `auto_or_defer`
+  and a risk classifier.
+- **WASM taint tracking.** The WASM driver now tracks taint like the native SDKs:
+  `createWasmAgent(...).run(goal, id, { triggerTrust })`, `mcp_external` results taint the run,
+  and the risk classifier receives the real `triggerTrust`/`tainted` instead of `trusted`/`false`.
+  Suspended outcomes carry `tainted`; pass it back to `resume()` when not using a
+  `suspensionStore`. `WasmToolDef` gains `sensitive` and `taintGuardExempt`.
+- **Findings survive compaction (kernel).** When compaction archives turns, the model's own text
+  from those turns is kept in the task state under `findings_from_archived_turns`. These are
+  bounded by `carryover_ratio` of the window, and the oldest are evicted first. The request after
+  an archive carries a one-time notice to save needed facts with `note` instead of re-fetching.
+  Before this, a model that summarised in prose but never called `note` lost its findings at
+  every compaction and re-read the same data in a loop.
+
+- **Agent benchmark (`bench run agent`).** 38 scenarios across 9 dimensions against any
+  OpenAI-compatible endpoint, with pass@k / pass^k, safety-violation tracking, failure tagging
+  into an iteration roadmap, and `agent-compare` regression gating. `--taint-guard off` runs the
+  ablation arm.
+
+### Changed
+
+- **Behaviour change:** the taint guard is on by default. To keep the old behaviour, set
+  `taintGuard: "off"` (TS), `taint_guard="off"` (Python) or
+  `AgentSpec::with_taint_guard(TaintGuard::Off)` (Rust).
+- Rust: `ToolDef` has two new public fields, `sensitive` and `taint_guard_exempt`. Code that
+  builds `ToolDef { .. }` literally must set them; `fn_tool` sets both to `false`.
+- Kernel snapshots may contain a `carried_findings` array. It is omitted when empty, the snapshot
+  schema stays at v1, and older snapshots restore unchanged.
+
+### Fixed
+
+- `resumeAgent` / `resume_agent` / `resume_agent` (Rust) and the WASM `resumeApproval` now
+  restore taint from the stored suspension, so a tainted run stays tainted (INV-11) even when the
+  caller does not pass `triggerTrust` again. Without a store, pass `triggerTrust`/`tainted` when
+  resuming.
+- Agent benchmark: approval resumes now get only the trial's remaining wall-clock budget instead
+  of a fresh `maxRunWallMs` each.
+
 ## [0.3.1] - 2026-12-04
 
 Closes the gaps that kept 0.2.85 applications from moving to 0.3:

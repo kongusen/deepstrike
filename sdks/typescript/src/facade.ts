@@ -62,6 +62,8 @@ export interface AgentSpec {
   governance?: GovernancePolicy;
   riskClassifier?: RiskClassifier;
   riskClassifierTimeoutMs?: number;
+  /** Taint guard; see `DriveRunContext.taintGuard`. Default `"defer"`. */
+  taintGuard?: "defer" | "off";
   defaultToolTimeoutMs?: number;
   maxRunWallMs?: number;
   onEvent?: (event: RunEvent) => void;
@@ -172,6 +174,7 @@ function runContext(
     blobStore: opts?.blobStore,
     riskClassifier: spec.riskClassifier,
     riskClassifierTimeoutMs: spec.riskClassifierTimeoutMs,
+    taintGuard: spec.taintGuard,
     defaultToolTimeoutMs: opts?.defaultToolTimeoutMs ?? spec.defaultToolTimeoutMs,
     maxRunWallMs: opts?.maxRunWallMs ?? spec.maxRunWallMs,
     onEvent,
@@ -541,6 +544,7 @@ export class AgentRuntime {
       outboxPolicy,
       riskClassifier: spec.riskClassifier,
       riskClassifierTimeoutMs: spec.riskClassifierTimeoutMs,
+      taintGuard: spec.taintGuard,
       defaultToolTimeoutMs: spec.defaultToolTimeoutMs,
       maxRunWallMs: spec.maxRunWallMs,
       maxTurns: spec.maxTurns,
@@ -737,6 +741,8 @@ export class AgentRuntime {
         required: ["agent_id", "message"],
       },
       sideEffect: "write_irreversible",
+      // Delivered as untrusted when this run is tainted, so taint travels with the message.
+      taintGuardExempt: true,
       execute: async (args, ctx) => {
         const targetId = String(args.agent_id);
         const effectiveTainted = Boolean(opts?.tainted) || Boolean(ctx.tainted);

@@ -7,6 +7,8 @@ import {
   runEnduranceBenchmark,
   runLlmAbBenchmark,
   runSystemBenchmarks,
+  runAgentBenchmark,
+  compareAgentResults,
   writeRunArtifacts,
   type AbProviderMode,
   type AbTier,
@@ -54,8 +56,26 @@ async function main() {
     return;
   }
 
+  if (cmd === "agent-compare") {
+    if (!process.argv[3] || !process.argv[4]) {
+      console.error("Usage: bench agent-compare <base summary.json> <candidate summary.json> [--tolerance 0.1]");
+      process.exit(1);
+    }
+    const base = JSON.parse(readFileSync(resolve(process.cwd(), process.argv[3]), "utf8")) as BenchmarkSummary;
+    const cand = JSON.parse(readFileSync(resolve(process.cwd(), process.argv[4]), "utf8")) as BenchmarkSummary;
+    if (!base.agent || !cand.agent) {
+      console.error("Both summaries must contain an `agent` section (bench run agent ...).");
+      process.exit(1);
+    }
+    const tolIdx = process.argv.indexOf("--tolerance");
+    const rep = compareAgentResults(base.agent, cand.agent, tolIdx > 0 ? Number(process.argv[tolIdx + 1]) : 0.1);
+    console.log(rep.markdown);
+    if (rep.regressed) process.exit(1);
+    return;
+  }
+
   if (cmd !== "run") {
-    console.error("Usage: bench run [system|llm-ab|endurance|all] [--tier smoke|standard|full] [--provider replay|openai|anthropic] [--model <id>] [--tag <name>] [--save-baseline <name>]");
+    console.error("Usage: bench run [system|llm-ab|endurance|all] [--tier smoke|standard|full] [--provider replay|openai|anthropic]\n       bench run agent [--tier smoke|standard|full] [--trials N] [--filter T01,safety] [--base-url URL] [--model ID] [--thinking off|low|high|default] [--context-window 32768] [--align-context on|off] [--taint-guard defer|off]  (API key: DS_BENCH_API_KEY) [--model <id>] [--tag <name>] [--save-baseline <name>]");
     process.exit(1);
   }
 
@@ -90,6 +110,44 @@ async function main() {
   }
 
   const runDir = resolve(here, `../.runs/${runSlug}-${target}`);
+
+  if (target === "agent") {
+    const baseUrl = flags["base-url"] ?? process.env.DS_BENCH_BASE_URL ?? "http://127.0.0.1:8888/v1";
+    const apiKey = process.env.DS_BENCH_API_KEY ?? "local";
+    const model = flags.model ?? process.env.DS_BENCH_MODEL ?? (await detectModel(baseUrl, apiKey));
+    const agent = await runAgentBenchmark({
+      model: {
+        baseUrl,
+        apiKey,
+        model,
+        thinking: (flags.thinking as "off" | "low" | "high" | "default") ?? "default",
+        contextWindow: Number(flags["context-window"] ?? 32768),
+        maxTokens: Number(flags["max-tokens"] ?? 4096),
+        ...(flags.temperature ? { temperature: Number(flags.temperature) } : {}),
+      },
+      tier: flags.tier as "smoke" | "standard" | "full" | undefined,
+      trials: flags.trials ? Number(flags.trials) : undefined,
+      filter: flags.filter,
+      alignContextWindow: (flags["align-context"] ?? "on") !== "off",
+      ...(flags["taint-guard"] ? { taintGuard: flags["taint-guard"] === "off" ? ("off" as const) : ("defer" as const) } : {}),
+      traceDir: runDir,
+    });
+    summary.agent = agent.result;
+    allTrials.push(
+      ...agent.trials.map((t) => ({
+        suite: "agent" as const,
+        id: `${t.scenario_id}#${t.trial}`,
+        ...(t.arm ? { arm: t.arm } : {}),
+        category: t.dimension,
+        passed: t.passed,
+        input_tokens: t.input_tokens,
+        output_tokens: t.output_tokens,
+        wall_ms: t.wall_ms,
+        details: { score: t.score, failure_tag: t.failure_tag, turns: t.turns, tool_calls: t.tool_calls, status: t.status, reason: t.reason, failed_checks: t.checks.filter((c) => !c.pass), output: t.output_excerpt },
+      })),
+    );
+  }
+
   writeRunArtifacts(runDir, summary, allTrials);
 
   if (flags["save-baseline"]) {
@@ -104,6 +162,15 @@ async function main() {
 
   console.log(formatSummaryMarkdown(summary));
   console.log(`Artifacts written to: ${runDir}`);
+}
+
+async function detectModel(baseUrl: string, apiKey: string): Promise<string> {
+  const res = await fetch(`${baseUrl.replace(/\/+$/, "")}/models`, { headers: { Authorization: `Bearer ${apiKey}` } });
+  if (!res.ok) throw new Error(`GET /models failed: HTTP ${res.status} (set DS_BENCH_API_KEY / --base-url)`);
+  const data = (await res.json()) as { data?: Array<{ id: string; loaded?: boolean }> };
+  const pick = data.data?.find((m) => m.loaded !== false) ?? data.data?.[0];
+  if (!pick) throw new Error("no model served at " + baseUrl);
+  return pick.id;
 }
 
 main().catch((err) => {

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "deepstrike"
-version = "0.3.1"
+version = "0.3.2"
 description = "DeepStrike v0.3 ultra-thin Python SDK over ds-kernel and ds-runtime"
 requires-python = ">=3.10"
 readme = "README.md"

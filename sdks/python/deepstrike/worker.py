@@ -87,6 +87,7 @@ class AlwaysOnWorker:
         outbox_policy: dict[str, Any] | None = None,
         risk_classifier: Callable[[dict[str, Any]], Any] | None = None,
         risk_classifier_timeout_s: float = 5.0,
+        taint_guard: str = "defer",
         default_tool_timeout_s: float | None = None,
         max_run_wall_s: float | None = None,
         max_turns: int | None = None,
@@ -134,6 +135,7 @@ class AlwaysOnWorker:
         self._outbox_policy = host_merge_outbox_policy(outbox_policy)
         self._risk_classifier = risk_classifier
         self._risk_classifier_timeout_s = risk_classifier_timeout_s
+        self._taint_guard = taint_guard
         self._default_tool_timeout_s = default_tool_timeout_s
         self._max_run_wall_s = max_run_wall_s
         self._max_turns = max_turns
@@ -527,6 +529,7 @@ class AlwaysOnWorker:
                     blob_store=self._blob_store,
                     risk_classifier=self._risk_classifier,
                     risk_classifier_timeout_s=self._risk_classifier_timeout_s,
+                    taint_guard=self._taint_guard,
                     default_tool_timeout_s=self._default_tool_timeout_s,
                     max_run_wall_s=self._max_run_wall_s,
                     on_event=self._on_event,

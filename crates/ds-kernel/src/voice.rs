@@ -218,6 +218,53 @@ pub fn compression_summary_line(
     )
 }
 
+/// Shown once, in the request right after earlier turns were archived.
+pub fn compaction_notice(notes_enabled: bool) -> String {
+    let base = "Earlier turns were archived to fit the context window: their tool results are no longer visible. Your own conclusions from them are listed under findings_from_archived_turns.";
+    if notes_enabled {
+        format!(
+            "{base} Before reading more, save every fact you will still need with the `note` tool; do not re-fetch data you already summarised."
+        )
+    } else {
+        format!("{base} Do not re-fetch data you already summarised.")
+    }
+}
+
+/// Remove `<think>…</think>` blocks some models inline in their visible content.
+pub fn strip_reasoning_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<think>") {
+        out.push_str(&rest[..start]);
+        match rest[start..].find("</think>") {
+            Some(end) => rest = &rest[start + end + "</think>".len()..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Cut `text` to roughly `max_tokens` tokens on a char boundary, marking the cut.
+pub fn truncate_to_tokens(text: &str, max_tokens: u32) -> String {
+    if crate::context::count_tokens(text) <= max_tokens {
+        return text.to_string();
+    }
+    // ~4 chars per token; shrink until it fits.
+    let mut limit = (max_tokens as usize).saturating_mul(4).min(text.len());
+    loop {
+        let mut end = limit;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let cut = format!("{}…", &text[..end]);
+        if crate::context::count_tokens(&cut) <= max_tokens || end == 0 {
+            return cut;
+        }
+        limit = end * 3 / 4;
+    }
+}
+
 pub fn micro_excerpt_marker(tool_name: &str, call_id: &str, original_tokens: u32) -> String {
     format!("[excerpted {tool_name} result call_id={call_id} (~{original_tokens} tokens)]")
 }
@@ -240,6 +287,7 @@ pub fn render_state_turn(
     notes: &[(String, String, String)], // (id, kind, content)
     notices: &[String],
     compression_history: &[String],
+    carried_findings: &[String],
 ) -> String {
     let mut out = String::new();
     out.push_str("[TASK STATE]\n");
@@ -273,6 +321,15 @@ pub fn render_state_turn(
         out.push_str("notes:\n");
         for (id, kind, content) in notes {
             out.push_str(&format!("  - [{kind}:{id}] {content}\n"));
+        }
+    }
+
+    if !carried_findings.is_empty() {
+        out.push_str("findings_from_archived_turns (your own earlier conclusions):\n");
+        for f in carried_findings {
+            out.push_str("  - ");
+            out.push_str(&f.replace('\n', "\n    "));
+            out.push('\n');
         }
     }
 

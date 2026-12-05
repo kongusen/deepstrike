@@ -72,6 +72,8 @@ export function tool(opts: {
   parameters?: Record<string, unknown>;
   trustTier?: TrustTier;
   sideEffect?: SideEffect;
+  sensitive?: boolean;
+  taintGuardExempt?: boolean;
   timeoutMs?: number;
   execute: (
     args: Record<string, unknown>,
@@ -86,6 +88,8 @@ export function tool(opts: {
     },
     trustTier: opts.trustTier ?? "host_trusted",
     sideEffect: opts.sideEffect ?? "read_only",
+    ...(opts.sensitive ? { sensitive: true } : {}),
+    ...(opts.taintGuardExempt ? { taintGuardExempt: true } : {}),
     timeoutMs: opts.timeoutMs,
     execute: async (args, ctx) => opts.execute(args, ctx),
   };
@@ -217,6 +221,8 @@ export function createAlwaysOnTools(
         required: ["channel", "subject", "body"],
       },
       sideEffect: "write_irreversible",
+      // Reaches only the owner, through Outbox policy; it is how a tainted run escalates.
+      taintGuardExempt: true,
       execute: async (args) => {
         const res = await store.enqueueOutbox({
           tenant_id: opts.tenantId,
