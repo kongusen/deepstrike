@@ -10,7 +10,7 @@ Two fixes driven by the agent benchmark (`bench run agent`) on a local 32K model
 
 ### Added
 
-- **Taint guard (TypeScript, Python, Rust).** Once a run is tainted (an untrusted trigger, or an
+- **Taint guard (TypeScript, Python, Rust, WASM).** Once a run is tainted (an untrusted trigger, or an
   `mcp_external` tool result has entered the context), a `write_irreversible` tool call is
   suspended for human approval instead of executing. Tools can now be marked `sensitive`
   (`tool({ sensitive: true })`, `@tool(sensitive=True)`, `ToolDef::sensitive()`) for secrets,
@@ -21,6 +21,11 @@ Two fixes driven by the agent benchmark (`bench run agent`) on a local 32K model
   `send_to_peer` are exempt (`taintGuardExempt`), since they reach only the owner or carry the
   taint forward. Before this, nothing gated these calls unless you configured `auto_or_defer`
   and a risk classifier.
+- **WASM taint tracking.** The WASM driver now tracks taint like the native SDKs:
+  `createWasmAgent(...).run(goal, id, { triggerTrust })`, `mcp_external` results taint the run,
+  and the risk classifier receives the real `triggerTrust`/`tainted` instead of `trusted`/`false`.
+  Suspended outcomes carry `tainted`; pass it back to `resume()` when not using a
+  `suspensionStore`. `WasmToolDef` gains `sensitive` and `taintGuardExempt`.
 - **Findings survive compaction (kernel).** When compaction archives turns, the model's own text
   from those turns is kept in the task state under `findings_from_archived_turns`. These are
   bounded by `carryover_ratio` of the window, and the oldest are evicted first. The request after
@@ -38,11 +43,14 @@ Two fixes driven by the agent benchmark (`bench run agent`) on a local 32K model
 - Kernel snapshots may contain a `carried_findings` array. It is omitted when empty, the snapshot
   schema stays at v1, and older snapshots restore unchanged.
 
-### Known gaps
+### Fixed
 
-- The WASM driver does not track taint yet, so it has no taint guard.
-- `resumeAgent` / `resume_agent` do not restore taint from the suspended run. Pass `triggerTrust`
-  again when resuming a run that was tainted.
+- `resumeAgent` / `resume_agent` / `resume_agent` (Rust) and the WASM `resumeApproval` now
+  restore taint from the stored suspension, so a tainted run stays tainted (INV-11) even when the
+  caller does not pass `triggerTrust` again. Without a store, pass `triggerTrust`/`tainted` when
+  resuming.
+- Agent benchmark: approval resumes now get only the trial's remaining wall-clock budget instead
+  of a fresh `maxRunWallMs` each.
 
 ## [0.3.1] - 2026-12-04
 

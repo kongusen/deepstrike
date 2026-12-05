@@ -54,6 +54,8 @@ export interface WasmStoredSuspension {
   runId: string;
   kind: Record<string, unknown>;
   snapshot: unknown;
+  /** Whether the run was tainted when it parked; restored on resume. */
+  tainted?: boolean;
 }
 
 export class InMemoryWasmSuspensionStore {

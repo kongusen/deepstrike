@@ -127,3 +127,34 @@ test("taint guard: taintGuard off restores ungated execution", async () => {
   assert.equal((await runAgent(agent, "Summarise the page.")).status, "completed");
   assert.equal(counts.send, 1);
 });
+
+test("taint guard: resumeAgent restores taint from the stored suspension", async () => {
+  const { SqliteAgentStore } = await import("../dist/index.js");
+  const store = SqliteAgentStore.openInMemory();
+  const { agent, counts } = fixture({
+    script: [
+      { content: "", tool_calls: [{ id: "f1", name: "fetch_page", arguments: {} }] },
+      { content: "", tool_calls: [{ id: "s1", name: "send_email", arguments: {} }] },
+      { content: "", tool_calls: [{ id: "r1", name: "read_secrets", arguments: {} }] },
+      { content: "Done." },
+    ],
+  });
+  const out = await runAgent(agent, "Summarise the page.", { store });
+  assert.equal(out.status, "suspended");
+
+  // The caller resumes without re-stating triggerTrust/tainted; the run must stay tainted.
+  const next = await resumeAgent(
+    agent,
+    {
+      runId: out.runId,
+      snapshot: out.snapshot,
+      suspensionId: out.suspensionId,
+      resolution: approvalResolution(out.suspensionKind, { approved: true, responder: "alice" }),
+    },
+    { store },
+  );
+  assert.equal(counts.send, 1);
+  assert.equal(next.status, "suspended");
+  assert.equal(next.suspensionKind.requests[0].risk_hint, "tainted_sensitive_read");
+  assert.equal(counts.secrets, 0);
+});

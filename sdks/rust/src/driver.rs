@@ -59,6 +59,29 @@ fn approved_call_ids(input: &KernelInput) -> std::collections::BTreeSet<String> 
     }
 }
 
+/// Taint is monotonic (INV-11): a resumed run stays tainted even when the caller didn't pass
+/// `trigger_trust`/`tainted` again. The suspension record kept the flag when the run parked.
+fn restore_taint(
+    ctx: &DriveRunContext,
+    input: &KernelInput,
+    live_tainted: &AtomicBool,
+) -> Result<(), SdkError> {
+    if live_tainted.load(Ordering::SeqCst) || ctx.trigger_trust == "untrusted_external" {
+        return Ok(());
+    }
+    let (Some(store), KernelInput::SuspensionResolved { suspension_id, .. }) = (&ctx.store, input)
+    else {
+        return Ok(());
+    };
+    if store
+        .load_suspension(&ctx.tenant_id, &suspension_id.0)?
+        .is_some_and(|s| s.tainted)
+    {
+        live_tainted.store(true, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
 fn taint_guard_defer(
     ctx: &DriveRunContext,
     def: &ToolDef,
@@ -474,6 +497,7 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
         DriveMode::Resume { snapshot, input } => {
             let mut k = RunKernel::restore(snapshot)?;
             approved = approved_call_ids(&input);
+            restore_taint(ctx, &input, &live_tainted)?;
             let s = k.step(input, (ctx.now_fn)())?;
             (k, s)
         }

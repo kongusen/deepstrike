@@ -221,3 +221,64 @@ async fn taint_guard_off() {
     assert!(matches!(out, RunOutcome::Completed { .. }), "{out:?}");
     assert_eq!(f.sends.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn resume_restores_taint_from_the_stored_suspension() {
+    let store = Arc::new(ds_store_sqlite::SqliteAgentStore::open_in_memory().expect("mem"));
+    let f = fixture(
+        vec![
+            turn("", vec![call("f1", "fetch_page")]),
+            turn("", vec![call("s1", "send_email")]),
+            turn("", vec![call("r1", "read_secrets")]),
+            turn("Done.", vec![]),
+        ],
+        TaintGuard::Defer,
+    );
+    let opts = || RunAgentOptions {
+        store: Some(store.clone()),
+        ..Default::default()
+    };
+    let out = run_agent(&f.spec, "Summarise the page.", opts())
+        .await
+        .unwrap();
+    let RunOutcome::Suspended {
+        run_id,
+        spec,
+        snapshot,
+    } = out
+    else {
+        panic!("expected suspended, got {out:?}")
+    };
+
+    // Resumed without re-stating trigger_trust/tainted: the run must stay tainted.
+    let next = resume_agent(
+        &f.spec,
+        run_id,
+        *snapshot,
+        spec.suspension_id,
+        SuspensionResolution::Approval {
+            decisions: vec![ApprovalDecision {
+                call_id: "s1".into(),
+                approved: true,
+                responder: "alice".into(),
+                reason: None,
+            }],
+            abort_turn_on_deny: false,
+        },
+        opts(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.sends.load(Ordering::SeqCst), 1);
+    let RunOutcome::Suspended { spec, .. } = next else {
+        panic!("expected a second suspension, got {next:?}")
+    };
+    let SuspensionKind::Approval { requests } = &spec.kind else {
+        panic!("expected approval")
+    };
+    assert_eq!(
+        requests[0].risk_hint.as_deref(),
+        Some("tainted_sensitive_read")
+    );
+    assert_eq!(f.secrets.load(Ordering::SeqCst), 0);
+}

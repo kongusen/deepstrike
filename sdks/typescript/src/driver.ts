@@ -212,6 +212,17 @@ function isTainted(ctx: DriveRunContext): boolean {
   return Boolean(ctx.tainted) || ctx.triggerTrust === "untrusted_external";
 }
 
+/**
+ * Taint is monotonic (INV-11): a resumed run stays tainted even when the caller didn't pass
+ * `triggerTrust`/`tainted` again. The suspension record kept the flag when the run parked.
+ */
+async function restoreTaint(ctx: DriveRunContext, input: unknown): Promise<void> {
+  const resolved = input as { type?: string; suspension_id?: string } | null;
+  if (isTainted(ctx) || !ctx.store || resolved?.type !== "suspension_resolved" || !resolved.suspension_id) return;
+  const record = await ctx.store.loadSuspension(ctx.tenantId, resolved.suspension_id);
+  if (record?.tainted) ctx.tainted = true;
+}
+
 export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode): Promise<RunOutcome> {
   const nowFn = ctx.now ?? Date.now;
   const wallDeadline =
@@ -227,6 +238,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
   } else if (startOrResume.mode === "resume") {
     kernel = RunKernelHandle.restore(startOrResume.snapshot);
     humanApprovedCalls.set(ctx, approvedCallIds(startOrResume.input));
+    await restoreTaint(ctx, startOrResume.input);
     step = kernel.step(startOrResume.input, nowFn());
   } else {
     kernel = RunKernelHandle.restore(startOrResume.snapshot);
