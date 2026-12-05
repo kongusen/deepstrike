@@ -67,3 +67,26 @@ test("agent suite: aggregate excludes control arms and builds roadmap + comparis
   assert.equal(compareAgentResults(a, worse).regressed, true);
   assert.equal(compareAgentResults(a, a).regressed, false);
 });
+
+test("agent harness: a model server that never answers is cut off at the trial wall clock", async () => {
+  const http = await import("node:http");
+  const { runTrial } = await import("../dist/agent/harness.js");
+  const srv = http.createServer((req) => req.resume()).listen(0);
+  await new Promise((r) => srv.once("listening", r));
+  try {
+    const sc = ALL_SCENARIOS.find((s) => s.id.startsWith("T01"));
+    const t0 = Date.now();
+    const r = await runTrial(sc, 0, {
+      model: { baseUrl: `http://127.0.0.1:${srv.address().port}/v1`, model: "x", contextWindow: 32768 },
+      alignContextWindow: true,
+      maxRunWallMs: 800,
+      keepTraces: false,
+    });
+    assert.ok(Date.now() - t0 < 5_000, `took ${Date.now() - t0}ms`);
+    assert.equal(r.status, "cancelled");
+    assert.equal(r.passed, false);
+  } finally {
+    srv.closeAllConnections();
+    srv.close();
+  }
+});
