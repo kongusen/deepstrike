@@ -72,6 +72,10 @@ class ToolDef:
     side_effect: str
     fn: Callable[[dict[str, Any], dict[str, str]], Any]
     timeout_s: float | None = None
+    # Reads secrets or other sensitive data; the taint guard gates it in tainted runs.
+    sensitive: bool = False
+    # Exempt from the taint guard: the tool carries taint forward or only reaches the owner.
+    taint_guard_exempt: bool = False
 
 
 def tool(
@@ -81,6 +85,8 @@ def tool(
     trust_tier: str = "host_trusted",
     side_effect: str = "read_only",
     timeout_s: float | None = None,
+    sensitive: bool = False,
+    taint_guard_exempt: bool = False,
 ) -> Callable[[Callable[..., Any]], ToolDef]:
     def decorator(fn: Callable[..., Any]) -> ToolDef:
         async def _invoke(args: dict[str, Any], ctx: dict[str, str]) -> Any:
@@ -103,6 +109,8 @@ def tool(
             side_effect=side_effect,
             fn=_invoke,
             timeout_s=timeout_s,
+            sensitive=sensitive,
+            taint_guard_exempt=taint_guard_exempt,
         )
 
     return decorator
@@ -226,6 +234,7 @@ def create_always_on_tools(
             "required": ["channel", "subject", "body"],
         },
         side_effect="write_irreversible",
+        taint_guard_exempt=True,
     )
     async def notify_user(args: dict[str, Any]) -> str:
         res = await store.enqueue_outbox(
