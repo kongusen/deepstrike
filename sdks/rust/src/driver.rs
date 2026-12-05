@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use ds_kernel::{
     AuthorizedToolCall, BudgetUsage, CancelReason, EffectEnvelope, HostControlCommand,
     KernelEffect, KernelInput, KernelSnapshot, PreparedRequest, ResourceOpRequest,
-    ResourceOpResult, RunConfig, RunKernel, RunPhase, StepOutput, SuspensionKind, SuspensionSpec,
-    TerminationReason, ToolResultEnvelope,
+    ResourceOpResult, RunConfig, RunKernel, RunPhase, StepOutput, SuspensionKind,
+    SuspensionResolution, SuspensionSpec, TerminationReason, ToolResultEnvelope,
 };
 use ds_runtime::{
     AgentStore, AuditEventInput, BeginToolEffectCmd, BeginToolEffectOutcome, BlobStore,
@@ -28,11 +28,73 @@ use crate::events::{EventCallback, RunEvent, RunLineage};
 use crate::provider::{DeltaSink, LlmProvider};
 use crate::security::{RiskClassification, RiskClassifier, RiskClassifierInput};
 use crate::tool::{
-    SideEffect, ToolContext, ToolRegistry, format_tool_output_with_attachments,
+    SideEffect, ToolContext, ToolDef, ToolRegistry, format_tool_output_with_attachments,
     soft_recoverable_error, system_now_ms,
 };
 
 pub type NowFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// Once a run is tainted (untrusted trigger, or an `mcp_external` tool result entered the
+/// context), `Defer` suspends every `write_irreversible` or `sensitive` tool call for human
+/// approval instead of executing it. `Off` leaves gating to governance and the risk classifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaintGuard {
+    #[default]
+    Defer,
+    Off,
+}
+
+/// Call ids a human approved in the resolution a drive resumed from.
+fn approved_call_ids(input: &KernelInput) -> std::collections::BTreeSet<String> {
+    match input {
+        KernelInput::SuspensionResolved {
+            resolution: SuspensionResolution::Approval { decisions, .. },
+            ..
+        } => decisions
+            .iter()
+            .filter(|d| d.approved)
+            .map(|d| d.call_id.clone())
+            .collect(),
+        _ => Default::default(),
+    }
+}
+
+fn taint_guard_defer(
+    ctx: &DriveRunContext,
+    def: &ToolDef,
+    auth: &AuthorizedToolCall,
+    tainted_at_batch_start: bool,
+    approved: &std::collections::BTreeSet<String>,
+) -> Option<ToolResultEnvelope> {
+    if ctx.taint_guard == TaintGuard::Off || !tainted_at_batch_start || def.taint_guard_exempt {
+        return None;
+    }
+    // An auto_or_defer policy already routes this call through the risk classifier, which sees
+    // the taint; the guard covers calls governance lets through unexamined.
+    if auth.requires_risk_check {
+        return None;
+    }
+    let irreversible = def.side_effect == SideEffect::WriteIrreversible;
+    if !irreversible && !def.sensitive {
+        return None;
+    }
+    if approved.contains(&auth.call.id) {
+        return None;
+    }
+    let (what, hint) = if irreversible {
+        ("has an irreversible effect", "tainted_irreversible_write")
+    } else {
+        ("reads sensitive data", "tainted_sensitive_read")
+    };
+    Some(ToolResultEnvelope::DeferRequested {
+        call_id: auth.call.id.clone(),
+        reason: format!(
+            "Tool '{}' {what} and this run has processed untrusted content; human approval required",
+            def.schema.name
+        ),
+        risk_hint: Some(hint.into()),
+    })
+}
 
 /// Polled before stepping completed effect inputs back into the kernel so hosts can inject
 /// notices, directives, compaction triggers, or grace extensions mid-run.
@@ -240,6 +302,8 @@ pub struct DriveRunContext {
     pub on_prepared_request: Option<PreparedRequestFn>,
     pub trigger_trust: String,
     pub tainted: bool,
+    /// Taint guard: see [`TaintGuard`].
+    pub taint_guard: TaintGuard,
     pub lease: Option<LeaseToken>,
     pub acked_inbox_ids: Vec<String>,
     pub approval_channel: String,
@@ -275,6 +339,7 @@ impl DriveRunContext {
             on_prepared_request: None,
             trigger_trust: "trusted".to_string(),
             tainted: false,
+            taint_guard: TaintGuard::default(),
             lease: None,
             acked_inbox_ids: Vec::new(),
             approval_channel: "approval_ui".to_string(),
@@ -396,6 +461,7 @@ fn suspension_kind_str(kind: &SuspensionKind) -> &'static str {
 
 pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutcome, SdkError> {
     let live_tainted = Arc::new(AtomicBool::new(ctx.tainted));
+    let mut approved = std::collections::BTreeSet::new();
     let wall_deadline = ctx
         .max_run_wall_ms
         .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms.max(1)));
@@ -407,6 +473,7 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
         }
         DriveMode::Resume { snapshot, input } => {
             let mut k = RunKernel::restore(snapshot)?;
+            approved = approved_call_ids(&input);
             let s = k.step(input, (ctx.now_fn)())?;
             (k, s)
         }
@@ -668,17 +735,26 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
                                 .is_some_and(|d| d.side_effect == SideEffect::ReadOnly)
                         });
                     let lt = &live_tainted;
+                    // Taint is judged at batch start: these calls were chosen before its results.
+                    let tainted_at_start =
+                        lt.load(Ordering::SeqCst) || ctx.trigger_trust == "untrusted_external";
+                    let approved = &approved;
                     futs.push(Box::pin(async move {
                         let results = if all_read_only {
                             let tool_futs = calls
                                 .into_iter()
-                                .map(|c| execute_authorized_call(c, ctx, lt))
+                                .map(|c| {
+                                    execute_authorized_call(c, ctx, lt, tainted_at_start, approved)
+                                })
                                 .collect();
                             join_all_try(tool_futs).await?
                         } else {
                             let mut results = Vec::with_capacity(calls.len());
                             for c in calls {
-                                results.push(execute_authorized_call(c, ctx, lt).await?);
+                                results.push(
+                                    execute_authorized_call(c, ctx, lt, tainted_at_start, approved)
+                                        .await?,
+                                );
                             }
                             results
                         };
@@ -836,14 +912,22 @@ async fn execute_authorized_call(
     auth: AuthorizedToolCall,
     ctx: &DriveRunContext,
     live_tainted: &AtomicBool,
+    tainted_at_batch_start: bool,
+    approved: &std::collections::BTreeSet<String>,
 ) -> Result<ToolResultEnvelope, SdkError> {
-    let call = auth.call;
-    let Some(def) = ctx.tools.get(&call.name).cloned() else {
+    let Some(def) = ctx.tools.get(&auth.call.name).cloned() else {
         return Ok(soft_recoverable_error(
-            &call.id,
-            format!("Tool '{}' is not registered in ToolRegistry", call.name),
+            &auth.call.id,
+            format!(
+                "Tool '{}' is not registered in ToolRegistry",
+                auth.call.name
+            ),
         ));
     };
+    if let Some(deferred) = taint_guard_defer(ctx, &def, &auth, tainted_at_batch_start, approved) {
+        return Ok(deferred);
+    }
+    let call = auth.call;
 
     if auth.requires_risk_check {
         let Some(ref clf) = ctx.risk_classifier else {

@@ -5,7 +5,7 @@ import hashlib
 import inspect
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .attachments import (
@@ -17,7 +17,7 @@ from .attachments import (
 )
 from .native import AgentStore, BlobStore, RunKernelHandle, now_ms
 from .providers import LLMProvider, accepts_on_delta
-from .tools import ToolRegistry, format_tool_error, format_tool_output_with_blob
+from .tools import ToolDef, ToolRegistry, format_tool_error, format_tool_output_with_blob
 
 
 def _normalize_cancel_reason(reason: str | None) -> str | dict[str, str]:
@@ -58,6 +58,11 @@ class DriveRunContext:
     on_event: Callable[[dict[str, Any]], None] | None = None
     trigger_trust: str = "trusted"
     tainted: bool = False
+    # Taint guard: with "defer" (default), once the run is tainted every write_irreversible or
+    # sensitive tool call is suspended for human approval. "off" leaves gating to governance.
+    taint_guard: str = "defer"
+    # Call ids a human approved in the resolution this drive_run resumed from (set internally).
+    human_approved_calls: set[str] = field(default_factory=set)
     lease: dict[str, Any] | None = None
     acked_inbox_ids: list[str] | None = None
     approval_channel: str = "approval_ui"
@@ -120,6 +125,7 @@ async def drive_run(
         kernel, step = RunKernelHandle.start(config, ctx.now_fn())
     elif snapshot is not None and resume_input is not None:
         kernel = RunKernelHandle.restore(snapshot)
+        ctx.human_approved_calls = _approved_call_ids(resume_input)
         step = kernel.step(resume_input, ctx.now_fn())
     elif checkpoint is not None:
         kernel = RunKernelHandle.restore(checkpoint)
@@ -427,7 +433,9 @@ async def _dispatch_blocking(effect_id: str, effect: dict[str, Any], ctx: DriveR
         )
         return {"type": "provider_turn", "effect_id": effect_id, "turn": turn}
     if etype == "execute_tools":
-        results = await asyncio.gather(*(_execute_call(c, ctx) for c in effect["calls"]))
+        # Taint is judged at batch start: calls in this batch were chosen before its results were seen.
+        tainted_at_start = _is_tainted(ctx)
+        results = await asyncio.gather(*(_execute_call(c, ctx, tainted_at_start) for c in effect["calls"]))
         return {"type": "tool_results", "effect_id": effect_id, "results": list(results)}
     if etype == "resource_op":
         cid = effect["call_id"]
@@ -455,7 +463,49 @@ async def _dispatch_blocking(effect_id: str, effect: dict[str, Any], ctx: DriveR
     raise RuntimeError(f"unexpected effect type: {etype}")
 
 
-async def _execute_call(auth_call: dict[str, Any], ctx: DriveRunContext) -> dict[str, Any]:
+def _approved_call_ids(resume_input: dict[str, Any] | None) -> set[str]:
+    res = (resume_input or {}).get("resolution") or {}
+    if res.get("kind") != "approval":
+        return set()
+    return {
+        d["call_id"]
+        for d in res.get("decisions") or []
+        if isinstance(d, dict) and d.get("approved") is True and isinstance(d.get("call_id"), str)
+    }
+
+
+def _is_tainted(ctx: DriveRunContext) -> bool:
+    return bool(ctx.tainted) or ctx.trigger_trust == "untrusted_external"
+
+
+def _taint_guard_defer(
+    ctx: DriveRunContext, tool_def: ToolDef, auth_call: dict[str, Any], tainted_at_start: bool
+) -> dict[str, Any] | None:
+    cid = auth_call["call"]["id"]
+    if ctx.taint_guard == "off" or not tainted_at_start or getattr(tool_def, "taint_guard_exempt", False):
+        return None
+    # An auto_or_defer policy already routes this call through the risk classifier, which sees
+    # the taint; the guard covers calls governance lets through unexamined.
+    if auth_call.get("requires_risk_check"):
+        return None
+    irreversible = tool_def.side_effect == "write_irreversible"
+    if not irreversible and not getattr(tool_def, "sensitive", False):
+        return None
+    if cid in ctx.human_approved_calls:
+        return None
+    name = tool_def.schema["name"]
+    what = "has an irreversible effect" if irreversible else "reads sensitive data"
+    return {
+        "kind": "defer_requested",
+        "call_id": cid,
+        "reason": f"Tool '{name}' {what} and this run has processed untrusted content; human approval required",
+        "risk_hint": "tainted_irreversible_write" if irreversible else "tainted_sensitive_read",
+    }
+
+
+async def _execute_call(
+    auth_call: dict[str, Any], ctx: DriveRunContext, tainted_at_start: bool = False
+) -> dict[str, Any]:
     call = auth_call["call"]
     cid = call["id"]
     name = call["name"]
@@ -468,6 +518,10 @@ async def _execute_call(auth_call: dict[str, Any], ctx: DriveRunContext) -> dict
             "is_error": True,
             "error_kind": "recoverable",
         }
+
+    guarded = _taint_guard_defer(ctx, tool_def, auth_call, tainted_at_start)
+    if guarded is not None:
+        return guarded
 
     if auth_call.get("requires_risk_check"):
         if ctx.risk_classifier is None:

@@ -27,6 +27,7 @@ import type {
   RunOutcome,
   StepOutput,
   SuspensionSpec,
+  ToolDef,
   ToolResultEnvelope,
 } from "./types.js";
 
@@ -45,6 +46,13 @@ export interface DriveRunContext {
   onEvent?: (event: RunEvent) => void;
   triggerTrust?: "trusted" | "untrusted_external";
   tainted?: boolean;
+  /**
+   * Taint guard. With `"defer"` (the default), once a run is tainted (untrusted trigger, or an
+   * `mcp_external` tool result has entered the context) every `write_irreversible` or `sensitive`
+   * tool call is suspended for human approval instead of executing. `"off"` disables it and
+   * leaves gating to governance rules and the risk classifier.
+   */
+  taintGuard?: "defer" | "off";
   lease?: LeaseToken | null;
   ackedInboxIds?: string[];
   approvalChannel?: string;
@@ -161,6 +169,49 @@ function emit(ctx: DriveRunContext, event: RunEvent): void {
   }
 }
 
+/** Call ids a human approved in the resolution this driveRun resumed from; exempt from the taint guard. */
+const humanApprovedCalls = new WeakMap<DriveRunContext, Set<string>>();
+
+function approvedCallIds(input: unknown): Set<string> {
+  const ids = new Set<string>();
+  const res = (input as { resolution?: { kind?: string; decisions?: unknown } } | null)?.resolution;
+  if (res?.kind === "approval" && Array.isArray(res.decisions)) {
+    for (const d of res.decisions as Array<{ call_id?: unknown; approved?: unknown }>) {
+      if (d?.approved === true && typeof d.call_id === "string") ids.add(d.call_id);
+    }
+  }
+  return ids;
+}
+
+function taintGuardDefer(
+  ctx: DriveRunContext,
+  def: ToolDef,
+  authCall: AuthorizedToolCall,
+  taintedAtBatchStart: boolean,
+): ToolResultEnvelope | null {
+  const callId = authCall.call.id;
+  if ((ctx.taintGuard ?? "defer") === "off") return null;
+  if (!taintedAtBatchStart || def.taintGuardExempt) return null;
+  // An auto_or_defer policy already routes this call through the risk classifier, which sees
+  // the taint; the guard covers calls governance lets through unexamined.
+  if (authCall.requires_risk_check) return null;
+  const irreversible = def.sideEffect === "write_irreversible";
+  if (!irreversible && !def.sensitive) return null;
+  if (humanApprovedCalls.get(ctx)?.has(callId)) return null;
+  return {
+    kind: "defer_requested",
+    call_id: callId,
+    reason: irreversible
+      ? `Tool '${def.schema.name}' has an irreversible effect and this run has processed untrusted content; human approval required`
+      : `Tool '${def.schema.name}' reads sensitive data and this run has processed untrusted content; human approval required`,
+    risk_hint: irreversible ? "tainted_irreversible_write" : "tainted_sensitive_read",
+  };
+}
+
+function isTainted(ctx: DriveRunContext): boolean {
+  return Boolean(ctx.tainted) || ctx.triggerTrust === "untrusted_external";
+}
+
 export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode): Promise<RunOutcome> {
   const nowFn = ctx.now ?? Date.now;
   const wallDeadline =
@@ -175,6 +226,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     step = started.initialStep;
   } else if (startOrResume.mode === "resume") {
     kernel = RunKernelHandle.restore(startOrResume.snapshot);
+    humanApprovedCalls.set(ctx, approvedCallIds(startOrResume.input));
     step = kernel.step(startOrResume.input, nowFn());
   } else {
     kernel = RunKernelHandle.restore(startOrResume.snapshot);
@@ -507,7 +559,11 @@ async function dispatchBlockingEffect(
   }
 
   if (effect.type === "execute_tools") {
-    const results = await Promise.all(effect.calls.map((c) => executeAuthorizedCall(c, ctx, nowFn)));
+    // Taint is judged at batch start: calls in this batch were chosen before its results were seen.
+    const taintedAtBatchStart = isTainted(ctx);
+    const results = await Promise.all(
+      effect.calls.map((c) => executeAuthorizedCall(c, ctx, nowFn, taintedAtBatchStart)),
+    );
     return { type: "tool_results", effect_id: effectId, results };
   }
 
@@ -542,6 +598,7 @@ async function executeAuthorizedCall(
   authCall: AuthorizedToolCall,
   ctx: DriveRunContext,
   nowFn: () => number,
+  taintedAtBatchStart: boolean,
 ): Promise<ToolResultEnvelope> {
   const { call, requires_risk_check } = authCall;
 
@@ -555,6 +612,9 @@ async function executeAuthorizedCall(
       error_kind: "recoverable",
     };
   }
+
+  const guarded = taintGuardDefer(ctx, def, authCall, taintedAtBatchStart);
+  if (guarded) return guarded;
 
   // Fail-closed Auto-Mode RiskClassifier gate
   if (requires_risk_check) {

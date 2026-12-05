@@ -18,8 +18,8 @@ pub use attachments::{
 };
 pub use driver::{
     CancelToken, ControlPoller, DriveMode, DriveRunContext, LeaseGuard, MemoryProposal,
-    MemoryProposalDecision, MemoryProposalFn, NowFn, PreparedRequestFn, RunOutcome, default_now_fn,
-    drive_run,
+    MemoryProposalDecision, MemoryProposalFn, NowFn, PreparedRequestFn, RunOutcome, TaintGuard,
+    default_now_fn, drive_run,
 };
 pub use ds_kernel;
 pub use ds_kernel::{HostControlCommand, WaitMode, count_tokens};
