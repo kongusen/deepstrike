@@ -109,12 +109,28 @@ pub struct ToolDef {
     pub trust_tier: TrustTier,
     pub side_effect: SideEffect,
     pub timeout_ms: Option<u64>,
+    /// Reads secrets or other sensitive data; the taint guard gates it in tainted runs.
+    pub sensitive: bool,
+    /// Exempt from the taint guard: the tool carries taint forward or only reaches the owner.
+    pub taint_guard_exempt: bool,
     pub exec: ToolExecFn,
 }
 
 impl ToolDef {
     pub fn with_timeout(mut self, timeout_ms: u64) -> Self {
         self.timeout_ms = Some(timeout_ms);
+        self
+    }
+
+    /// Mark the tool as reading sensitive data (see [`ToolDef::sensitive`]).
+    pub fn sensitive(mut self) -> Self {
+        self.sensitive = true;
+        self
+    }
+
+    /// Exempt the tool from the taint guard (see [`ToolDef::taint_guard_exempt`]).
+    pub fn taint_guard_exempt(mut self) -> Self {
+        self.taint_guard_exempt = true;
         self
     }
 }
@@ -140,6 +156,8 @@ where
         trust_tier,
         side_effect,
         timeout_ms: None,
+        sensitive: false,
+        taint_guard_exempt: false,
         exec: Arc::new(move |args, ctx| Box::pin(func(args, ctx))),
     }
 }
@@ -414,7 +432,9 @@ pub fn create_always_on_tools(
                 serde_json::to_string(&res).map_err(|e| e.to_string())
             }
         },
-    );
+    )
+    // Reaches only the owner, through Outbox policy; it is how a tainted run escalates.
+    .taint_guard_exempt();
 
     vec![
         schedule_followup,

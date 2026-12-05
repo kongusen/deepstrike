@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 repository = "https://github.com/kongusen/deepstrike"
 license-file = "LICENSE"

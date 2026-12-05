@@ -92,6 +92,8 @@ export interface AlwaysOnWorkerOptions {
   outboxPolicy?: Partial<OutboxPolicy>;
   riskClassifier?: RiskClassifier;
   riskClassifierTimeoutMs?: number;
+  /** Taint guard; see `DriveRunContext.taintGuard`. Default `"defer"`. */
+  taintGuard?: "defer" | "off";
   defaultToolTimeoutMs?: number;
   maxRunWallMs?: number;
   maxTurns?: number;
@@ -496,6 +498,7 @@ export class AlwaysOnWorker {
           blobStore: this.opts.blobStore,
           riskClassifier: this.opts.riskClassifier,
           riskClassifierTimeoutMs: this.opts.riskClassifierTimeoutMs,
+          taintGuard: this.opts.taintGuard,
           defaultToolTimeoutMs: this.opts.defaultToolTimeoutMs,
           maxRunWallMs: this.opts.maxRunWallMs,
           onEvent: this.opts.onEvent,

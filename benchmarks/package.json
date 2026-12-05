@@ -1,6 +1,6 @@
 {
   "name": "@deepstrike/benchmarks",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "DeepStrike v0.3 system performance, paired LLM A/B, and 30-day Always-On endurance benchmarks",
   "type": "module",
   "main": "./dist/index.js",

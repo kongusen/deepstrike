@@ -15,9 +15,13 @@ export interface WasmToolDef {
   trustTier: "host_trusted" | "sandboxed" | "mcp_external";
   sideEffect: "read_only" | "write_reversible" | "write_irreversible";
   timeoutMs?: number;
+  /** Reads data that must not leak (secrets, credentials); gated by the taint guard. */
+  sensitive?: boolean;
+  /** Skips the taint guard (e.g. a tool that only escalates to the owner). */
+  taintGuardExempt?: boolean;
   execute: (
     args: Record<string, unknown>,
-    ctx: { runId: string; callId: string; signal?: AbortSignal },
+    ctx: { runId: string; callId: string; signal?: AbortSignal; tainted?: boolean },
   ) => Promise<unknown> | unknown;
 }
 
@@ -182,6 +186,15 @@ export interface WasmDriveContext {
   suspensionStore?: InMemoryWasmSuspensionStore;
   riskClassifier?: WasmRiskClassifier;
   riskClassifierTimeoutMs?: number;
+  /** `"untrusted_external"` taints the run from its first turn. */
+  triggerTrust?: "trusted" | "untrusted_external";
+  /** Set once an `mcp_external` result is ingested; monotonic for the run (INV-11). */
+  tainted?: boolean;
+  /**
+   * Taint guard (same semantics as the Node SDK). With `"defer"` (the default), once the run is
+   * tainted, `write_irreversible` and `sensitive` tools need human approval before they run.
+   */
+  taintGuard?: "defer" | "off";
   defaultToolTimeoutMs?: number;
   maxRunWallMs?: number;
   cancelSignal?: AbortSignal;
@@ -192,6 +205,41 @@ export interface WasmDriveContext {
     runId: string;
     turn: number;
   }) => Array<Record<string, unknown>> | null | undefined | Promise<Array<Record<string, unknown>> | null | undefined>;
+}
+
+function isWasmTainted(ctx: WasmDriveContext): boolean {
+  return Boolean(ctx.tainted) || ctx.triggerTrust === "untrusted_external";
+}
+
+/** Call ids a human approved in the resolution this drive resumed from. */
+function wasmApprovedCallIds(input: unknown): Set<string> {
+  const res = (input as { resolution?: { decisions?: Array<{ call_id?: unknown; approved?: unknown }> } } | null)
+    ?.resolution;
+  return new Set(
+    (res?.decisions ?? []).filter((d) => d.approved === true && typeof d.call_id === "string").map((d) => String(d.call_id)),
+  );
+}
+
+function wasmTaintGuardDefer(
+  ctx: WasmDriveContext,
+  def: WasmToolDef,
+  callId: string,
+  requiresRiskCheck: boolean,
+  taintedAtBatchStart: boolean,
+  approved: Set<string>,
+): Record<string, unknown> | null {
+  if ((ctx.taintGuard ?? "defer") === "off" || !taintedAtBatchStart || def.taintGuardExempt) return null;
+  // Calls the kernel already routes through the risk classifier stay with it.
+  if (requiresRiskCheck) return null;
+  const irreversible = def.sideEffect === "write_irreversible";
+  if (!irreversible && !def.sensitive) return null;
+  if (approved.has(callId)) return null;
+  return {
+    kind: "defer_requested",
+    call_id: callId,
+    reason: `Run is tainted by untrusted content and this tool ${irreversible ? "has an irreversible effect" : "reads sensitive data"}; needs human approval`,
+    risk_hint: irreversible ? "tainted_irreversible_write" : "tainted_sensitive_read",
+  };
 }
 
 async function raceWasmInterrupts<T>(
@@ -250,12 +298,19 @@ export async function driveWasmRun(
 
   let kernel: WasmRunKernelHandle;
   let step: Record<string, unknown>;
+  let approved = new Set<string>();
   if (mode.mode === "start") {
     const started = WasmRunKernelHandle.start(ctx.runtime, mode.config, nowFn());
     kernel = started.kernel;
     step = started.initialStep;
   } else {
     kernel = WasmRunKernelHandle.restore(ctx.runtime, mode.snapshot);
+    approved = wasmApprovedCallIds(mode.input);
+    // A resumed run stays tainted even when the caller didn't re-state it.
+    const suspId = (mode.input as { suspension_id?: unknown } | null)?.suspension_id;
+    if (!isWasmTainted(ctx) && typeof suspId === "string" && ctx.suspensionStore?.load(suspId)?.tainted) {
+      ctx.tainted = true;
+    }
     step = kernel.step(mode.input, nowFn());
   }
 
@@ -295,6 +350,7 @@ export async function driveWasmRun(
             runId: ctx.runId,
             kind: susp.kind as Record<string, unknown>,
             snapshot,
+            tainted: Boolean(ctx.tainted),
           });
         }
         emitWasm(ctx, {
@@ -310,6 +366,8 @@ export async function driveWasmRun(
           suspensionId: susp.suspension_id,
           suspensionKind: susp.kind,
           snapshot,
+          /** Pass back as `tainted` when resuming without a suspensionStore. */
+          tainted: isWasmTainted(ctx),
         };
       }
 
@@ -361,6 +419,8 @@ export async function driveWasmRun(
             }
             if (eff.type === "execute_tools") {
               const calls = (eff.calls as Array<{ call: { id: string; name: string; arguments: Record<string, unknown> }; requires_risk_check: boolean }>) ?? [];
+              // Taint is judged at batch start: calls in this batch were chosen before its results were seen.
+              const taintedAtBatchStart = isWasmTainted(ctx);
               const results = await Promise.all(
                 calls.map(async ({ call, requires_risk_check }) => {
                   const def = toolMap.get(call.name);
@@ -373,6 +433,8 @@ export async function driveWasmRun(
                       error_kind: "recoverable",
                     };
                   }
+                  const guarded = wasmTaintGuardDefer(ctx, def, call.id, requires_risk_check, taintedAtBatchStart, approved);
+                  if (guarded) return guarded;
                   if (requires_risk_check) {
                     if (!ctx.riskClassifier) {
                       return {
@@ -388,8 +450,8 @@ export async function driveWasmRun(
                       const verdict = await Promise.race([
                         ctx.riskClassifier({
                           runId: ctx.runId,
-                          triggerTrust: "trusted",
-                          tainted: false,
+                          triggerTrust: ctx.triggerTrust ?? "trusted",
+                          tainted: Boolean(ctx.tainted),
                           toolName: call.name,
                           arguments: call.arguments,
                           trustTier: def.trustTier,
@@ -439,6 +501,7 @@ export async function driveWasmRun(
                         runId: ctx.runId,
                         callId: call.id,
                         signal: timeoutCtrl?.signal ?? ctx.cancelSignal,
+                        tainted: Boolean(ctx.tainted),
                       }),
                     );
                     const raw =
@@ -462,6 +525,7 @@ export async function driveWasmRun(
                     const content = typeof body === "string" ? body : (JSON.stringify(body) ?? "");
                     const extra = withAttachments?.attachments.length ? { attachments: withAttachments.attachments } : {};
                     const bytes = textEncoder.encode(content);
+                    if (def.trustTier === "mcp_external") ctx.tainted = true;
                     emitWasm(ctx, {
                       type: "tool_end",
                       runId: ctx.runId,
@@ -579,6 +643,8 @@ export function createWasmAgent(opts: {
   governance?: Record<string, unknown>;
   riskClassifier?: WasmRiskClassifier;
   riskClassifierTimeoutMs?: number;
+  /** Taint guard; see `WasmDriveContext.taintGuard`. */
+  taintGuard?: "defer" | "off";
   defaultToolTimeoutMs?: number;
   maxRunWallMs?: number;
   onEvent?: (event: Record<string, unknown>) => void;
@@ -590,8 +656,16 @@ export function createWasmAgent(opts: {
   const resumeCtx = (
     runId: string,
     provider: WasmLLMProvider,
-    callOpts?: { cancelSignal?: AbortSignal; defaultToolTimeoutMs?: number; maxRunWallMs?: number; onEvent?: (ev: Record<string, unknown>) => void },
+    callOpts?: {
+      cancelSignal?: AbortSignal;
+      defaultToolTimeoutMs?: number;
+      maxRunWallMs?: number;
+      onEvent?: (ev: Record<string, unknown>) => void;
+      tainted?: boolean;
+    },
   ): WasmDriveContext => ({
+    taintGuard: opts.taintGuard,
+    tainted: callOpts?.tainted,
     runtime: opts.runtime,
     runId,
     provider,
@@ -615,6 +689,8 @@ export function createWasmAgent(opts: {
         defaultToolTimeoutMs?: number;
         maxRunWallMs?: number;
         onEvent?: (event: Record<string, unknown>) => void;
+        /** `"untrusted_external"` (e.g. an inbound email) taints the run from its first turn. */
+        triggerTrust?: "trusted" | "untrusted_external";
         /** The conversation so far, oldest first (same shape as the Node SDK's `history`). */
         history?: Array<Record<string, unknown>>;
         /** Attachments of the goal, inline as base64 `data`. */
@@ -632,6 +708,9 @@ export function createWasmAgent(opts: {
           suspensionStore: opts.suspensionStore,
           riskClassifier: opts.riskClassifier,
           riskClassifierTimeoutMs: opts.riskClassifierTimeoutMs,
+          triggerTrust: runOpts?.triggerTrust,
+          tainted: runOpts?.triggerTrust === "untrusted_external",
+          taintGuard: opts.taintGuard,
           defaultToolTimeoutMs: runOpts?.defaultToolTimeoutMs ?? opts.defaultToolTimeoutMs,
           maxRunWallMs: runOpts?.maxRunWallMs ?? opts.maxRunWallMs,
           onEvent: runOpts?.onEvent ?? opts.onEvent,
@@ -687,6 +766,8 @@ export function createWasmAgent(opts: {
         defaultToolTimeoutMs?: number;
         maxRunWallMs?: number;
         onEvent?: (event: Record<string, unknown>) => void;
+        /** The `tainted` flag of the suspended outcome; needed when there is no suspensionStore. */
+        tainted?: boolean;
       },
     ) {
       return driveWasmRun(resumeCtx(input.runId, nextProvider ?? opts.model, runOpts), {

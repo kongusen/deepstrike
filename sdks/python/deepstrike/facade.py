@@ -62,6 +62,7 @@ class AgentSpec:
         governance: dict[str, Any] | None = None,
         risk_classifier: Callable[[dict[str, Any]], Any] | None = None,
         risk_classifier_timeout_s: float = 5.0,
+        taint_guard: str = "defer",
         default_tool_timeout_s: float | None = None,
         max_run_wall_s: float | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
@@ -89,6 +90,7 @@ class AgentSpec:
         self.governance = governance
         self.risk_classifier = risk_classifier
         self.risk_classifier_timeout_s = risk_classifier_timeout_s
+        self.taint_guard = taint_guard
         self.default_tool_timeout_s = default_tool_timeout_s
         self.max_run_wall_s = max_run_wall_s
         self.on_event = on_event
@@ -185,6 +187,7 @@ def _run_context(
         blob_store=blob_store,
         risk_classifier=agent.risk_classifier,
         risk_classifier_timeout_s=agent.risk_classifier_timeout_s,
+        taint_guard=agent.taint_guard,
         default_tool_timeout_s=(
             default_tool_timeout_s
             if default_tool_timeout_s is not None
@@ -711,6 +714,7 @@ class AgentRuntime:
             outbox_policy=agent.outbox_policy,
             risk_classifier=agent.risk_classifier,
             risk_classifier_timeout_s=agent.risk_classifier_timeout_s,
+            taint_guard=agent.taint_guard,
             default_tool_timeout_s=agent.default_tool_timeout_s,
             max_run_wall_s=agent.max_run_wall_s,
             max_turns=agent.max_turns,
@@ -812,6 +816,7 @@ class AgentRuntime:
                 "required": ["agent_id", "message"],
             },
             side_effect="write_irreversible",
+            taint_guard_exempt=True,
         )
         async def send_to_peer(args: dict[str, Any], ctx: dict[str, Any]) -> str:
             target_id = str(args["agent_id"])

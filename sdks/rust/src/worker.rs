@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::driver::{
     CancelToken, ControlPoller, DriveMode, DriveRunContext, LeaseGuard, MemoryProposalFn, NowFn,
-    PreparedRequestFn, RunOutcome, default_now_fn, drive_run,
+    PreparedRequestFn, RunOutcome, TaintGuard, default_now_fn, drive_run,
 };
 use crate::error::SdkError;
 use crate::events::{EventCallback, RunLineage};
@@ -124,6 +124,7 @@ pub struct AlwaysOnWorkerOptions {
     pub outbox_policy: OutboxPolicy,
     pub risk_classifier: Option<Arc<dyn RiskClassifier>>,
     pub risk_classifier_timeout: Duration,
+    pub taint_guard: TaintGuard,
     pub default_tool_timeout_ms: Option<u64>,
     pub max_run_wall_ms: Option<u64>,
     pub max_turns: Option<u32>,
@@ -174,6 +175,7 @@ impl AlwaysOnWorkerOptions {
             outbox_policy: OutboxPolicy::default(),
             risk_classifier: None,
             risk_classifier_timeout: Duration::from_secs(5),
+            taint_guard: TaintGuard::default(),
             default_tool_timeout_ms: None,
             max_run_wall_ms: None,
             max_turns: None,
@@ -794,6 +796,7 @@ impl AlwaysOnWorker {
             blob_store: self.opts.blob_store.clone(),
             risk_classifier: self.opts.risk_classifier.clone(),
             risk_classifier_timeout: self.opts.risk_classifier_timeout,
+            taint_guard: self.opts.taint_guard,
             default_tool_timeout_ms: self.opts.default_tool_timeout_ms,
             max_run_wall_ms: self.opts.max_run_wall_ms,
             on_event: self.opts.on_event.clone(),
@@ -927,6 +930,7 @@ impl DurableFlowContext {
                     blob_store: self.blob_store.clone(),
                     risk_classifier,
                     risk_classifier_timeout: Duration::from_secs(5),
+                    taint_guard: TaintGuard::default(),
                     default_tool_timeout_ms: None,
                     max_run_wall_ms: None,
                     on_event,

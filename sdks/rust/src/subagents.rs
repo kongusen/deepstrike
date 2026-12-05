@@ -662,6 +662,7 @@ impl SubagentCoordinator {
                     blob_store: self.blob_store.clone(),
                     risk_classifier: spec.risk_classifier.clone(),
                     risk_classifier_timeout: spec.risk_classifier_timeout,
+                    taint_guard: spec.taint_guard,
                     default_tool_timeout_ms: spec.default_tool_timeout_ms,
                     max_run_wall_ms: spec.max_run_wall_ms,
                     on_event,

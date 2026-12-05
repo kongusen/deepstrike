@@ -1,6 +1,6 @@
 {
   "name": "@deepstrike/core-darwin-x64",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "DeepStrike native addon for macOS x64. Installed by @deepstrike/sdk; do not depend on it directly.",
   "main": "ds_native.node",
   "files": [

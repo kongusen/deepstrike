@@ -26,7 +26,7 @@ use uuid::Uuid;
 use crate::attachments::{child_runs_pending_with_metadata, offload_payload_attachments};
 use crate::driver::{
     CancelToken, ControlPoller, DriveMode, DriveRunContext, MemoryProposalFn, NowFn,
-    PreparedRequestFn, RunOutcome, default_now_fn, drive_run,
+    PreparedRequestFn, RunOutcome, TaintGuard, default_now_fn, drive_run,
 };
 use crate::error::SdkError;
 use crate::events::{EventCallback, RunLineage};
@@ -62,6 +62,7 @@ pub struct AgentSpec {
     pub governance: GovernancePolicy,
     pub risk_classifier: Option<Arc<dyn RiskClassifier>>,
     pub risk_classifier_timeout: Duration,
+    pub taint_guard: TaintGuard,
     pub default_tool_timeout_ms: Option<u64>,
     pub max_run_wall_ms: Option<u64>,
     pub max_turns: Option<u32>,
@@ -91,6 +92,7 @@ impl AgentSpec {
             governance: GovernancePolicy::default(),
             risk_classifier: None,
             risk_classifier_timeout: Duration::from_secs(5),
+            taint_guard: TaintGuard::default(),
             default_tool_timeout_ms: None,
             max_run_wall_ms: None,
             max_turns: None,
@@ -126,6 +128,11 @@ impl AgentSpec {
 
     pub fn with_governance(mut self, gov: GovernancePolicy) -> Self {
         self.governance = gov;
+        self
+    }
+
+    pub fn with_taint_guard(mut self, guard: TaintGuard) -> Self {
+        self.taint_guard = guard;
         self
     }
 
@@ -426,6 +433,7 @@ fn run_context(
         blob_store: opts.blob_store,
         risk_classifier: spec.risk_classifier.clone(),
         risk_classifier_timeout: spec.risk_classifier_timeout,
+        taint_guard: spec.taint_guard,
         default_tool_timeout_ms: opts
             .default_tool_timeout_ms
             .or(spec.default_tool_timeout_ms),
@@ -975,6 +983,7 @@ impl AgentRuntime {
         opts.outbox_policy = spec.outbox_policy;
         opts.risk_classifier = spec.risk_classifier;
         opts.risk_classifier_timeout = spec.risk_classifier_timeout;
+        opts.taint_guard = spec.taint_guard;
         opts.default_tool_timeout_ms = spec.default_tool_timeout_ms;
         opts.max_run_wall_ms = spec.max_run_wall_ms;
         opts.max_turns = spec.max_turns;
@@ -1173,7 +1182,9 @@ impl AgentRuntime {
                     Ok(json!({ "status": "queued", "target_agent_id": target, "event_id": res.event_id }).to_string())
                 }
             },
-        );
+        )
+        // Delivered as untrusted when this run is tainted, so taint travels with the message.
+        .taint_guard_exempt();
 
         let caller_ask = caller_agent_id.to_string();
         let group_ask = group_id.map(ToOwned::to_owned);

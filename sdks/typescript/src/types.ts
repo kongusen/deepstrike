@@ -226,6 +226,17 @@ export interface ToolDef {
   schema: ToolSchema;
   trustTier: TrustTier;
   sideEffect: SideEffect;
+  /**
+   * Marks a tool that reads secrets or other sensitive data (credentials, config, PII). In a
+   * tainted run the taint guard requires human approval before it executes, like an
+   * irreversible write. Default `false`.
+   */
+  sensitive?: boolean;
+  /**
+   * Exempts the tool from the taint guard. For tools that carry taint forward themselves (peer
+   * messages are delivered as untrusted) or that only reach the agent's owner.
+   */
+  taintGuardExempt?: boolean;
   timeoutMs?: number;
   /** `ctx.signal` aborts when the run must stop (for example, the worker lost its lease or cancelled). */
   execute(
