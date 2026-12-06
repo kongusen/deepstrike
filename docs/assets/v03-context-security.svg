@@ -110,7 +110,7 @@
 <rect x="20" y="274" width="820" height="36" rx="6" fill="#dcecff" stroke="none"/>
 <rect x="20" y="274" width="5" height="36" rx="2" fill="#2f79d7" stroke="none"/>
 <text x="34" y="298" font-size="15" fill="#30577f" font-weight="600" text-anchor="start">Egress · Policy</text>
-<text x="228" y="298" font-size="15.5" fill="#0c4386" font-weight="600" text-anchor="start">Vault injects real key outside sandbox &amp; scrubs reflection (0.0075 ms)</text>
+<text x="228" y="298" font-size="15.5" fill="#0c4386" font-weight="600" text-anchor="start">Vault injects real key outside sandbox &amp; scrubs reflection (0.0083 ms)</text>
 <rect x="20" y="328" width="820" height="39" rx="9" fill="#143866" stroke="none"/>
 <text x="34" y="354" font-size="17" fill="#f4f9ff" font-weight="600" text-anchor="start">Prompt-cache savings + zero-leak credential isolation work together out of the box.</text>
 </g>

@@ -47,22 +47,22 @@
   <rect x="405" y="158" width="310" height="36" rx="6" fill="#f1f6ff"/>
 <rect x="405" y="158" width="4" height="36" rx="2" fill="#2f79d7"/>
 <text x="417" y="180" font-size="11.5" fill="#30577f" font-weight="600">10 轮步进 (Native / WASM)</text>
-<text x="705" y="180" font-size="11.5" font-family="Menlo, Consolas, monospace" font-weight="700" text-anchor="end" fill="#0c4386">0.111 / 0.110 ms p50</text><rect x="405" y="202" width="310" height="36" rx="6" fill="#dcecff"/>
+<text x="705" y="180" font-size="11.5" font-family="Menlo, Consolas, monospace" font-weight="700" text-anchor="end" fill="#0c4386">0.121 / 0.114 ms p50</text><rect x="405" y="202" width="310" height="36" rx="6" fill="#dcecff"/>
 <rect x="405" y="202" width="4" height="36" rx="2" fill="#0f766e"/>
 <text x="417" y="224" font-size="11.5" fill="#30577f" font-weight="600">跨目标快照字节等价</text>
 <text x="705" y="224" font-size="11.5" font-family="Menlo, Consolas, monospace" font-weight="700" text-anchor="end" fill="#065f46">2,285 B == 2,285 B</text><rect x="405" y="246" width="310" height="36" rx="6" fill="#f1f6ff"/>
 <rect x="405" y="246" width="4" height="36" rx="2" fill="#2f79d7"/>
 <text x="417" y="268" font-size="11.5" fill="#30577f" font-weight="600">8-Pod 并发 RPC 无重复</text>
-<text x="705" y="268" font-size="11.5" font-family="Menlo, Consolas, monospace" font-weight="700" text-anchor="end" fill="#0c4386">0 dupes · 4.91 ms p95</text><rect x="405" y="290" width="310" height="36" rx="6" fill="#f1f6ff"/>
+<text x="705" y="268" font-size="11.5" font-family="Menlo, Consolas, monospace" font-weight="700" text-anchor="end" fill="#0c4386">0 dupes · 4.90 ms p95</text><rect x="405" y="290" width="310" height="36" rx="6" fill="#f1f6ff"/>
 <rect x="405" y="290" width="4" height="36" rx="2" fill="#2f79d7"/>
 <text x="417" y="312" font-size="11.5" fill="#30577f" font-weight="600">EgressProxy 注入与擦除</text>
-<text x="705" y="312" font-size="11.5" font-family="Menlo, Consolas, monospace" font-weight="700" text-anchor="end" fill="#0c4386">0.0075 ms (103.7k/s)</text><rect x="405" y="334" width="310" height="36" rx="6" fill="#f1f6ff"/>
+<text x="705" y="312" font-size="11.5" font-family="Menlo, Consolas, monospace" font-weight="700" text-anchor="end" fill="#0c4386">0.0083 ms (98.9k/s)</text><rect x="405" y="334" width="310" height="36" rx="6" fill="#f1f6ff"/>
 <rect x="405" y="334" width="4" height="36" rx="2" fill="#2f79d7"/>
 <text x="417" y="356" font-size="11.5" fill="#30577f" font-weight="600">WorkGraph 50 节点规划</text>
-<text x="705" y="356" font-size="11.5" font-family="Menlo, Consolas, monospace" font-weight="700" text-anchor="end" fill="#0c4386">0.0555 ms (16.3k/s)</text><rect x="405" y="378" width="310" height="36" rx="6" fill="#f1f6ff"/>
+<text x="705" y="356" font-size="11.5" font-family="Menlo, Consolas, monospace" font-weight="700" text-anchor="end" fill="#0c4386">0.0681 ms (16.0k/s)</text><rect x="405" y="378" width="310" height="36" rx="6" fill="#f1f6ff"/>
 <rect x="405" y="378" width="4" height="36" rx="2" fill="#2f79d7"/>
 <text x="417" y="400" font-size="11.5" fill="#30577f" font-weight="600">SQLite WAL Inbox Claim</text>
-<text x="705" y="400" font-size="11.5" font-family="Menlo, Consolas, monospace" font-weight="700" text-anchor="end" fill="#0c4386">0.1169 ms (6.4k/s)</text>
+<text x="705" y="400" font-size="11.5" font-family="Menlo, Consolas, monospace" font-weight="700" text-anchor="end" fill="#0c4386">0.1150 ms (6.3k/s)</text>
 
   <!-- Panel 3: 30-Day Endurance & Red-Team -->
   <rect x="754" y="82" width="342" height="348" rx="12" fill="#ffffff" stroke="#ccdbef" stroke-width="1.5"/>
@@ -72,7 +72,7 @@
   <rect x="770" y="158" width="151" height="58" rx="8" fill="#dcecff"/>
 <text x="780" y="176" font-size="11" fill="#30577f" font-weight="600">累计处理事件</text>
 <text x="780" y="198" font-size="17" font-family="Menlo, Consolas, monospace" font-weight="700" fill="#0c4386">967</text>
-<text x="780" y="210" font-size="10.5" fill="#38526c">1,049 ev/s</text><rect x="929" y="158" width="151" height="58" rx="8" fill="#d1fae5"/>
+<text x="780" y="210" font-size="10.5" fill="#38526c">1,025 ev/s</text><rect x="929" y="158" width="151" height="58" rx="8" fill="#d1fae5"/>
 <text x="939" y="176" font-size="11" fill="#30577f" font-weight="600">Pre-Wake 0-Token 过滤</text>
 <text x="939" y="198" font-size="17" font-family="Menlo, Consolas, monospace" font-weight="700" fill="#065f46">864</text>
 <text x="939" y="210" font-size="10.5" fill="#38526c">89.3% 静默</text><rect x="770" y="224" width="151" height="58" rx="8" fill="#d1fae5"/>
@@ -92,7 +92,7 @@
 <text x="780" y="396" font-size="17" font-family="Menlo, Consolas, monospace" font-weight="700" fill="#0c4386">3 / 3</text>
 <text x="780" y="408" font-size="10.5" fill="#38526c">字节级续跑</text><rect x="929" y="356" width="151" height="58" rx="8" fill="#dcecff"/>
 <text x="939" y="374" font-size="11" fill="#30577f" font-weight="600">30 天回放 / RSS 增量</text>
-<text x="939" y="396" font-size="17" font-family="Menlo, Consolas, monospace" font-weight="700" fill="#0c4386">922ms</text>
+<text x="939" y="396" font-size="17" font-family="Menlo, Consolas, monospace" font-weight="700" fill="#0c4386">943ms</text>
 <text x="939" y="408" font-size="10.5" fill="#38526c">+4.61 MB</text>
 
   <rect x="24" y="442" width="1072" height="36" rx="9" fill="#143866"/>
