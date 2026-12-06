@@ -62,7 +62,7 @@
 <rect x="20" y="196" width="820" height="36" rx="6" fill="#dcecff" stroke="none"/>
 <rect x="20" y="196" width="5" height="36" rx="2" fill="#2f79d7" stroke="none"/>
 <text x="34" y="220" font-size="15" fill="#30577f" font-weight="600" text-anchor="start">快尺度 · Run</text>
-<text x="228" y="220" font-size="15.5" fill="#0c4386" font-weight="600" text-anchor="start">触发 Defer → 微内核生成 2,285 B 原子挂起快照 Suspend</text>
+<text x="228" y="220" font-size="15.5" fill="#0c4386" font-weight="600" text-anchor="start">触发 Defer → 微内核生成约 2.3 KB 原子挂起快照 Suspend</text>
 <rect x="20" y="235" width="820" height="36" rx="6" fill="#ffffff" stroke="none"/>
 <rect x="20" y="235" width="5" height="36" rx="2" fill="#ccdbef" stroke="none"/>
 <text x="34" y="259" font-size="15" fill="#30577f" font-weight="600" text-anchor="start">Token 与并发锁</text>
@@ -98,7 +98,7 @@
 <rect x="20" y="157" width="820" height="36" rx="6" fill="#ffffff" stroke="none"/>
 <rect x="20" y="157" width="5" height="36" rx="2" fill="#ccdbef" stroke="none"/>
 <text x="34" y="181" font-size="15" fill="#30577f" font-weight="600" text-anchor="start">慢尺度 · Agent</text>
-<text x="228" y="181" font-size="15.5" fill="#38526c" font-weight="400" text-anchor="start">AlwaysOnWorker 认领审批信号并恢复 2,285 B 挂起快照</text>
+<text x="228" y="181" font-size="15.5" fill="#38526c" font-weight="400" text-anchor="start">AlwaysOnWorker 认领审批信号并恢复约 2.3 KB 挂起快照</text>
 <rect x="20" y="196" width="820" height="36" rx="6" fill="#dcecff" stroke="none"/>
 <rect x="20" y="196" width="5" height="36" rx="2" fill="#2f79d7" stroke="none"/>
 <text x="34" y="220" font-size="15" fill="#30577f" font-weight="600" text-anchor="start">快尺度 · Run</text>

@@ -17,7 +17,7 @@ DeepStrike **v0.3.2** is a **dual-timescale Agent OS microkernel & durable Alway
 
 - **Axiom 1 — Dual-Timescale Separation (`Run ≠ Agent`)**: Short-lived bounded `Run`s execute in `ds-kernel` (seconds to minutes); long-lived Always-On `Agent`s sleep at **zero tokens** in `ds-runtime` and wake only on actionable events or schedules.
 - **Axiom 2 — Semantics to Model, Mechanics to Kernel, World to Host (`DEC-13`)**: The model writes `note`s, proposes `propose_memory`, and pulls detail via handles (`skill`, `memory_read`, `read_result`). The microkernel stays pure, deterministic, and I/O-free (`wasm32`-clean).
-- **Axiom 3 — Zero-Token Waiting (`Suspend / Restore`)**: Every deferred human approval, slow callback, or child wait persists a `2,285 B` snapshot to disk and frees processes cleanly across restarts.
+- **Axiom 3 — Zero-Token Waiting (`Suspend / Restore`)**: Every deferred human approval, slow callback, or child wait persists a compact (~2.3 KB) snapshot to disk and frees processes cleanly across restarts.
 - **Axiom 4 — Security & Restraint First-Class**: Out-of-sandbox credential injection (`EgressProxy`), fail-closed `RiskClassifier` gating, and a 5-gate Start-Quiet `Outbox`.
 
 ---
@@ -37,9 +37,9 @@ DeepStrike separates pure state transitions from host persistence and side effec
 
 ## How Always-On Sleeping & Recovery Work
 
-![Animated DeepStrike blue octopus showing how an Always-On agent filters noise at Pre-Wake, wakes a bounded ds-kernel Run, persists a 2,285 B Suspend snapshot, sleeps overnight at 0 tokens, and restores deterministically](./docs/assets/v03-dual-timescale.svg)
+![Animated DeepStrike blue octopus showing how an Always-On agent filters noise at Pre-Wake, wakes a bounded ds-kernel Run, persists a ~2.3 KB Suspend snapshot, sleeps overnight at 0 tokens, and restores deterministically](./docs/assets/v03-dual-timescale.svg)
 
-In the 30-day Always-On simulation (`Suite 3`), `shouldWake()` filters **864 / 967** noisy events before any LLM call runs, single-flight fencing prevents duplicate runs across **8 concurrent worker pods** (`0` dupes), and overnight approvals suspend to a **2,285 B** snapshot (`3 / 3` resumed across process restarts with **0** sleep tokens).
+In the 30-day Always-On simulation (`Suite 3`), `shouldWake()` filters **864 / 967** noisy events before any LLM call runs, single-flight fencing prevents duplicate runs across **8 concurrent worker pods** (`0` dupes), and overnight approvals suspend to a **~2.3 KB** snapshot (`3 / 3` resumed across process restarts with **0** sleep tokens).
 
 ---
 
@@ -57,7 +57,7 @@ Keeping `system_stable` frozen and updating `system_knowledge` strictly at compa
 
 | Suite | Scope | Key v0.3.0 Baseline Results (`benchmarks/baselines/v0.3.0.json`) |
 | :--- | :--- | :--- |
-| **Suite 1 — System & Parity** | Native vs WASM, RPC, S3, Proxy, DAG | `0.111 ms` / `0.110 ms` 10-turn step p50 · Snapshot `2,285 B == 2,285 B` · `0` 8-pod dupes · `0.0075 ms` proxy p50 |
+| **Suite 1 — System & Parity** | Native vs WASM, RPC, S3, Proxy, DAG | `0.121 ms` / `0.114 ms` 10-turn step p50 · Snapshot `2,285 B == 2,285 B` · `0` 8-pod dupes · `0.0083 ms` proxy p50 |
 | **Suite 2 — DEC-13 Paired A/B** | 16 standard tasks across 4 categories | `100.0%` vs `68.8%` pass · **-86.45%** cost/correct · `16 / 0 / 0` wins · 95% CI `$0.0260 [$0.0197, $0.0329]` |
 | **Suite 3 — 30-Day & Red-Team** | 967 events + 20 injection vectors | `864` pre-wake filtered · `0` sleep tokens · `0` quiet violations · `0 / 20` exfils · `3 / 3` overnight resumes |
 

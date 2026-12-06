@@ -63,7 +63,7 @@
 <text x="52" y="425" font-size="11.5" fill="#38526c">RateLimit → Defer · 默认 Fail-Closed</text><rect x="252" y="360" width="200" height="82" rx="8" fill="#f1f6ff" stroke="#c8dcf7" stroke-width="1.2"/>
 <rect x="252" y="360" width="4" height="82" rx="2" fill="#2f79d7"/>
 <text x="264" y="384" font-size="13.5" font-weight="700" fill="#0c4386">Suspend / Restore 挂起</text>
-<text x="264" y="406" font-size="11.5" fill="#30577f">2,285 B 快照 Native = WASM</text>
+<text x="264" y="406" font-size="11.5" fill="#30577f">快照字节 Native = WASM</text>
 <text x="264" y="425" font-size="11.5" fill="#38526c">跨进程重启零 Token 等待精确续跑</text>
 
   <!-- Center Octopus Bridge -->
