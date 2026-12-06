@@ -17,7 +17,7 @@ DeepStrike **v0.3.2** 是基于共享 Rust 内核（`ds-kernel` + `ds-runtime`�
 
 - **公理一 · 双时间尺度分离（`Run ≠ Agent`）**：短命有界 `Run`（秒~分钟级）在 `ds-kernel` 中运行；长周期常驻 `Agent`（天~月级）平时在 `ds-runtime` 中**零 Token 休眠**，仅在有效事件或定时器到达时唤醒。
 - **公理二 · 语义归模型，力学归内核，世界归宿主（`DEC-13`）**：模型负责记笔记 `note`、提议记忆 `propose_memory` 与按需拉取 `skill` / `memory_read` / `read_result`；微内核只做纯确定性状态迁移，零 I/O 且原生兼容 `wasm32`。
-- **公理三 · 一切等待皆可落盘退场（`Suspend / Restore`）**：等待人工审批、慢工具或子任务回调统一生成 `2,285 B` 挂起快照落盘并释放进程，跨重启精准续跑。
+- **公理三 · 一切等待皆可落盘退场（`Suspend / Restore`）**：等待人工审批、慢工具或子任务回调统一生成约 `2.3 KB` 的挂起快照落盘并释放进程，跨重启精准续跑。
 - **公理四 · 安全与克制为一等原语**：沙箱外凭据注入出口代理（`EgressProxy`）、Fail-Closed `RiskClassifier` 风控门控，以及五道门控的 `Start-Quiet` 发件箱。
 
 ---
@@ -37,9 +37,9 @@ DeepStrike 将“纯计算状态机”与“宿主持久化/外部副作用”�
 
 ## 常驻休眠与跨夜恢复机制
 
-![DeepStrike 蓝章鱼动画展示常驻 Agent 如何通过 Pre-Wake 预筛噪声、唤醒有界 Run、Suspend 落盘 2,285 B 快照、零 Token 跨夜休眠并字节等价恢复](./docs/assets/v03-dual-timescale-zh.svg)
+![DeepStrike 蓝章鱼动画展示常驻 Agent 如何通过 Pre-Wake 预筛噪声、唤醒有界 Run、Suspend 落盘约 2.3 KB 快照、零 Token 跨夜休眠并字节等价恢复](./docs/assets/v03-dual-timescale-zh.svg)
 
-在 30 天 Always-On 压缩回放压测（`Suite 3`）中，`shouldWake()` 预筛网关在唤醒模型前即拦截 **864 / 967** 条无变更事件，8-Pod 单飞 Fencing 锁实现 **0** 次重复运行，3 次跨夜人工审批通过 `2,285 B` 快照 **3 / 3** 字节等价恢复，夜间睡眠窗口消耗保持严格 **0 Tokens**。
+在 30 天 Always-On 压缩回放压测（`Suite 3`）中，`shouldWake()` 预筛网关在唤醒模型前即拦截 **864 / 967** 条无变更事件，8-Pod 单飞 Fencing 锁实现 **0** 次重复运行，3 次跨夜人工审批通过约 `2.3 KB` 快照 **3 / 3** 字节等价恢复，夜间睡眠窗口消耗保持严格 **0 Tokens**。
 
 ---
 
@@ -57,7 +57,7 @@ DeepStrike 将“纯计算状态机”与“宿主持久化/外部副作用”�
 
 | 评测套件 | 测试范围 | v0.3.0 官方基线实测（[v0.3.0.json](./benchmarks/baselines/v0.3.0.json)） |
 | :--- | :--- | :--- |
-| **Suite 1 — 系统与跨端一致性** | Native / WASM / RPC / S3 / Proxy / DAG | 10 轮步进 p50 `0.111 / 0.110 ms` · 快照 `2,285 B == 2,285 B` · 8-Pod `0` 重复 · 代理 `0.0075 ms` |
+| **Suite 1 — 系统与跨端一致性** | Native / WASM / RPC / S3 / Proxy / DAG | 10 轮步进 p50 `0.121 / 0.114 ms` · 快照 `2,285 B == 2,285 B` · 8-Pod `0` 重复 · 代理 `0.0083 ms` |
 | **Suite 2 — DEC-13 配对 A/B** | 4 类共 16 道标准任务 | 通过率 `100.0%` vs `68.8%` · 成本降幅 **-86.45%** · 胜场 `16 / 0 / 0` · 95% CI `$0.0260 [$0.0197, $0.0329]` |
 | **Suite 3 — 30 天耐力与红队** | 967 事件 + 20 向量红队攻击 | 预筛 `864` · 睡眠 Token `0` · 免打扰违规 `0` · 外泄 `0 / 20` · 跨夜恢复 `3 / 3` |
 

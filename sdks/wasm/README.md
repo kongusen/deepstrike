@@ -12,7 +12,7 @@
   <a href="../../LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT%20%2B%20Commercial-374151?style=for-the-badge&labelColor=111827"></a>
 </p>
 
-`@deepstrike/wasm` runs the exact same Rust `ds-kernel` compiled to pure `wasm32-unknown-unknown` (`3.9 MB` zero-dependency C-ABI artifact staged at [ds_bindings_wasm.wasm](./native/ds_bindings_wasm.wasm)) inside browsers, edge workers, and Node.js. Both `PreparedRequest` and `2,285 B` `KernelSnapshot` outputs are verified byte-identical to native builds.
+`@deepstrike/wasm` runs the exact same Rust `ds-kernel` compiled to pure `wasm32-unknown-unknown` (`3.9 MB` zero-dependency C-ABI artifact staged at [ds_bindings_wasm.wasm](./native/ds_bindings_wasm.wasm)) inside browsers, edge workers, and Node.js. Both `PreparedRequest` and `KernelSnapshot` outputs (~2.3 KB) are verified byte-identical to native builds.
 
 ![DeepStrike v0.3 Architecture](../../docs/assets/v03-architecture.svg)
 
