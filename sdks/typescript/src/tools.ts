@@ -10,6 +10,7 @@ import type {
   SuspensionKind,
   SuspensionResolution,
   ToolDef,
+  ToolExecutionContext,
   ToolResultEnvelope,
   ToolSchema,
   TrustTier,
@@ -77,7 +78,7 @@ export function tool(opts: {
   timeoutMs?: number;
   execute: (
     args: Record<string, unknown>,
-    ctx: { runId: string; callId: string; signal?: AbortSignal; tainted?: boolean },
+    ctx: ToolExecutionContext,
   ) => Promise<unknown> | unknown;
 }): ToolDef {
   return {

@@ -59,6 +59,12 @@ pub struct AuthorizedToolCall {
     pub call: ToolCall,
     /// When `true`, the host Auto-Mode classifier must evaluate the call before executing side effects.
     pub requires_risk_check: bool,
+    /// `true` only for the one dispatch of a call a human approved in the suspension this effect
+    /// resumed from. Hosts exempt exactly this dispatch from the taint guard; the flag lives in
+    /// the snapshot, so a checkpoint restore re-issues it, and a later call that reuses the
+    /// call id never carries it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub human_approved: bool,
 }
 
 /// Token estimate for an attachment that does not carry its own `token_estimate`. Roughly what
@@ -956,6 +962,10 @@ pub enum PendingEffectKind {
         /// re-issue the effect exactly after a restore.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         risk_check_call_ids: Vec<String>,
+        /// Calls a human approved in the suspension this effect resumed from. Kept so
+        /// `outstanding_effects` re-issues the approval after a checkpoint restore.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        human_approved_call_ids: Vec<String>,
     },
     ResourceOp {
         call_id: String,

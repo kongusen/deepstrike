@@ -100,6 +100,12 @@ def create_rule_risk_classifier(
                 "reason": "Irreversible write under untrusted/tainted or external trigger requires approval",
                 "risk_hint": "tainted_irreversible_write",
             }
+        if inp.get("sensitive") and (inp.get("tainted") or inp.get("trigger_trust") == "untrusted_external"):
+            return {
+                "decision": "defer",
+                "reason": "Sensitive read in a run that processed untrusted content requires approval",
+                "risk_hint": "tainted_sensitive_read",
+            }
         return {"decision": "allow"}
 
     return _classify

@@ -277,10 +277,12 @@ export class AlwaysOnWorker {
                     agent_id: replyAgent,
                     source: "agent",
                     kind: "suspension_resolved",
-                    trigger_trust: "trusted" as const,
+                    // A tainted peer's output is untrusted content: the requester resumes tainted.
+                    trigger_trust: executed.tainted ? ("untrusted_external" as const) : ("trusted" as const),
                     dedupe_key: `child_res:${replySusp}`,
                     priority: 90,
                     payload_json: {
+                      ...(executed.tainted ? { tainted: true } : {}),
                       suspension_id: replySusp,
                       ...(replyRun ? { run_id: replyRun } : {}),
                       child_runs_result: {
@@ -375,7 +377,7 @@ export class AlwaysOnWorker {
     ackedIds: string[],
     nowFn: () => number,
     signal: AbortSignal,
-  ): Promise<{ outcome: RunOutcome; hostMetadata?: Record<string, unknown> }> {
+  ): Promise<{ outcome: RunOutcome; hostMetadata?: Record<string, unknown>; tainted?: boolean }> {
     // Every attempt at this wakeup drives the same run. If an earlier attempt was interrupted
     // after checkpointing, continue from there: its calls keep their ids, so the effect journal
     // recognises the ones that already started.
@@ -487,8 +489,7 @@ export class AlwaysOnWorker {
       : this.opts.pollControl;
 
     try {
-      const outcome = await driveRun(
-        {
+      const runCtx: Parameters<typeof driveRun>[0] = {
           tenantId: this.tenantId,
           agentId: this.opts.agentId,
           runId: plan.run_id,
@@ -522,10 +523,10 @@ export class AlwaysOnWorker {
           now: nowFn,
           signal,
           cancelSignal: this.opts.cancelSignal,
-        },
-        mode,
-      );
-      return { outcome, hostMetadata };
+      };
+      const outcome = await driveRun(runCtx, mode);
+      // driveRun latches taint on the context; a peer reply must carry it back to the requester.
+      return { outcome, hostMetadata, tainted: Boolean(runCtx.tainted) };
     } finally {
       coordinator?.cancelAll("parent_finished");
     }

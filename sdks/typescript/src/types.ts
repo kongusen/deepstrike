@@ -37,6 +37,11 @@ export interface ToolSchema {
 export interface AuthorizedToolCall {
   call: ToolCall;
   requires_risk_check: boolean;
+  /**
+   * Set by the kernel only on the one dispatch of a call a human approved in the suspension
+   * this effect resumed from. It is kept in the snapshot, so a checkpoint restore keeps it.
+   */
+  human_approved?: boolean;
 }
 
 export interface ExternalHandle {
@@ -222,6 +227,22 @@ export interface RunConfig {
   host_metadata?: Record<string, unknown>;
 }
 
+/** What a tool's `execute` receives about the call and the run making it. */
+export interface ToolExecutionContext {
+  runId: string;
+  callId: string;
+  /** Aborts when the run must stop (for example, the worker lost its lease or cancelled). */
+  signal?: AbortSignal;
+  /** The run has processed untrusted content. */
+  tainted?: boolean;
+  /**
+   * Marks the calling run tainted (INV-11). A tool whose result carries content from an
+   * untrusted source (for example, a sub-agent that became tainted) calls this so the taint
+   * reaches the caller.
+   */
+  markTainted?: () => void;
+}
+
 export interface ToolDef {
   schema: ToolSchema;
   trustTier: TrustTier;
@@ -241,7 +262,7 @@ export interface ToolDef {
   /** `ctx.signal` aborts when the run must stop (for example, the worker lost its lease or cancelled). */
   execute(
     args: Record<string, unknown>,
-    ctx: { runId: string; callId: string; signal?: AbortSignal; tainted?: boolean },
+    ctx: ToolExecutionContext,
   ): Promise<unknown>;
 }
 
@@ -274,6 +295,8 @@ export interface RiskClassifierInput {
   arguments: Record<string, unknown>;
   trustTier: TrustTier;
   sideEffect: SideEffect;
+  /** The tool is declared `sensitive` (reads secrets, config or PII). Always set by the driver. */
+  sensitive?: boolean;
 }
 
 export type RiskClassification =
@@ -369,7 +392,15 @@ export type HostControlCommand =
   | { cmd: "upsert_knowledge"; key: string; content: string; pinned?: boolean }
   | { cmd: "remove_knowledge"; key: string }
   | { cmd: "deactivate_skill"; name: string }
-  | { cmd: "inject_notice"; text: string };
+  | {
+      cmd: "inject_notice";
+      text: string;
+      /**
+       * The notice carries untrusted content (for example, the output of a tainted sub-agent).
+       * The driver marks the run tainted before the notice enters the context.
+       */
+      tainted?: boolean;
+    };
 
 /** Polled right before each turn's effects are stepped into the kernel. */
 export type ControlPoller = (info: {

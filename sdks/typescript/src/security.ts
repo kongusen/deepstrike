@@ -110,6 +110,14 @@ export function createRuleRiskClassifier(opts: RuleRiskClassifierOptions = {}): 
       };
     }
 
+    if (input.sensitive && (input.tainted || input.triggerTrust === "untrusted_external")) {
+      return {
+        decision: "defer",
+        reason: "Sensitive read in a run that processed untrusted content requires approval",
+        riskHint: "tainted_sensitive_read",
+      };
+    }
+
     return { decision: "allow" };
   };
 }
