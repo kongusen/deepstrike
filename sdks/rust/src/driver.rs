@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use ds_kernel::{
     AuthorizedToolCall, BudgetUsage, CancelReason, EffectEnvelope, HostControlCommand,
     KernelEffect, KernelInput, KernelSnapshot, PreparedRequest, ResourceOpRequest,
-    ResourceOpResult, RunConfig, RunKernel, RunPhase, StepOutput, SuspensionKind,
-    SuspensionResolution, SuspensionSpec, TerminationReason, ToolResultEnvelope,
+    ResourceOpResult, RunConfig, RunKernel, RunPhase, StepOutput, SuspensionKind, SuspensionSpec,
+    TerminationReason, ToolResultEnvelope,
 };
 use ds_runtime::{
     AgentStore, AuditEventInput, BeginToolEffectCmd, BeginToolEffectOutcome, BlobStore,
@@ -44,21 +44,6 @@ pub enum TaintGuard {
     Off,
 }
 
-/// Call ids a human approved in the resolution a drive resumed from.
-fn approved_call_ids(input: &KernelInput) -> std::collections::BTreeSet<String> {
-    match input {
-        KernelInput::SuspensionResolved {
-            resolution: SuspensionResolution::Approval { decisions, .. },
-            ..
-        } => decisions
-            .iter()
-            .filter(|d| d.approved)
-            .map(|d| d.call_id.clone())
-            .collect(),
-        _ => Default::default(),
-    }
-}
-
 /// Taint is monotonic (INV-11): a resumed run stays tainted even when the caller didn't pass
 /// `trigger_trust`/`tainted` again. The suspension record kept the flag when the run parked.
 fn restore_taint(
@@ -87,21 +72,18 @@ fn taint_guard_defer(
     def: &ToolDef,
     auth: &AuthorizedToolCall,
     tainted_at_batch_start: bool,
-    approved: &std::collections::BTreeSet<String>,
 ) -> Option<ToolResultEnvelope> {
     if ctx.taint_guard == TaintGuard::Off || !tainted_at_batch_start || def.taint_guard_exempt {
-        return None;
-    }
-    // An auto_or_defer policy already routes this call through the risk classifier, which sees
-    // the taint; the guard covers calls governance lets through unexamined.
-    if auth.requires_risk_check {
         return None;
     }
     let irreversible = def.side_effect == SideEffect::WriteIrreversible;
     if !irreversible && !def.sensitive {
         return None;
     }
-    if approved.contains(&auth.call.id) {
+    // The guard is a floor under every governance verdict, auto_or_defer included: a risk
+    // classifier may tighten it but never loosen it. Only the kernel-marked dispatch of a call a
+    // human approved passes; a later call reusing that id does not.
+    if auth.human_approved {
         return None;
     }
     let (what, hint) = if irreversible {
@@ -325,6 +307,10 @@ pub struct DriveRunContext {
     pub on_prepared_request: Option<PreparedRequestFn>,
     pub trigger_trust: String,
     pub tainted: bool,
+    /// The run's live taint flag. When set, the driver uses this cell instead of a private one,
+    /// so the caller can read the taint the run ended with, and a sub-agent coordinator sharing
+    /// the cell taints its parent when a tainted child's output comes back (INV-11).
+    pub taint_cell: Option<Arc<AtomicBool>>,
     /// Taint guard: see [`TaintGuard`].
     pub taint_guard: TaintGuard,
     pub lease: Option<LeaseToken>,
@@ -362,6 +348,7 @@ impl DriveRunContext {
             on_prepared_request: None,
             trigger_trust: "trusted".to_string(),
             tainted: false,
+            taint_cell: None,
             taint_guard: TaintGuard::default(),
             lease: None,
             acked_inbox_ids: Vec::new(),
@@ -483,8 +470,13 @@ fn suspension_kind_str(kind: &SuspensionKind) -> &'static str {
 }
 
 pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutcome, SdkError> {
-    let live_tainted = Arc::new(AtomicBool::new(ctx.tainted));
-    let mut approved = std::collections::BTreeSet::new();
+    let live_tainted = ctx
+        .taint_cell
+        .clone()
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    if ctx.tainted || ctx.trigger_trust == "untrusted_external" {
+        live_tainted.store(true, Ordering::SeqCst);
+    }
     let wall_deadline = ctx
         .max_run_wall_ms
         .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms.max(1)));
@@ -496,7 +488,6 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
         }
         DriveMode::Resume { snapshot, input } => {
             let mut k = RunKernel::restore(snapshot)?;
-            approved = approved_call_ids(&input);
             restore_taint(ctx, &input, &live_tainted)?;
             let s = k.step(input, (ctx.now_fn)())?;
             (k, s)
@@ -762,22 +753,18 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
                     // Taint is judged at batch start: these calls were chosen before its results.
                     let tainted_at_start =
                         lt.load(Ordering::SeqCst) || ctx.trigger_trust == "untrusted_external";
-                    let approved = &approved;
                     futs.push(Box::pin(async move {
                         let results = if all_read_only {
                             let tool_futs = calls
                                 .into_iter()
-                                .map(|c| {
-                                    execute_authorized_call(c, ctx, lt, tainted_at_start, approved)
-                                })
+                                .map(|c| execute_authorized_call(c, ctx, lt, tainted_at_start))
                                 .collect();
                             join_all_try(tool_futs).await?
                         } else {
                             let mut results = Vec::with_capacity(calls.len());
                             for c in calls {
                                 results.push(
-                                    execute_authorized_call(c, ctx, lt, tainted_at_start, approved)
-                                        .await?,
+                                    execute_authorized_call(c, ctx, lt, tainted_at_start).await?,
                                 );
                             }
                             results
@@ -937,7 +924,6 @@ async fn execute_authorized_call(
     ctx: &DriveRunContext,
     live_tainted: &AtomicBool,
     tainted_at_batch_start: bool,
-    approved: &std::collections::BTreeSet<String>,
 ) -> Result<ToolResultEnvelope, SdkError> {
     let Some(def) = ctx.tools.get(&auth.call.name).cloned() else {
         return Ok(soft_recoverable_error(
@@ -948,7 +934,7 @@ async fn execute_authorized_call(
             ),
         ));
     };
-    if let Some(deferred) = taint_guard_defer(ctx, &def, &auth, tainted_at_batch_start, approved) {
+    if let Some(deferred) = taint_guard_defer(ctx, &def, &auth, tainted_at_batch_start) {
         return Ok(deferred);
     }
     let call = auth.call;
@@ -969,6 +955,7 @@ async fn execute_authorized_call(
             arguments: call.arguments.clone(),
             trust_tier: def.trust_tier,
             side_effect: def.side_effect,
+            sensitive: def.sensitive,
         };
         let deferred = |reason: String, hint: Option<String>| ToolResultEnvelope::DeferRequested {
             call_id: call.id.clone(),

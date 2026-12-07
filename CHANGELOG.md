@@ -6,6 +6,56 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+Hardening of the 0.3.2 taint guard. Each item closes a way to run an irreversible or sensitive
+call in a tainted run without a human seeing it.
+
+### Fixed
+
+- **An approval covers exactly one dispatch (kernel, all SDKs).** `AuthorizedToolCall` gains
+  `human_approved`, set by the kernel only on the dispatch of a call a human approved in the
+  suspension being resolved. It is stored in the snapshot (`PendingEffectKind::ExecuteTools`
+  gains `human_approved_call_ids`), so a checkpoint restore keeps it. The SDKs used to keep a
+  set of approved call ids for the whole resumed drive: a later call that reused an approved id
+  (models do this, and the WASM SDK falls back to `call_0`, `call_1`, … on every turn) skipped
+  the guard, and a checkpoint restore lost the set and asked for approval again. Old snapshots
+  restore unchanged.
+- **`auto_or_defer` no longer weakens the guard (all SDKs).** The guard used to step aside for
+  calls an `auto_or_defer` policy sent to the risk classifier. The classifier never received
+  `sensitive`, and the rule classifier did not gate sensitive reads, so turning on
+  `auto_or_defer` let a tainted run read secrets ungated. The guard now runs first for every
+  call; a classifier can tighten it, never loosen it. `RiskClassifierInput` gains `sensitive`,
+  and the rule classifiers defer sensitive reads in tainted runs (`tainted_sensitive_read`).
+- **No taint laundering through sub-agents or peers (TypeScript, Python, Rust).** A child run
+  that became tainted now taints the parent that reads its output: `spawn_agent`,
+  `send_to_agent` and `wait_agents` mark the parent, and `[SUBAGENT_EVENT]` notices from a
+  tainted child carry `tainted: true`, which the driver latches before the notice enters the
+  context. Resuming a tainted child with `resumeChildApproval` keeps it tainted. A peer that
+  finished tainted now replies as `untrusted_external` with `payload.tainted`, so the requester
+  resumes tainted; it used to reply as `trusted`.
+- **WASM: a failing `mcp_external` tool taints the run**, as in the other SDKs. Its error text
+  is untrusted content too; the WASM driver used to taint only on success.
+- **An untrusted trigger is folded into the run's taint at the start of every drive (all
+  SDKs),** so suspension records, checkpoints, the tainted-memory block and tool contexts agree
+  when a host calls the driver directly with `triggerTrust: "untrusted_external"` and no
+  `tainted` flag.
+
+### Added
+
+- Tools receive `markTainted()` (TS, WASM) / `ctx["mark_tainted"]` (Python) in their context,
+  for results that carry untrusted content. TS exports the context type as
+  `ToolExecutionContext`.
+- Rust: `DriveRunContext::taint_cell` lets a caller share and read back a run's live taint;
+  `SubagentCoordinator::taint_cell()` returns the flag the coordinator shares with its parent run.
+
+### Changed
+
+- **Behaviour change:** in a tainted run, a `write_irreversible` or `sensitive` call under an
+  `auto_or_defer` rule is now deferred by the taint guard even if your classifier would allow
+  it. Set the guard `off` to restore classifier-only gating.
+- Rust: `RiskClassifierInput` has a new public field `sensitive`, `DriveRunContext` has
+  `taint_cell`, and `build_peer_reply_follow_up_event` takes a `tainted` argument. Struct
+  literals and direct callers need the new field or argument.
+
 ## [0.3.2] - 2026-12-05
 
 Two fixes driven by the new agent benchmark (`bench run agent`) on a local 32K model: a default

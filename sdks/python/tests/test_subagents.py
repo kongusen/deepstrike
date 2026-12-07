@@ -324,7 +324,8 @@ async def test_explicit_trust_unknown_source_tainting_and_coalescing_caps() -> N
     store = SqliteAgentStore.open_in_memory()
     seen: list[tuple[str, bool]] = []
 
-    @tool("deploy_prod", "Deploy", side_effect="write_irreversible")
+    # Reversible: the classifier, not the taint guard, decides, so it sees every run's trust.
+    @tool("deploy_prod", "Deploy", side_effect="write_reversible")
     async def _deploy(_args: dict) -> str:
         return "ok"
 
@@ -419,7 +420,10 @@ async def test_persistent_role_team_recovers_after_restart_taint_and_peer_suspen
     assert (await pm_h1.tick_once())["outcome"]["status"] == "suspended"
     rev_rep = await rev_h1.tick_once()
     assert rev_rep["outcome"]["status"] == "suspended"
-    assert seen_trust == [("untrusted_external", True)]
+    # The peer run is tainted, so the taint guard defers the irreversible call before an
+    # auto_or_defer classifier can see (and possibly allow) it.
+    assert rev_rep["outcome"]["suspension_kind"]["requests"][0]["risk_hint"] == "tainted_irreversible_write"
+    assert seen_trust == []
     await rev_h1.resolve_approval(rev_rep["outcome"]["suspension_id"], approved=True, responder="ops")
 
     # Phase 2: Fresh runtime resumes reviewer and delivers reply atomically to PM via host_metadata.
@@ -522,7 +526,9 @@ async def test_p0_p1_send_to_peer_taint_approval_auth_memory_and_cost_budget() -
 
     w_rep = await w_h.tick_once()
     assert w_rep["outcome"]["status"] == "suspended"
-    assert seen_trust == [("untrusted_external", True)]
+    # Taint reached the peer: the guard deferred before the classifier ran.
+    assert w_rep["outcome"]["suspension_kind"]["requests"][0]["risk_hint"] == "tainted_irreversible_write"
+    assert seen_trust == []
 
     with pytest.raises(RuntimeError):
         await pm_h.resolve_approval(w_rep["outcome"]["suspension_id"], approved=True, responder="ops")

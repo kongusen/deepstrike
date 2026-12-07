@@ -176,7 +176,9 @@ pub struct SubagentCoordinator {
     pub parent_agent_id: String,
     pub group_id: String,
     pub depth: u32,
-    tainted: AtomicBool,
+    /// Shared with the parent run's `DriveRunContext::taint_cell`: the parent's taint flows to
+    /// children it spawns, and a child's taint flows back with its output (INV-11).
+    tainted: Arc<AtomicBool>,
     store: Option<Arc<dyn AgentStore>>,
     blob_store: Option<Arc<dyn BlobStore>>,
     on_event: Option<EventCallback>,
@@ -215,7 +217,7 @@ impl SubagentCoordinator {
             parent_agent_id: opts.parent_agent_id,
             group_id,
             depth: opts.depth,
-            tainted: AtomicBool::new(opts.tainted),
+            tainted: Arc::new(AtomicBool::new(opts.tainted)),
             store: opts.store,
             blob_store: opts.blob_store,
             on_event: opts.on_event,
@@ -254,6 +256,12 @@ impl SubagentCoordinator {
 
     pub fn is_tainted(&self) -> bool {
         self.tainted.load(Ordering::SeqCst)
+    }
+
+    /// The taint cell to hand the parent run as `DriveRunContext::taint_cell`, so the parent and
+    /// its sub-agents share one monotonic taint flag.
+    pub fn taint_cell(&self) -> Arc<AtomicBool> {
+        self.tainted.clone()
     }
 
     pub fn drain_notices(&self) -> Vec<HostControlCommand> {
@@ -652,7 +660,13 @@ impl SubagentCoordinator {
                     host_metadata: None,
                 };
 
+                // The child's live taint: shared with its own sub-agents when it has any.
+                let child_cell = nested_coord
+                    .as_ref()
+                    .map(|nc| nc.taint_cell())
+                    .unwrap_or_else(|| Arc::new(AtomicBool::new(child_tainted)));
                 let ctx = DriveRunContext {
+                    taint_cell: Some(child_cell.clone()),
                     tenant_id: self.tenant_id.clone(),
                     agent_id: spec.id.clone(),
                     run_id: child_run_id.clone(),
@@ -685,6 +699,7 @@ impl SubagentCoordinator {
                     cancel_token: Some(child_cancel.clone()),
                 };
 
+                let driven: Result<RunOutcome, SdkError> = async {
                 let mut outcome = drive_run(&ctx, DriveMode::Start(cfg)).await?;
 
                 while let RunOutcome::Suspended {
@@ -723,6 +738,15 @@ impl SubagentCoordinator {
                     )
                     .await?;
                 }
+                Ok(outcome)
+                }
+                .await;
+                // The child's output carries whatever taint it picked up back to the parent,
+                // even when the child failed.
+                if child_cell.load(Ordering::SeqCst) {
+                    self.mark_tainted();
+                }
+                let outcome = driven?;
 
                 if let Some(ref nc) = nested_coord {
                     nc.cancel_all("parent_finished");

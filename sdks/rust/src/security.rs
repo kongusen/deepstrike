@@ -14,6 +14,8 @@ pub struct RiskClassifierInput {
     pub arguments: Value,
     pub trust_tier: TrustTier,
     pub side_effect: SideEffect,
+    /// The tool is declared `sensitive` (reads secrets, config or PII).
+    pub sensitive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +160,15 @@ impl RiskClassifier for RuleRiskClassifier {
                 reason: "Irreversible write under untrusted/tainted trigger requires approval"
                     .to_string(),
                 risk_hint: Some("tainted_irreversible_write".to_string()),
+            });
+        }
+
+        if input.sensitive && (input.tainted || input.trigger_trust == "untrusted_external") {
+            return Ok(RiskClassification::Defer {
+                reason:
+                    "Sensitive read in a run that processed untrusted content requires approval"
+                        .to_string(),
+                risk_hint: Some("tainted_sensitive_read".to_string()),
             });
         }
 

@@ -334,7 +334,9 @@ test("streamAgent + createOtelEventSink + partial outbox policy merge + durableF
 
 test("runAgent with triggerTrust untrusted_external: the risk classifier sees a tainted run", async () => {
   const seen = [];
-  const send = tool({ name: "send", description: "send", sideEffect: "write_irreversible", execute: async () => "sent" });
+  // Reversible, so the taint guard (a floor for irreversible and sensitive tools) leaves the call
+  // to the classifier, whose input is what this test checks.
+  const send = tool({ name: "send", description: "send", sideEffect: "write_reversible", execute: async () => "sent" });
   const agent = defineAgent({
     id: "trust",
     model: new ReplayProvider([
@@ -637,10 +639,11 @@ test("countTokens, effectId/OTel resource spans, pollControl, and onMemoryPropos
 test("Inbox explicit triggerTrust, unknown source fail-closed tainting, and coalescing caps", async () => {
   const store = SqliteAgentStore.openInMemory();
   const seen = [];
+  // Reversible: the classifier, not the taint guard, decides, so it sees every run's trust.
   const riskyTool = tool({
     name: "deploy_prod",
     description: "Deploy",
-    sideEffect: "write_irreversible",
+    sideEffect: "write_reversible",
     execute: async () => "ok",
   });
   const agent = defineAgent({
