@@ -1,4 +1,4 @@
-//! DeepStrike v0.3.2 thin Rust SDK over `ds-kernel` + `ds-runtime`.
+//! DeepStrike v0.3.3 thin Rust SDK over `ds-kernel` + `ds-runtime`.
 
 pub mod attachments;
 pub mod driver;

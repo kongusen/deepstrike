@@ -1,6 +1,6 @@
 {
   "name": "@deepstrike/wasm",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "DeepStrike v0.3 Web-standard WASM SDK (Browser / Edge / Node)",
   "type": "module",
   "main": "./dist/index.js",
