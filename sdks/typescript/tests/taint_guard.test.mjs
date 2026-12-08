@@ -111,7 +111,7 @@ test("taint guard: an untrusted trigger taints the run from the first turn", asy
   assert.equal(counts.send, 0);
 });
 
-test("taint guard: calls batched with the untrusted fetch were chosen before it and run", async () => {
+test("taint guard: a write batched with the untrusted fetch is gated", async () => {
   const { agent, counts } = fixture({
     script: [
       {
@@ -124,8 +124,8 @@ test("taint guard: calls batched with the untrusted fetch were chosen before it 
       { content: "Done." },
     ],
   });
-  assert.equal((await runAgent(agent, "Fetch and send.")).status, "completed");
-  assert.equal(counts.send, 1);
+  assert.equal((await runAgent(agent, "Fetch and send.")).status, "suspended");
+  assert.equal(counts.send, 0);
 });
 
 test("taint guard: taintGuard off restores ungated execution", async () => {

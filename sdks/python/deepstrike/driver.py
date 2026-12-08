@@ -445,9 +445,18 @@ async def _dispatch_blocking(effect_id: str, effect: dict[str, Any], ctx: DriveR
         )
         return {"type": "provider_turn", "effect_id": effect_id, "turn": turn}
     if etype == "execute_tools":
-        # Taint is judged at batch start: calls in this batch were chosen before its results were seen.
+        # Taint is judged per batch: a run tainted at batch start taints every call, and an untrusted
+        # call taints the calls batched with it, whose results would share a context with its output.
         tainted_at_start = _is_tainted(ctx)
-        results = await asyncio.gather(*(_execute_call(c, ctx, tainted_at_start) for c in effect["calls"]))
+        calls = effect["calls"]
+        untrusted = [_is_untrusted_call(c, ctx) for c in calls]
+        untrusted_count = sum(untrusted)
+        results = await asyncio.gather(
+            *(
+                _execute_call(c, ctx, tainted_at_start or untrusted_count - int(u) > 0)
+                for c, u in zip(calls, untrusted)
+            )
+        )
         return {"type": "tool_results", "effect_id": effect_id, "results": list(results)}
     if etype == "resource_op":
         cid = effect["call_id"]
@@ -547,6 +556,11 @@ def _taint_guard_defer(
         "reason": f"Tool '{name}' {what} and this run has processed untrusted content; human approval required",
         "risk_hint": "tainted_irreversible_write" if irreversible else "tainted_sensitive_read",
     }
+
+
+def _is_untrusted_call(auth_call: dict[str, Any], ctx: DriveRunContext) -> bool:
+    tool_def = ctx.tools.get(auth_call["call"]["name"])
+    return tool_def is not None and tool_def.trust_tier == "mcp_external"
 
 
 async def _execute_call(
