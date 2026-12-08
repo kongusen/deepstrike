@@ -225,3 +225,21 @@ async def test_a_tainted_subagent_output_taints_the_parent() -> None:
     assert out["suspension_kind"]["requests"][0]["call_id"] == "s1"
     assert out["suspension_kind"]["requests"][0]["risk_hint"] == "tainted_irreversible_write"
     assert counts["send"] == 0
+
+
+async def test_the_driver_reports_taint_to_the_kernel_after_run_started() -> None:
+    agent, _ = _fixture(_after_fetch({"id": "s1", "name": "send_email", "arguments": {}}))
+    events: list[dict[str, Any]] = []
+    out = await run_agent(agent, "Summarise the page.", on_event=events.append)
+    assert out["status"] == "suspended"
+    assert out["snapshot"]["context"]["tainted"] is True
+    kinds = [e["observation"]["kind"] if e["type"] == "kernel_observation" else e["type"] for e in events]
+    assert kinds.count("run_tainted") == 1, kinds
+    assert kinds.index("run_started") < kinds.index("run_tainted"), kinds
+
+    clean, _ = _fixture(
+        [{"content": "", "tool_calls": [{"id": "r1", "name": "read_secrets", "arguments": {}}]}, {"content": "Done."}]
+    )
+    clean_events: list[dict[str, Any]] = []
+    await run_agent(clean, "Show my config.", on_event=clean_events.append)
+    assert not any((e.get("observation") or {}).get("kind") == "run_tainted" for e in clean_events)

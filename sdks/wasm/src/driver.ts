@@ -302,6 +302,22 @@ export async function driveWasmRun(
   let step: Record<string, unknown>;
   // Fold an untrusted trigger into `ctx.tainted`, so every later read of the flag agrees.
   if (isWasmTainted(ctx)) ctx.tainted = true;
+  // Forward the taint latch to the kernel before it records another turn, so findings carried
+  // from tainted turns stay apart from the model's own. Observations ride on the next step.
+  let kernelTainted = false;
+  let taintObservations: unknown[] = [];
+  const syncKernelTaint = (): void => {
+    if (kernelTainted || !isWasmTainted(ctx)) return;
+    kernelTainted = true;
+    const s = kernel.step({ type: "host_control", cmd: "mark_tainted" }, nowFn());
+    taintObservations = (s.observations as unknown[]) ?? [];
+  };
+  const withTaintObservations = (s: Record<string, unknown>): Record<string, unknown> => {
+    if (taintObservations.length === 0) return s;
+    const merged = { ...s, observations: [...taintObservations, ...((s.observations as unknown[]) ?? [])] };
+    taintObservations = [];
+    return merged;
+  };
   if (mode.mode === "start") {
     const started = WasmRunKernelHandle.start(ctx.runtime, mode.config, nowFn());
     kernel = started.kernel;
@@ -313,7 +329,8 @@ export async function driveWasmRun(
     if (!isWasmTainted(ctx) && typeof suspId === "string" && ctx.suspensionStore?.load(suspId)?.tainted) {
       ctx.tainted = true;
     }
-    step = kernel.step(mode.input, nowFn());
+    syncKernelTaint();
+    step = withTaintObservations(kernel.step(mode.input, nowFn()));
   }
 
   emitWasm(ctx, { type: "run_started", tenantId, runId: ctx.runId, tsMs: nowFn() });
@@ -642,8 +659,9 @@ export async function driveWasmRun(
         }
       }
 
+      syncKernelTaint();
       for (const inp of raced.value) {
-        step = kernel.step(inp, nowFn());
+        step = withTaintObservations(kernel.step(inp, nowFn()));
       }
     }
   } finally {

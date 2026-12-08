@@ -222,6 +222,22 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
   let kernel: RunKernelHandle;
   let step: StepOutput;
   latchTaint(ctx);
+  // Forward the host's taint latch to the kernel before it records another turn, so findings
+  // carried from tainted turns are kept apart from the model's own conclusions.
+  // Its observations ride on the next step, so they are emitted after `run_started`.
+  let kernelTainted = false;
+  let taintObservations: StepOutput["observations"] = [];
+  const syncKernelTaint = (): void => {
+    if (kernelTainted || !isTainted(ctx)) return;
+    kernelTainted = true;
+    taintObservations = kernel.step({ type: "host_control", cmd: "mark_tainted" }, nowFn()).observations;
+  };
+  const withTaintObservations = (s: StepOutput): StepOutput => {
+    if (taintObservations.length === 0) return s;
+    const merged = { ...s, observations: [...taintObservations, ...s.observations] };
+    taintObservations = [];
+    return merged;
+  };
 
   if (startOrResume.mode === "start") {
     const config = await offloadConfigAttachments(startOrResume.config, ctx.tenantId, ctx.blobStore);
@@ -231,10 +247,12 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
   } else if (startOrResume.mode === "resume") {
     kernel = RunKernelHandle.restore(startOrResume.snapshot);
     await restoreTaint(ctx, startOrResume.input);
-    step = kernel.step(startOrResume.input, nowFn());
+    syncKernelTaint();
+    step = withTaintObservations(kernel.step(startOrResume.input, nowFn()));
   } else {
     kernel = RunKernelHandle.restore(startOrResume.snapshot);
-    step = kernel.outstandingEffects();
+    syncKernelTaint();
+    step = withTaintObservations(kernel.outstandingEffects());
   }
 
   emit(ctx, {
@@ -461,8 +479,9 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
       }
     }
 
+    syncKernelTaint();
     for (const input of raced.inputs) {
-      step = kernel.step(input, nowFn());
+      step = withTaintObservations(kernel.step(input, nowFn()));
     }
   }
 }

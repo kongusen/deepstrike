@@ -469,6 +469,43 @@ fn suspension_kind_str(kind: &SuspensionKind) -> &'static str {
     }
 }
 
+/// Forwards the host's taint latch to the kernel before it records another turn, so findings
+/// carried from tainted turns stay apart from the model's own conclusions. The observations it
+/// produces ride on the next step, after `run_started`.
+struct KernelTaintSync {
+    sent: bool,
+    observations: Vec<ds_kernel::KernelObservation>,
+}
+
+impl KernelTaintSync {
+    fn sync(
+        &mut self,
+        kernel: &mut RunKernel,
+        live_tainted: &AtomicBool,
+        now_ms: u64,
+    ) -> Result<(), SdkError> {
+        if self.sent || !live_tainted.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.sent = true;
+        let out = kernel.step(
+            KernelInput::HostControl(HostControlCommand::MarkTainted { source: None }),
+            now_ms,
+        )?;
+        self.observations = out.observations;
+        Ok(())
+    }
+
+    fn merge(&mut self, mut step: StepOutput) -> StepOutput {
+        if !self.observations.is_empty() {
+            let mut obs = std::mem::take(&mut self.observations);
+            obs.append(&mut step.observations);
+            step.observations = obs;
+        }
+        step
+    }
+}
+
 pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutcome, SdkError> {
     let live_tainted = ctx
         .taint_cell
@@ -481,6 +518,10 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
         .max_run_wall_ms
         .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms.max(1)));
 
+    let mut taint_sync = KernelTaintSync {
+        sent: false,
+        observations: Vec::new(),
+    };
     let (mut kernel, mut step): (RunKernel, StepOutput) = match mode {
         DriveMode::Start(mut cfg) => {
             offload_config_attachments(&mut cfg, &ctx.tenant_id, ctx.blob_store.as_deref())?;
@@ -489,12 +530,14 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
         DriveMode::Resume { snapshot, input } => {
             let mut k = RunKernel::restore(snapshot)?;
             restore_taint(ctx, &input, &live_tainted)?;
-            let s = k.step(input, (ctx.now_fn)())?;
+            taint_sync.sync(&mut k, &live_tainted, (ctx.now_fn)())?;
+            let s = taint_sync.merge(k.step(input, (ctx.now_fn)())?);
             (k, s)
         }
         DriveMode::Checkpoint(snapshot) => {
             let mut k = RunKernel::restore(snapshot)?;
-            let s = k.outstanding_effects()?;
+            taint_sync.sync(&mut k, &live_tainted, (ctx.now_fn)())?;
+            let s = taint_sync.merge(k.outstanding_effects()?);
             (k, s)
         }
     };
@@ -888,9 +931,10 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
         let first = iter
             .next()
             .ok_or_else(|| SdkError::Other("active step produced no blocking effects".into()))?;
-        step = kernel.step(first, (ctx.now_fn)())?;
+        taint_sync.sync(&mut kernel, &live_tainted, (ctx.now_fn)())?;
+        step = taint_sync.merge(kernel.step(first, (ctx.now_fn)())?);
         for inp in iter {
-            step = kernel.step(inp, (ctx.now_fn)())?;
+            step = taint_sync.merge(kernel.step(inp, (ctx.now_fn)())?);
         }
     }
 }

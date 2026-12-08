@@ -369,6 +369,45 @@ pub struct TurnUnit {
     pub tool_results: Vec<StoredToolResult>,
     #[serde(default)]
     pub compacted_micro: bool,
+    /// The run was tainted when this unit was recorded, so its assistant text may echo
+    /// untrusted content. Findings carried from it keep the mark.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tainted: bool,
+}
+
+/// The model's own text from an archived turn, kept across compaction.
+///
+/// `tainted` findings were written while untrusted content was in context. They are rendered
+/// apart from clean findings and framed as data, so an instruction a tool result smuggled into
+/// the model's prose does not come back with the authority of the model's own conclusions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CarriedFinding {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tainted: bool,
+}
+
+impl<'de> Deserialize<'de> for CarriedFinding {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // Snapshots before v0.3.3 stored findings as bare strings.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Text(String),
+            Full {
+                text: String,
+                #[serde(default)]
+                tainted: bool,
+            },
+        }
+        Ok(match Repr::deserialize(d)? {
+            Repr::Text(text) => CarriedFinding {
+                text,
+                tainted: false,
+            },
+            Repr::Full { text, tainted } => CarriedFinding { text, tainted },
+        })
+    }
 }
 
 impl TurnUnit {
@@ -448,8 +487,11 @@ pub struct ContextSnapshot {
     pub compression_history: Vec<String>,
     /// The model's own text from archived turns, kept so its conclusions survive compaction.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub carried_findings: Vec<String>,
+    pub carried_findings: Vec<CarriedFinding>,
     pub last_knowledge_budget_alert_gen: Option<String>,
+    /// Monotonic (INV-11): set once the host reports untrusted content entered the run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tainted: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -477,7 +519,8 @@ pub struct ContextManager {
     active_skills: BTreeMap<String, ActiveSkill>,
     notices: Vec<String>,
     compression_history: Vec<String>,
-    carried_findings: Vec<String>,
+    carried_findings: Vec<CarriedFinding>,
+    tainted: bool,
     memory_writes_enabled: bool,
     has_memory_store: bool,
     last_knowledge_budget_alert_gen: Option<String>,
@@ -513,6 +556,7 @@ impl ContextManager {
             notices: Vec::new(),
             compression_history: Vec::new(),
             carried_findings: Vec::new(),
+            tainted: false,
             memory_writes_enabled,
             has_memory_store: !memory_index.is_empty() || memory_writes_enabled,
             last_knowledge_budget_alert_gen: None,
@@ -553,6 +597,7 @@ impl ContextManager {
             notices: snap.notices,
             compression_history: snap.compression_history,
             carried_findings: snap.carried_findings,
+            tainted: snap.tainted,
             memory_writes_enabled,
             has_memory_store: has_memory_index || memory_writes_enabled,
             last_knowledge_budget_alert_gen: snap.last_knowledge_budget_alert_gen,
@@ -575,7 +620,17 @@ impl ContextManager {
             compression_history: self.compression_history.clone(),
             carried_findings: self.carried_findings.clone(),
             last_knowledge_budget_alert_gen: self.last_knowledge_budget_alert_gen.clone(),
+            tainted: self.tainted,
         }
+    }
+
+    pub fn tainted(&self) -> bool {
+        self.tainted
+    }
+
+    /// Latch taint. Returns `true` only when this call flipped it.
+    pub fn mark_tainted(&mut self) -> bool {
+        !std::mem::replace(&mut self.tainted, true)
     }
 
     pub fn notes_enabled(&self) -> bool {
@@ -798,6 +853,7 @@ impl ContextManager {
             replay_envelope: None,
             tool_results: Vec::new(),
             compacted_micro: false,
+            tainted: false,
         };
         let mut next_id = self.next_turn_unit_id;
 
@@ -915,6 +971,7 @@ impl ContextManager {
             replay_envelope,
             tool_results,
             compacted_micro: false,
+            tainted: self.tainted,
         });
     }
 
@@ -930,6 +987,7 @@ impl ContextManager {
             replay_envelope: None,
             tool_results: Vec::new(),
             compacted_micro: false,
+            tainted: self.tainted,
         });
     }
 
@@ -1034,12 +1092,18 @@ impl ContextManager {
             if text.is_empty() {
                 continue;
             }
-            self.carried_findings
-                .push(voice::truncate_to_tokens(text, entry_cap));
+            self.carried_findings.push(CarriedFinding {
+                text: voice::truncate_to_tokens(text, entry_cap),
+                tainted: u.tainted,
+            });
         }
-        let mut used: u32 = self.carried_findings.iter().map(|f| count_tokens(f)).sum();
+        let mut used: u32 = self
+            .carried_findings
+            .iter()
+            .map(|f| count_tokens(&f.text))
+            .sum();
         while used > budget && !self.carried_findings.is_empty() {
-            used = used.saturating_sub(count_tokens(&self.carried_findings.remove(0)));
+            used = used.saturating_sub(count_tokens(&self.carried_findings.remove(0).text));
         }
     }
 
@@ -1222,7 +1286,10 @@ impl ContextManager {
                     voice::compression_summary_line(removed.len(), approx_tokens, &tool_vec);
                 self.compression_history.push(summary_line.clone());
                 self.carry_findings(&removed);
-                self.push_notice(voice::compaction_notice(self.notes.is_enabled()));
+                self.push_notice(voice::compaction_notice(
+                    self.notes.is_enabled(),
+                    self.tainted,
+                ));
 
                 report.tier = Some(if rho2 >= self.config.auto_threshold {
                     "auto"
@@ -1278,7 +1345,10 @@ impl ContextManager {
                     voice::compression_summary_line(dropped.len(), approx_tokens, &tool_vec);
                 self.compression_history.push(summary_line.clone());
                 self.carry_findings(&dropped);
-                self.push_notice(voice::compaction_notice(self.notes.is_enabled()));
+                self.push_notice(voice::compaction_notice(
+                    self.notes.is_enabled(),
+                    self.tainted,
+                ));
                 report.tier = Some("renewal");
                 report.tokens_freed = report.tokens_freed.saturating_add(approx_tokens);
                 report.archive_batch = Some(ArchiveBatch {

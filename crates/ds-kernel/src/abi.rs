@@ -452,6 +452,12 @@ pub enum HostControlCommand {
     InjectNotice {
         text: String,
     },
+    /// Untrusted content entered the run (a tool result, notice, peer reply or trigger). Taint is
+    /// monotonic and the command idempotent: hosts may send it whenever their own latch is set.
+    MarkTainted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -597,6 +603,12 @@ pub enum KernelObservation {
     RunResumed {
         turn: u32,
         suspension_id: SuspensionId,
+    },
+    /// Emitted once, when the run first becomes tainted.
+    RunTainted {
+        turn: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
     RunCompleted {
         turn: u32,

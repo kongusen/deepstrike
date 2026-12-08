@@ -41,6 +41,16 @@ call in a tainted run without a human seeing it.
 
 ### Added
 
+- **Kernel taint state and isolated findings.** The kernel now tracks taint itself
+  (`ContextSnapshot.tainted`, monotonic). Drivers report it with the new idempotent control
+  command `mark_tainted` before the kernel records another turn, and the kernel emits a one-time
+  `run_tainted` observation. Turn units recorded while tainted are marked, and so are the
+  findings carried from them when compaction archives the turn. The state turn renders those
+  under a separate `findings_from_untrusted_turns` section framed as unverified data, never
+  instructions. Before this, text the model wrote while reading an injected page came back after
+  compaction as "your own earlier conclusions", next to the goal and directives.
+  `carried_findings` entries are now `{ text, tainted? }` objects; snapshots holding the old
+  bare strings restore as clean findings.
 - Tools receive `markTainted()` (TS, WASM) / `ctx["mark_tainted"]` (Python) in their context,
   for results that carry untrusted content. TS exports the context type as
   `ToolExecutionContext`.
@@ -52,6 +62,9 @@ call in a tainted run without a human seeing it.
 - **Behaviour change:** in a tainted run, a `write_irreversible` or `sensitive` call under an
   `auto_or_defer` rule is now deferred by the taint guard even if your classifier would allow
   it. Set the guard `off` to restore classifier-only gating.
+- Rust: `HostControlCommand` gains `MarkTainted` and `KernelObservation` gains `RunTainted`;
+  exhaustive matches on either need a new arm. `ContextSnapshot::carried_findings` is now
+  `Vec<CarriedFinding>`.
 - Rust: `RiskClassifierInput` has a new public field `sensitive`, `DriveRunContext` has
   `taint_cell`, and `build_peer_reply_follow_up_event` takes a `tainted` argument. Struct
   literals and direct callers need the new field or argument.

@@ -400,6 +400,14 @@ export type HostControlCommand =
        * The driver marks the run tainted before the notice enters the context.
        */
       tainted?: boolean;
+    }
+  | {
+      /**
+       * Untrusted content entered the run. The driver sends this itself once the run is tainted;
+       * the kernel then marks findings carried from later turns as untrusted. Idempotent.
+       */
+      cmd: "mark_tainted";
+      source?: string;
     };
 
 /** Polled right before each turn's effects are stepped into the kernel. */

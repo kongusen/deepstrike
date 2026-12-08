@@ -432,6 +432,7 @@ impl RunKernel {
     }
 
     fn handle_host_control(&mut self, cmd: HostControlCommand) -> Result<StepOutput, KernelFault> {
+        let mut observations = Vec::new();
         match cmd {
             HostControlCommand::UpdateTask {
                 plan,
@@ -466,11 +467,19 @@ impl RunKernel {
             HostControlCommand::InjectNotice { text } => {
                 self.ctx.push_notice(text);
             }
+            HostControlCommand::MarkTainted { source } => {
+                if self.ctx.mark_tainted() {
+                    observations.push(KernelObservation::RunTainted {
+                        turn: self.turn,
+                        source,
+                    });
+                }
+            }
         }
         Ok(StepOutput {
             phase: self.phase,
             effects: Vec::new(),
-            observations: Vec::new(),
+            observations,
         })
     }
 
