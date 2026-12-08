@@ -128,11 +128,13 @@ async def drive_run(
         kernel, step = RunKernelHandle.start(config, ctx.now_fn())
     elif snapshot is not None and resume_input is not None:
         kernel = RunKernelHandle.restore(snapshot)
+        _latch_snapshot_taint(ctx, snapshot)
         await _restore_taint(ctx, resume_input)
         taint_sync.sync(kernel)
         step = taint_sync.merge(kernel.step(resume_input, ctx.now_fn()))
     elif checkpoint is not None:
         kernel = RunKernelHandle.restore(checkpoint)
+        _latch_snapshot_taint(ctx, checkpoint)
         taint_sync.sync(kernel)
         step = taint_sync.merge(kernel.outstanding_effects())
     else:
@@ -475,6 +477,13 @@ async def _dispatch_blocking(effect_id: str, effect: dict[str, Any], ctx: DriveR
 
 def _is_tainted(ctx: DriveRunContext) -> bool:
     return bool(ctx.tainted) or ctx.trigger_trust == "untrusted_external"
+
+
+def _latch_snapshot_taint(ctx: DriveRunContext, snapshot: Any) -> None:
+    """The kernel snapshot records taint (INV-11), so a resume needs no store to stay tainted."""
+    context = snapshot.get("context") if isinstance(snapshot, dict) else None
+    if isinstance(context, dict) and context.get("tainted"):
+        ctx.tainted = True
 
 
 class _KernelTaintSync:

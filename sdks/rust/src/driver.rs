@@ -528,6 +528,10 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
             RunKernel::start(cfg, (ctx.now_fn)())?
         }
         DriveMode::Resume { snapshot, input } => {
+            // The kernel snapshot records taint (INV-11), so a resume needs no store.
+            if snapshot.context.tainted {
+                live_tainted.store(true, Ordering::SeqCst);
+            }
             let mut k = RunKernel::restore(snapshot)?;
             restore_taint(ctx, &input, &live_tainted)?;
             taint_sync.sync(&mut k, &live_tainted, (ctx.now_fn)())?;
@@ -535,6 +539,9 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
             (k, s)
         }
         DriveMode::Checkpoint(snapshot) => {
+            if snapshot.context.tainted {
+                live_tainted.store(true, Ordering::SeqCst);
+            }
             let mut k = RunKernel::restore(snapshot)?;
             taint_sync.sync(&mut k, &live_tainted, (ctx.now_fn)())?;
             let s = taint_sync.merge(k.outstanding_effects()?);
@@ -966,7 +973,7 @@ fn envelope_is_error(env: &ToolResultEnvelope) -> bool {
 async fn execute_authorized_call(
     auth: AuthorizedToolCall,
     ctx: &DriveRunContext,
-    live_tainted: &AtomicBool,
+    live_tainted: &Arc<AtomicBool>,
     tainted_at_batch_start: bool,
 ) -> Result<ToolResultEnvelope, SdkError> {
     let Some(def) = ctx.tools.get(&auth.call.name).cloned() else {
@@ -1109,6 +1116,7 @@ async fn execute_authorized_call(
         run_id: ctx.run_id.clone(),
         call_id: call.id.clone(),
         tainted: live_tainted.load(Ordering::SeqCst),
+        taint: Some(live_tainted.clone()),
     };
     let timeout_ms = def.timeout_ms.or(ctx.default_tool_timeout_ms);
     let exec_fut = (def.exec)(call.arguments, exec_ctx);
