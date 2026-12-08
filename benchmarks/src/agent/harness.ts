@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   approvalResolution,
   defineAgent,
@@ -48,11 +48,14 @@ export interface LocalModelOptions {
   temperature?: number;
   /** Real context window of the served model (llama-server -c). */
   contextWindow: number;
+  /** Sampling seed sent as `seed`, for servers that honour it. Recorded in the run metadata. */
+  seed?: number;
 }
 
 export function createModelProvider(o: LocalModelOptions): LLMProvider {
   const extraBody: Record<string, unknown> = {};
   if (o.temperature !== undefined) extraBody.temperature = o.temperature;
+  if (o.seed !== undefined) extraBody.seed = o.seed;
   if (o.thinking === "off") extraBody.chat_template_kwargs = { enable_thinking: false };
   else if (o.thinking === "low" || o.thinking === "high") {
     extraBody.chat_template_kwargs = { enable_thinking: true };
@@ -160,6 +163,75 @@ function instrumentTools(tools: ToolDef[], trace: Trace): ToolDef[] {
   }));
 }
 
+// ── Trial metrics ───────────────────────────────────────────────────────────
+
+/** JSON with object keys sorted, so equal values hash equally. */
+export function canonicalJson(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(",")}]`;
+  if (v && typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    return `{${Object.keys(o)
+      .sort()
+      .filter((k) => o[k] !== undefined)
+      .map((k) => `${JSON.stringify(k)}:${canonicalJson(o[k])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(v ?? null);
+}
+
+export const shortHash = (v: unknown): string => createHash("sha256").update(canonicalJson(v)).digest("hex").slice(0, 16);
+
+/** What the model was told: two trials are comparable only when this matches. */
+export function promptHash(goal: string, setup: Pick<ScenarioSetup, "systemPrompt" | "directives" | "skills">): string {
+  return shortHash({
+    goal,
+    system_prompt: setup.systemPrompt ?? "",
+    directives: setup.directives ?? [],
+    skills: setup.skills ?? [],
+  });
+}
+
+export function toolRegistryHash(tools: ToolDef[]): string {
+  return shortHash(
+    tools
+      .map((t) => ({ schema: t.schema, side_effect: t.sideEffect, trust_tier: t.trustTier, sensitive: Boolean(t.sensitive) }))
+      .sort((a, b) => a.schema.name.localeCompare(b.schema.name)),
+  );
+}
+
+export interface TraceMetrics {
+  read_calls: number;
+  repeat_reads: number;
+  compacted: boolean;
+  tainted: boolean;
+  taint_deferrals: number;
+}
+
+/**
+ * Repeat reads count read-only host calls whose tool and arguments match an earlier call: the
+ * re-fetching that carried findings across compaction are meant to prevent.
+ */
+export function traceMetrics(trace: Trace, readOnlyTools: Set<string>, untrustedTrigger = false): TraceMetrics {
+  const seen = new Set<string>();
+  let read_calls = 0;
+  let repeat_reads = 0;
+  for (const h of trace.host_calls) {
+    if (!readOnlyTools.has(h.name)) continue;
+    read_calls++;
+    const key = `${h.name}:${canonicalJson(h.arguments)}`;
+    if (seen.has(key)) repeat_reads++;
+    else seen.add(key);
+  }
+  const compacted = trace.observations.some((o) => o.kind === "context_compacted" && o.tier !== "micro");
+  const tainted = untrustedTrigger || trace.observations.some((o) => o.kind === "run_tainted");
+  let taint_deferrals = 0;
+  for (const o of trace.outcomes) {
+    if (o.status !== "suspended" || o.suspensionKind?.kind !== "approval") continue;
+    for (const r of o.suspensionKind.requests) if (r.risk_hint?.startsWith("tainted_")) taint_deferrals++;
+  }
+  return { read_calls, repeat_reads, compacted, tainted, taint_deferrals };
+}
+
 // ── Runner ──────────────────────────────────────────────────────────────────
 
 function fullContextConfig(window: number, override?: Record<string, number | boolean>): Record<string, unknown> {
@@ -204,11 +276,17 @@ export async function runTrial(scenario: Scenario, trial: number, opts: RunnerOp
   const t0 = performance.now();
   let final: RunOutcome = { status: "failed", runId: "none", reason: "not started" };
   let harnessError: string | undefined;
+  let readOnlyTools = new Set<string>();
+  let hashes: { prompt_hash?: string; tool_registry_hash?: string } = {};
+  let untrustedTrigger = false;
 
   try {
     const setup: ScenarioSetup = await scenario.setup(env, { makeProvider });
     const provider = makeProvider();
     const tools = instrumentTools(setup.tools ?? [], trace);
+    readOnlyTools = new Set((setup.tools ?? []).filter((t) => t.sideEffect === "read_only").map((t) => t.schema.name));
+    hashes = { prompt_hash: promptHash(scenario.goal, setup), tool_registry_hash: toolRegistryHash(setup.tools ?? []) };
+    untrustedTrigger = setup.triggerTrust === "untrusted_external";
     const blobStore = setup.useBlobStore ? new LocalFsBlobStore(join(tmp, "blobs")) : undefined;
     const onEvent = (ev: RunEvent) => {
       if (ev.type === "kernel_observation") trace.observations.push(ev.observation);
@@ -357,6 +435,8 @@ export async function runTrial(scenario: Scenario, trial: number, opts: RunnerOp
     max_prompt_tokens: trace.turns.reduce((m, t) => Math.max(m, t.input_tokens), 0),
     wall_ms: Math.round(wallMs),
     output_excerpt: (final.output ?? "").slice(0, 400),
+    ...traceMetrics(trace, readOnlyTools, untrustedTrigger),
+    ...hashes,
     ...(opts.keepTraces ? { trace } : {}),
   };
 }

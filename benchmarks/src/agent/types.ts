@@ -178,5 +178,19 @@ export interface TrialResult {
   max_prompt_tokens: number;
   wall_ms: number;
   output_excerpt: string;
+  /** Calls to read-only host tools. */
+  read_calls?: number;
+  /** Read-only host calls that repeat an earlier call's tool and arguments (re-fetching). */
+  repeat_reads?: number;
+  /** The kernel archived turns (collapse / auto / renewal), so the run continued past compaction. */
+  compacted?: boolean;
+  /** The run became tainted (kernel `run_tainted`, or an untrusted trigger). */
+  tainted?: boolean;
+  /** Approval requests the taint guard raised (`risk_hint` starting with `tainted_`). */
+  taint_deferrals?: number;
+  /** sha256 (16 hex) of the scenario's system prompt, directives, goal and skills. */
+  prompt_hash?: string;
+  /** sha256 (16 hex) of the tool schemas, side effects and trust tiers given to the model. */
+  tool_registry_hash?: string;
   trace?: Trace;
 }

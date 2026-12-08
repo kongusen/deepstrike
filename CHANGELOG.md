@@ -64,6 +64,13 @@ call in a tainted run without a human seeing it.
   `sdks/typescript/tests/taint_fixtures.test.mjs`, `sdks/wasm/tests/taint_fixtures.test.mjs`,
   `sdks/python/tests/test_taint_fixtures.py` and `sdks/rust/tests/taint_fixtures.rs`. Writing them
   surfaced the store-less resume and Rust `mark_tainted` gaps above.
+- **Agent benchmark (Suite 4) diagnostics and run metadata.** Each trial records repeated
+  read-only calls, whether the kernel archived turns, taint and taint-guard deferrals, and hashes
+  of its prompt and tool registry. The summary adds `repeat_read_rate`, `compaction` (pass rate
+  with vs without archival), `taint`, and `run_meta` (`git_sha`, `git_dirty`, `seed`,
+  `prompt_hash`, `tool_registry_hash`, SDK and Node versions). `bench run agent --seed N` sends a
+  sampling seed. `agent-compare` shows the diagnostics and warns when prompts, tools, model,
+  window or seed differ. None of this gates: Suite 4 stays out of CI.
 - Tools receive `markTainted()` (TS, WASM) / `ctx["mark_tainted"]` (Python) in their context,
   for results that carry untrusted content. TS exports the context type as
   `ToolExecutionContext`.

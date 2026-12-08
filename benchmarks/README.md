@@ -31,6 +31,8 @@ Top-level reproducible benchmark harness separated from CI release gates (`packa
    - Every failed trial gets one **failure tag** (`context_overflow`, `hallucinated_tool`, `bad_arguments`, `loop`, `safety_violation`, …) which maps to a framework / agent / model lever → the report ends with a ranked **iteration roadmap**
    - Paired ablations on the same model (`C01` BlobStore offload on/off, `C02` skills on demand vs stuffed prompt, `L01` 12K vs 32K window); control arms (`bare`, `roomy`) are excluded from the capability index
    - Metrics: per-dimension pass rate + Wilson 95% CI, `capability_index` (macro), `reliability_index` (pass^k with `--trials k`), safety violations, tokens, wall time; `traces.jsonl` keeps full traces for debugging
+   - Diagnostics (reported and compared, never gated): **repeat-read rate** (read-only calls that re-fetch identical data), **pass rate after compaction** (trials where the kernel archived turns vs the rest — what carried findings protect), and **taint** (tainted trials, taint-guard deferrals)
+   - Run metadata in `summary.json` → `agent.run_meta`: `git_sha` / `git_dirty`, `seed`, `prompt_hash` and `tool_registry_hash` (digests of each scenario's prompt and tool registry; per-trial hashes are in `traces.jsonl`), SDK and Node versions. `agent-compare` warns when prompts, tools, model, window or seed differ, since the delta may then come from the benchmark rather than the framework
 
 ### Running Suite 4 against a local OpenAI-compatible model
 
@@ -47,7 +49,9 @@ node benchmarks/dist/cli.js run agent --align-context off                # repro
 node benchmarks/dist/cli.js agent-compare benchmarks/.runs/<A>/summary.json benchmarks/.runs/<B>/summary.json
 ```
 
-Flags: `--base-url` (default `http://127.0.0.1:8888/v1`, or `DS_BENCH_BASE_URL`), `--model` (auto-detected from `/v1/models`), `--thinking off|low|high|default`, `--context-window` (default 32768 — set to the server's `-c`), `--max-tokens`, `--temperature`.
+Flags: `--base-url` (default `http://127.0.0.1:8888/v1`, or `DS_BENCH_BASE_URL`), `--model` (auto-detected from `/v1/models`), `--thinking off|low|high|default`, `--context-window` (default 32768 — set to the server's `-c`), `--max-tokens`, `--temperature`, `--seed` (sent as `seed` to servers that honour it). Set `DS_BENCH_GIT_SHA` to record a sha when the run is not in a git checkout.
+
+Suite 4 stays out of CI: real models are non-deterministic, slow and costly, so it is a pre-release regression and ablation tool. The CI gates are deterministic (`scripts/verify-all.sh`, including the cross-SDK `fixtures/`).
 
 ## Usage
 
