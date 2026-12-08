@@ -324,6 +324,9 @@ export async function driveWasmRun(
     step = started.initialStep;
   } else {
     kernel = WasmRunKernelHandle.restore(ctx.runtime, mode.snapshot);
+    // The kernel snapshot records taint (INV-11), so a resume needs no store to stay tainted.
+    const snap = typeof mode.snapshot === "string" ? JSON.parse(mode.snapshot) : mode.snapshot;
+    if ((snap as { context?: { tainted?: boolean } } | null)?.context?.tainted) ctx.tainted = true;
     // A resumed run stays tainted even when the caller didn't re-state it.
     const suspId = (mode.input as { suspension_id?: unknown } | null)?.suspension_id;
     if (!isWasmTainted(ctx) && typeof suspId === "string" && ctx.suspensionStore?.load(suspId)?.tainted) {

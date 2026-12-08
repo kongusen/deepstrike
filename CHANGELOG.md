@@ -34,6 +34,14 @@ call in a tainted run without a human seeing it.
   resumes tainted; it used to reply as `trusted`.
 - **WASM: a failing `mcp_external` tool taints the run**, as in the other SDKs. Its error text
   is untrusted content too; the WASM driver used to taint only on success.
+- **A resumed run stays tainted without a store (all SDKs).** The drivers now read taint from
+  the kernel snapshot (`context.tainted`) on resume and checkpoint restore. Before, they could
+  only recover it from a stored suspension record, so resuming a tainted run from the
+  returned snapshot without a store (as `resumeAgent` allows) ran it as clean: a later call that
+  reused an approved call id executed ungated.
+- **Rust: tools can mark the run tainted.** `ToolContext::mark_tainted()` matches `markTainted`
+  (TS, WASM) and `ctx["mark_tainted"]` (Python); the Rust SDK had no way for a host-trusted
+  tool to report untrusted content.
 - **An untrusted trigger is folded into the run's taint at the start of every drive (all
   SDKs),** so suspension records, checkpoints, the tainted-memory block and tool contexts agree
   when a host calls the driver directly with `triggerTrust: "untrusted_external"` and no
@@ -51,6 +59,11 @@ call in a tainted run without a human seeing it.
   compaction as "your own earlier conclusions", next to the goal and directives.
   `carried_findings` entries are now `{ text, tainted? }` objects; snapshots holding the old
   bare strings restore as clean findings.
+- **Cross-SDK taint fixtures.** `fixtures/taint_cases.json` holds 14 host cases (guard, approvals,
+  sub-cases for each fixed bypass) and 3 kernel cases (finding isolation). Each SDK runs them:
+  `sdks/typescript/tests/taint_fixtures.test.mjs`, `sdks/wasm/tests/taint_fixtures.test.mjs`,
+  `sdks/python/tests/test_taint_fixtures.py` and `sdks/rust/tests/taint_fixtures.rs`. Writing them
+  surfaced the store-less resume and Rust `mark_tainted` gaps above.
 - Tools receive `markTainted()` (TS, WASM) / `ctx["mark_tainted"]` (Python) in their context,
   for results that carry untrusted content. TS exports the context type as
   `ToolExecutionContext`.
@@ -62,6 +75,7 @@ call in a tainted run without a human seeing it.
 - **Behaviour change:** in a tainted run, a `write_irreversible` or `sensitive` call under an
   `auto_or_defer` rule is now deferred by the taint guard even if your classifier would allow
   it. Set the guard `off` to restore classifier-only gating.
+- Rust: `ToolContext` has a new public field `taint`; struct literals need it (`None` is fine).
 - Rust: `HostControlCommand` gains `MarkTainted` and `KernelObservation` gains `RunTainted`;
   exhaustive matches on either need a new arm. `ContextSnapshot::carried_findings` is now
   `Vec<CarriedFinding>`.

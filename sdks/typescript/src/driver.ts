@@ -215,6 +215,11 @@ async function restoreTaint(ctx: DriveRunContext, input: unknown): Promise<void>
   if (record?.tainted) ctx.tainted = true;
 }
 
+/** The kernel snapshot records taint (INV-11), so a resume needs no store to stay tainted. */
+function latchSnapshotTaint(ctx: DriveRunContext, snapshot: unknown): void {
+  if ((snapshot as { context?: { tainted?: boolean } } | null)?.context?.tainted) ctx.tainted = true;
+}
+
 export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode): Promise<RunOutcome> {
   const nowFn = ctx.now ?? Date.now;
   const wallDeadline =
@@ -246,11 +251,13 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     step = started.initialStep;
   } else if (startOrResume.mode === "resume") {
     kernel = RunKernelHandle.restore(startOrResume.snapshot);
+    latchSnapshotTaint(ctx, startOrResume.snapshot);
     await restoreTaint(ctx, startOrResume.input);
     syncKernelTaint();
     step = withTaintObservations(kernel.step(startOrResume.input, nowFn()));
   } else {
     kernel = RunKernelHandle.restore(startOrResume.snapshot);
+    latchSnapshotTaint(ctx, startOrResume.snapshot);
     syncKernelTaint();
     step = withTaintObservations(kernel.outstandingEffects());
   }
