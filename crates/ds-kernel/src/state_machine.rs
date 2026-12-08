@@ -343,6 +343,7 @@ impl RunKernel {
                 PendingEffectKind::ExecuteTools {
                     call_ids,
                     risk_check_call_ids,
+                    human_approved_call_ids,
                 } => {
                     let calls = call_ids
                         .iter()
@@ -350,6 +351,7 @@ impl RunKernel {
                             Ok(AuthorizedToolCall {
                                 call: lookup(id)?.clone(),
                                 requires_risk_check: risk_check_call_ids.contains(id),
+                                human_approved: human_approved_call_ids.contains(id),
                             })
                         })
                         .collect::<Result<Vec<_>, KernelFault>>()?;
@@ -430,6 +432,7 @@ impl RunKernel {
     }
 
     fn handle_host_control(&mut self, cmd: HostControlCommand) -> Result<StepOutput, KernelFault> {
+        let mut observations = Vec::new();
         match cmd {
             HostControlCommand::UpdateTask {
                 plan,
@@ -464,11 +467,19 @@ impl RunKernel {
             HostControlCommand::InjectNotice { text } => {
                 self.ctx.push_notice(text);
             }
+            HostControlCommand::MarkTainted { source } => {
+                if self.ctx.mark_tainted() {
+                    observations.push(KernelObservation::RunTainted {
+                        turn: self.turn,
+                        source,
+                    });
+                }
+            }
         }
         Ok(StepOutput {
             phase: self.phase,
             effects: Vec::new(),
-            observations: Vec::new(),
+            observations,
         })
     }
 
@@ -744,13 +755,21 @@ impl RunKernel {
             ));
         }
 
-        self.dispatch_or_commit(settlement, dispatch_candidates, observations)
+        self.dispatch_or_commit(
+            settlement,
+            dispatch_candidates,
+            &BTreeSet::new(),
+            observations,
+        )
     }
 
+    /// `human_approved` names the calls a human approved in the suspension being resolved; only
+    /// their dispatch in this effect carries `AuthorizedToolCall::human_approved`.
     fn dispatch_or_commit(
         &mut self,
         mut settlement: TurnSettlement,
         dispatch_candidates: Vec<(ToolCall, bool)>,
+        human_approved: &BTreeSet<String>,
         observations: Vec<KernelObservation>,
     ) -> Result<StepOutput, KernelFault> {
         let mut resource_ops = Vec::new();
@@ -775,9 +794,11 @@ impl RunKernel {
                     }
                 }
             } else {
+                let approved = human_approved.contains(&call.id);
                 host_calls.push(AuthorizedToolCall {
                     call,
                     requires_risk_check,
+                    human_approved: approved,
                 });
             }
         }
@@ -804,11 +825,17 @@ impl RunKernel {
                 .filter(|c| c.requires_risk_check)
                 .map(|c| c.call.id.clone())
                 .collect();
+            let human_approved_call_ids = host_calls
+                .iter()
+                .filter(|c| c.human_approved)
+                .map(|c| c.call.id.clone())
+                .collect();
             settlement.pending_effects.insert(
                 eff_id.clone(),
                 PendingEffectKind::ExecuteTools {
                     call_ids,
                     risk_check_call_ids,
+                    human_approved_call_ids,
                 },
             );
             effects.push(EffectEnvelope {
@@ -1166,6 +1193,7 @@ impl RunKernel {
             suspension_id,
         }];
         let mut dispatch_candidates: Vec<(ToolCall, bool)> = Vec::new();
+        let mut human_approved: BTreeSet<String> = BTreeSet::new();
 
         match (spec.kind, resolution) {
             (
@@ -1185,6 +1213,7 @@ impl RunKernel {
                         Some(d) if d.approved => {
                             if let Some(call) = settlement.call_map.get(&req.call_id).cloned() {
                                 // Already explicitly approved by human; do not re-trigger risk check.
+                                human_approved.insert(call.id.clone());
                                 dispatch_candidates.push((call, false));
                             }
                         }
@@ -1337,7 +1366,12 @@ impl RunKernel {
         }
 
         if !dispatch_candidates.is_empty() {
-            return self.dispatch_or_commit(settlement, dispatch_candidates, observations);
+            return self.dispatch_or_commit(
+                settlement,
+                dispatch_candidates,
+                &human_approved,
+                observations,
+            );
         }
         let _ = &mut observations;
         self.advance_after_effects_drained(settlement, observations)

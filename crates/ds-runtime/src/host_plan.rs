@@ -315,12 +315,17 @@ pub fn build_suspension_follow_up_inbox_events(
 /// Build the atomic `child_runs_result` inbox event when a `peer_request` run reaches a
 /// terminal outcome. Reads `host_metadata["peer_reply"]` first so replies survive intermediate
 /// suspensions/restarts, falling back to legacy `reply_to_*` fields on `primary_payload`.
+///
+/// `tainted` is the peer run's taint when it finished. A tainted peer's output is untrusted
+/// content, so the reply is delivered as `untrusted_external` with `payload.tainted`, and the
+/// requester resumes tainted (INV-11).
 pub fn build_peer_reply_follow_up_event(
     tenant_id: &str,
     host_metadata: Option<&serde_json::Value>,
     primary_payload: &serde_json::Value,
     output: &str,
     is_error: bool,
+    tainted: bool,
     now_ms: u64,
 ) -> Option<PushInboxCmd> {
     let reply_obj = host_metadata
@@ -363,12 +368,20 @@ pub fn build_peer_reply_follow_up_event(
     if let (Some(rid), Some(obj)) = (run_id.filter(|s| !s.is_empty()), payload.as_object_mut()) {
         obj.insert("run_id".into(), serde_json::Value::String(rid.to_string()));
     }
+    if tainted && let Some(obj) = payload.as_object_mut() {
+        obj.insert("tainted".into(), serde_json::Value::Bool(true));
+    }
+    let trust = if tainted {
+        "untrusted_external"
+    } else {
+        "trusted"
+    };
     Some(PushInboxCmd {
         tenant_id: tenant_id.to_string(),
         agent_id: agent_id.to_string(),
         source: "agent".into(),
         kind: "suspension_resolved".into(),
-        trigger_trust: Some("trusted".into()),
+        trigger_trust: Some(trust.into()),
         dedupe_key: Some(format!("child_res:{suspension_id}")),
         coalesce_key: None,
         priority: 90,
@@ -1304,6 +1317,7 @@ mod tests {
             config.host_metadata.as_ref(),
             &serde_json::json!({ "suspension_id": "susp-peer-inner", "decisions": [] }),
             "REVIEW_OK",
+            false,
             false,
             9999,
         )

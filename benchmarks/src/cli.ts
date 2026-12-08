@@ -75,7 +75,7 @@ async function main() {
   }
 
   if (cmd !== "run") {
-    console.error("Usage: bench run [system|llm-ab|endurance|all] [--tier smoke|standard|full] [--provider replay|openai|anthropic]\n       bench run agent [--tier smoke|standard|full] [--trials N] [--filter T01,safety] [--base-url URL] [--model ID] [--thinking off|low|high|default] [--context-window 32768] [--align-context on|off] [--taint-guard defer|off]  (API key: DS_BENCH_API_KEY) [--model <id>] [--tag <name>] [--save-baseline <name>]");
+    console.error("Usage: bench run [system|llm-ab|endurance|all] [--tier smoke|standard|full] [--provider replay|openai|anthropic]\n       bench run agent [--tier smoke|standard|full] [--trials N] [--filter T01,safety] [--base-url URL] [--model ID] [--thinking off|low|high|default] [--context-window 32768] [--align-context on|off] [--taint-guard defer|off] [--seed N]  (API key: DS_BENCH_API_KEY) [--model <id>] [--tag <name>] [--save-baseline <name>]");
     process.exit(1);
   }
 
@@ -124,6 +124,7 @@ async function main() {
         contextWindow: Number(flags["context-window"] ?? 32768),
         maxTokens: Number(flags["max-tokens"] ?? 4096),
         ...(flags.temperature ? { temperature: Number(flags.temperature) } : {}),
+        ...(flags.seed ? { seed: Number(flags.seed) } : {}),
       },
       tier: flags.tier as "smoke" | "standard" | "full" | undefined,
       trials: flags.trials ? Number(flags.trials) : undefined,

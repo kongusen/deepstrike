@@ -48,6 +48,9 @@ class ChildRunRecord:
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     cancel_reason: str = "user_requested"
     task: asyncio.Task[dict[str, Any]] | None = None
+    # The child processed untrusted content. Its output carries that taint back to whichever run
+    # reads it (INV-11): the coordination tools and ``[SUBAGENT_EVENT]`` notices mark the parent.
+    tainted: bool = False
 
 
 class SubagentCoordinator:
@@ -104,6 +107,16 @@ class SubagentCoordinator:
         drained = list(self._pending_notices)
         self._pending_notices.clear()
         return drained
+
+    def children_tainted(self, run_ids: Any) -> bool:
+        """Whether any of these child runs ended tainted, so its output must taint the reader."""
+        return any(getattr(self._children.get(str(rid)), "tainted", False) for rid in run_ids)
+
+    def _push_notice(self, record: ChildRunRecord, text: str) -> None:
+        notice: dict[str, Any] = {"cmd": "inject_notice", "text": text}
+        if record.tainted:
+            notice["tainted"] = True
+        self._pending_notices.append(notice)
 
     def mark_tainted(self) -> None:
         """Monotonically mark this coordinator tainted (INV-11)."""
@@ -292,6 +305,8 @@ class SubagentCoordinator:
                     return {"status": "error", "child_run_id": child_run_id, "error": record.error}
 
                 child_tainted = self.tainted
+                if child_tainted:
+                    record.tainted = True
                 if self._store is not None:
                     await self._ensure_group()
                     slot = await self._store.acquire_group_slot(
@@ -426,34 +441,39 @@ class SubagentCoordinator:
                 if spec.max_turns:
                     cfg["budget"] = {"max_turns": spec.max_turns}
 
-                outcome = await drive_run(child_ctx, config=cfg)
+                try:
+                    outcome = await drive_run(child_ctx, config=cfg)
 
-                on_child_approval = self._delegation.get("on_child_approval")
-                while (
-                    outcome["status"] == "suspended"
-                    and (outcome.get("suspension_kind") or {}).get("kind") == "approval"
-                    and on_child_approval is not None
-                ):
-                    req_payload = {
-                        "child_run_id": child_run_id,
-                        "agent_id": spec.id,
-                        "parent_run_id": self.parent_run_id,
-                        "parent_call_id": parent_call_id,
-                        "suspension_id": outcome["suspension_id"],
-                        "requests": outcome["suspension_kind"]["requests"],
-                    }
-                    dec = on_child_approval(req_payload)
-                    if asyncio.iscoroutine(dec) or hasattr(dec, "__await__"):
-                        dec = await dec
-                    outcome = await drive_run(
-                        child_ctx,
-                        snapshot=outcome["snapshot"],
-                        resume_input={
-                            "type": "suspension_resolved",
+                    on_child_approval = self._delegation.get("on_child_approval")
+                    while (
+                        outcome["status"] == "suspended"
+                        and (outcome.get("suspension_kind") or {}).get("kind") == "approval"
+                        and on_child_approval is not None
+                    ):
+                        req_payload = {
+                            "child_run_id": child_run_id,
+                            "agent_id": spec.id,
+                            "parent_run_id": self.parent_run_id,
+                            "parent_call_id": parent_call_id,
                             "suspension_id": outcome["suspension_id"],
-                            "resolution": approval_resolution(outcome["suspension_kind"], **dec),
-                        },
-                    )
+                            "requests": outcome["suspension_kind"]["requests"],
+                        }
+                        dec = on_child_approval(req_payload)
+                        if asyncio.iscoroutine(dec) or hasattr(dec, "__await__"):
+                            dec = await dec
+                        outcome = await drive_run(
+                            child_ctx,
+                            snapshot=outcome["snapshot"],
+                            resume_input={
+                                "type": "suspension_resolved",
+                                "suspension_id": outcome["suspension_id"],
+                                "resolution": approval_resolution(outcome["suspension_kind"], **dec),
+                            },
+                        )
+                finally:
+                    # Taint the child picked up travels back with its output, even when it raised.
+                    if child_ctx.tainted:
+                        record.tainted = True
 
                 if nested is not None:
                     nested.cancel_all("parent_finished")
@@ -498,12 +518,7 @@ class SubagentCoordinator:
                     )
                     if background:
                         preview = (record.output or "")[:600]
-                        self._pending_notices.append(
-                            {
-                                "cmd": "inject_notice",
-                                "text": f"[SUBAGENT_EVENT run_id={child_run_id} agent_id={spec.id} status=completed] {preview}",
-                            }
-                        )
+                        self._push_notice(record, f"[SUBAGENT_EVENT run_id={child_run_id} agent_id={spec.id} status=completed] {preview}")
                     return {
                         "status": "completed",
                         "child_run_id": child_run_id,
@@ -518,15 +533,10 @@ class SubagentCoordinator:
                     record.suspension_id = outcome.get("suspension_id")
                     record.approval_requests = (outcome.get("suspension_kind") or {}).get("requests")
                     if background:
-                        self._pending_notices.append(
-                            {
-                                "cmd": "inject_notice",
-                                "text": (
+                        self._push_notice(record, (
                                     f"[SUBAGENT_EVENT run_id={child_run_id} agent_id={spec.id} "
                                     f"status=suspended suspension_id={record.suspension_id or ''}] awaiting approval"
-                                ),
-                            }
-                        )
+                                ))
                     return {
                         "status": "suspended",
                         "child_run_id": child_run_id,
@@ -538,12 +548,7 @@ class SubagentCoordinator:
                 record.status = "cancelled" if outcome["status"] == "cancelled" else "failed"
                 record.error = str(outcome.get("reason") or outcome["status"])
                 if background:
-                    self._pending_notices.append(
-                        {
-                            "cmd": "inject_notice",
-                            "text": f"[SUBAGENT_EVENT run_id={child_run_id} agent_id={spec.id} status={record.status}] {record.error}",
-                        }
-                    )
+                    self._push_notice(record, f"[SUBAGENT_EVENT run_id={child_run_id} agent_id={spec.id} status={record.status}] {record.error}")
                 return {
                     "status": record.status,
                     "child_run_id": child_run_id,
@@ -559,12 +564,7 @@ class SubagentCoordinator:
             record.status = "cancelled" if record.cancel_event.is_set() else "failed"
             record.error = str(err)
             if background:
-                self._pending_notices.append(
-                    {
-                        "cmd": "inject_notice",
-                        "text": f"[SUBAGENT_EVENT run_id={child_run_id} agent_id={spec.id} status={record.status}] {err}",
-                    }
-                )
+                self._push_notice(record, f"[SUBAGENT_EVENT run_id={child_run_id} agent_id={spec.id} status={record.status}] {err}")
             return {"status": record.status, "child_run_id": child_run_id, "agent_id": spec.id, "error": str(err)}
         finally:
             watch_task.cancel()
@@ -576,6 +576,8 @@ class SubagentCoordinator:
         spec = self._agents.get(rec.agent_id)
         if spec is None:
             raise RuntimeError(f"Unknown subagent '{rec.agent_id}'")
+        # The snapshot does not carry taint: restate it, or a tainted child resumes clean.
+        resume_tainted = rec.tainted or self.tainted
         ctx = DriveRunContext(
             tenant_id=self.tenant_id,
             agent_id=spec.id,
@@ -590,6 +592,8 @@ class SubagentCoordinator:
             default_tool_timeout_s=spec.default_tool_timeout_s,
             max_run_wall_s=spec.max_run_wall_s,
             on_event=self._on_event,
+            trigger_trust="untrusted_external" if resume_tainted else "trusted",
+            tainted=resume_tainted,
             lineage={
                 "group_id": self.group_id,
                 "parent_run_id": self.parent_run_id,
@@ -599,18 +603,22 @@ class SubagentCoordinator:
             },
             now_fn=self._now_fn,
         )
-        outcome = await drive_run(
-            ctx,
-            snapshot=rec.snapshot,
-            resume_input={
-                "type": "suspension_resolved",
-                "suspension_id": rec.suspension_id,
-                "resolution": approval_resolution(
-                    {"kind": "approval", "requests": rec.approval_requests or []},
-                    **decision,
-                ),
-            },
-        )
+        try:
+            outcome = await drive_run(
+                ctx,
+                snapshot=rec.snapshot,
+                resume_input={
+                    "type": "suspension_resolved",
+                    "suspension_id": rec.suspension_id,
+                    "resolution": approval_resolution(
+                        {"kind": "approval", "requests": rec.approval_requests or []},
+                        **decision,
+                    ),
+                },
+            )
+        finally:
+            if ctx.tainted:
+                rec.tainted = True
         if outcome["status"] == "completed":
             rec.status = "completed"
             rec.output = outcome.get("output", "")
@@ -766,6 +774,13 @@ def create_subagent_tools(coordinator: SubagentCoordinator) -> list[ToolDef]:
     """Builds the 4 Claude-Code-style sub-agent coordination tools backed by ``SubagentCoordinator``."""
     catalog = "\n".join(f"- {a['id']}: {a['description']}" for a in coordinator.list_available_agents())
 
+    def _taint_reader(ctx: dict[str, Any], run_ids: list[Any]) -> None:
+        # A tainted child's output taints the run that reads it (no laundering via delegation).
+        if coordinator.children_tainted(r for r in run_ids if r):
+            mark = ctx.get("mark_tainted")
+            if callable(mark):
+                mark()
+
     @tool(
         name="spawn_agent",
         description=(
@@ -796,6 +811,7 @@ def create_subagent_tools(coordinator: SubagentCoordinator) -> list[ToolDef]:
             context_mode=args.get("context_mode"),
             artifact_refs=[str(x) for x in (args.get("artifact_refs") or [])],
         )
+        _taint_reader(ctx, [res.get("child_run_id")])
         return json.dumps(res)
 
     @tool(
@@ -821,6 +837,7 @@ def create_subagent_tools(coordinator: SubagentCoordinator) -> list[ToolDef]:
             parent_call_id=ctx["call_id"],
             run_in_background=bool(args.get("run_in_background", False)),
         )
+        _taint_reader(ctx, [res.get("child_run_id")])
         return json.dumps(res)
 
     @tool(
@@ -836,11 +853,13 @@ def create_subagent_tools(coordinator: SubagentCoordinator) -> list[ToolDef]:
         },
         side_effect="read_only",
     )
-    async def wait_agents(args: dict[str, Any]) -> str:
+    async def wait_agents(args: dict[str, Any], ctx: dict[str, Any]) -> str:
         ids = [str(x) for x in (args.get("run_ids") or [])]
         raw_t = args.get("timeout_ms")
         timeout_s = float(raw_t) / 1000.0 if isinstance(raw_t, (int, float)) else None
-        return json.dumps(await coordinator.wait_children(ids, timeout_s=timeout_s))
+        res = await coordinator.wait_children(ids, timeout_s=timeout_s)
+        _taint_reader(ctx, ids)
+        return json.dumps(res)
 
     @tool(
         name="cancel_agent",
