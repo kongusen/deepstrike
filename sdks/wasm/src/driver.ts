@@ -21,7 +21,14 @@ export interface WasmToolDef {
   taintGuardExempt?: boolean;
   execute: (
     args: Record<string, unknown>,
-    ctx: { runId: string; callId: string; signal?: AbortSignal; tainted?: boolean },
+    ctx: {
+      runId: string;
+      callId: string;
+      signal?: AbortSignal;
+      tainted?: boolean;
+      /** Marks the calling run tainted when the result carries untrusted content (INV-11). */
+      markTainted?: () => void;
+    },
   ) => Promise<unknown> | unknown;
 }
 
@@ -37,6 +44,8 @@ export type WasmRiskClassifier = (input: {
   arguments: Record<string, unknown>;
   trustTier: string;
   sideEffect: string;
+  /** The tool is declared `sensitive` (reads secrets, config or PII). Always set by the driver. */
+  sensitive?: boolean;
 }) => Promise<WasmRiskClassification>;
 
 /** A piece of a provider reply while it streams in (same shape as the Node SDK's `ProviderDelta`). */
@@ -172,6 +181,9 @@ export function createRuleRiskClassifier(highRiskTools: string[] = []): WasmRisk
     if (input.sideEffect === "write_irreversible" && (input.tainted || input.trustTier !== "host_trusted")) {
       return { decision: "defer", reason: "Untrusted irreversible write", riskHint: "tainted_irreversible_write" };
     }
+    if (input.sensitive && (input.tainted || input.triggerTrust === "untrusted_external")) {
+      return { decision: "defer", reason: "Sensitive read in a tainted run", riskHint: "tainted_sensitive_read" };
+    }
     return { decision: "allow" };
   };
 }
@@ -211,29 +223,19 @@ function isWasmTainted(ctx: WasmDriveContext): boolean {
   return Boolean(ctx.tainted) || ctx.triggerTrust === "untrusted_external";
 }
 
-/** Call ids a human approved in the resolution this drive resumed from. */
-function wasmApprovedCallIds(input: unknown): Set<string> {
-  const res = (input as { resolution?: { decisions?: Array<{ call_id?: unknown; approved?: unknown }> } } | null)
-    ?.resolution;
-  return new Set(
-    (res?.decisions ?? []).filter((d) => d.approved === true && typeof d.call_id === "string").map((d) => String(d.call_id)),
-  );
-}
-
 function wasmTaintGuardDefer(
   ctx: WasmDriveContext,
   def: WasmToolDef,
   callId: string,
-  requiresRiskCheck: boolean,
-  taintedAtBatchStart: boolean,
-  approved: Set<string>,
+  humanApproved: boolean,
+  taintedForCall: boolean,
 ): Record<string, unknown> | null {
-  if ((ctx.taintGuard ?? "defer") === "off" || !taintedAtBatchStart || def.taintGuardExempt) return null;
-  // Calls the kernel already routes through the risk classifier stay with it.
-  if (requiresRiskCheck) return null;
+  if ((ctx.taintGuard ?? "defer") === "off" || !taintedForCall || def.taintGuardExempt) return null;
   const irreversible = def.sideEffect === "write_irreversible";
   if (!irreversible && !def.sensitive) return null;
-  if (approved.has(callId)) return null;
+  // A floor under every governance verdict, auto_or_defer included. Only the kernel-marked
+  // dispatch of a call a human approved passes; a later call reusing that id does not.
+  if (humanApproved) return null;
   return {
     kind: "defer_requested",
     call_id: callId,
@@ -298,20 +300,40 @@ export async function driveWasmRun(
 
   let kernel: WasmRunKernelHandle;
   let step: Record<string, unknown>;
-  let approved = new Set<string>();
+  // Fold an untrusted trigger into `ctx.tainted`, so every later read of the flag agrees.
+  if (isWasmTainted(ctx)) ctx.tainted = true;
+  // Forward the taint latch to the kernel before it records another turn, so findings carried
+  // from tainted turns stay apart from the model's own. Observations ride on the next step.
+  let kernelTainted = false;
+  let taintObservations: unknown[] = [];
+  const syncKernelTaint = (): void => {
+    if (kernelTainted || !isWasmTainted(ctx)) return;
+    kernelTainted = true;
+    const s = kernel.step({ type: "host_control", cmd: "mark_tainted" }, nowFn());
+    taintObservations = (s.observations as unknown[]) ?? [];
+  };
+  const withTaintObservations = (s: Record<string, unknown>): Record<string, unknown> => {
+    if (taintObservations.length === 0) return s;
+    const merged = { ...s, observations: [...taintObservations, ...((s.observations as unknown[]) ?? [])] };
+    taintObservations = [];
+    return merged;
+  };
   if (mode.mode === "start") {
     const started = WasmRunKernelHandle.start(ctx.runtime, mode.config, nowFn());
     kernel = started.kernel;
     step = started.initialStep;
   } else {
     kernel = WasmRunKernelHandle.restore(ctx.runtime, mode.snapshot);
-    approved = wasmApprovedCallIds(mode.input);
+    // The kernel snapshot records taint (INV-11), so a resume needs no store to stay tainted.
+    const snap = typeof mode.snapshot === "string" ? JSON.parse(mode.snapshot) : mode.snapshot;
+    if ((snap as { context?: { tainted?: boolean } } | null)?.context?.tainted) ctx.tainted = true;
     // A resumed run stays tainted even when the caller didn't re-state it.
     const suspId = (mode.input as { suspension_id?: unknown } | null)?.suspension_id;
     if (!isWasmTainted(ctx) && typeof suspId === "string" && ctx.suspensionStore?.load(suspId)?.tainted) {
       ctx.tainted = true;
     }
-    step = kernel.step(mode.input, nowFn());
+    syncKernelTaint();
+    step = withTaintObservations(kernel.step(mode.input, nowFn()));
   }
 
   emitWasm(ctx, { type: "run_started", tenantId, runId: ctx.runId, tsMs: nowFn() });
@@ -350,7 +372,7 @@ export async function driveWasmRun(
             runId: ctx.runId,
             kind: susp.kind as Record<string, unknown>,
             snapshot,
-            tainted: Boolean(ctx.tainted),
+            tainted: isWasmTainted(ctx),
           });
         }
         emitWasm(ctx, {
@@ -418,11 +440,21 @@ export async function driveWasmRun(
               return { type: "provider_turn", effect_id: env.effect_id, turn };
             }
             if (eff.type === "execute_tools") {
-              const calls = (eff.calls as Array<{ call: { id: string; name: string; arguments: Record<string, unknown> }; requires_risk_check: boolean }>) ?? [];
-              // Taint is judged at batch start: calls in this batch were chosen before its results were seen.
+              const calls =
+                (eff.calls as Array<{
+                  call: { id: string; name: string; arguments: Record<string, unknown> };
+                  requires_risk_check: boolean;
+                  human_approved?: boolean;
+                }>) ?? [];
+              // Taint is judged per batch: a run tainted at batch start taints every call, and an
+              // untrusted call taints the calls batched with it, whose results would share a context
+              // with its output.
               const taintedAtBatchStart = isWasmTainted(ctx);
+              const untrusted = calls.map(({ call }) => toolMap.get(call.name)?.trustTier === "mcp_external");
+              const untrustedCount = untrusted.filter(Boolean).length;
               const results = await Promise.all(
-                calls.map(async ({ call, requires_risk_check }) => {
+                calls.map(async ({ call, requires_risk_check, human_approved }, i) => {
+                  const taintedForCall = taintedAtBatchStart || untrustedCount - (untrusted[i] ? 1 : 0) > 0;
                   const def = toolMap.get(call.name);
                   if (!def) {
                     return {
@@ -433,7 +465,7 @@ export async function driveWasmRun(
                       error_kind: "recoverable",
                     };
                   }
-                  const guarded = wasmTaintGuardDefer(ctx, def, call.id, requires_risk_check, taintedAtBatchStart, approved);
+                  const guarded = wasmTaintGuardDefer(ctx, def, call.id, Boolean(human_approved), taintedForCall);
                   if (guarded) return guarded;
                   if (requires_risk_check) {
                     if (!ctx.riskClassifier) {
@@ -451,11 +483,12 @@ export async function driveWasmRun(
                         ctx.riskClassifier({
                           runId: ctx.runId,
                           triggerTrust: ctx.triggerTrust ?? "trusted",
-                          tainted: Boolean(ctx.tainted),
+                          tainted: isWasmTainted(ctx),
                           toolName: call.name,
                           arguments: call.arguments,
                           trustTier: def.trustTier,
                           sideEffect: def.sideEffect,
+                          sensitive: Boolean(def.sensitive),
                         }),
                         new Promise<never>((_, reject) => {
                           timer = setTimeout(() => reject(new Error("__wasm_clf_timeout__")), timeoutMs);
@@ -501,7 +534,10 @@ export async function driveWasmRun(
                         runId: ctx.runId,
                         callId: call.id,
                         signal: timeoutCtrl?.signal ?? ctx.cancelSignal,
-                        tainted: Boolean(ctx.tainted),
+                        tainted: isWasmTainted(ctx),
+                        markTainted: () => {
+                          ctx.tainted = true;
+                        },
                       }),
                     );
                     const raw =
@@ -525,7 +561,6 @@ export async function driveWasmRun(
                     const content = typeof body === "string" ? body : (JSON.stringify(body) ?? "");
                     const extra = withAttachments?.attachments.length ? { attachments: withAttachments.attachments } : {};
                     const bytes = textEncoder.encode(content);
-                    if (def.trustTier === "mcp_external") ctx.tainted = true;
                     emitWasm(ctx, {
                       type: "tool_end",
                       runId: ctx.runId,
@@ -563,6 +598,9 @@ export async function driveWasmRun(
                       error_kind: "recoverable",
                     };
                   } finally {
+                    // An external tool taints the run even when it throws or times out: its error
+                    // text is untrusted content too (same as the Node, Python and Rust SDKs).
+                    if (def.trustTier === "mcp_external") ctx.tainted = true;
                     if (toolTimer !== undefined) clearTimeout(toolTimer);
                   }
                 }),
@@ -617,7 +655,10 @@ export async function driveWasmRun(
 
       if (ctx.pollControl) {
         const cmds = await ctx.pollControl({ runId: ctx.runId, turn: kernel.turn() });
-        for (const cmd of cmds ?? []) {
+        for (const rawCmd of cmds ?? []) {
+          // A notice carrying untrusted content taints the run before it enters the context.
+          const { tainted: cmdTainted, ...cmd } = rawCmd as Record<string, unknown> & { tainted?: unknown };
+          if (cmdTainted === true) ctx.tainted = true;
           const ctrlStep = kernel.step({ type: "host_control", ...cmd }, nowFn());
           const ctrlObs = (ctrlStep.observations as Array<Record<string, unknown>>) ?? [];
           for (const obs of ctrlObs) {
@@ -626,8 +667,9 @@ export async function driveWasmRun(
         }
       }
 
+      syncKernelTaint();
       for (const inp of raced.value) {
-        step = kernel.step(inp, nowFn());
+        step = withTaintObservations(kernel.step(inp, nowFn()));
       }
     }
   } finally {

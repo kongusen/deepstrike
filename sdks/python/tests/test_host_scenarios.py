@@ -321,7 +321,9 @@ async def test_python_runtime_scheduler_immediate_wake_streaming_and_durable_flo
 async def test_run_agent_untrusted_trigger_marks_the_run_tainted() -> None:
     seen: list[tuple[str, bool]] = []
 
-    @tool(name="send", description="send", side_effect="write_irreversible")
+    # Reversible, so the taint guard (a floor for irreversible and sensitive tools) leaves the call
+    # to the classifier, whose input is what this test checks.
+    @tool(name="send", description="send", side_effect="write_reversible")
     async def send(_args: dict[str, Any]) -> str:
         return "sent"
 

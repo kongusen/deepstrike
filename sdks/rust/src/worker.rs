@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ds_kernel::{GovernancePolicy, RunConfig, SkillMetadata, SuspensionKind};
@@ -344,7 +345,7 @@ impl AlwaysOnWorker {
                 .execute_wakeup(batch, &acked_ids, clock.clone(), &lease_guard)
                 .await
             {
-                Ok((run_out, host_metadata)) => {
+                Ok((run_out, host_metadata, run_tainted)) => {
                     if let RunOutcome::Suspended {
                         ref run_id,
                         ref spec,
@@ -379,6 +380,7 @@ impl AlwaysOnWorker {
                                     &batch.primary.payload_json,
                                     output,
                                     false,
+                                    run_tainted,
                                     done_ts,
                                 )
                                 .into_iter()
@@ -397,6 +399,7 @@ impl AlwaysOnWorker {
                                     &batch.primary.payload_json,
                                     msg,
                                     true,
+                                    run_tainted,
                                     done_ts,
                                 )
                                 .into_iter()
@@ -566,7 +569,7 @@ impl AlwaysOnWorker {
         acked_ids: &[String],
         now_fn: NowFn,
         lease_guard: &LeaseGuard,
-    ) -> Result<(RunOutcome, Option<serde_json::Value>), SdkError> {
+    ) -> Result<(RunOutcome, Option<serde_json::Value>, bool), SdkError> {
         let store = &self.opts.store;
         let tenant_id = &self.opts.tenant_id;
         // Every attempt at this wakeup drives the same run. If an earlier attempt was
@@ -786,7 +789,14 @@ impl AlwaysOnWorker {
             agent_id: self.opts.agent_id.clone(),
         });
 
+        // Shared with the sub-agent coordinator, and read back after the run so a peer reply
+        // carries the taint this run ended with.
+        let taint_cell = coordinator
+            .as_ref()
+            .map(|c| c.taint_cell())
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let ctx = DriveRunContext {
+            taint_cell: Some(taint_cell.clone()),
             tenant_id: tenant_id.clone(),
             agent_id: self.opts.agent_id.clone(),
             run_id: plan_run_id,
@@ -818,7 +828,7 @@ impl AlwaysOnWorker {
         if let Some(c) = coordinator {
             c.cancel_all("parent_finished");
         }
-        Ok((out, host_metadata))
+        Ok((out, host_metadata, taint_cell.load(Ordering::SeqCst)))
     }
 }
 
@@ -921,6 +931,7 @@ impl DurableFlowContext {
                     host_metadata: None,
                 };
                 let ctx = DriveRunContext {
+                    taint_cell: None,
                     tenant_id: self.tenant_id.clone(),
                     agent_id: step_agent_id.to_string(),
                     run_id: run_id.clone(),

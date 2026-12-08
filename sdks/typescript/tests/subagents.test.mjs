@@ -538,7 +538,10 @@ test("Untrusted ask_peer propagates triggerTrust and taint across peers and mid-
       assert.equal((await pmH1.tickOnce()).outcome?.status, "suspended");
       const revTick = await revH1.tickOnce();
       assert.equal(revTick.outcome?.status, "suspended");
-      assert.deepEqual(seenReviewerTrust, [{ triggerTrust: "untrusted_external", tainted: true }]);
+      // The peer run is tainted, so the taint guard defers the irreversible call before an
+      // auto_or_defer classifier can see (and possibly allow) it.
+      assert.equal(revTick.outcome?.suspensionKind?.requests?.[0]?.risk_hint, "tainted_irreversible_write");
+      assert.deepEqual(seenReviewerTrust, []);
       // Approve reviewer before restart -> resolution event sits in inbox until fresh runtime starts.
       await revH1.resolveApproval(revTick.outcome.suspensionId, { approved: true, responder: "ops" });
     }
@@ -640,7 +643,9 @@ test("P0/P1 SDK hardening: send_to_peer taint, tainted memory block, approval au
 
   const wTick = await wH.tickOnce();
   assert.equal(wTick.outcome?.status, "suspended");
-  assert.deepEqual(seenReceiverTrust, [{ triggerTrust: "untrusted_external", tainted: true }]);
+  // Taint reached the peer: the guard deferred before the classifier ran.
+  assert.equal(wTick.outcome?.suspensionKind?.requests?.[0]?.risk_hint, "tainted_irreversible_write");
+  assert.deepEqual(seenReceiverTrust, []);
 
   // 2) Cross-agent resolveApproval and empty responder are rejected.
   await assert.rejects(() =>

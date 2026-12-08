@@ -62,6 +62,11 @@ export interface ChildRunRecord {
   background: boolean;
   abortController: AbortController;
   promise?: Promise<Record<string, unknown>>;
+  /**
+   * The child run processed untrusted content. Its output carries that taint back to whichever
+   * run reads it (INV-11): the coordination tools and `[SUBAGENT_EVENT]` notices mark the parent.
+   */
+  tainted?: boolean;
 }
 
 function formatChildHistory(
@@ -132,6 +137,19 @@ export class SubagentCoordinator {
   /** Latch taint monotonically when an already-active run becomes tainted mid-flight (INV-11). */
   markTainted(): void {
     this.tainted = true;
+  }
+
+  /** Whether any of these child runs ended tainted, so its output must taint the reader. */
+  childrenTainted(runIds: Iterable<string>): boolean {
+    for (const id of runIds) {
+      if (this.children.get(id)?.tainted) return true;
+    }
+    return false;
+  }
+
+  /** Queues a notice; a tainted child's notice is flagged so the parent driver latches taint. */
+  private pushNotice(record: ChildRunRecord, text: string): void {
+    this.pendingNotices.push({ cmd: "inject_notice", text, ...(record.tainted ? { tainted: true } : {}) });
   }
 
   /** Drain queued `[SUBAGENT_EVENT]` notices for injection via `pollControl`. */
@@ -347,6 +365,7 @@ export class SubagentCoordinator {
         }
 
         const childTainted = this.tainted;
+        if (childTainted) record.tainted = true;
         if (this.opts.store) {
           await this.ensureGroup();
           const slot = await this.opts.store.acquireGroupSlot({
@@ -466,9 +485,11 @@ export class SubagentCoordinator {
           budget: spec.maxTurns ? { max_turns: spec.maxTurns } : undefined,
         };
 
-        let outcome = await driveRun(childCtx, { mode: "start", config });
+        let outcome: Awaited<ReturnType<typeof driveRun>>;
+        try {
+          outcome = await driveRun(childCtx, { mode: "start", config });
 
-        while (
+          while (
           outcome.status === "suspended" &&
           outcome.suspensionKind?.kind === "approval" &&
           this.delegation.onChildApproval
@@ -490,6 +511,11 @@ export class SubagentCoordinator {
               resolution: approvalResolution(outcome.suspensionKind, decision),
             },
           });
+          }
+        } finally {
+          // Taint the child picked up (an mcp_external result, a tainted grandchild) travels
+          // back with its output, even when the run threw.
+          if (childCtx.tainted) record.tainted = true;
         }
 
         nestedCoordinator?.cancelAll("parent_finished");
@@ -525,10 +551,7 @@ export class SubagentCoordinator {
           record.history = formatChildHistory(startHistory, goal, lastChildTurns, outcome.output ?? "");
           if (background) {
             const preview = (outcome.output ?? "").slice(0, 600);
-            this.pendingNotices.push({
-              cmd: "inject_notice",
-              text: `[SUBAGENT_EVENT run_id=${childRunId} agent_id=${childId} status=completed] ${preview}`,
-            });
+            this.pushNotice(record, `[SUBAGENT_EVENT run_id=${childRunId} agent_id=${childId} status=completed] ${preview}`);
           }
           return {
             status: "completed",
@@ -546,10 +569,7 @@ export class SubagentCoordinator {
           record.approvalRequests =
             outcome.suspensionKind?.kind === "approval" ? outcome.suspensionKind.requests : undefined;
           if (background) {
-            this.pendingNotices.push({
-              cmd: "inject_notice",
-              text: `[SUBAGENT_EVENT run_id=${childRunId} agent_id=${childId} status=suspended suspension_id=${outcome.suspensionId ?? ""}] awaiting approval`,
-            });
+            this.pushNotice(record, `[SUBAGENT_EVENT run_id=${childRunId} agent_id=${childId} status=suspended suspension_id=${outcome.suspensionId ?? ""}] awaiting approval`);
           }
           return {
             status: "suspended",
@@ -563,10 +583,7 @@ export class SubagentCoordinator {
         record.status = outcome.status === "cancelled" ? "cancelled" : "failed";
         record.error = outcome.reason ?? outcome.status;
         if (background) {
-          this.pendingNotices.push({
-            cmd: "inject_notice",
-            text: `[SUBAGENT_EVENT run_id=${childRunId} agent_id=${childId} status=${record.status}] ${record.error}`,
-          });
+          this.pushNotice(record, `[SUBAGENT_EVENT run_id=${childRunId} agent_id=${childId} status=${record.status}] ${record.error}`);
         }
         return {
           status: record.status,
@@ -581,10 +598,7 @@ export class SubagentCoordinator {
       record.status = record.abortController.signal.aborted ? "cancelled" : "failed";
       record.error = msg;
       if (background) {
-        this.pendingNotices.push({
-          cmd: "inject_notice",
-          text: `[SUBAGENT_EVENT run_id=${childRunId} agent_id=${childId} status=${record.status}] ${msg}`,
-        });
+        this.pushNotice(record, `[SUBAGENT_EVENT run_id=${childRunId} agent_id=${childId} status=${record.status}] ${msg}`);
       }
       return { status: record.status, child_run_id: childRunId, agent_id: childId, error: msg };
     } finally {
@@ -601,8 +615,9 @@ export class SubagentCoordinator {
     const found = this.agents.get(rec.agentId);
     if (!found) throw new Error(`Unknown subagent '${rec.agentId}'`);
     const registry = new ToolRegistry(found.spec.tools ?? []);
-    const outcome = await driveRun(
-      {
+    // The snapshot does not carry taint: restate it, or a tainted child resumes clean.
+    const resumeTainted = Boolean(rec.tainted) || this.tainted;
+    const resumeCtx: Parameters<typeof driveRun>[0] = {
         tenantId: this.tenantId,
         agentId: found.id,
         runId: childRunId,
@@ -616,6 +631,8 @@ export class SubagentCoordinator {
         defaultToolTimeoutMs: found.spec.defaultToolTimeoutMs,
         maxRunWallMs: found.spec.maxRunWallMs,
         onEvent: this.opts.onEvent,
+        triggerTrust: resumeTainted ? "untrusted_external" : "trusted",
+        tainted: resumeTainted,
         lineage: {
           groupId: this.groupId,
           parentRunId: this.parentRunId,
@@ -624,8 +641,10 @@ export class SubagentCoordinator {
           agentId: found.id,
         },
         now: this.nowFn,
-      },
-      {
+    };
+    let outcome: Awaited<ReturnType<typeof driveRun>>;
+    try {
+      outcome = await driveRun(resumeCtx, {
         mode: "resume",
         snapshot: rec.snapshot,
         input: {
@@ -636,8 +655,10 @@ export class SubagentCoordinator {
             decision,
           ),
         },
-      },
-    );
+      });
+    } finally {
+      if (resumeCtx.tainted) rec.tainted = true;
+    }
     if (outcome.status === "completed") {
       rec.status = "completed";
       rec.output = outcome.output ?? "";
@@ -860,6 +881,7 @@ export function createSubagentTools(coordinator: SubagentCoordinator): ToolDef[]
         contextMode: args.context_mode as SubagentContextMode | undefined,
         artifactRefs: Array.isArray(args.artifact_refs) ? args.artifact_refs.map(String) : undefined,
       });
+      if (coordinator.childrenTainted([String(res.child_run_id ?? "")])) ctx.markTainted?.();
       return JSON.stringify(res);
     },
   });
@@ -886,6 +908,7 @@ export function createSubagentTools(coordinator: SubagentCoordinator): ToolDef[]
         parentCallId: ctx.callId,
         runInBackground: Boolean(args.run_in_background),
       });
+      if (coordinator.childrenTainted([String(res.child_run_id ?? "")])) ctx.markTainted?.();
       return JSON.stringify(res);
     },
   });
@@ -902,10 +925,12 @@ export function createSubagentTools(coordinator: SubagentCoordinator): ToolDef[]
       required: ["run_ids"],
     },
     sideEffect: "read_only",
-    execute: async (args) => {
+    execute: async (args, ctx) => {
       const ids = Array.isArray(args.run_ids) ? args.run_ids.map(String) : [];
       const timeoutMs = typeof args.timeout_ms === "number" ? args.timeout_ms : undefined;
-      return JSON.stringify(await coordinator.waitChildren(ids, timeoutMs));
+      const res = await coordinator.waitChildren(ids, timeoutMs);
+      if (coordinator.childrenTainted(ids)) ctx.markTainted?.();
+      return JSON.stringify(res);
     },
   });
 

@@ -374,6 +374,8 @@ pub async fn run_agent(
     };
     let mut ctx = run_context(spec, registry, run_id, opts);
     if let Some(ref coord) = coordinator {
+        // One taint flag for the run and its sub-agents (INV-11).
+        ctx.taint_cell = Some(coord.taint_cell());
         let user_poll = ctx.poll_control.clone();
         let c1 = coord.clone();
         ctx.poll_control = Some(Arc::new(move || {
@@ -424,6 +426,7 @@ fn run_context(
         (None, None) => None,
     };
     DriveRunContext {
+        taint_cell: None,
         tenant_id: opts.tenant_id,
         agent_id: spec.id.clone(),
         run_id,

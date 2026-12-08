@@ -197,7 +197,7 @@ async fn untrusted_trigger_taints_from_first_turn() {
 }
 
 #[tokio::test]
-async fn calls_batched_with_the_fetch_run() {
+async fn write_batched_with_the_fetch_is_gated() {
     let f = fixture(
         vec![
             turn("", vec![call("f1", "fetch_page"), call("s1", "send_email")]),
@@ -208,8 +208,8 @@ async fn calls_batched_with_the_fetch_run() {
     let out = run_agent(&f.spec, "Fetch and send.", RunAgentOptions::default())
         .await
         .unwrap();
-    assert!(matches!(out, RunOutcome::Completed { .. }), "{out:?}");
-    assert_eq!(f.sends.load(Ordering::SeqCst), 1);
+    assert!(matches!(out, RunOutcome::Suspended { .. }), "{out:?}");
+    assert_eq!(f.sends.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

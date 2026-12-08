@@ -15,5 +15,5 @@ default = ["cl100k"]
 cl100k = ["ds-kernel/cl100k"]
 
 [dependencies]
-ds-kernel = { package = "deepstrike-kernel", path = "../ds-kernel", version = "0.3.2", default-features = false }
+ds-kernel = { package = "deepstrike-kernel", path = "../ds-kernel", version = "0.3.3", default-features = false }
 serde_json.workspace = true

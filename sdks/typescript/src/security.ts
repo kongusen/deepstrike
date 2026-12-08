@@ -110,6 +110,14 @@ export function createRuleRiskClassifier(opts: RuleRiskClassifierOptions = {}): 
       };
     }
 
+    if (input.sensitive && (input.tainted || input.triggerTrust === "untrusted_external")) {
+      return {
+        decision: "defer",
+        reason: "Sensitive read in a run that processed untrusted content requires approval",
+        riskHint: "tainted_sensitive_read",
+      };
+    }
+
     return { decision: "allow" };
   };
 }
@@ -312,7 +320,7 @@ export class McpStdioClient {
     const res = await this.request<Record<string, unknown>>("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "deepstrike-v3", version: "0.3.2" },
+      clientInfo: { name: "deepstrike-v3", version: "0.3.3" },
     });
     this.ensureStarted().stdin.write(
       `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} })}\n`,

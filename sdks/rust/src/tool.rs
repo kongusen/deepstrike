@@ -94,7 +94,20 @@ impl From<ToolError> for String {
 pub struct ToolContext {
     pub run_id: String,
     pub call_id: String,
+    /// The run's taint when the call started.
     pub tainted: bool,
+    /// The run's live taint flag; set it through [`ToolContext::mark_tainted`].
+    pub taint: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl ToolContext {
+    /// Report that this call's result carries untrusted content. The run is tainted from here on
+    /// (taint is monotonic), as it is after any `mcp_external` tool.
+    pub fn mark_tainted(&self) {
+        if let Some(ref t) = self.taint {
+            t.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 }
 
 pub type ToolExecFn = Arc<

@@ -13,6 +13,7 @@ import { formatToolError, formatToolOutputWithBlob, ToolRegistry } from "./tools
 import type {
   AuthorizedToolCall,
   ControlPoller,
+  HostControlCommand,
   KernelEffect,
   LeaseToken,
   LLMProvider,
@@ -169,35 +170,21 @@ function emit(ctx: DriveRunContext, event: RunEvent): void {
   }
 }
 
-/** Call ids a human approved in the resolution this driveRun resumed from; exempt from the taint guard. */
-const humanApprovedCalls = new WeakMap<DriveRunContext, Set<string>>();
-
-function approvedCallIds(input: unknown): Set<string> {
-  const ids = new Set<string>();
-  const res = (input as { resolution?: { kind?: string; decisions?: unknown } } | null)?.resolution;
-  if (res?.kind === "approval" && Array.isArray(res.decisions)) {
-    for (const d of res.decisions as Array<{ call_id?: unknown; approved?: unknown }>) {
-      if (d?.approved === true && typeof d.call_id === "string") ids.add(d.call_id);
-    }
-  }
-  return ids;
-}
-
 function taintGuardDefer(
   ctx: DriveRunContext,
   def: ToolDef,
   authCall: AuthorizedToolCall,
-  taintedAtBatchStart: boolean,
+  taintedForCall: boolean,
 ): ToolResultEnvelope | null {
   const callId = authCall.call.id;
   if ((ctx.taintGuard ?? "defer") === "off") return null;
-  if (!taintedAtBatchStart || def.taintGuardExempt) return null;
-  // An auto_or_defer policy already routes this call through the risk classifier, which sees
-  // the taint; the guard covers calls governance lets through unexamined.
-  if (authCall.requires_risk_check) return null;
+  if (!taintedForCall || def.taintGuardExempt) return null;
   const irreversible = def.sideEffect === "write_irreversible";
   if (!irreversible && !def.sensitive) return null;
-  if (humanApprovedCalls.get(ctx)?.has(callId)) return null;
+  // The guard is a floor under every governance verdict, auto_or_defer included: a risk
+  // classifier may tighten it but never loosen it. Only the kernel-marked dispatch of a call a
+  // human approved passes; a later call reusing that id does not.
+  if (authCall.human_approved) return null;
   return {
     kind: "defer_requested",
     call_id: callId,
@@ -212,6 +199,11 @@ function isTainted(ctx: DriveRunContext): boolean {
   return Boolean(ctx.tainted) || ctx.triggerTrust === "untrusted_external";
 }
 
+/** Folds an untrusted trigger into `ctx.tainted`, so every later read of the flag agrees. */
+function latchTaint(ctx: DriveRunContext): void {
+  if (isTainted(ctx)) ctx.tainted = true;
+}
+
 /**
  * Taint is monotonic (INV-11): a resumed run stays tainted even when the caller didn't pass
  * `triggerTrust`/`tainted` again. The suspension record kept the flag when the run parked.
@@ -223,12 +215,34 @@ async function restoreTaint(ctx: DriveRunContext, input: unknown): Promise<void>
   if (record?.tainted) ctx.tainted = true;
 }
 
+/** The kernel snapshot records taint (INV-11), so a resume needs no store to stay tainted. */
+function latchSnapshotTaint(ctx: DriveRunContext, snapshot: unknown): void {
+  if ((snapshot as { context?: { tainted?: boolean } } | null)?.context?.tainted) ctx.tainted = true;
+}
+
 export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode): Promise<RunOutcome> {
   const nowFn = ctx.now ?? Date.now;
   const wallDeadline =
     ctx.maxRunWallMs !== undefined ? Date.now() + Math.max(1, ctx.maxRunWallMs) : undefined;
   let kernel: RunKernelHandle;
   let step: StepOutput;
+  latchTaint(ctx);
+  // Forward the host's taint latch to the kernel before it records another turn, so findings
+  // carried from tainted turns are kept apart from the model's own conclusions.
+  // Its observations ride on the next step, so they are emitted after `run_started`.
+  let kernelTainted = false;
+  let taintObservations: StepOutput["observations"] = [];
+  const syncKernelTaint = (): void => {
+    if (kernelTainted || !isTainted(ctx)) return;
+    kernelTainted = true;
+    taintObservations = kernel.step({ type: "host_control", cmd: "mark_tainted" }, nowFn()).observations;
+  };
+  const withTaintObservations = (s: StepOutput): StepOutput => {
+    if (taintObservations.length === 0) return s;
+    const merged = { ...s, observations: [...taintObservations, ...s.observations] };
+    taintObservations = [];
+    return merged;
+  };
 
   if (startOrResume.mode === "start") {
     const config = await offloadConfigAttachments(startOrResume.config, ctx.tenantId, ctx.blobStore);
@@ -237,12 +251,15 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     step = started.initialStep;
   } else if (startOrResume.mode === "resume") {
     kernel = RunKernelHandle.restore(startOrResume.snapshot);
-    humanApprovedCalls.set(ctx, approvedCallIds(startOrResume.input));
+    latchSnapshotTaint(ctx, startOrResume.snapshot);
     await restoreTaint(ctx, startOrResume.input);
-    step = kernel.step(startOrResume.input, nowFn());
+    syncKernelTaint();
+    step = withTaintObservations(kernel.step(startOrResume.input, nowFn()));
   } else {
     kernel = RunKernelHandle.restore(startOrResume.snapshot);
-    step = kernel.outstandingEffects();
+    latchSnapshotTaint(ctx, startOrResume.snapshot);
+    syncKernelTaint();
+    step = withTaintObservations(kernel.outstandingEffects());
   }
 
   emit(ctx, {
@@ -357,7 +374,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
           if (pd && typeof pd.target_agent_id === "string" && pd.payload && typeof pd.payload === "object") {
             const payload: Record<string, unknown> = { ...pd.payload, reply_to_suspension_id: spec.suspension_id };
             const effectiveTainted =
-              Boolean(ctx.tainted) || Boolean(payload.tainted) || pd.trigger_trust === "untrusted_external";
+              isTainted(ctx) || Boolean(payload.tainted) || pd.trigger_trust === "untrusted_external";
             if (effectiveTainted) {
               payload.tainted = true;
             }
@@ -390,7 +407,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
           acked_inbox_ids: ctx.ackedInboxIds ?? [],
           approval_channel: ctx.approvalChannel ?? "approval_ui",
           ...(followUpEvents.length > 0 ? { follow_up_inbox_events: followUpEvents } : {}),
-          tainted: Boolean(ctx.tainted),
+          tainted: isTainted(ctx),
           now_ms: now,
         });
       }
@@ -430,7 +447,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
         tenant_id: ctx.tenantId,
         run_id: ctx.runId,
         agent_id: ctx.agentId,
-        tainted: Boolean(ctx.tainted),
+        tainted: isTainted(ctx),
         snapshot: kernel.snapshot(),
         lease: ctx.lease ?? null,
         now_ms: nowFn(),
@@ -458,7 +475,10 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
 
     if (ctx.pollControl) {
       const cmds = await ctx.pollControl({ runId: ctx.runId, turn: kernel.turn() });
-      for (const cmd of cmds ?? []) {
+      for (const rawCmd of cmds ?? []) {
+        // A notice carrying untrusted content taints the run before it enters the context.
+        const { tainted: cmdTainted, ...cmd } = rawCmd as HostControlCommand & { tainted?: boolean };
+        if (cmdTainted) ctx.tainted = true;
         const ctrlStep = kernel.step({ type: "host_control", ...cmd }, nowFn());
         for (const obs of ctrlStep.observations) {
           emit(ctx, { type: "kernel_observation", runId: ctx.runId, observation: obs, tsMs: nowFn() });
@@ -466,8 +486,9 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
       }
     }
 
+    syncKernelTaint();
     for (const input of raced.inputs) {
-      step = kernel.step(input, nowFn());
+      step = withTaintObservations(kernel.step(input, nowFn()));
     }
   }
 }
@@ -571,10 +592,15 @@ async function dispatchBlockingEffect(
   }
 
   if (effect.type === "execute_tools") {
-    // Taint is judged at batch start: calls in this batch were chosen before its results were seen.
+    // Taint is judged per batch: a run tainted at batch start taints every call, and an untrusted
+    // call taints the calls batched with it, whose results would share a context with its output.
     const taintedAtBatchStart = isTainted(ctx);
+    const untrusted = effect.calls.map((c) => ctx.tools.get(c.call.name)?.trustTier === "mcp_external");
+    const untrustedCount = untrusted.filter(Boolean).length;
     const results = await Promise.all(
-      effect.calls.map((c) => executeAuthorizedCall(c, ctx, nowFn, taintedAtBatchStart)),
+      effect.calls.map((c, i) =>
+        executeAuthorizedCall(c, ctx, nowFn, taintedAtBatchStart || untrustedCount - (untrusted[i] ? 1 : 0) > 0),
+      ),
     );
     return { type: "tool_results", effect_id: effectId, results };
   }
@@ -610,7 +636,7 @@ async function executeAuthorizedCall(
   authCall: AuthorizedToolCall,
   ctx: DriveRunContext,
   nowFn: () => number,
-  taintedAtBatchStart: boolean,
+  taintedForCall: boolean,
 ): Promise<ToolResultEnvelope> {
   const { call, requires_risk_check } = authCall;
 
@@ -625,7 +651,7 @@ async function executeAuthorizedCall(
     };
   }
 
-  const guarded = taintGuardDefer(ctx, def, authCall, taintedAtBatchStart);
+  const guarded = taintGuardDefer(ctx, def, authCall, taintedForCall);
   if (guarded) return guarded;
 
   // Fail-closed Auto-Mode RiskClassifier gate
@@ -645,11 +671,12 @@ async function executeAuthorizedCall(
         ctx.riskClassifier({
           runId: ctx.runId,
           triggerTrust: ctx.triggerTrust ?? "trusted",
-          tainted: Boolean(ctx.tainted),
+          tainted: isTainted(ctx),
           toolName: call.name,
           arguments: call.arguments,
           trustTier: def.trustTier,
           sideEffect: def.sideEffect,
+          sensitive: Boolean(def.sensitive),
         }),
       );
       const verdict = await Promise.race([
@@ -763,7 +790,10 @@ async function executeAuthorizedCall(
         runId: ctx.runId,
         callId: call.id,
         signal: merged.signal,
-        tainted: Boolean(ctx.tainted),
+        tainted: isTainted(ctx),
+        markTainted: () => {
+          ctx.tainted = true;
+        },
       }),
     );
     const raw =
@@ -955,7 +985,7 @@ async function executeResourceOp(
       return { op: "memory_content", call_id: op.call_id, content: JSON.stringify(hits) };
     }
     if (op.op === "propose_memory") {
-      if (ctx.tainted && !ctx.onMemoryProposal) {
+      if (isTainted(ctx) && !ctx.onMemoryProposal) {
         return {
           op: "memory_proposed",
           call_id: op.call_id,

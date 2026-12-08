@@ -17,9 +17,9 @@ sqlite = ["dep:ds-store-sqlite"]
 [dependencies]
 napi = { version = "2", default-features = false, features = ["napi6"] }
 napi-derive = "2"
-ds-kernel = { package = "deepstrike-kernel", path = "../ds-kernel", version = "0.3.2" }
-ds-runtime = { package = "deepstrike-runtime", path = "../ds-runtime", version = "0.3.2" }
-ds-store-sqlite = { package = "deepstrike-store-sqlite", path = "../ds-store-sqlite", version = "0.3.2", optional = true }
+ds-kernel = { package = "deepstrike-kernel", path = "../ds-kernel", version = "0.3.3" }
+ds-runtime = { package = "deepstrike-runtime", path = "../ds-runtime", version = "0.3.3" }
+ds-store-sqlite = { package = "deepstrike-store-sqlite", path = "../ds-store-sqlite", version = "0.3.3", optional = true }
 serde_json.workspace = true
 
 [build-dependencies]

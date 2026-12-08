@@ -244,7 +244,9 @@ class AlwaysOnWorker:
                     }
                 )
             else:
-                outcome, host_metadata = await self._execute_wakeup(batch, acked_ids, clock, ensure_lease_held)
+                outcome, host_metadata, run_tainted = await self._execute_wakeup(
+                    batch, acked_ids, clock, ensure_lease_held
+                )
                 if outcome["status"] == "suspended":
                     sk = outcome.get("suspension_kind") or {}
                     if sk.get("kind") == "child_runs" and self._on_child_runs_suspended is not None:
@@ -286,13 +288,16 @@ class AlwaysOnWorker:
                         }
                         if isinstance(reply_run, str) and reply_run:
                             reply_payload["run_id"] = reply_run
+                        if run_tainted:
+                            # A tainted peer's output is untrusted: the requester resumes tainted.
+                            reply_payload["tainted"] = True
                         follow_up_events.append(
                             {
                                 "tenant_id": self._tenant_id,
                                 "agent_id": reply_agent,
                                 "source": "agent",
                                 "kind": "suspension_resolved",
-                                "trigger_trust": "trusted",
+                                "trigger_trust": "untrusted_external" if run_tainted else "trusted",
                                 "dedupe_key": f"child_res:{reply_susp}",
                                 "priority": 90,
                                 "payload_json": reply_payload,
@@ -392,7 +397,7 @@ class AlwaysOnWorker:
         acked_ids: list[str],
         now_fn: Callable[[], int],
         ensure_active: Callable[[], None],
-    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, bool]:
         primary = batch["primary"]
         # Every attempt at this wakeup drives the same run. If an earlier attempt was interrupted
         # after checkpointing, continue from there: its calls keep their ids, so the effect
@@ -518,38 +523,37 @@ class AlwaysOnWorker:
         )
 
         try:
-            outcome = await drive_run(
-                DriveRunContext(
-                    tenant_id=self._tenant_id,
-                    agent_id=self._agent_id,
-                    run_id=plan["run_id"],
-                    provider=self._provider,
-                    tools=registry,
-                    store=self._store,
-                    blob_store=self._blob_store,
-                    risk_classifier=self._risk_classifier,
-                    risk_classifier_timeout_s=self._risk_classifier_timeout_s,
-                    taint_guard=self._taint_guard,
-                    default_tool_timeout_s=self._default_tool_timeout_s,
-                    max_run_wall_s=self._max_run_wall_s,
-                    on_event=self._on_event,
-                    trigger_trust=plan["trigger_trust"],
-                    tainted=bool(plan["tainted"]),
-                    lease=batch["lease"],
-                    acked_inbox_ids=acked_ids,
-                    approval_channel=self._approval_channel,
-                    inline_limit_bytes=self._inline_limit_bytes,
-                    now_fn=now_fn,
-                    ensure_active=ensure_active,
-                    cancel_event=self._cancel_event,
-                    poll_control=_merged_poll if (coordinator is not None or self._poll_control is not None) else None,
-                    on_memory_proposal=self._on_memory_proposal,
-                    lineage=lineage,
-                    on_prepared_request=coordinator.record_parent_request if coordinator is not None else None,
-                ),
-                **mode,
+            run_ctx = DriveRunContext(
+                tenant_id=self._tenant_id,
+                agent_id=self._agent_id,
+                run_id=plan["run_id"],
+                provider=self._provider,
+                tools=registry,
+                store=self._store,
+                blob_store=self._blob_store,
+                risk_classifier=self._risk_classifier,
+                risk_classifier_timeout_s=self._risk_classifier_timeout_s,
+                taint_guard=self._taint_guard,
+                default_tool_timeout_s=self._default_tool_timeout_s,
+                max_run_wall_s=self._max_run_wall_s,
+                on_event=self._on_event,
+                trigger_trust=plan["trigger_trust"],
+                tainted=bool(plan["tainted"]),
+                lease=batch["lease"],
+                acked_inbox_ids=acked_ids,
+                approval_channel=self._approval_channel,
+                inline_limit_bytes=self._inline_limit_bytes,
+                now_fn=now_fn,
+                ensure_active=ensure_active,
+                cancel_event=self._cancel_event,
+                poll_control=_merged_poll if (coordinator is not None or self._poll_control is not None) else None,
+                on_memory_proposal=self._on_memory_proposal,
+                lineage=lineage,
+                on_prepared_request=coordinator.record_parent_request if coordinator is not None else None,
             )
-            return outcome, host_metadata
+            outcome = await drive_run(run_ctx, **mode)
+            # drive_run latches taint on the context; a peer reply carries it back to the requester.
+            return outcome, host_metadata, bool(run_ctx.tainted)
         finally:
             if coordinator is not None:
                 coordinator.cancel_all("parent_finished")

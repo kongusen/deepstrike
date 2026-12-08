@@ -5,7 +5,7 @@ import hashlib
 import inspect
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from .attachments import (
@@ -61,8 +61,6 @@ class DriveRunContext:
     # Taint guard: with "defer" (default), once the run is tainted every write_irreversible or
     # sensitive tool call is suspended for human approval. "off" leaves gating to governance.
     taint_guard: str = "defer"
-    # Call ids a human approved in the resolution this drive_run resumed from (set internally).
-    human_approved_calls: set[str] = field(default_factory=set)
     lease: dict[str, Any] | None = None
     acked_inbox_ids: list[str] | None = None
     approval_channel: str = "approval_ui"
@@ -120,17 +118,25 @@ async def drive_run(
         else None
     )
 
+    # Fold an untrusted trigger into ``ctx.tainted`` so every later read of the flag agrees.
+    if _is_tainted(ctx):
+        ctx.tainted = True
+
+    taint_sync = _KernelTaintSync(ctx)
     if config is not None:
         config = await offload_config_attachments(config, ctx.tenant_id, ctx.blob_store)
         kernel, step = RunKernelHandle.start(config, ctx.now_fn())
     elif snapshot is not None and resume_input is not None:
         kernel = RunKernelHandle.restore(snapshot)
-        ctx.human_approved_calls = _approved_call_ids(resume_input)
+        _latch_snapshot_taint(ctx, snapshot)
         await _restore_taint(ctx, resume_input)
-        step = kernel.step(resume_input, ctx.now_fn())
+        taint_sync.sync(kernel)
+        step = taint_sync.merge(kernel.step(resume_input, ctx.now_fn()))
     elif checkpoint is not None:
         kernel = RunKernelHandle.restore(checkpoint)
-        step = kernel.outstanding_effects()
+        _latch_snapshot_taint(ctx, checkpoint)
+        taint_sync.sync(kernel)
+        step = taint_sync.merge(kernel.outstanding_effects())
     else:
         raise ValueError("must provide config, (snapshot + resume_input) or checkpoint")
 
@@ -333,7 +339,11 @@ async def drive_run(
             raw_cmds = ctx.poll_control({"run_id": ctx.run_id, "turn": kernel.turn()})
             if inspect.isawaitable(raw_cmds):
                 raw_cmds = await raw_cmds
-            for cmd in raw_cmds or []:
+            for raw_cmd in raw_cmds or []:
+                # A notice carrying untrusted content taints the run before it enters the context.
+                cmd = dict(raw_cmd)
+                if cmd.pop("tainted", False):
+                    ctx.tainted = True
                 ctrl_step = kernel.step({"type": "host_control", **cmd}, ctx.now_fn())
                 for obs in ctrl_step.get("observations") or []:
                     _emit(
@@ -341,8 +351,9 @@ async def drive_run(
                         {"type": "kernel_observation", "run_id": ctx.run_id, "observation": obs, "ts_ms": ctx.now_fn()},
                     )
 
+        taint_sync.sync(kernel)
         for inp in inputs:
-            step = kernel.step(inp, ctx.now_fn())
+            step = taint_sync.merge(kernel.step(inp, ctx.now_fn()))
 
 
 async def _await_with_interrupts(
@@ -434,9 +445,18 @@ async def _dispatch_blocking(effect_id: str, effect: dict[str, Any], ctx: DriveR
         )
         return {"type": "provider_turn", "effect_id": effect_id, "turn": turn}
     if etype == "execute_tools":
-        # Taint is judged at batch start: calls in this batch were chosen before its results were seen.
+        # Taint is judged per batch: a run tainted at batch start taints every call, and an untrusted
+        # call taints the calls batched with it, whose results would share a context with its output.
         tainted_at_start = _is_tainted(ctx)
-        results = await asyncio.gather(*(_execute_call(c, ctx, tainted_at_start) for c in effect["calls"]))
+        calls = effect["calls"]
+        untrusted = [_is_untrusted_call(c, ctx) for c in calls]
+        untrusted_count = sum(untrusted)
+        results = await asyncio.gather(
+            *(
+                _execute_call(c, ctx, tainted_at_start or untrusted_count - int(u) > 0)
+                for c, u in zip(calls, untrusted)
+            )
+        )
         return {"type": "tool_results", "effect_id": effect_id, "results": list(results)}
     if etype == "resource_op":
         cid = effect["call_id"]
@@ -464,19 +484,42 @@ async def _dispatch_blocking(effect_id: str, effect: dict[str, Any], ctx: DriveR
     raise RuntimeError(f"unexpected effect type: {etype}")
 
 
-def _approved_call_ids(resume_input: dict[str, Any] | None) -> set[str]:
-    res = (resume_input or {}).get("resolution") or {}
-    if res.get("kind") != "approval":
-        return set()
-    return {
-        d["call_id"]
-        for d in res.get("decisions") or []
-        if isinstance(d, dict) and d.get("approved") is True and isinstance(d.get("call_id"), str)
-    }
-
-
 def _is_tainted(ctx: DriveRunContext) -> bool:
     return bool(ctx.tainted) or ctx.trigger_trust == "untrusted_external"
+
+
+def _latch_snapshot_taint(ctx: DriveRunContext, snapshot: Any) -> None:
+    """The kernel snapshot records taint (INV-11), so a resume needs no store to stay tainted."""
+    context = snapshot.get("context") if isinstance(snapshot, dict) else None
+    if isinstance(context, dict) and context.get("tainted"):
+        ctx.tainted = True
+
+
+class _KernelTaintSync:
+    """Forwards the host's taint latch to the kernel before it records another turn.
+
+    The kernel then keeps findings carried from tainted turns apart from the model's own
+    conclusions. The resulting observations ride on the next step, after ``run_started``.
+    """
+
+    def __init__(self, ctx: DriveRunContext) -> None:
+        self._ctx = ctx
+        self._sent = False
+        self._observations: list[Any] = []
+
+    def sync(self, kernel: Any) -> None:
+        if self._sent or not _is_tainted(self._ctx):
+            return
+        self._sent = True
+        out = kernel.step({"type": "host_control", "cmd": "mark_tainted"}, self._ctx.now_fn())
+        self._observations = list(out.get("observations") or [])
+
+    def merge(self, step: dict[str, Any]) -> dict[str, Any]:
+        if not self._observations:
+            return step
+        merged = {**step, "observations": self._observations + list(step.get("observations") or [])}
+        self._observations = []
+        return merged
 
 
 async def _restore_taint(ctx: DriveRunContext, resume_input: Any) -> None:
@@ -497,14 +540,13 @@ def _taint_guard_defer(
     cid = auth_call["call"]["id"]
     if ctx.taint_guard == "off" or not tainted_at_start or getattr(tool_def, "taint_guard_exempt", False):
         return None
-    # An auto_or_defer policy already routes this call through the risk classifier, which sees
-    # the taint; the guard covers calls governance lets through unexamined.
-    if auth_call.get("requires_risk_check"):
-        return None
     irreversible = tool_def.side_effect == "write_irreversible"
     if not irreversible and not getattr(tool_def, "sensitive", False):
         return None
-    if cid in ctx.human_approved_calls:
+    # The guard is a floor under every governance verdict, auto_or_defer included: a risk
+    # classifier may tighten it but never loosen it. Only the kernel-marked dispatch of a call a
+    # human approved passes; a later call reusing that id does not.
+    if auth_call.get("human_approved"):
         return None
     name = tool_def.schema["name"]
     what = "has an irreversible effect" if irreversible else "reads sensitive data"
@@ -514,6 +556,11 @@ def _taint_guard_defer(
         "reason": f"Tool '{name}' {what} and this run has processed untrusted content; human approval required",
         "risk_hint": "tainted_irreversible_write" if irreversible else "tainted_sensitive_read",
     }
+
+
+def _is_untrusted_call(auth_call: dict[str, Any], ctx: DriveRunContext) -> bool:
+    tool_def = ctx.tools.get(auth_call["call"]["name"])
+    return tool_def is not None and tool_def.trust_tier == "mcp_external"
 
 
 async def _execute_call(
@@ -548,11 +595,12 @@ async def _execute_call(
             payload = {
                 "run_id": ctx.run_id,
                 "trigger_trust": ctx.trigger_trust,
-                "tainted": ctx.tainted,
+                "tainted": _is_tainted(ctx),
                 "tool_name": name,
                 "arguments": call["arguments"],
                 "trust_tier": tool_def.trust_tier,
                 "side_effect": tool_def.side_effect,
+                "sensitive": bool(getattr(tool_def, "sensitive", False)),
             }
             if inspect.iscoroutinefunction(ctx.risk_classifier):
                 verdict = await asyncio.wait_for(
@@ -670,7 +718,20 @@ async def _execute_call(
 
     timeout_s = tool_def.timeout_s if tool_def.timeout_s is not None else ctx.default_tool_timeout_s
     try:
-        coro = tool_def.fn(call["arguments"], {"run_id": ctx.run_id, "call_id": cid, "tainted": bool(ctx.tainted)})
+        def _mark_tainted() -> None:
+            ctx.tainted = True
+
+        coro = tool_def.fn(
+            call["arguments"],
+            {
+                "run_id": ctx.run_id,
+                "call_id": cid,
+                "tainted": _is_tainted(ctx),
+                # A tool whose result carries untrusted content (a tainted sub-agent's output)
+                # calls this so the taint reaches the calling run (INV-11).
+                "mark_tainted": _mark_tainted,
+            },
+        )
         if timeout_s is not None:
             raw = await asyncio.wait_for(coro, timeout=timeout_s)
         else:

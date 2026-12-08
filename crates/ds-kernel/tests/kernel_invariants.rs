@@ -427,6 +427,105 @@ fn approval_deferral_parks_siblings_and_survives_snapshot_restore() {
 }
 
 #[test]
+fn human_approval_marks_only_the_resumed_dispatch_and_survives_checkpoint() {
+    let (mut kernel, out1) = RunKernel::start(base_config(), 1_000).unwrap();
+    let p1 = first_provider_effect_id(&out1);
+    let out2 = kernel
+        .step(
+            KernelInput::ProviderTurn {
+                effect_id: p1,
+                turn: ProviderTurnResult {
+                    content: "email + search".into(),
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "c_email".into(),
+                            name: "send_email".into(),
+                            arguments: json!({ "x": "hi" }),
+                        },
+                        ToolCall {
+                            id: "c_search".into(),
+                            name: "search".into(),
+                            arguments: json!({ "x": "q" }),
+                        },
+                    ],
+                    usage: None,
+                    replay_envelope: None,
+                },
+            },
+            1_010,
+        )
+        .unwrap();
+    let susp_id = match &out2.effects[0].effect {
+        KernelEffect::Suspend(s) => s.suspension_id.clone(),
+        other => panic!("expected Suspend, got {other:?}"),
+    };
+    let out3 = kernel
+        .step(
+            KernelInput::SuspensionResolved {
+                suspension_id: susp_id,
+                resolution: SuspensionResolution::Approval {
+                    decisions: vec![ApprovalDecision {
+                        call_id: "c_email".into(),
+                        approved: true,
+                        responder: "bob".into(),
+                        reason: None,
+                    }],
+                    abort_turn_on_deny: false,
+                },
+            },
+            1_020,
+        )
+        .unwrap();
+    let flags = |out: &StepOutput| -> Vec<(String, bool)> {
+        out.effects
+            .iter()
+            .flat_map(|e| match &e.effect {
+                KernelEffect::ExecuteTools { calls } => calls
+                    .iter()
+                    .map(|c| (c.call.id.clone(), c.human_approved))
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect()
+    };
+    assert_eq!(
+        flags(&out3),
+        vec![("c_email".into(), true), ("c_search".into(), false)],
+        "only the call the human approved carries the flag; parked siblings do not"
+    );
+
+    // A checkpoint taken before the approved call ran re-issues the approval.
+    let json = serde_json::to_string(&kernel.snapshot()).unwrap();
+    let mut restored = RunKernel::restore(serde_json::from_str(&json).unwrap()).unwrap();
+    let reissued = restored.outstanding_effects().unwrap();
+    assert_eq!(reissued.effects, out3.effects);
+
+    // The approval is spent once the call settles: a later turn reusing the same call id
+    // is dispatched without it.
+    let next = settle_mixed_turn(&mut restored, &reissued);
+    let p2 = first_provider_effect_id(&next);
+    let out4 = restored
+        .step(
+            KernelInput::ProviderTurn {
+                effect_id: p2,
+                turn: ProviderTurnResult {
+                    content: "again".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "c_email".into(),
+                        name: "search".into(),
+                        arguments: json!({ "x": "reused id" }),
+                    }],
+                    usage: None,
+                    replay_envelope: None,
+                },
+            },
+            1_030,
+        )
+        .unwrap();
+    assert_eq!(flags(&out4), vec![("c_email".into(), false)]);
+}
+
+#[test]
 fn auto_or_defer_classifier_defers_and_preserves_risk_hint() {
     let mut cfg = base_config();
     cfg.governance.rules.push(PermissionRule {

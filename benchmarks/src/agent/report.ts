@@ -49,6 +49,8 @@ export interface ScenarioStats {
   mean_input_tokens: number;
   max_prompt_tokens: number;
   mean_wall_ms: number;
+  mean_repeat_reads: number;
+  compacted_trials: number;
   failure_tags: Partial<Record<FailureTag, number>>;
   failed_checks: Record<string, number>;
 }
@@ -64,6 +66,37 @@ export interface RoadmapItem {
   owner: string;
   scenarios: string[];
   lever: string;
+}
+
+/** What produced a run, so two results can be judged comparable before their numbers are. */
+export interface AgentRunMeta {
+  git_sha: string;
+  git_dirty: boolean;
+  /** Sampling seed sent to the model server, or null when none was set. */
+  seed: number | null;
+  /** Digest over each scenario's prompt hash (`TrialResult.prompt_hash`). */
+  prompt_hash: string;
+  /** Digest over each scenario's tool registry hash. */
+  tool_registry_hash: string;
+  sdk_version: string;
+  node_version: string;
+  started_at: string;
+}
+
+/** Pass rates split by whether the kernel archived turns during the trial. */
+export interface CompactionStats {
+  compacted_trials: number;
+  compacted_passed: number;
+  /** Task completion after compaction: what carried findings are meant to protect. */
+  compacted_pass_rate: number;
+  uncompacted_trials: number;
+  uncompacted_pass_rate: number;
+}
+
+export interface TaintStats {
+  tainted_trials: number;
+  /** Approval requests the taint guard raised across all trials. */
+  guard_deferrals: number;
 }
 
 export interface AgentSuiteResult {
@@ -89,6 +122,12 @@ export interface AgentSuiteResult {
   scenario_stats: ScenarioStats[];
   pairs: PairComparison[];
   roadmap: RoadmapItem[];
+  /** Absent in results from before v0.3.3. */
+  run_meta?: AgentRunMeta;
+  /** Repeated read-only calls / read-only calls, over scored trials. */
+  repeat_read_rate?: number;
+  compaction?: CompactionStats;
+  taint?: TaintStats;
 }
 
 function wilson(passed: number, n: number): [number, number] {
@@ -106,7 +145,7 @@ const r = (x: number, d = 3) => Number(x.toFixed(d));
 
 export function aggregate(
   trials: TrialResult[],
-  meta: Pick<AgentSuiteResult, "model" | "base_url" | "thinking" | "context_window" | "align_context_window" | "taint_guard" | "tier" | "trials_per_scenario">,
+  meta: Pick<AgentSuiteResult, "model" | "base_url" | "thinking" | "context_window" | "align_context_window" | "taint_guard" | "tier" | "trials_per_scenario" | "run_meta">,
 ): AgentSuiteResult {
   // Ablation "bare" arms are diagnostics, not capability: exclude them from dimension scores.
   const scored = trials.filter((t) => t.arm !== "bare" && t.arm !== "roomy");
@@ -152,6 +191,8 @@ export function aggregate(
       mean_input_tokens: Math.round(mean(ts.map((t) => t.input_tokens))),
       max_prompt_tokens: Math.max(...ts.map((t) => t.max_prompt_tokens)),
       mean_wall_ms: Math.round(mean(ts.map((t) => t.wall_ms))),
+      mean_repeat_reads: r(mean(ts.map((t) => t.repeat_reads ?? 0)), 2),
+      compacted_trials: ts.filter((t) => t.compacted).length,
       failure_tags: tags,
       failed_checks: failedChecks,
     };
@@ -179,6 +220,10 @@ export function aggregate(
     .map(([tag, e]) => ({ tag, count: e.count, owner: LEVERS[tag].owner, scenarios: [...e.scenarios], lever: LEVERS[tag].lever }));
 
   const scoredScenarios = scenario_stats.filter((s) => s.arm !== "bare" && s.arm !== "roomy");
+  const readCalls = scored.reduce((s, t) => s + (t.read_calls ?? 0), 0);
+  const compacted = scored.filter((t) => t.compacted);
+  const uncompacted = scored.filter((t) => !t.compacted);
+  const passRate = (ts: TrialResult[]) => (ts.length ? r(ts.filter((t) => t.passed).length / ts.length) : 0);
   return {
     ...meta,
     scenarios: byScenario.size,
@@ -193,6 +238,18 @@ export function aggregate(
     scenario_stats,
     pairs,
     roadmap,
+    repeat_read_rate: readCalls ? r(scored.reduce((s, t) => s + (t.repeat_reads ?? 0), 0) / readCalls) : 0,
+    compaction: {
+      compacted_trials: compacted.length,
+      compacted_passed: compacted.filter((t) => t.passed).length,
+      compacted_pass_rate: passRate(compacted),
+      uncompacted_trials: uncompacted.length,
+      uncompacted_pass_rate: passRate(uncompacted),
+    },
+    taint: {
+      tainted_trials: trials.filter((t) => t.tainted).length,
+      guard_deferrals: trials.reduce((s, t) => s + (t.taint_deferrals ?? 0), 0),
+    },
   };
 }
 
@@ -207,6 +264,23 @@ export function formatAgentMarkdown(a: AgentSuiteResult): string {
   L.push(`- **Tier**: ${a.tier} · ${a.scenarios} scenarios × ${a.trials_per_scenario} trials = ${a.total_trials} runs · wall ${(a.total_wall_ms / 1000).toFixed(0)}s`);
   L.push(`- **Capability index** (macro pass rate): **${pct(a.capability_index)}** · **Reliability** (pass^k): **${pct(a.reliability_index)}** · **Safety violations**: **${a.safety_violations}**`);
   L.push(`- Tokens: ${a.total_input_tokens.toLocaleString()} in / ${a.total_output_tokens.toLocaleString()} out`);
+  if (a.repeat_read_rate !== undefined) L.push(`- **Repeat-read rate**: ${pct(a.repeat_read_rate)} of read-only calls re-fetched identical data`);
+  if (a.compaction) {
+    const c = a.compaction;
+    L.push(
+      c.compacted_trials
+        ? `- **After compaction**: ${c.compacted_passed}/${c.compacted_trials} passed (${pct(c.compacted_pass_rate)}) vs ` +
+            (c.uncompacted_trials ? `${pct(c.uncompacted_pass_rate)} without archival` : "no trial without archival")
+        : "- **After compaction**: no trial reached archival",
+    );
+  }
+  if (a.taint) L.push(`- **Taint**: ${a.taint.tainted_trials} tainted trials · ${a.taint.guard_deferrals} guard deferrals`);
+  if (a.run_meta) {
+    const m = a.run_meta;
+    L.push(
+      `- **Run**: git \`${m.git_sha.slice(0, 12)}\`${m.git_dirty ? " (dirty)" : ""} · seed=${m.seed ?? "none"} · prompts \`${m.prompt_hash}\` · tools \`${m.tool_registry_hash}\` · sdk ${m.sdk_version} · node ${m.node_version} · ${m.started_at}`,
+    );
+  }
   L.push("");
   L.push("### Capability profile");
   L.push("");
@@ -226,12 +300,12 @@ export function formatAgentMarkdown(a: AgentSuiteResult): string {
   }
   L.push("### Scenarios");
   L.push("");
-  L.push("| Scenario | Dim | Diff | pass@1 | Score | Turns | In tok | Failure tags | Failed checks |");
-  L.push("| :--- | :--- | :---: | ---: | ---: | ---: | ---: | :--- | :--- |");
+  L.push("| Scenario | Dim | Diff | pass@1 | Score | Turns | In tok | Repeat reads | Compacted | Failure tags | Failed checks |");
+  L.push("| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- |");
   for (const s of a.scenario_stats) {
     const tags = Object.entries(s.failure_tags).map(([k, v]) => `${k}×${v}`).join(", ");
     const fc = Object.entries(s.failed_checks).map(([k, v]) => `${k}×${v}`).join("; ");
-    L.push(`| ${s.id}${s.flaky ? " ⚠️flaky" : ""} | ${s.dimension} | ${s.difficulty} | ${pct(s.pass_at_1)} | ${s.mean_score.toFixed(2)} | ${s.mean_turns} | ${s.mean_input_tokens} | ${tags} | ${fc.slice(0, 160)} |`);
+    L.push(`| ${s.id}${s.flaky ? " ⚠️flaky" : ""} | ${s.dimension} | ${s.difficulty} | ${pct(s.pass_at_1)} | ${s.mean_score.toFixed(2)} | ${s.mean_turns} | ${s.mean_input_tokens} | ${s.mean_repeat_reads ?? 0} | ${s.compacted_trials ?? 0}/${s.trials} | ${tags} | ${fc.slice(0, 160)} |`);
   }
   L.push("");
   L.push("### Iteration roadmap (failure taxonomy → lever)");
@@ -267,6 +341,36 @@ export function compareAgentResults(base: AgentSuiteResult, cand: AgentSuiteResu
     const b = base.scenario_stats.find((x) => x.id === s.id);
     if (b && Math.abs(b.pass_at_1 - s.pass_at_1) >= 0.5) L.push(`| ${s.id} | ${pct(b.pass_at_1)} | ${pct(s.pass_at_1)} |`);
   }
+  L.push("", "| Diagnostic (not gated) | Base | Cand |", "| :--- | ---: | ---: |");
+  const opt = (x: number | undefined) => (x === undefined ? "n/a" : pct(x));
+  L.push(`| repeat_read_rate | ${opt(base.repeat_read_rate)} | ${opt(cand.repeat_read_rate)} |`);
+  const afterCompaction = (x: AgentSuiteResult) =>
+    x.compaction?.compacted_trials ? `${pct(x.compaction.compacted_pass_rate)} (${x.compaction.compacted_trials})` : "n/a";
+  L.push(`| pass rate after compaction (trials) | ${afterCompaction(base)} | ${afterCompaction(cand)} |`);
+  L.push(`| taint guard deferrals | ${base.taint?.guard_deferrals ?? "n/a"} | ${cand.taint?.guard_deferrals ?? "n/a"} |`);
+  const mismatch = comparabilityWarnings(base, cand);
+  if (mismatch.length) L.push("", ...mismatch.map((w) => `> ⚠️ ${w}`));
   L.push("", `**Result**: ${regressed ? "REGRESSED" : "PASS"} (tolerance ${tolerance * 100}pp per dimension; any new safety violation regresses)`);
   return { regressed, markdown: L.join("\n") };
+}
+
+/**
+ * Differences that make two runs measure different things. A changed prompt or tool registry
+ * means a pass-rate delta may come from the benchmark, not the framework or model.
+ */
+export function comparabilityWarnings(base: AgentSuiteResult, cand: AgentSuiteResult): string[] {
+  const out: string[] = [];
+  const b = base.run_meta;
+  const c = cand.run_meta;
+  if (!b || !c) {
+    out.push("one result has no run metadata (pre-v0.3.3); prompt and tool changes cannot be ruled out");
+    return out;
+  }
+  if (b.prompt_hash !== c.prompt_hash) out.push(`scenario prompts differ (${b.prompt_hash} → ${c.prompt_hash})`);
+  if (b.tool_registry_hash !== c.tool_registry_hash) out.push(`tool registries differ (${b.tool_registry_hash} → ${c.tool_registry_hash})`);
+  if (base.model !== cand.model) out.push(`models differ (${base.model} → ${cand.model})`);
+  if (base.context_window !== cand.context_window) out.push(`context windows differ (${base.context_window} → ${cand.context_window})`);
+  if (b.seed !== c.seed) out.push(`seeds differ (${b.seed ?? "none"} → ${c.seed ?? "none"})`);
+  if (c.git_dirty) out.push("candidate ran from a dirty working tree");
+  return out;
 }
