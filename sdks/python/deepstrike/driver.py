@@ -122,16 +122,19 @@ async def drive_run(
     if _is_tainted(ctx):
         ctx.tainted = True
 
+    taint_sync = _KernelTaintSync(ctx)
     if config is not None:
         config = await offload_config_attachments(config, ctx.tenant_id, ctx.blob_store)
         kernel, step = RunKernelHandle.start(config, ctx.now_fn())
     elif snapshot is not None and resume_input is not None:
         kernel = RunKernelHandle.restore(snapshot)
         await _restore_taint(ctx, resume_input)
-        step = kernel.step(resume_input, ctx.now_fn())
+        taint_sync.sync(kernel)
+        step = taint_sync.merge(kernel.step(resume_input, ctx.now_fn()))
     elif checkpoint is not None:
         kernel = RunKernelHandle.restore(checkpoint)
-        step = kernel.outstanding_effects()
+        taint_sync.sync(kernel)
+        step = taint_sync.merge(kernel.outstanding_effects())
     else:
         raise ValueError("must provide config, (snapshot + resume_input) or checkpoint")
 
@@ -346,8 +349,9 @@ async def drive_run(
                         {"type": "kernel_observation", "run_id": ctx.run_id, "observation": obs, "ts_ms": ctx.now_fn()},
                     )
 
+        taint_sync.sync(kernel)
         for inp in inputs:
-            step = kernel.step(inp, ctx.now_fn())
+            step = taint_sync.merge(kernel.step(inp, ctx.now_fn()))
 
 
 async def _await_with_interrupts(
@@ -471,6 +475,33 @@ async def _dispatch_blocking(effect_id: str, effect: dict[str, Any], ctx: DriveR
 
 def _is_tainted(ctx: DriveRunContext) -> bool:
     return bool(ctx.tainted) or ctx.trigger_trust == "untrusted_external"
+
+
+class _KernelTaintSync:
+    """Forwards the host's taint latch to the kernel before it records another turn.
+
+    The kernel then keeps findings carried from tainted turns apart from the model's own
+    conclusions. The resulting observations ride on the next step, after ``run_started``.
+    """
+
+    def __init__(self, ctx: DriveRunContext) -> None:
+        self._ctx = ctx
+        self._sent = False
+        self._observations: list[Any] = []
+
+    def sync(self, kernel: Any) -> None:
+        if self._sent or not _is_tainted(self._ctx):
+            return
+        self._sent = True
+        out = kernel.step({"type": "host_control", "cmd": "mark_tainted"}, self._ctx.now_fn())
+        self._observations = list(out.get("observations") or [])
+
+    def merge(self, step: dict[str, Any]) -> dict[str, Any]:
+        if not self._observations:
+            return step
+        merged = {**step, "observations": self._observations + list(step.get("observations") or [])}
+        self._observations = []
+        return merged
 
 
 async def _restore_taint(ctx: DriveRunContext, resume_input: Any) -> None:

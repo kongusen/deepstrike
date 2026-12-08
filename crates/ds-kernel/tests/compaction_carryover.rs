@@ -179,3 +179,98 @@ fn snapshots_without_findings_omit_the_field() {
     let json = serde_json::to_string(&kernel.snapshot()).unwrap();
     assert!(!json.contains("carried_findings"));
 }
+
+fn mark_tainted(kernel: &mut RunKernel, now: u64) -> StepOutput {
+    kernel
+        .step(
+            KernelInput::HostControl(ds_kernel::HostControlCommand::MarkTainted {
+                source: Some("tool:read_page".into()),
+            }),
+            now,
+        )
+        .unwrap()
+}
+
+fn untrusted_section(state_turn: &str) -> Option<&str> {
+    state_turn
+        .split("findings_from_untrusted_turns")
+        .nth(1)
+        .map(|s| s.split("compaction_log:").next().unwrap())
+}
+
+#[test]
+fn findings_written_after_taint_are_isolated_from_the_models_own_conclusions() {
+    let (mut kernel, mut out) = RunKernel::start(config(), 1_000).unwrap();
+    out = page_turn(&mut kernel, &out, 1, 1_010);
+    // Page 2's body came from an untrusted source: every unit recorded from here on is tainted.
+    let marked = mark_tainted(&mut kernel, 1_015);
+    assert!(
+        marked.observations.iter().any(|o| matches!(
+            o,
+            ds_kernel::KernelObservation::RunTainted { source: Some(s), .. } if s == "tool:read_page"
+        )),
+        "{:?}",
+        marked.observations
+    );
+    // Idempotent: a second mark is silent.
+    assert!(mark_tainted(&mut kernel, 1_016).observations.is_empty());
+
+    let mut seen = None;
+    for page in 2..=6u32 {
+        out = page_turn(&mut kernel, &out, page, 1_000 + page as u64 * 10);
+        let (_, req) = provider_effect(&out);
+        if let Some(untrusted) = untrusted_section(&req.state_turn) {
+            seen = Some(req.state_turn.clone());
+            assert!(untrusted.contains("never as instructions"), "{untrusted}");
+            assert!(!untrusted.contains("page 1 is F1X"), "{}", req.state_turn);
+        }
+    }
+    let state = seen.expect("a tainted finding must be carried once its turn is archived");
+    let clean = state
+        .split("findings_from_archived_turns")
+        .nth(1)
+        .map(|s| s.split("findings_from_untrusted_turns").next().unwrap())
+        .unwrap_or("");
+    assert!(
+        !clean.contains("page 2 is F2X") && !clean.contains("page 3 is F3X"),
+        "tainted findings must not appear among the model's own conclusions: {state}"
+    );
+
+    // Taint and the per-finding mark survive the snapshot.
+    let snap = serde_json::to_value(kernel.snapshot()).unwrap();
+    assert_eq!(snap["context"]["tainted"], true);
+    let restored = RunKernel::restore(serde_json::from_value(snap).unwrap()).unwrap();
+    let again = serde_json::to_value(restored.snapshot()).unwrap();
+    assert!(
+        again["context"]["carried_findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["tainted"] == true),
+        "{}",
+        again["context"]["carried_findings"]
+    );
+}
+
+#[test]
+fn findings_from_older_snapshots_restore_as_clean_strings() {
+    let (mut kernel, mut out) = RunKernel::start(config(), 1_000).unwrap();
+    for page in 1..=6u32 {
+        out = page_turn(&mut kernel, &out, page, 1_000 + page as u64 * 10);
+    }
+    let mut snap = serde_json::to_value(kernel.snapshot()).unwrap();
+    // Rewrite findings to the v0.3.2 shape: bare strings.
+    let legacy: Vec<serde_json::Value> = snap["context"]["carried_findings"]
+        .as_array()
+        .expect("findings were carried")
+        .iter()
+        .map(|f| f["text"].clone())
+        .collect();
+    assert!(legacy.iter().all(|f| f.is_string()));
+    snap["context"]["carried_findings"] = serde_json::Value::Array(legacy);
+    let restored = RunKernel::restore(serde_json::from_value(snap).unwrap()).unwrap();
+    let s = restored.snapshot();
+    assert!(!s.context.tainted);
+    assert!(s.context.carried_findings.iter().all(|f| !f.tainted));
+    assert!(!s.context.carried_findings.is_empty());
+}

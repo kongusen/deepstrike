@@ -1368,3 +1368,72 @@ async fn count_tokens_effect_id_poll_control_and_memory_proposal_hooks() {
     );
     assert!(wevs.iter().any(|e| matches!(e, RunEvent::ResourceOpEnd { op, is_error: false, .. } if op == "propose_memory")));
 }
+
+#[tokio::test]
+async fn the_driver_reports_taint_to_the_kernel_after_run_started() {
+    let send = fn_tool(
+        "send_email",
+        "send_email",
+        json!({ "type": "object" }),
+        TrustTier::HostTrusted,
+        SideEffect::WriteIrreversible,
+        |_args, _ctx| async move { Ok("sent".to_string()) },
+    );
+    let spec = AgentSpec::new(
+        "taint-sync",
+        Arc::new(ReplayProvider::from_results([ProviderTurnResult {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "s1".into(),
+                name: "send_email".into(),
+                arguments: json!({}),
+            }],
+            usage: None,
+            replay_envelope: None,
+        }])),
+    )
+    .with_tools([send]);
+    let events = Arc::new(Mutex::new(Vec::<RunEvent>::new()));
+    let sink = events.clone();
+    let out = run_agent(
+        &spec,
+        "Reply to this email.",
+        RunAgentOptions {
+            trigger_trust: "untrusted_external".into(),
+            on_event: Some(Arc::new(move |ev| sink.lock().unwrap().push(ev))),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let snapshot = match out {
+        RunOutcome::Suspended { snapshot, .. } => snapshot,
+        other => panic!("expected the guard to suspend, got {other:?}"),
+    };
+    assert!(
+        snapshot.context.tainted,
+        "the kernel must know the run is tainted"
+    );
+
+    let kinds: Vec<String> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::RunStarted { .. } => Some("run_started".to_string()),
+            RunEvent::KernelObservation { observation, .. } => {
+                observation["kind"].as_str().map(str::to_string)
+            }
+            _ => None,
+        })
+        .collect();
+    let tainted_at: Vec<usize> = kinds
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| *k == "run_tainted")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(tainted_at.len(), 1, "{kinds:?}");
+    let started_at = kinds.iter().position(|k| k == "run_started").unwrap();
+    assert!(started_at < tainted_at[0], "{kinds:?}");
+}

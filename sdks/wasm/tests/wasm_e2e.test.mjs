@@ -541,6 +541,10 @@ test("WASM taint guard: a throwing mcp_external tool still taints; approvals do 
   assert.equal(out.status, "suspended", "the failed external call tainted the run");
   assert.equal(out.suspensionKind.requests[0].risk_hint, "tainted_irreversible_write");
   assert.equal(counts.send, 0);
+  // The driver reported the taint to the kernel, which keeps it in the snapshot.
+  const stored = suspensionStore.load(out.suspensionId);
+  const snap = typeof stored.snapshot === "string" ? JSON.parse(stored.snapshot) : stored.snapshot;
+  assert.equal(snap.context.tainted, true);
 
   const next = await agent.resumeApproval(out.suspensionId, { approved: true, responder: "alice" });
   assert.equal(counts.send, 1);
