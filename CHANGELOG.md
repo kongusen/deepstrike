@@ -6,6 +6,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-08
+
 Hardening of the 0.3.2 taint guard. Each item closes a way to run an irreversible or sensitive
 call in a tainted run without a human seeing it.
 

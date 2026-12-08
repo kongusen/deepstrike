@@ -1,6 +1,6 @@
 {
   "name": "@deepstrike/store-postgres",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Cloud Postgres + S3 and Database-Service RPC reference backends for DeepStrike v0.3",
   "type": "module",
   "main": "./dist/index.js",
@@ -17,7 +17,7 @@
     "README.md"
   ],
   "peerDependencies": {
-    "@deepstrike/sdk": "^0.3.2"
+    "@deepstrike/sdk": "^0.3.3"
   },
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
