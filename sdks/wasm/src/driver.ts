@@ -228,9 +228,9 @@ function wasmTaintGuardDefer(
   def: WasmToolDef,
   callId: string,
   humanApproved: boolean,
-  taintedAtBatchStart: boolean,
+  taintedForCall: boolean,
 ): Record<string, unknown> | null {
-  if ((ctx.taintGuard ?? "defer") === "off" || !taintedAtBatchStart || def.taintGuardExempt) return null;
+  if ((ctx.taintGuard ?? "defer") === "off" || !taintedForCall || def.taintGuardExempt) return null;
   const irreversible = def.sideEffect === "write_irreversible";
   if (!irreversible && !def.sensitive) return null;
   // A floor under every governance verdict, auto_or_defer included. Only the kernel-marked
@@ -446,10 +446,15 @@ export async function driveWasmRun(
                   requires_risk_check: boolean;
                   human_approved?: boolean;
                 }>) ?? [];
-              // Taint is judged at batch start: calls in this batch were chosen before its results were seen.
+              // Taint is judged per batch: a run tainted at batch start taints every call, and an
+              // untrusted call taints the calls batched with it, whose results would share a context
+              // with its output.
               const taintedAtBatchStart = isWasmTainted(ctx);
+              const untrusted = calls.map(({ call }) => toolMap.get(call.name)?.trustTier === "mcp_external");
+              const untrustedCount = untrusted.filter(Boolean).length;
               const results = await Promise.all(
-                calls.map(async ({ call, requires_risk_check, human_approved }) => {
+                calls.map(async ({ call, requires_risk_check, human_approved }, i) => {
+                  const taintedForCall = taintedAtBatchStart || untrustedCount - (untrusted[i] ? 1 : 0) > 0;
                   const def = toolMap.get(call.name);
                   if (!def) {
                     return {
@@ -460,7 +465,7 @@ export async function driveWasmRun(
                       error_kind: "recoverable",
                     };
                   }
-                  const guarded = wasmTaintGuardDefer(ctx, def, call.id, Boolean(human_approved), taintedAtBatchStart);
+                  const guarded = wasmTaintGuardDefer(ctx, def, call.id, Boolean(human_approved), taintedForCall);
                   if (guarded) return guarded;
                   if (requires_risk_check) {
                     if (!ctx.riskClassifier) {

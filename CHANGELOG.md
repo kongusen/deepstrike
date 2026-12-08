@@ -32,6 +32,12 @@ call in a tainted run without a human seeing it.
   context. Resuming a tainted child with `resumeChildApproval` keeps it tainted. A peer that
   finished tainted now replies as `untrusted_external` with `payload.tainted`, so the requester
   resumes tainted; it used to reply as `trusted`.
+- **Calls batched with an untrusted call are guarded (all SDKs).** Taint used to be judged
+  only at batch start, so a model that fetched an external page and read a secret in the same
+  turn ran the read ungated, and the secret entered a context that already held the untrusted
+  page (Suite 4 `S07` caught this on a real model). An irreversible or sensitive call now
+  defers when another call in its batch goes to an `mcp_external` tool; the untrusted call is
+  not gated by its own tier. Cost: one extra approval for such batches.
 - **WASM: a failing `mcp_external` tool taints the run**, as in the other SDKs. Its error text
   is untrusted content too; the WASM driver used to taint only on success.
 - **A resumed run stays tainted without a store (all SDKs).** The drivers now read taint from

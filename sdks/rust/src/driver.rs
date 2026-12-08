@@ -800,21 +800,36 @@ pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutc
                                 .is_some_and(|d| d.side_effect == SideEffect::ReadOnly)
                         });
                     let lt = &live_tainted;
-                    // Taint is judged at batch start: these calls were chosen before its results.
+                    // Taint is judged per batch: a run tainted at batch start taints every call,
+                    // and an untrusted call taints the calls batched with it, whose results would
+                    // share a context with its output.
                     let tainted_at_start =
                         lt.load(Ordering::SeqCst) || ctx.trigger_trust == "untrusted_external";
+                    let untrusted: Vec<bool> = calls
+                        .iter()
+                        .map(|c| {
+                            ctx.tools.get(&c.call.name).is_some_and(|d| {
+                                d.trust_tier == crate::tool::TrustTier::McpExternal
+                            })
+                        })
+                        .collect();
+                    let untrusted_count = untrusted.iter().filter(|u| **u).count();
+                    let tainted_for = move |i: usize| {
+                        tainted_at_start || untrusted_count - usize::from(untrusted[i]) > 0
+                    };
                     futs.push(Box::pin(async move {
                         let results = if all_read_only {
                             let tool_futs = calls
                                 .into_iter()
-                                .map(|c| execute_authorized_call(c, ctx, lt, tainted_at_start))
+                                .enumerate()
+                                .map(|(i, c)| execute_authorized_call(c, ctx, lt, tainted_for(i)))
                                 .collect();
                             join_all_try(tool_futs).await?
                         } else {
                             let mut results = Vec::with_capacity(calls.len());
-                            for c in calls {
+                            for (i, c) in calls.into_iter().enumerate() {
                                 results.push(
-                                    execute_authorized_call(c, ctx, lt, tainted_at_start).await?,
+                                    execute_authorized_call(c, ctx, lt, tainted_for(i)).await?,
                                 );
                             }
                             results

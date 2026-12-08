@@ -81,7 +81,7 @@ async def test_untrusted_trigger_taints_from_first_turn() -> None:
     assert counts["send"] == 0
 
 
-async def test_calls_batched_with_the_fetch_run() -> None:
+async def test_write_batched_with_the_fetch_is_gated() -> None:
     agent, counts = _fixture(
         [
             {
@@ -94,8 +94,8 @@ async def test_calls_batched_with_the_fetch_run() -> None:
             {"content": "Done."},
         ]
     )
-    assert (await run_agent(agent, "Fetch and send."))["status"] == "completed"
-    assert counts["send"] == 1
+    assert (await run_agent(agent, "Fetch and send."))["status"] == "suspended"
+    assert counts["send"] == 0
 
 
 async def test_taint_guard_off() -> None:

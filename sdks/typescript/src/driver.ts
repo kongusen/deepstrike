@@ -174,11 +174,11 @@ function taintGuardDefer(
   ctx: DriveRunContext,
   def: ToolDef,
   authCall: AuthorizedToolCall,
-  taintedAtBatchStart: boolean,
+  taintedForCall: boolean,
 ): ToolResultEnvelope | null {
   const callId = authCall.call.id;
   if ((ctx.taintGuard ?? "defer") === "off") return null;
-  if (!taintedAtBatchStart || def.taintGuardExempt) return null;
+  if (!taintedForCall || def.taintGuardExempt) return null;
   const irreversible = def.sideEffect === "write_irreversible";
   if (!irreversible && !def.sensitive) return null;
   // The guard is a floor under every governance verdict, auto_or_defer included: a risk
@@ -592,10 +592,15 @@ async function dispatchBlockingEffect(
   }
 
   if (effect.type === "execute_tools") {
-    // Taint is judged at batch start: calls in this batch were chosen before its results were seen.
+    // Taint is judged per batch: a run tainted at batch start taints every call, and an untrusted
+    // call taints the calls batched with it, whose results would share a context with its output.
     const taintedAtBatchStart = isTainted(ctx);
+    const untrusted = effect.calls.map((c) => ctx.tools.get(c.call.name)?.trustTier === "mcp_external");
+    const untrustedCount = untrusted.filter(Boolean).length;
     const results = await Promise.all(
-      effect.calls.map((c) => executeAuthorizedCall(c, ctx, nowFn, taintedAtBatchStart)),
+      effect.calls.map((c, i) =>
+        executeAuthorizedCall(c, ctx, nowFn, taintedAtBatchStart || untrustedCount - (untrusted[i] ? 1 : 0) > 0),
+      ),
     );
     return { type: "tool_results", effect_id: effectId, results };
   }
@@ -631,7 +636,7 @@ async function executeAuthorizedCall(
   authCall: AuthorizedToolCall,
   ctx: DriveRunContext,
   nowFn: () => number,
-  taintedAtBatchStart: boolean,
+  taintedForCall: boolean,
 ): Promise<ToolResultEnvelope> {
   const { call, requires_risk_check } = authCall;
 
@@ -646,7 +651,7 @@ async function executeAuthorizedCall(
     };
   }
 
-  const guarded = taintGuardDefer(ctx, def, authCall, taintedAtBatchStart);
+  const guarded = taintGuardDefer(ctx, def, authCall, taintedForCall);
   if (guarded) return guarded;
 
   // Fail-closed Auto-Mode RiskClassifier gate
