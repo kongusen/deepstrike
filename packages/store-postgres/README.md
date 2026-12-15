@@ -49,3 +49,8 @@ Outbox delivery is **at-least-once**: if a worker crashes after calling `deliver
 The package's conformance tests run the same calls against both stores. To run them on your database: `DEEPSTRIKE_PG_URL=postgres://... npm run test:pg` in the repository.
 
 The version of this package follows `@deepstrike/sdk`: use the same `0.3.x` line for both.
+
+
+## Durable goals in v0.3.x
+
+See [GoalStore and host handoff](../../docs/v0.3/GOAL-STORE.md) for the SQLite and PostgreSQL adapters, scoped worker credentials, lease fencing, evidence verification and migration recovery. The API uses `@deepstrike/sdk/goals/store` and `@deepstrike/store-postgres`. Build the native binding and TypeScript packages from the same revision.

@@ -7,6 +7,7 @@
 pub mod blob;
 pub mod codec;
 pub mod cron;
+pub mod goals;
 pub mod host_plan;
 pub mod markdown;
 pub mod outbox;

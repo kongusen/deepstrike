@@ -24,6 +24,10 @@ pub use driver::{
 pub use ds_kernel;
 pub use ds_kernel::{HostControlCommand, WaitMode, count_tokens};
 pub use ds_runtime;
+pub use ds_runtime::goals::{
+    self, Cycle as GoalCycle, GoalReplay, Projection as GoalProjection, Usage as GoalUsage,
+    replay_goal,
+};
 #[cfg(feature = "sqlite")]
 pub use ds_store_sqlite;
 pub use error::SdkError;

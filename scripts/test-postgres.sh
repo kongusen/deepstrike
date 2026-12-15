@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${DEEPSTRIKE_PG_URL:?set DEEPSTRIKE_PG_URL to a PostgreSQL database the tests may create schemas in}"
 
-node --test packages/store-postgres/tests/conformance.test.mjs
+node --test packages/store-postgres/tests/conformance.test.mjs packages/store-postgres/tests/goals.test.mjs
 
 NODE_OPTIONS="--import=$PWD/packages/store-postgres/tests/pg_swap.mjs" node --test \
   sdks/typescript/tests/e2e_always_on.test.mjs \

@@ -96,3 +96,8 @@ From the repository root:
 ```bash
 ./scripts/build-native.sh
 ```
+
+
+## Durable goals in v0.3.x
+
+See [GoalStore and host handoff](../../docs/v0.3/GOAL-STORE.md) for the SQLite and PostgreSQL adapters, scoped worker credentials, lease fencing, evidence verification and migration recovery. The API uses `@deepstrike/sdk/goals/store` and `@deepstrike/store-postgres`. Build the native binding and TypeScript packages from the same revision.

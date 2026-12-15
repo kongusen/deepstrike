@@ -1,0 +1,11 @@
+{
+  "name": "release-watch-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p ../../sdks/typescript && tsc -p .",
+    "demo": "npm run build && node dist/demo.js",
+    "test": "npm run build && node --test watch.test.mjs",
+    "watch": "node dist/cli.js"
+  }
+}

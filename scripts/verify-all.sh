@@ -31,26 +31,18 @@ cargo check -p ds-bindings-py --no-default-features --offline
 cargo check -p deepstrike-sdk --no-default-features --offline
 
 echo "Running Node, WASM, and extension package suites..."
-node --test \
-  sdks/typescript/tests/e2e_always_on.test.mjs \
-  sdks/typescript/tests/approval_resume.test.mjs \
-  sdks/typescript/tests/worker_safety.test.mjs \
-  sdks/typescript/tests/crash_recovery.test.mjs \
-  sdks/typescript/tests/host_scenarios.test.mjs \
-  sdks/typescript/tests/conversation_media.test.mjs \
-  sdks/typescript/tests/errors.test.mjs \
-  sdks/typescript/tests/subagents.test.mjs \
-  sdks/wasm/tests/wasm_e2e.test.mjs \
-  packages/egress-proxy/tests/egress_proxy.test.mjs \
-  packages/evals/tests/evals_and_redteam.test.mjs \
-  packages/store-postgres/tests/store_postgres.test.mjs \
-  packages/workgraph/tests/workgraph.test.mjs \
-  benchmarks/tests/benchmarks.test.mjs
+npm run test:node
+
+npm --prefix examples/release-acceptance test
+npm --prefix examples/aiprd-review test
+npm --prefix examples/release-watch test
+node --test examples/goal-core/replay.test.mjs
 
 if [[ -n "${DEEPSTRIKE_PG_URL:-}" ]]; then
   echo "Running the PostgreSQL store tests (DEEPSTRIKE_PG_URL is set)..."
   bash scripts/test-postgres.sh
 else
+  node --test packages/store-postgres/tests/goals.test.mjs
   echo "Skipping the PostgreSQL store tests (set DEEPSTRIKE_PG_URL to run them)."
 fi
 

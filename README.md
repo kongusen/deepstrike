@@ -1,5 +1,7 @@
 # DeepStrike
 
+[v1.0.0 vision and v0.3.x milestones (中文)](./VISION.md) · [Recoverable release acceptance example (中文)](./examples/release-acceptance/README.md) · [AIPRD spec review (中文)](./examples/aiprd-review/README.md) · [Goals API and replay (中文)](./docs/v0.3/GOALS.md)
+
 [中文](./README.zh-CN.md) · [Architecture](#architecture) · [Quick Start](#quick-start) · [SDKs & Packages](#four-target-sdks-and-packages) · [Benchmarks](./benchmarks/README.md) · [RFC Docs](./docs/v0.3/RFC-000-architecture-overview.md) · [Discord](https://discord.gg/cwS3RBYCv)
 
 ![DeepStrike's blue octopus holding a node in a context graph](./docs/assets/deepstrike-octopus-banner.png)
@@ -13,7 +15,7 @@
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT%20%2B%20Commercial-374151?style=for-the-badge&labelColor=111827"></a>
 </p>
 
-DeepStrike **v0.3.3** is a **dual-timescale Agent OS microkernel & durable Always-On runtime** powered by a single shared Rust core (`ds-kernel` + `ds-runtime`) and thin SDKs across **TypeScript**, **Python**, **Rust**, and **WebAssembly**.
+DeepStrike **v0.3.4** is a **dual-timescale Agent OS microkernel & durable Always-On runtime** powered by a single shared Rust core (`ds-kernel` + `ds-runtime`) and thin SDKs across **TypeScript**, **Python**, **Rust**, and **WebAssembly**.
 
 - **Axiom 1 — Dual-Timescale Separation (`Run ≠ Agent`)**: Short-lived bounded `Run`s execute in `ds-kernel` (seconds to minutes); long-lived Always-On `Agent`s sleep at **zero tokens** in `ds-runtime` and wake only on actionable events or schedules.
 - **Axiom 2 — Semantics to Model, Mechanics to Kernel, World to Host (`DEC-13`)**: The model writes `note`s, proposes `propose_memory`, and pulls detail via handles (`skill`, `memory_read`, `read_result`). The microkernel stays pure, deterministic, and I/O-free (`wasm32`-clean).

@@ -1,3 +1,20 @@
+/** Integer deltas from a completed attempt. Cost uses one application-defined currency per goal. */
+export type GoalUsage = { tokens: number; toolCalls: number; durationMs: number; costMicros: number };
+export type GoalCycle = { revision: number; round: number; observation: number };
+export interface GoalProjection<C extends string = string> extends Record<string, unknown> {
+  goalId: string;
+  version: number;
+  status: "waiting" | "blocked" | "awaiting_approval" | "accepted" | "cancelled" | "expired" | "budget_exhausted";
+  used: number;
+  usage?: GoalUsage;
+  cycle?: GoalCycle;
+  remaining: C[];
+  passed: Partial<Record<C, string>>;
+  inFlight: Partial<Record<C, number>>;
+  duplicates: number;
+  late: number;
+}
+
 export interface WasmExports extends WebAssembly.Exports {
   memory: WebAssembly.Memory;
   ds_alloc(len: number): number;
@@ -6,6 +23,8 @@ export interface WasmExports extends WebAssembly.Exports {
   ds_result_len(): number;
   ds_error_ptr(): number;
   ds_error_len(): number;
+  ds_advance_goal(ptr: number, len: number): number;
+  ds_replay_goal(ptr: number, len: number): number;
   ds_kernel_start(cfgPtr: number, cfgLen: number, nowMs: number): number;
   ds_kernel_restore(snapPtr: number, snapLen: number): number;
   ds_kernel_step(handle: number, inPtr: number, inLen: number, nowMs: number): number;
@@ -20,6 +39,22 @@ const decoder = new TextDecoder("utf-8");
 
 export class WasmKernelRuntime {
   constructor(private readonly exports: WasmExports) {}
+
+  replayGoal(ledger: unknown): GoalProjection {
+    const ok = this.withString(JSON.stringify(ledger, (_, value) => {
+      if (typeof value === "number" && !Number.isFinite(value)) throw new Error("invalid_input");
+      return value;
+    }), (p, n) => this.exports.ds_replay_goal(p, n));
+    if (!ok) throw new Error(this.readError());
+    return JSON.parse(this.readResult());
+  }
+
+  /** Only for a locked database checkpoint and newly admitted events. */
+  advanceGoalCheckpoint(ledger: unknown, checkpoint: unknown): GoalProjection {
+    const ok = this.withString(JSON.stringify([ledger, checkpoint]), (p, n) => this.exports.ds_advance_goal(p, n));
+    if (!ok) throw new Error(this.readError());
+    return JSON.parse(this.readResult());
+  }
 
   readResult(): string {
     const ptr = this.exports.ds_result_ptr();

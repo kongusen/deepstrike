@@ -1,6 +1,6 @@
 {
   "name": "@deepstrike/sdk",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "DeepStrike v0.3 ultra-thin TypeScript SDK over ds-kernel and ds-runtime",
   "type": "module",
   "main": "./dist/index.js",
@@ -9,6 +9,14 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./goals/store": {
+      "types": "./dist/goal_store.d.ts",
+      "default": "./dist/goal_store.js"
+    },
+    "./goals": {
+      "types": "./dist/goals.d.ts",
+      "default": "./dist/goals.js"
     }
   },
   "files": [
