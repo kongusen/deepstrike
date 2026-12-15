@@ -1,0 +1,245 @@
+[
+  {
+    "contract": {"schema":1,"goalId":"release:0.3.x","owner":"Lin","criteria":["artifacts","smoke","website"],"policy":{"requireApproval":false,"budget":4,"deadline":100}},
+    "pool": {
+      "a": {"id":"a","goalId":"release:0.3.x","version":1,"at":1,"action":{"type":"started","criterion":"artifacts","charge":1}},
+      "aOk": {"id":"aOk","goalId":"release:0.3.x","version":1,"at":2,"action":{"type":"checked","criterion":"artifacts","charge":1,"verdict":"pass","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+      "web": {"id":"web","goalId":"release:0.3.x","version":1,"at":3,"action":{"type":"started","criterion":"website","charge":2}},
+      "webOk": {"id":"webOk","goalId":"release:0.3.x","version":1,"at":4,"action":{"type":"checked","criterion":"website","charge":2,"verdict":"pass","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+      "smoke": {"id":"smoke","goalId":"release:0.3.x","version":1,"at":5,"action":{"type":"started","criterion":"smoke","charge":3}},
+      "smokeOk": {"id":"smokeOk","goalId":"release:0.3.x","version":1,"at":6,"action":{"type":"checked","criterion":"smoke","charge":3,"verdict":"pass","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}},
+      "retry": {"id":"retry","goalId":"release:0.3.x","version":1,"at":7,"action":{"type":"started","criterion":"website","charge":4}},
+      "retryOk": {"id":"retryOk","goalId":"release:0.3.x","version":1,"at":8,"action":{"type":"checked","criterion":"website","charge":4,"verdict":"pass","sha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}},
+      "timeout": {"id":"timeout","goalId":"release:0.3.x","version":1,"at":4,"action":{"type":"checked","criterion":"website","charge":2,"verdict":"unknown","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+      "failure": {"id":"failure","goalId":"release:0.3.x","version":1,"at":4,"action":{"type":"checked","criterion":"website","charge":2,"verdict":"fail","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+      "limit": {"id":"limit","goalId":"release:0.3.x","version":1,"at":8,"action":{"type":"checked","criterion":"website","charge":4,"verdict":"fail","sha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}},
+      "extra": {"id":"extra","goalId":"release:0.3.x","version":1,"at":9,"action":{"type":"started","criterion":"website","charge":5}},
+      "cancel": {"id":"cancel","goalId":"release:0.3.x","version":1,"at":4,"action":{"type":"cancelled"}},
+      "deadline": {"id":"deadline","goalId":"release:0.3.x","version":1,"at":100,"action":{"type":"checked","criterion":"website","charge":2,"verdict":"pass","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+      "expired": {"id":"expired","goalId":"release:0.3.x","version":1,"at":100,"action":{"type":"tick"}},
+      "stale": {"id":"stale","goalId":"release:0.3.x","version":1,"at":5,"action":{"type":"invalidated","criterion":"website","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+      "corrupt": {"id":"corrupt","goalId":"release:0.3.x","version":1,"at":2,"action":{"type":"checked","criterion":"artifacts","charge":1,"verdict":"pass","sha256":"invalid"}},
+      "conflict": {"id":"a","goalId":"release:0.3.x","version":1,"at":2,"action":{"type":"started","criterion":"artifacts","charge":1}},
+      "foreign": {"id":"a","goalId":"other","version":1,"at":1,"action":{"type":"started","criterion":"artifacts","charge":1}}
+    },
+    "cases": [
+      {
+        "name": "crash after reservation",
+        "order": ["a"],
+        "expect": {"goalId":"release:0.3.x","version":1,"status":"waiting","used":1,"remaining":["artifacts","smoke","website"],"passed":{},"inFlight":{"artifacts":1},"duplicates":0,"late":0}
+      },
+      {
+        "name": "duplicate start and delivery",
+        "order": ["a","a","aOk","aOk"],
+        "expect": {"goalId":"release:0.3.x","version":1,"status":"waiting","used":1,"remaining":["smoke","website"],"passed":{"artifacts":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"inFlight":{},"duplicates":2,"late":0}
+      },
+      {
+        "name": "last charge still running",
+        "order": ["a","aOk","web","timeout","smoke","smokeOk","retry"],
+        "expect": {"goalId":"release:0.3.x","version":1,"status":"waiting","used":4,"remaining":["website"],"passed":{"artifacts":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","smoke":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},"inFlight":{"website":4},"duplicates":0,"late":0}
+      },
+      {
+        "name": "recover timeout without repeating accepted checks",
+        "order": ["a","aOk","web","timeout","smoke","smokeOk","retry","retryOk"],
+        "expect": {"goalId":"release:0.3.x","version":1,"status":"accepted","used":4,"remaining":[],"passed":{"artifacts":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","smoke":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","website":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},"inFlight":{},"duplicates":0,"late":0}
+      },
+      {
+        "name": "fail then out of budget",
+        "order": ["a","aOk","web","failure","smoke","smokeOk","retry","limit"],
+        "expect": {"goalId":"release:0.3.x","version":1,"status":"budget_exhausted","used":4,"remaining":["website"],"passed":{"artifacts":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","smoke":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},"inFlight":{},"duplicates":0,"late":0}
+      },
+      {
+        "name": "expire only website evidence",
+        "order": ["a","aOk","web","webOk","stale"],
+        "expect": {"goalId":"release:0.3.x","version":1,"status":"waiting","used":2,"remaining":["smoke","website"],"passed":{"artifacts":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"inFlight":{},"duplicates":0,"late":0}
+      },
+      {
+        "name": "late result at exclusive deadline",
+        "order": ["a","aOk","web","deadline"],
+        "expect": {"goalId":"release:0.3.x","version":1,"status":"expired","used":2,"remaining":["smoke","website"],"passed":{"artifacts":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"inFlight":{},"duplicates":0,"late":1}
+      },
+      {
+        "name": "cancel during check then restart",
+        "order": ["a","aOk","web","cancel","webOk","expired"],
+        "expect": {"goalId":"release:0.3.x","version":1,"status":"cancelled","used":2,"remaining":["smoke","website"],"passed":{"artifacts":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"inFlight":{},"duplicates":0,"late":1}
+      },
+      {
+        "name": "accepted stays terminal",
+        "order": ["a","aOk","web","webOk","smoke","smokeOk","expired"],
+        "expect": {"goalId":"release:0.3.x","version":1,"status":"accepted","used":3,"remaining":[],"passed":{"artifacts":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","smoke":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","website":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"inFlight":{},"duplicates":0,"late":0}
+      },
+      {
+        "name": "dispatch after cancellation",
+        "order": ["a","cancel","web"],
+        "error": "closed_goal"
+      },
+      {
+        "name": "dispatch after acceptance",
+        "order": ["a","aOk","web","webOk","smoke","smokeOk","retry"],
+        "error": "closed_goal"
+      },
+      {
+        "name": "over budget",
+        "order": ["a","aOk","web","timeout","smoke","smokeOk","retry","limit","extra"],
+        "error": "invalid_start"
+      },
+      {
+        "name": "changed duplicate",
+        "order": ["a","conflict"],
+        "error": "event_conflict"
+      },
+      {
+        "name": "mixed goals",
+        "order": ["foreign"],
+        "error": "invalid_event"
+      },
+      {
+        "name": "unreserved result",
+        "order": ["aOk"],
+        "error": "invalid_result"
+      },
+      {
+        "name": "missing digest",
+        "order": ["a","corrupt"],
+        "error": "invalid_digest"
+      },
+      {
+        "name": "two results on one charge",
+        "order": ["a","aOk","web","timeout","webOk"],
+        "error": "invalid_result"
+      }
+    ]
+  },
+  {
+    "contract": {"schema":1,"goalId":"aiprd:评审","owner":"Lin","criteria":["structure","coverage"],"policy":{"requireApproval":true,"budget":4,"deadline":100}},
+    "pool": {
+      "s": {"id":"s","goalId":"aiprd:评审","version":1,"at":1,"action":{"type":"started","criterion":"structure","charge":1}},
+      "sOk": {"id":"sOk","goalId":"aiprd:评审","version":1,"at":2,"action":{"type":"checked","criterion":"structure","charge":1,"verdict":"pass","sha256":"1111111111111111111111111111111111111111111111111111111111111111"}},
+      "c": {"id":"c","goalId":"aiprd:评审","version":1,"at":3,"action":{"type":"started","criterion":"coverage","charge":2}},
+      "cOk": {"id":"cOk","goalId":"aiprd:评审","version":1,"at":4,"action":{"type":"checked","criterion":"coverage","charge":2,"verdict":"pass","sha256":"2222222222222222222222222222222222222222222222222222222222222222"}},
+      "handoff": {"id":"handoff","goalId":"aiprd:评审","version":1,"at":4,"action":{"type":"abandoned","criterion":"coverage","charge":2}},
+      "b": {"id":"b","goalId":"aiprd:评审","version":1,"at":5,"action":{"type":"started","criterion":"coverage","charge":3}},
+      "bOk": {"id":"bOk","goalId":"aiprd:评审","version":1,"at":6,"action":{"type":"checked","criterion":"coverage","charge":3,"verdict":"pass","sha256":"3333333333333333333333333333333333333333333333333333333333333333"}},
+      "sign": {"id":"sign","goalId":"aiprd:评审","version":1,"at":7,"action":{"type":"approved","actor":"Lin"}},
+      "wrong": {"id":"wrong","goalId":"aiprd:评审","version":1,"at":7,"action":{"type":"approved","actor":"worker"}},
+      "v2": {"id":"v2","goalId":"aiprd:评审","version":1,"at":8,"action":{"type":"revised","actor":"Lin","policy":{"requireApproval":true,"budget":4,"deadline":100}}},
+      "old": {"id":"old","goalId":"aiprd:评审","version":1,"at":15,"action":{"type":"approved","actor":"Lin"}},
+      "s2": {"id":"s2","goalId":"aiprd:评审","version":2,"at":9,"action":{"type":"started","criterion":"structure","charge":3}},
+      "s2Ok": {"id":"s2Ok","goalId":"aiprd:评审","version":2,"at":10,"action":{"type":"checked","criterion":"structure","charge":3,"verdict":"pass","sha256":"4444444444444444444444444444444444444444444444444444444444444444"}},
+      "c2": {"id":"c2","goalId":"aiprd:评审","version":2,"at":11,"action":{"type":"started","criterion":"coverage","charge":4}},
+      "c2Ok": {"id":"c2Ok","goalId":"aiprd:评审","version":2,"at":12,"action":{"type":"checked","criterion":"coverage","charge":4,"verdict":"pass","sha256":"5555555555555555555555555555555555555555555555555555555555555555"}},
+      "sign2": {"id":"sign2","goalId":"aiprd:评审","version":2,"at":16,"action":{"type":"approved","actor":"Lin"}},
+      "lateSign": {"id":"lateSign","goalId":"aiprd:评审","version":2,"at":100,"action":{"type":"approved","actor":"Lin"}},
+      "fake": {"id":"fake","goalId":"aiprd:评审","version":1,"at":8,"action":{"type":"revised","actor":"worker","policy":{"requireApproval":true,"budget":4,"deadline":100}}},
+      "oldStart": {"id":"oldStart","goalId":"aiprd:评审","version":1,"at":1,"action":{"type":"started","criterion":"structure","charge":1}},
+      "defect": {"id":"defect","goalId":"aiprd:评审","version":1,"at":4,"action":{"type":"checked","criterion":"coverage","charge":2,"verdict":"fail","sha256":"2222222222222222222222222222222222222222222222222222222222222222"}},
+      "stop": {"id":"stop","goalId":"aiprd:评审","version":1,"at":5,"action":{"type":"blocked"}}
+    },
+    "cases": [
+      {
+        "name": "machine alone cannot accept",
+        "order": ["s","sOk","c","cOk"],
+        "expect": {"goalId":"aiprd:评审","version":1,"status":"awaiting_approval","used":2,"remaining":[],"passed":{"structure":"1111111111111111111111111111111111111111111111111111111111111111","coverage":"2222222222222222222222222222222222222222222222222222222222222222"},"inFlight":{},"duplicates":0,"late":0}
+      },
+      {
+        "name": "late worker fenced by reassignment",
+        "order": ["s","sOk","c","handoff","b","bOk","sign","cOk"],
+        "expect": {"goalId":"aiprd:评审","version":1,"status":"accepted","used":3,"remaining":[],"passed":{"structure":"1111111111111111111111111111111111111111111111111111111111111111","coverage":"3333333333333333333333333333333333333333333333333333333333333333"},"inFlight":{},"duplicates":0,"late":1}
+      },
+      {
+        "name": "lease replaced before old result",
+        "order": ["s","sOk","c","b","cOk"],
+        "expect": {"goalId":"aiprd:评审","version":1,"status":"waiting","used":3,"remaining":["coverage"],"passed":{"structure":"1111111111111111111111111111111111111111111111111111111111111111"},"inFlight":{"coverage":3},"duplicates":0,"late":1}
+      },
+      {
+        "name": "revision discards approval",
+        "order": ["s","sOk","c","cOk","sign","v2"],
+        "expect": {"goalId":"aiprd:评审","version":2,"status":"waiting","used":2,"remaining":["structure","coverage"],"passed":{},"inFlight":{},"duplicates":0,"late":0}
+      },
+      {
+        "name": "previous draft evidence arrives after revision",
+        "order": ["s","sOk","c","v2","cOk"],
+        "expect": {"goalId":"aiprd:评审","version":2,"status":"waiting","used":2,"remaining":["structure","coverage"],"passed":{},"inFlight":{},"duplicates":0,"late":1}
+      },
+      {
+        "name": "old signature cannot close new draft",
+        "order": ["s","sOk","c","cOk","sign","v2","s2","s2Ok","c2","c2Ok","old"],
+        "expect": {"goalId":"aiprd:评审","version":2,"status":"awaiting_approval","used":4,"remaining":[],"passed":{"structure":"4444444444444444444444444444444444444444444444444444444444444444","coverage":"5555555555555555555555555555555555555555555555555555555555555555"},"inFlight":{},"duplicates":0,"late":1}
+      },
+      {
+        "name": "fresh signature and duplicate",
+        "order": ["s","sOk","c","cOk","sign","v2","s2","s2Ok","c2","c2Ok","sign2","sign2"],
+        "expect": {"goalId":"aiprd:评审","version":2,"status":"accepted","used":4,"remaining":[],"passed":{"structure":"4444444444444444444444444444444444444444444444444444444444444444","coverage":"5555555555555555555555555555555555555555555555555555555555555555"},"inFlight":{},"duplicates":1,"late":0}
+      },
+      {
+        "name": "signature exactly at deadline",
+        "order": ["s","sOk","c","cOk","sign","v2","s2","s2Ok","c2","c2Ok","lateSign"],
+        "expect": {"goalId":"aiprd:评审","version":2,"status":"expired","used":4,"remaining":[],"passed":{"structure":"4444444444444444444444444444444444444444444444444444444444444444","coverage":"5555555555555555555555555555555555555555555555555555555555555555"},"inFlight":{},"duplicates":0,"late":1}
+      },
+      {
+        "name": "premature approval",
+        "order": ["s","sign"],
+        "error": "invalid_approval"
+      },
+      {
+        "name": "wrong actor",
+        "order": ["s","sOk","c","cOk","wrong"],
+        "error": "invalid_approval"
+      },
+      {
+        "name": "worker cannot revise",
+        "order": ["s","fake"],
+        "error": "invalid_revision"
+      },
+      {
+        "name": "future version",
+        "order": ["s2"],
+        "error": "invalid_version"
+      },
+      {
+        "name": "old version cannot restart",
+        "order": ["s","sOk","c","cOk","v2","oldStart"],
+        "error": "stale_version"
+      },
+      {
+        "name": "defect waits for new draft",
+        "order": ["s","sOk","c","defect","stop"],
+        "expect": {"goalId":"aiprd:评审","version":1,"status":"blocked","used":2,"remaining":["coverage"],"passed":{"structure":"1111111111111111111111111111111111111111111111111111111111111111"},"inFlight":{},"duplicates":0,"late":0}
+      },
+      {
+        "name": "cannot retry a blocked criterion",
+        "order": ["s","sOk","c","defect","stop","b"],
+        "error": "blocked_goal"
+      },
+      {
+        "name": "revision clears block but charges persist",
+        "order": ["s","sOk","c","defect","stop","v2"],
+        "expect": {"goalId":"aiprd:评审","version":2,"status":"waiting","used":2,"remaining":["structure","coverage"],"passed":{},"inFlight":{},"duplicates":0,"late":0}
+      }
+    ]
+  },
+  {
+    "contract": {"schema":1,"goalId":"watch:docs","owner":"Lin","criteria":["page"],"policy":{"requireApproval":false,"budget":5}},
+    "pool": {
+      "start1": {"id":"start1","goalId":"watch:docs","version":1,"at":1,"action":{"type":"started","criterion":"page","charge":1}},
+      "ok1": {"id":"ok1","goalId":"watch:docs","version":1,"at":2,"action":{"type":"checked","criterion":"page","charge":1,"verdict":"pass","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","usage":{"tokens":4,"toolCalls":1,"durationMs":5,"costMicros":8}}},
+      "start2": {"id":"start2","goalId":"watch:docs","version":2,"at":3,"action":{"type":"started","criterion":"page","charge":2}},
+      "ok2": {"id":"ok2","goalId":"watch:docs","version":2,"at":4,"action":{"type":"checked","criterion":"page","charge":2,"verdict":"pass","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","usage":{"tokens":8,"toolCalls":2,"durationMs":10,"costMicros":16}}},
+      "update": {"id":"update","goalId":"watch:docs","version":1,"at":5,"action":{"type":"observed","actor":"Lin","newRound":false}},
+      "release": {"id":"release","goalId":"watch:docs","version":2,"at":6,"action":{"type":"observed","actor":"Lin","newRound":true}},
+      "edit": {"id":"edit","goalId":"watch:docs","version":3,"at":7,"action":{"type":"revised","actor":"Lin","policy":{"requireApproval":false,"budget":5}}},
+      "wrong": {"id":"wrong","goalId":"watch:docs","version":1,"at":8,"action":{"type":"observed","actor":"Mallory","newRound":true}},
+      "cancel": {"id":"cancel","goalId":"watch:docs","version":1,"at":9,"action":{"type":"cancelled"}},
+      "large": {"id":"large","goalId":"watch:docs","version":2,"at":10,"action":{"type":"checked","criterion":"page","charge":2,"verdict":"pass","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","usage":{"tokens":9007199254740991,"toolCalls":1,"durationMs":5,"costMicros":8}}}
+    },
+    "cases": [
+      {"name":"an observation clears evidence but retains usage","order":["start1","ok1","ok1","update"],"expect":{"goalId":"watch:docs","version":2,"status":"waiting","used":1,"usage":{"tokens":4,"toolCalls":1,"durationMs":5,"costMicros":8},"cycle":{"revision":1,"round":1,"observation":2},"remaining":["page"],"passed":{},"inFlight":{},"duplicates":1,"late":0}},
+      {"name":"a late observation costs resources but cannot accept","order":["start1","update","ok1"],"expect":{"goalId":"watch:docs","version":2,"status":"waiting","used":1,"usage":{"tokens":4,"toolCalls":1,"durationMs":5,"costMicros":8},"cycle":{"revision":1,"round":1,"observation":2},"remaining":["page"],"passed":{},"inFlight":{},"duplicates":0,"late":1}},
+      {"name":"round advances inside the same contract","order":["start1","ok1","update","start2","ok2","release"],"expect":{"goalId":"watch:docs","version":3,"status":"waiting","used":2,"usage":{"tokens":12,"toolCalls":3,"durationMs":15,"costMicros":24},"cycle":{"revision":1,"round":2,"observation":1},"remaining":["page"],"passed":{},"inFlight":{},"duplicates":0,"late":0}},
+      {"name":"revision resets round and keeps cumulative usage","order":["start1","ok1","update","start2","ok2","release","edit"],"expect":{"goalId":"watch:docs","version":4,"status":"waiting","used":2,"usage":{"tokens":12,"toolCalls":3,"durationMs":15,"costMicros":24},"cycle":{"revision":2,"round":1,"observation":1},"remaining":["page"],"passed":{},"inFlight":{},"duplicates":0,"late":0}},
+      {"name":"observations do not delegate authority","order":["wrong"],"error":"invalid_revision"},
+      {"name":"observation cannot restart a cancelled delegation","order":["cancel","update"],"error":"invalid_revision"},
+      {"name":"usage addition must fit all SDKs","order":["start1","ok1","update","start2","large"],"error":"usage_overflow"}
+    ]
+  }
+]

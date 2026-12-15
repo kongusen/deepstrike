@@ -4,6 +4,41 @@ use std::slice;
 
 use ds_kernel::{KernelInput, KernelSnapshot, RunConfig, RunKernel, RunPhase};
 
+// Compile just the deterministic projector, without native host dependencies
+// (storage, OS randomness and the default tokenizer) in either WASM build.
+#[path = "../../ds-runtime/src/goals.rs"]
+mod goals;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ds_replay_goal(ptr: *const u8, len: usize) -> u32 {
+    let result = unsafe { read_utf8(ptr, len) }
+        .and_then(|json| goals::replay_goal_json(&json).map_err(String::from));
+    goal_result(result)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ds_advance_goal(ptr: *const u8, len: usize) -> u32 {
+    let result = unsafe { read_utf8(ptr, len) }.and_then(|json| {
+        let (log, state) = serde_json::from_str(&json).map_err(|_| "invalid_input")?;
+        let projection = goals::advance_goal(&log, state)?;
+        serde_json::to_string(&projection).map_err(|_| "serialization_failed".to_owned())
+    });
+    goal_result(result)
+}
+
+fn goal_result(result: Result<String, String>) -> u32 {
+    STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        match result {
+            Ok(json) => {
+                state.set_result(json.into_bytes());
+                1
+            }
+            Err(error) => state.set_error(error),
+        }
+    })
+}
+
 struct WasmState {
     next_id: u32,
     kernels: HashMap<u32, RunKernel>,

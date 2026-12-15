@@ -6,6 +6,36 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-15
+
+Goals: optional, application-level goal contracts with verified evidence, a deterministic
+projection shared by every SDK, and a transactional ledger for trusted hosts. Nothing here is
+required: applications that do not import `@deepstrike/sdk/goals` keep their current cost.
+
+### Added
+
+- **Deterministic goal projection (`ds-runtime::goals`, all SDKs).** `replay_goal` folds a
+  trusted, ordered goal ledger into a projection (status, cumulative charge, passed criteria,
+  in-flight attempts, duplicates, late results). `advance_goal` continues a trusted checkpoint
+  with newly admitted events. Exposed in Node, WASM, Python (`replay_goal`) and Rust with
+  identical error codes. The shared replay fixtures grow from 33 to 40 cases.
+- **Continuous delegation lifecycle.** `revised` (contract amendment), `observed` with
+  `newRound` (a new delivery or a fresh observation of it) produce a `cycle`
+  `{ revision, round, observation }`. The fencing version still isolates stale results; budget and
+  recorded usage carry across rounds.
+- **Resource accounting.** A `checked` result may carry `usage` (tokens, tool calls, duration,
+  cost in micros). Usage accumulates in the projection, including for late results.
+- **`GoalStore` (`@deepstrike/sdk/goals/store`).** Hash-chained, tenant-scoped ledger with
+  owner keys, scoped grants, fenced leases, receipts for idempotent completion, one
+  irreversible effect per criterion and version, explicit audit, and resumable cross-store
+  migration. `SqliteGoalStore` in the SDK; `PostgresGoalStore` in `@deepstrike/store-postgres`.
+- **Incremental history.** `GoalStore.changes()` pages committed entries by cursor with chain
+  verification; reading current state never touches the history table.
+- **`GoalRuntime` (`@deepstrike/sdk/goals`).** Three optional host functions: `run` (execute an
+  admitted attempt with heartbeat and settle under fence), `sync` (consume a fixed committed
+  prefix), `notify` (enqueue an Outbox delivery with a stable logical ID).
+- **Examples.** `release-acceptance`, `aiprd-review`, `release-watch` and `goal-core`, run in CI.
+
 ## [0.3.3] - 2026-12-08
 
 Hardening of the 0.3.2 taint guard. Each item closes a way to run an irreversible or sensitive

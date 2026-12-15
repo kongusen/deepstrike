@@ -1,3 +1,4 @@
+import type { GoalReplay, GoalProjection } from "./goals.js";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,6 +35,8 @@ interface NativeBinding {
     open(rootDir: string): NativeBlobStoreRaw;
   };
   hostDeriveWakeupRunId(batchJson: string): string;
+  advanceGoal(logJson: string, stateJson: string): string;
+  replayGoal(inputJson: string): string;
   hostPlanWakeup(inputJson: string): string;
   hostPlanApproval(inputJson: string): string;
   hostMergeOutboxPolicy(partialJson: string | null): string;
@@ -229,6 +232,19 @@ export type WakeupPlan =
 /** The run a wakeup drives: stable across retries of the same inbox event. */
 export function hostDeriveWakeupRunId(batch: WakeupBatch): string {
   return loadNative().hostDeriveWakeupRunId(JSON.stringify(batch));
+}
+
+/** Store-internal continuation. A checkpoint must come from the locked store row. */
+export function advanceGoalCheckpoint(log: GoalReplay, state: GoalProjection): GoalProjection {
+  return JSON.parse(loadNative().advanceGoal(JSON.stringify(log), JSON.stringify(state)));
+}
+
+/** Fold already verified events in append order. This never dispatches work. */
+export function replayGoal<C extends string>(ledger: GoalReplay<C>): GoalProjection<C> {
+  return JSON.parse(loadNative().replayGoal(JSON.stringify(ledger, (_, value) => {
+    if (typeof value === "number" && !Number.isFinite(value)) throw new Error("invalid_input");
+    return value;
+  })));
 }
 
 export function hostPlanWakeup(input: {

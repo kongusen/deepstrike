@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol, TypedDict
 
 from . import _native
 
@@ -50,6 +50,41 @@ class RunKernelHandle:
 def host_derive_wakeup_run_id(batch: dict[str, Any]) -> str:
     """The run a wakeup drives: stable across retries of the same inbox event."""
     return str(_native.host_derive_wakeup_run_id(json.dumps(batch)))
+
+
+class GoalUsage(TypedDict):
+    tokens: int
+    toolCalls: int
+    durationMs: int
+    costMicros: int
+
+
+class GoalCycle(TypedDict):
+    revision: int
+    round: int
+    observation: int
+
+
+class _OptionalGoalFields(TypedDict, total=False):
+    usage: GoalUsage
+    cycle: GoalCycle
+
+
+class GoalProjection(_OptionalGoalFields):
+    goalId: str
+    version: int
+    status: Literal["waiting", "blocked", "awaiting_approval", "accepted", "cancelled", "expired", "budget_exhausted"]
+    used: int
+    remaining: list[str]
+    passed: dict[str, str]
+    inFlight: dict[str, int]
+    duplicates: int
+    late: int
+
+
+def replay_goal(ledger: dict[str, Any]) -> GoalProjection:
+    """Project a verified goal ledger without re-executing checks or reading the clock."""
+    return json.loads(_native.replay_goal(json.dumps(ledger, allow_nan=False)))
 
 
 def host_plan_wakeup(inp: dict[str, Any]) -> dict[str, Any]:

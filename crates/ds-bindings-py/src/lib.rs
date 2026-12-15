@@ -131,6 +131,11 @@ fn host_derive_wakeup_run_id(batch_json: &str) -> PyResult<String> {
 }
 
 #[pyfunction]
+fn replay_goal(input_json: &str) -> PyResult<String> {
+    ds_runtime::goals::replay_goal_json(input_json).map_err(to_py_err)
+}
+
+#[pyfunction]
 fn host_plan_wakeup(input_json: &str) -> PyResult<String> {
     let input: PlanWakeupInput = serde_json::from_str(input_json).map_err(to_py_err)?;
     let plan = plan_wakeup(input).map_err(to_py_err)?;
@@ -676,6 +681,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeRuntimeStore>()?;
     m.add_class::<NativeBlobStore>()?;
     m.add_function(wrap_pyfunction!(host_derive_wakeup_run_id, m)?)?;
+    m.add_function(wrap_pyfunction!(replay_goal, m)?)?;
     m.add_function(wrap_pyfunction!(host_plan_wakeup, m)?)?;
     m.add_function(wrap_pyfunction!(host_plan_approval, m)?)?;
     m.add_function(wrap_pyfunction!(host_merge_outbox_policy, m)?)?;

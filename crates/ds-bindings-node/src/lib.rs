@@ -208,6 +208,19 @@ pub fn host_derive_wakeup_run_id(batch_json: String) -> Result<String> {
 }
 
 #[napi]
+pub fn advance_goal(log_json: String, state_json: String) -> Result<String> {
+    let log = serde_json::from_str(&log_json).map_err(to_napi_err)?;
+    let checkpoint = serde_json::from_str(&state_json).map_err(to_napi_err)?;
+    let state = ds_runtime::goals::advance_goal(&log, checkpoint).map_err(to_napi_err)?;
+    serde_json::to_string(&state).map_err(to_napi_err)
+}
+
+#[napi]
+pub fn replay_goal(input_json: String) -> Result<String> {
+    ds_runtime::goals::replay_goal_json(&input_json).map_err(to_napi_err)
+}
+
+#[napi]
 pub fn host_plan_wakeup(input_json: String) -> Result<String> {
     let input: PlanWakeupInput = serde_json::from_str(&input_json).map_err(to_napi_err)?;
     let plan = plan_wakeup(input).map_err(to_napi_err)?;

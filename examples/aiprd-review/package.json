@@ -1,0 +1,10 @@
+{
+  "name": "aiprd-review-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p ../../sdks/typescript && tsc -p ../../packages/workgraph && tsc -p ../goal-core && tsc -p .",
+    "test": "npm run build && node --test review.test.mjs",
+    "review": "node dist/review.js"
+  }
+}
