@@ -110,7 +110,8 @@ for (const kind of kinds) {
     assert.equal(before.items[2].id, JSON.stringify([ref.goalId, 1, "sign_off", "goal"]));
 
     // A fresh process rebuilds the same queue, item for item.
-    assert.deepEqual(await restarted(kind, location, message), before);
+    const { head: _, ...queue } = before;
+    assert.deepEqual(await restarted(kind, location, message), queue);
 
     // Only decisions resolve items. Each disappears with its own resolution.
     await goals.approve(ref, owner, 1, Buffer.from("verified signature"));

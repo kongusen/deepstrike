@@ -6,10 +6,20 @@ import { isDeepStrictEqual } from "node:util";
 import { advanceGoalCheckpoint, replayGoal } from "./native.js";
 import type { AgentStore, BlobStore } from "./native.js";
 import { proofFor, readProof, transferBlob, validateManifest, type ExternalProof } from "./goal_blobs.js";
-import type { Evidence, Decision, GoalAction, GoalContract, GoalEvent, GoalPolicy, GoalProjection, GoalReplay, GoalUsage } from "./goals.js";
+import type { Evidence, Decision, GoalAction, GoalContract, GoalEvent, GoalPolicy, GoalProjection, GoalReplay, GoalUsage, Limits } from "./goals.js";
 
 export interface GoalRef { tenantId: string; goalId: string }
-export type StoredContract = GoalContract<unknown, string> & { requireApproval: boolean };
+/**
+ * `terms` is an optional application-defined JSON object recorded with every
+ * contract version (for example the confirmed terms of a mandate). `limits.interrupts`
+ * caps how many decisions `attend` may deliver as interrupts over the goal's life.
+ */
+export type StoredContract = GoalContract<unknown, string, Limits & { interrupts?: number }> & {
+  requireApproval: boolean;
+  terms?: Record<string, unknown>;
+};
+/** A run parked on a suspension. While parked, the lease neither expires nor admits results. */
+export interface ParkedRun { runId: string; suspensionId: string; usage?: GoalUsage }
 export interface GoalLease {
   host: string;
   version: number;
@@ -17,7 +27,9 @@ export interface GoalLease {
   charge: number;
   generation: string;
   expiresAt: number;
+  parked?: ParkedRun;
 }
+export type AttentionLevel = "interrupt" | "digest";
 type Grant = { grantSeq: number; host: string; digest: string; criteria: string[] };
 type Transfer = { to: string; fromSeq: number };
 type Head = {
@@ -28,6 +40,7 @@ type Head = {
   grants: Grant[];
   lease?: GoalLease;
   frozen?: Transfer;
+  attention?: { interrupts: number; digests: number };
   at: number;
   seq: number;
   hash: string;
@@ -45,6 +58,9 @@ type Entry = {
   destination?: string;
   blob?: ExternalProof;
   operation?: { tool: string; args: string };
+  run?: ParkedRun;
+  decision?: string;
+  level?: AttentionLevel;
 };
 /** Sequence is local to this goal. The digest also identifies the immutable fact after migration. */
 export type GoalChange = Entry & { seq: number; hash: string };
@@ -106,8 +122,10 @@ function validate(spec: StoredContract) {
   name(spec.checkerVersion);
   spec.criteria.forEach(name);
   if (spec.target == null || typeof spec.requireApproval !== "boolean") throw new Error("invalid_contract");
+  if (spec.terms !== undefined && (spec.terms === null || typeof spec.terms !== "object" || Array.isArray(spec.terms)))
+    throw new Error("invalid_terms");
   for (const [k, n] of Object.entries(spec.limits ?? {}))
-    if (!["budget", "deadline"].includes(k) || !Number.isSafeInteger(n) || n < 0)
+    if (!["budget", "deadline", "interrupts"].includes(k) || !Number.isSafeInteger(n) || n < 0)
       throw new Error("unsupported_limit");
 }
 function project(db: GoalConnection, ledger: GoalReplay, prior?: GoalProjection): GoalProjection {
@@ -130,19 +148,25 @@ function current(head: Head, version: number) {
 }
 function view(h: Head) {
   const { contract, projection, seq, lease, frozen } = h;
-  return { contract, projection, seq, lease, frozen, grants: h.grants.map(({ host, criteria, grantSeq }) => ({ host, criteria, grantSeq })) };
+  const attention = h.attention ?? { interrupts: 0, digests: 0 };
+  return { contract, projection, seq, lease, frozen, attention,
+    grants: h.grants.map(({ host, criteria, grantSeq }) => ({ host, criteria, grantSeq })) };
 }
+/** A lease that can still be lost to expiry. A parked lease waits for a decision instead. */
+const expired = (l: GoalLease | undefined, now: number) => !!l && !l.parked && now >= l.expiresAt;
 function expiry(h: Head, now: number, duration: number) {
   if (!Number.isSafeInteger(duration) || duration < 1 || !Number.isSafeInteger(now + duration))
     throw new Error("invalid_duration");
   return Math.min(now + duration, h.contract.limits?.deadline ?? Number.MAX_SAFE_INTEGER);
 }
-function fence(h: Head, key: string, lease: GoalLease, now: number) {
+function fence(h: Head, key: string, lease: GoalLease, now: number, parked = false) {
   current(h, lease.version);
   const grant = authorized(h, key);
   if (grant.host !== lease.host || !grant.criteria.includes(lease.criterion) ||
-      !h.lease || !isDeepStrictEqual(h.lease, lease) || now >= h.lease.expiresAt)
+      !h.lease || !isDeepStrictEqual(h.lease, lease) || (!parked && now >= h.lease.expiresAt))
     throw new Error("stale_lease");
+  if (!h.lease.parked !== !parked) throw new Error(parked ? "not_parked" : "lease_parked");
+  return grant;
 }
 function chain(ref: GoalRef, prev: string, seq: number, body: string) {
   return sha(JSON.stringify([...ids(ref), prev, seq, body]));
@@ -260,7 +284,7 @@ export class GoalStore {
           c.emit({ type: "tick" });
           delete h.lease;
           c.entry.kind = "expired";
-        } else if (h.lease && c.now >= h.lease.expiresAt) {
+        } else if (expired(h.lease, c.now)) {
           c.abandon();
           c.entry.kind = "lease_expired";
         }
@@ -311,7 +335,7 @@ export class GoalStore {
       const grant = authorized(h, key);
       if (!grant.criteria.includes(criterion)) throw new Error("out_of_scope");
       if (h.projection.status !== "waiting" || !h.projection.remaining.includes(criterion) ||
-          c.now >= (h.contract.limits?.deadline ?? Infinity) || (h.lease && c.now < h.lease.expiresAt)) return null;
+          c.now >= (h.contract.limits?.deadline ?? Infinity) || (h.lease && !expired(h.lease, c.now))) return null;
       if (h.lease) {
         c.abandon();
         c.entry.kind = "lease_expired";
@@ -333,6 +357,74 @@ export class GoalStore {
       l.expiresAt = Math.max(l.expiresAt, expiry(c.head, c.now, durationMs));
       Object.assign(c.entry, { kind: "renewed", host: l.host });
       return l;
+    });
+  }
+
+  /** Fails unless the lease is still current and unparked. Writes nothing. */
+  async check(ref: GoalRef, key: string, lease: GoalLease) {
+    await this.change(ref, c => { fence(c.head, key, lease, c.now); });
+  }
+
+  /**
+   * What a grant holder may see: the contract it works under, the progress
+   * and cumulative usage. Owner data (grants, attention, evidence) stays private.
+   */
+  async contractFor(ref: GoalRef, key: string) {
+    return this.change(ref, c => {
+      const h = c.head;
+      if (h.frozen) throw new Error("goal_moved");
+      authorized(h, key);
+      return { contract: copy(h.contract), projection: copy(h.projection), lease: h.lease && copy(h.lease) };
+    });
+  }
+
+  /**
+   * Park the lease while its run waits for a decision. The charge stays spent,
+   * no other host can claim, and revocation, stop, revision or deadline still end it.
+   */
+  async park(ref: GoalRef, key: string, lease: GoalLease, run: ParkedRun) {
+    const parked = copy({ runId: name(run.runId), suspensionId: name(run.suspensionId),
+      ...(run.usage ? { usage: run.usage } : {}) });
+    return this.change(ref, c => {
+      const grant = fence(c.head, key, lease, c.now);
+      c.head.lease = { ...c.head.lease!, parked };
+      Object.assign(c.entry, { kind: "parked", host: grant.host, run: parked });
+      return c.head.lease;
+    });
+  }
+
+  /** Resume a parked lease for another `durationMs`. Returns the fresh lease and the parked run. */
+  async unpark(ref: GoalRef, key: string, lease: GoalLease, durationMs: number) {
+    return this.change(ref, c => {
+      const grant = fence(c.head, key, lease, c.now, true);
+      const { parked, ...rest } = c.head.lease!;
+      c.head.lease = { ...rest, expiresAt: expiry(c.head, c.now, durationMs) };
+      Object.assign(c.entry, { kind: "unparked", host: grant.host, run: parked });
+      return { lease: c.head.lease, run: parked! };
+    });
+  }
+
+  /**
+   * Record that a decision reached the owner. Idempotent per decision ID. An
+   * interrupt beyond `limits.interrupts` is recorded and returned as a digest.
+   */
+  async attend(ref: GoalRef, key: string, decision: string, level: AttentionLevel) {
+    if (level !== "interrupt" && level !== "digest") throw new Error("invalid_level");
+    const receipt = sha(JSON.stringify(["attention", name(decision)]));
+    return this.change(ref, async c => {
+      const h = c.head;
+      owner(h, key);
+      if (h.frozen) throw new Error("goal_moved");
+      const [old] = await c.db.rows<Row>("SELECT body FROM ds_goal_log_v1 WHERE tenant=? AND goal=? AND receipt=?",
+        [...ids(c.ref), receipt]);
+      if (old) return { first: false, level: (JSON.parse(old.body) as Entry).level! };
+      const counts = h.attention ??= { interrupts: 0, digests: 0 };
+      const granted: AttentionLevel = level === "interrupt" &&
+        counts.interrupts < (h.contract.limits?.interrupts ?? Infinity) ? "interrupt" : "digest";
+      if (granted === "interrupt") counts.interrupts++;
+      else counts.digests++;
+      Object.assign(c.entry, { kind: "attention", receipt, decision, level: granted });
+      return { first: true, level: granted };
     });
   }
 
@@ -450,8 +542,14 @@ export class GoalStore {
     });
   }
 
-  revise(ref: GoalRef, key: string, version: number, target: unknown) {
-    return this.replaceTarget(ref, key, version, target, "revised");
+  /**
+   * New terms need fresh evidence. `amend` may also replace the recorded terms,
+   * limits and sign-off rule; cumulative charges and usage always carry over.
+   */
+  revise(ref: GoalRef, key: string, version: number, target: unknown, amend?: {
+    terms?: Record<string, unknown>; limits?: StoredContract["limits"]; requireApproval?: boolean;
+  }) {
+    return this.replaceTarget(ref, key, version, target, "revised", amend && copy(amend));
   }
 
   /** Fresh evidence required, unchanged authority, policy and cumulative charges. */
@@ -461,17 +559,21 @@ export class GoalStore {
   }
 
   private async replaceTarget(ref: GoalRef, key: string, version: number, target: unknown,
-    kind: "revised" | "round" | "observation") {
+    kind: "revised" | "round" | "observation", amend?: Parameters<GoalStore["revise"]>[4]) {
     const next = copy(target);
     return this.change(ref, c => {
       const h = c.head;
       owner(h, key);
       current(h, version);
       if (next == null) throw new Error("missing_target");
+      const contract: StoredContract = { ...h.contract, version: version + 1, target: next };
+      for (const field of ["terms", "limits", "requireApproval"] as const)
+        if (amend && Object.hasOwn(amend, field)) Object.assign(contract, { [field]: amend[field] });
+      validate(contract);
       c.emit(kind === "revised"
-        ? { type: "revised", actor: h.contract.owner, policy: policy(h.contract) }
+        ? { type: "revised", actor: h.contract.owner, policy: policy(contract) }
         : { type: "observed", actor: h.contract.owner, newRound: kind === "round" });
-      h.contract = { ...h.contract, version: version + 1, target: next };
+      h.contract = contract;
       h.grants = [];
       delete h.lease;
       c.entry.kind = kind;
@@ -485,10 +587,13 @@ export class GoalStore {
       owner(h, key);
       current(h, version);
       if (reason !== "blocked" && reason !== "cancelled") throw new Error("invalid_stop");
-      if (h.projection.status === reason) return;
+      if (h.projection.status === reason) return { dropped: undefined };
+      const dropped = h.lease;
       c.emit({ type: reason });
       delete h.lease;
       c.entry.kind = reason;
+      // The caller closes whatever ran under this lease (for example a parked run).
+      return { dropped };
     });
   }
 
@@ -734,6 +839,8 @@ async function history(db: GoalConnection, ref: GoalRef, h: Head, entries?: Entr
   let checkpoint: GoalProjection | undefined;
   for await (const page of pages(db.rows, ref, h.seq)) {
     const batch: GoalEvent[] = [];
+    // A page resumes under the policy in force where the previous one ended.
+    const atStart = current;
     for (const row of page) {
       if (chain(ref, prev, Number(row.seq), row.body) !== row.hash) throw new Error("corrupt_history");
       const entry: Entry = JSON.parse(row.body);
@@ -756,7 +863,7 @@ async function history(db: GoalConnection, ref: GoalRef, h: Head, entries?: Entr
     // Only the explicit audit API materializes the full event list.
     if (entries) events.push(...batch);
     else {
-      const log = input(first, batch);
+      const log = input(atStart ?? first, batch);
       checkpoint = project(db, log, checkpoint);
     }
   }

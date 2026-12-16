@@ -117,6 +117,8 @@ export interface RunAgentOptions {
   memoryIndex?: MemoryIndexEntry[];
   memoryWritesEnabled?: boolean;
   onPreparedRequest?: (req: PreparedRequest) => void;
+  /** Caps for this run. Each limit can only tighten the agent's own (`maxTurns`). */
+  budget?: RunConfig["budget"];
 }
 
 export interface AgentDefinition {
@@ -188,6 +190,18 @@ function runContext(
     onPreparedRequest: opts?.onPreparedRequest,
     now: nowMs !== undefined ? () => nowMs : Date.now,
   };
+}
+
+function runBudget(maxTurns: number | undefined, caps: RunConfig["budget"]): RunConfig["budget"] {
+  if (!caps) return maxTurns ? { max_turns: maxTurns } : undefined;
+  const min = (a?: number, b?: number) => (a === undefined ? b : b === undefined ? a : Math.min(a, b));
+  const budget = { max_turns: min(maxTurns || undefined, caps.max_turns), max_tokens: caps.max_tokens,
+    max_wall_clock_ms: caps.max_wall_clock_ms };
+  for (const [k, v] of Object.entries(budget)) {
+    if (v === undefined) delete budget[k as keyof typeof budget];
+    else if (!Number.isSafeInteger(v) || v < 1) throw new Error("invalid_budget");
+  }
+  return budget;
 }
 
 /**
@@ -262,7 +276,7 @@ export async function runAgent(
     skills: spec.skills ?? [],
     tools: registry.schemas(),
     governance: spec.governance,
-    budget: spec.maxTurns ? { max_turns: spec.maxTurns } : undefined,
+    budget: runBudget(spec.maxTurns, opts?.budget),
   };
   try {
     return await driveRun(ctx, { mode: "start", config });

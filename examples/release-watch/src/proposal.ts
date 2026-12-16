@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { draft, type MandateTerms } from "@deepstrike/sdk/mandate";
 
 export interface Answers {
   owner?: string;
@@ -6,13 +6,15 @@ export interface Answers {
   approval?: "manual" | "automatic";
   scope?: "bilingual-install";
   ordering?: "fixed" | "history";
+  /** `issue`: on a lagging page the agent may propose an issue, filed only after the owner approves it. */
+  report?: "none" | "issue";
 }
 
 // One deliberately narrow, offline template. Only the explicitly confirmed
 // fields below can affect execution. The original sentence is never executed.
-export function propose(intent: string, answers: Answers = {}) {
+export function propose(intent: string, answers: Answers = {}): { questions: string[]; contract?: Contract; fingerprint?: string } {
   const questions: string[] = [];
-  const { owner, budget, approval, ordering = "history" } = answers;
+  const { owner, budget, approval, ordering = "history", report = "none" } = answers;
   if (typeof intent !== "string") return { questions: ["请提供一句委托。"] };
   if (answers.scope !== undefined && answers.scope !== "bilingual-install")
     questions.push("仅支持 bilingual-install 范围。");
@@ -28,19 +30,54 @@ export function propose(intent: string, answers: Answers = {}) {
   if (!Number.isSafeInteger(budget) || budget! < 2) questions.push("整个委托最多核对多少页？至少两页。");
   if (approval !== "automatic" && approval !== "manual") questions.push("双语均通过后自动验收，还是逐轮由负责人签收？");
   if (ordering !== "history" && ordering !== "fixed") questions.push("检查顺序应为 history 或 fixed。");
+  if (report !== "none" && report !== "issue") questions.push("发现问题时 report 应为 none 或 issue。");
   if (questions.length) return { questions };
-  const contract = {
-    intent, owner: owner!.trim(), budget: budget!, approval: approval!, ordering,
-    scope: "bilingual-install" as const, authority: "read-only",
+  const contract: Contract = {
+    intent, owner: owner!.trim(), budget: budget!, approval: approval!, ordering, report,
+    scope: "bilingual-install" as const,
+    authority: report === "issue" ? "read-only; each issue needs the owner's approval" : "read-only",
     trigger: "每个发布或页面更新快照", acceptance: "中英文安装页声明版本均与目标 tag 一致",
     checkerVersion: "install-versions/1",
   };
-  const fingerprint = createHash("sha256").update(JSON.stringify(contract)).digest("hex");
+  // The owner confirms the digest of the exact mandate terms recorded in the ledger.
+  const fingerprint = draft(mandateTerms(contract)).digest;
   return { questions, contract, fingerprint };
 }
 
+/** The mandate the confirmed contract grants. Unlisted tools, such as deploy, stay denied. */
+export function mandateTerms(c: Contract): MandateTerms {
+  const { intent, owner, budget, approval, checkerVersion, ...app } = c;
+  return {
+    intent, owner, criteria: ["en", "zh"], checkerVersion,
+    signOff: approval,
+    authority: { tools: c.report === "issue" ? { read_page: "allow", open_issue: "defer" } : { read_page: "allow" },
+      maxSideEffect: c.report === "issue" ? "write_irreversible" : "read_only" },
+    budget: { attempts: budget },
+    app,
+  };
+}
+
+export function contractOf(terms: MandateTerms): Contract {
+  const app = terms.app as Omit<Contract, "intent" | "owner" | "budget" | "approval" | "checkerVersion">;
+  return { intent: terms.intent, owner: terms.owner, budget: terms.budget.attempts, approval: terms.signOff,
+    ordering: app.ordering, report: app.report, scope: app.scope, authority: app.authority, trigger: app.trigger,
+    acceptance: app.acceptance, checkerVersion: terms.checkerVersion };
+}
+
 export type Proposal = ReturnType<typeof propose>;
-export type Contract = NonNullable<Proposal["contract"]>;
+export interface Contract {
+  intent: string;
+  owner: string;
+  budget: number;
+  approval: "manual" | "automatic";
+  ordering: "fixed" | "history";
+  report: "none" | "issue";
+  scope: "bilingual-install";
+  authority: string;
+  trigger: string;
+  acceptance: string;
+  checkerVersion: string;
+}
 
 export function confirmed(draft: Proposal, fingerprint: string): Contract {
   if (!draft.contract || draft.questions.length) throw new Error("clarification_required");
