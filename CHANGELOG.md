@@ -30,12 +30,26 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - GoalStore: optional contract `terms`, `limits.interrupts`, `revise(..., amend)` to replace
   terms, limits and sign-off rule, `contractFor` and `check` for grant holders, `park`/`unpark`,
   `attend`, and `stop` returning the dropped lease. `read` reports `attention` counts.
+- **Mandate spend and ladder.** `authority.spend` caps one call of a priced tool; `dispatch` and
+  `resume` take the host's `price(tool, args)` and check every priced call against that cap and
+  the cumulative `budget.costMicros` before it runs (`unbudgeted_spend`, `exceeds_spend_cap`,
+  `budget_exhausted:costMicros`, `invalid_price`). Executed spend is recorded as `costMicros`
+  with the verdict. `ladder` holds pre-confirmed widenings; `climb` applies, in order, every rung
+  whose thresholds the host's metrics meet, and `advance` records the result as a revision.
+- **X account example (`examples/x-account`).** "开局一把弓": an agent grows a simulated X
+  account from zero under a mandate that starts with reading, posting and replying, and unlocks
+  paid promotion at 100 and 500 followers. Planted instructions in mentions are refused or sent
+  to the owner, and the ledger's recorded spend equals the platform's charges. Runs offline with a
+  scripted model, or with a real one via `DS_API_KEY`/`DS_MODEL`.
 - `RunAgentOptions.budget`: per-run caps that can only tighten the agent's own.
 - Release Watch runs every check as an agent dispatched under its mandate, keeps the owner key
   and confirmed terms in `owner.json` (0600), rebuilds `watch.sqlite` from the ledger, and can
   propose an issue for a lagging page that is filed only after the owner approves (`decide`).
 
 ### Fixed
+
+- Mandate token cap: a new dispatch computed its `max_tokens` from the full `budget.tokens`,
+  ignoring usage already recorded by earlier runs.
 
 - GoalStore paged replay (used by `moveTo`) resumed every page under the first contract's
   policy. A revision that raised the budget made later pages fail with `invalid_start`.

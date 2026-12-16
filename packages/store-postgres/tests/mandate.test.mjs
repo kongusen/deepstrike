@@ -307,6 +307,93 @@ test("M-08: a model emitting random proposals causes no transition outside rules
   assert.ok(outcomes.settled > 0 && outcomes.parked > 0, JSON.stringify(outcomes));
 });
 
+const shop = {
+  intent: "用 $10 推广，单笔不超过 $4", owner: "Lin", criteria: ["sold"], checkerVersion: "shop-v1", signOff: "automatic",
+  authority: { tools: { buy_ad: "allow", gift: "allow" }, spend: { buy_ad: 4_000_000 } },
+  budget: { attempts: 5, costMicros: 10_000_000 },
+  ladder: [
+    { name: "first", when: { sales: 1 }, grant: { tools: { refund: "defer" }, budget: { costMicros: 30_000_000 } } },
+    { name: "second", when: { sales: 10, rating: 4 }, grant: { spend: { buy_ad: 8_000_000 } } },
+  ],
+};
+
+test("ladder: climbs in order, stops at the first unmet rung, and is part of the confirmed terms", async t => {
+  assert.notEqual(Mandate.draft(shop).digest, Mandate.draft({ ...shop, ladder: shop.ladder.slice(0, 1) }).digest);
+  assert.throws(() => Mandate.draft({ ...shop, rung: 1, ladder: undefined }), /invalid_ladder/);
+  assert.throws(() => Mandate.draft({ ...shop, rung: 3 }), /invalid_ladder/);
+  assert.throws(() => Mandate.draft({ ...shop, ladder: [{ name: "x", when: {}, grant: {} }] }), /invalid_ladder/);
+  assert.throws(() => Mandate.draft({ ...shop, ladder: [{ name: "x", when: { a: 1 }, grant: { tools: { t: "deny" } } }] }), /invalid_ladder/);
+  assert.throws(() => Mandate.draft({ ...shop, authority: { ...shop.authority, spend: { buy_ad: 0 } } }), /invalid_authority/);
+  assert.throws(() => Mandate.climb(shop, { sales: Number.NaN }), /invalid_metrics/);
+
+  assert.deepEqual(Mandate.climb(shop, {}).reached, []);
+  // The second rung needs both metrics; the first is met alone.
+  const one = Mandate.climb(shop, { sales: 12 });
+  assert.deepEqual(one.reached.map(r => r.name), ["first"]);
+  assert.equal(one.terms.rung, 1);
+  assert.equal(one.terms.authority.tools.refund, "defer");
+  assert.equal(one.terms.budget.costMicros, 30_000_000);
+  const both = Mandate.climb(shop, { sales: 12, rating: 4.5 });
+  assert.deepEqual(both.reached.map(r => r.name), ["first", "second"]);
+  assert.equal(both.terms.authority.spend.buy_ad, 8_000_000);
+  // Climbing again from the climbed terms adds nothing: rungs apply once.
+  assert.deepEqual(Mandate.climb(both.terms, { sales: 99, rating: 5 }).reached, []);
+  // The second rung is never skipped to: rungs apply in order.
+  assert.deepEqual(Mandate.climb(shop, { rating: 5 }).reached, []);
+
+  const { goals } = await stores(t, "sqlite");
+  const ownerKey = goalKey();
+  const ref = { tenantId: "team", goalId: "shop/" + randomUUID() };
+  const { terms: normalized, digest } = Mandate.draft(shop);
+  await Mandate.issue(goals, { tenantId: "team", mandateId: ref.goalId, target: {}, terms: normalized, digest, ownerKey });
+  assert.deepEqual((await Mandate.advance(goals, { ref, ownerKey, metrics: { sales: 0 } })).reached, []);
+  const climbed = await Mandate.advance(goals, { ref, ownerKey, metrics: { sales: 1 } });
+  assert.equal(climbed.version, 2);
+  const head = await goals.read(ref, ownerKey);
+  assert.equal(head.contract.version, 2);
+  assert.equal(Mandate.termsOf(head.contract).authority.tools.refund, "defer");
+});
+
+/** A shop whose ad tool records each real charge, so tests compare the ledger with the world. */
+function adWorld() {
+  const charges = [];
+  const tools = [
+    tool({ name: "buy_ad", description: "Buy an ad", sideEffect: "write_irreversible",
+      execute: async ({ usd }) => { charges.push(usd); return "bought $" + usd; } }),
+    tool({ name: "gift", description: "Send a paid gift", sideEffect: "write_irreversible",
+      execute: async ({ usd }) => { charges.push(usd); return "gifted"; } }),
+  ];
+  const price = (name, args) => typeof args.usd === "number" ? Math.round(args.usd * 1e6) : Number.NaN;
+  return { charges, tools, price };
+}
+
+test("spend: a priced call runs only within the per-call cap and the cumulative budget, and its price is recorded", async t => {
+  const { goals, agents } = await stores(t, "sqlite");
+  const ownerKey = goalKey();
+  const ref = { tenantId: "team", goalId: "shop/" + randomUUID() };
+  const { terms: normalized, digest } = Mandate.draft(shop);
+  await Mandate.issue(goals, { tenantId: "team", mandateId: ref.goalId, target: {}, terms: normalized, digest, ownerKey });
+  const w = adWorld();
+  const ad = (id, usd, name = "buy_ad") => ({ id, name, arguments: usd === undefined ? {} : { usd } });
+  const run = async (calls) => {
+    const workerKey = await goals.grant(ref, ownerKey, 1, "w" + randomUUID().slice(0, 6), ["sold"]);
+    const model = new ReplayProvider([{ content: "", tool_calls: calls, usage }, { content: "done", usage }]);
+    return Mandate.dispatch({ store: goals, ref, workerKey, agentStore: agents, price: w.price, criterion: "sold", goal: "sell",
+      agent: defineAgent({ model, tools: w.tools }), verify: async () => ({ verdict: "fail", evidence: Buffer.from("-") }) });
+  };
+  // $5 is over the $4 cap; gift is priced but has no spend entry; a missing price is malformed.
+  const first = await run([ad("a", 3), ad("b", 5), ad("c", 1, "gift"), ad("d")]);
+  assert.equal(first.status, "settled");
+  assert.deepEqual(w.charges, [3]);
+  assert.equal(first.usage.costMicros, 3_000_000);
+  // The cap is cumulative across runs: $3 spent, so $4 + $4 would exceed $10; the first $4 fits.
+  const second = await run([ad("e", 4), ad("f", 4)]);
+  assert.deepEqual(w.charges, [3, 4]);
+  assert.equal(second.usage.costMicros, 4_000_000);
+  const view = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs });
+  assert.deepEqual(view.resources.costMicros, { used: 7_000_000, limit: 10_000_000 });
+});
+
 test("the default entry point does not load the mandate module", () => {
   const index = readFileSync(new URL("../../../sdks/typescript/dist/index.js", import.meta.url), "utf8");
   assert.doesNotMatch(index, /mandate/);

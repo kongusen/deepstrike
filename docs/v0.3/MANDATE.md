@@ -56,7 +56,10 @@ await goals.approve(ref, ownerKey, 1, signedBytes);
 await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore: agents });
 ```
 
-可运行的完整例子是 [Release Watch](../../examples/release-watch/README.md#四层闭环)：`npm --prefix examples/release-watch run demo` 的最后一段。
+可运行的完整例子：
+
+- [X 账号运营](../../examples/x-account/README.md)：开局只给读、发帖和回复，花钱的权限按解锁阶梯逐级开放。`npm --prefix examples/x-account run demo`
+- [Release Watch](../../examples/release-watch/README.md#四层闭环)：`npm --prefix examples/release-watch run demo` 的最后一段
 
 ## 条款
 
@@ -67,10 +70,12 @@ await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore:
 | `signOff` | `manual` 需要逐轮签收 | 契约的 `requireApproval` |
 | `authority.tools` | 每个工具 `allow`、`auto_or_defer` 或 `defer`，未列出即拒绝 | 推导出 Run 的 `GovernancePolicy` |
 | `authority.maxSideEffect` | 副作用等级上限，超出的工具即使列出也拒绝 | 同上 |
+| `authority.spend` | 收费工具单次调用的金额上限（微单位） | 每次工具调用前由 `dispatch` 核对 |
 | `budget.attempts`、`budget.deadline` | 派发次数和截止时间 | 契约的 `limits`，由 Rust 回放裁决 |
-| `budget.tokens`、`toolCalls`、`costMicros` | Run 用量上限 | 按回放出的 `usage` 判断，Token 余额同时作为 Run 的 `max_tokens` |
+| `budget.tokens`、`toolCalls`、`costMicros` | 累计用量上限，`costMicros` 包括模型费用和工具支出 | 按回放出的 `usage` 判断，Token 余额同时作为 Run 的 `max_tokens` |
 | `attention.maxInterrupts` | 整个委托最多打断几次 | 契约的 `limits.interrupts`，在账本事务内计数 |
 | `attention.levels` | 按决定类型调整级别 | 决定队列 |
+| `ladder`、`rung` | 事先确认的解锁阶梯，以及已经生效的级数 | `advance` 按宿主测得的指标逐级修订 |
 | `app` | 应用自己的条款 | 只记录 |
 
 `draft` 拒绝未知字段，并按 RFC 8785（JCS）规范化后计算 SHA-256 摘要，字段顺序不影响结果。`issue` 和 `amend` 只接受与摘要一致的条款。条款随契约写进 `created` 和 `revised` 条目，`termsOf(contract)` 读回并校验。`amend` 生成新版本：旧版本的授权、租约和证据作废，累计用量保留，可以调整预算和签收方式，验收项和检查器不能改。
@@ -82,6 +87,22 @@ await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore:
 - 宿主传入的 `governance` 只要比条款宽松，就以 `exceeds_mandate` 拒绝，并且在领取之前拒绝，不消耗派发次数。
 - 带子 Agent 的 Agent 不能派发（`subagents_not_delegable`），因为子 Run 按各自的配置执行，不在委托书的授权范围内。
 - 每次工具调用之前都会核对账本中的租约。停止、撤销或改版一旦提交，下一次工具调用就不会开始。已经发出的请求无法撤回，与 `runEffect` 的边界相同。
+
+## 花钱
+
+`dispatch` 和 `resume` 接受宿主的 `price(tool, args)`，从参数算出这次调用的金额（微单位）。它是宿主的确定性代码，不经过模型。金额大于零的调用在执行前依次核对：
+
+- 工具必须列在 `authority.spend` 中，`budget.costMicros` 必须存在，否则报 `unbudgeted_spend`；
+- 金额不得超过该工具的单次上限，否则报 `exceeds_spend_cap`；
+- 账本中已记录的用量、本次 Run 已经花掉的、正在执行中的调用，加上这次的金额，不得超过 `budget.costMicros`，否则报 `budget_exhausted:costMicros`。
+
+金额不是非负整数（比如参数缺失或格式错误）时报 `invalid_price`。被拒的调用作为工具错误返回给模型，什么都不花。执行成功的金额计入本次 Run 的 `costMicros`，随验证结论一起写进账本，所以 `status` 报告的花费等于外部世界实际扣掉的钱。需要审批的收费工具先挂起；批准之后、执行之前仍然要核对金额。
+
+## 解锁阶梯
+
+`ladder` 是负责人随条款一起确认的若干级放权，每级包括触发阈值 `when`（指标名到最小值）和放宽内容 `grant`（工具动作、单次上限、预算）。`climb(terms, metrics)` 是纯函数：从第 `rung` 级开始，按顺序应用所有阈值都已满足的级，遇到第一个不满足的级就停下，同一级只应用一次。`advance(store, { ref, ownerKey, metrics })` 把结果作为一次修订写进账本，旧版本的授权和租约随之作废。
+
+指标由宿主从外部世界测得，模型的自述不能作为指标。放权的规则由人事先签好，执行时既不需要模型，也不需要重新签字（M-08）。有 Run 正在停表等待决定时，`advance` 拒绝执行（`run_parked`），因为修订会丢掉这个挂起。
 
 ## 挂起时停表
 
@@ -113,7 +134,8 @@ Run 结束时，`dispatch` 关闭它在 AgentStore 中的记录，再调用宿�
 ## 边界
 
 - 账本和 AgentStore 可能是两个数据库，无法在同一事务里提交。终止先提交账本，关闭 Run 在之后进行。中间宕机会留下一条状态仍为挂起的 Run 记录，但它已不在决定队列中，也无法再恢复。
-- `toolCalls` 和 `costMicros` 只在派发前检查，单次 Run 内不截断。`costMicros` 依赖 Agent 的 `estimateCostUsd`。
+- `toolCalls` 只在派发前检查，单次 Run 内不截断。`costMicros` 中的工具支出在每次调用前核对；模型费用依赖 Agent 的 `estimateCostUsd`，只在派发前检查。
+- 工具支出在 Run 结束时随结论写入账本。Run 中途宕机时，已经发生的支出要靠外部世界的记录和副作用日志对账。
 - 用量来自 Run 事件：Token 取每轮提供方报告的输入与输出之和，工具调用数取开始执行的次数。
 - 一个目标同时只有一个租约，所以每份委托同时最多一个停表的 Run。
 - 负责人凭据仍是随机密钥，签名和交接留待路线第 6 步。暂停与恢复（第 7 步）未实现。
