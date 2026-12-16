@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { approvalResolution, SqliteAgentStore, type AgentStore } from "@deepstrike/sdk";
+import { SqliteAgentStore, type AgentStore } from "@deepstrike/sdk";
 import { GoalRuntime } from "@deepstrike/sdk/goals";
 import { goalKey, SqliteGoalStore } from "@deepstrike/sdk/goals/store";
 import * as Mandate from "@deepstrike/sdk/mandate";
@@ -195,18 +195,16 @@ export function openWatch(dir: string) {
     decide(approved: boolean, actor: string) {
       return command(async (store, watch) => {
         if (actor !== watch.terms.owner) throw new Error("wrong_owner");
+        const waiting = await Mandate.pending(store, { ref, ownerKey: watch.ownerKey, agentStore: watch.agents });
+        if (!waiting) throw new Error("no_pending_issue");
         const head = await store.read(ref, watch.ownerKey);
-        const parked = head.lease?.parked;
-        if (!parked) throw new Error("no_pending_issue");
-        const suspension = await watch.agents.loadSuspension(ref.tenantId, parked.suspensionId);
-        if (!suspension) throw new Error("no_pending_issue");
         const snapshot = head.contract.target as Snapshot;
-        const lang = head.lease!.criterion as Language;
+        const lang = waiting.criterion as Language;
         const workerKey = readFileSync(join(dir, "worker.key"), "utf8");
-        const result = await Mandate.resume({
+        const result = await Mandate.decide({
           store, ref, workerKey, agentStore: watch.agents, leaseMs: 30_000,
           agent: pageAgent(snapshot, lang, join(dir, "issues.jsonl")),
-          resolution: approvalResolution(suspension.kind, { approved, responder: actor }),
+          approved, responder: actor,
           verify: verifier(snapshot, watch.terms.checkerVersion),
         });
         // A lagging page still fails its criterion after the issue is filed; checks resume on the next snapshot.
