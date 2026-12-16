@@ -402,8 +402,13 @@ async function execute(x: DispatchInput, terms: MandateTerms, start: GoalLease, 
   };
   // Every tool call re-checks the ledger: a stop, revocation or revision committed
   // before the call means it never starts, and the run is cancelled.
+  // A spend threshold is the owner's verdict on that tool's money: below it the call runs, above
+  // it a person decides. The taint guard would ask about every call regardless, so a tool with a
+  // threshold leaves the decision to the threshold, and a call that can never run is refused
+  // by the fence below instead of reaching a person.
   const fenced = tools.map(def => ({
     ...def,
+    ...(terms.authority.spend?.[def.schema.name]?.approveAbove !== undefined ? { taintGuardExempt: true } : {}),
     async execute(args: Record<string, unknown>, ctx: Parameters<ToolDef["execute"]>[1]) {
       await renewing;
       try {

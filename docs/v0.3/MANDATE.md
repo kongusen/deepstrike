@@ -108,7 +108,7 @@ await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore:
 | 超过 `approveAbove`，但仍可能执行 | 挂起等人审批，`risk_hint` 为 `spend_above_threshold` |
 | 无论如何都不能执行（超过 `cap`、超出总预算、金额不合规） | 不打扰任何人，直接由执行前的检查拒绝 |
 
-读过不可信内容的 Run 里，不可逆的收费调用仍然先过 taint 守卫。
+设了 `approveAbove` 的工具不再受 taint 守卫约束：免审额度是负责人对这件工具的金额裁定，已随条款摘要确认。Run 读过不可信内容之后，免审额度以内的调用照常执行，超过的仍然挂起等人，不能执行的仍由检查直接拒绝。注入内容最多能促成额度以内的花费，并且受单次上限和总预算约束。如果不接受这个代价，就不要给该工具设 `approveAbove`：动作为 `defer` 时每次都要审批，动作为 `auto_or_defer` 时由 taint 守卫和 Agent 自带的分类器把关。
 
 ### 回答停表的审批
 

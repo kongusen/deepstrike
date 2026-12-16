@@ -74,6 +74,20 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Every tool call of a run gets its own id (kernel, all SDKs).** The effect journal keys tool
+  effects by call id. A provider that repeated an id within a turn made two calls share one
+  effect (without a store both ran with the last call's arguments; with one the first call was
+  dropped and the run still reported success), and one that numbered calls from `call_0` every
+  turn made a stored run fail on its second tool turn with `tool effect identity mismatch`. The
+  kernel now gives a call whose id is empty or already used in the run a fresh, deterministic id
+  (`ds_t<turn>_<index>`) and keeps unique ids unchanged; the ids it issued are part of the
+  snapshot (`issued_call_ids`), and old snapshots restore unchanged.
+- **A mandate's spend threshold is not overridden by the taint guard.** A tool with
+  `approveAbove` used to need a person for every call once the run had read untrusted content,
+  and a call that could never run (above `cap`) was still put to the owner before the fence
+  refused it. Such a tool is now exempt from the taint guard: below the threshold it runs,
+  above it it waits, and an impossible call is refused without asking anyone.
+- Venture: a refund the owner approved was also listed as an automatic one.
 - Mandate token cap: a new dispatch computed its `max_tokens` from the full `budget.tokens`,
   ignoring usage already recorded by earlier runs.
 

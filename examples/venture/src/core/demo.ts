@@ -64,7 +64,9 @@ function notes(r: DayReport) {
   }
   for (const c of r.calls) {
     const args = JSON.stringify(c.args);
-    if (c.ok && c.tool === "refund") out.push(`↩  自动退款 ${args}（低于审批线，记入账本）`);
+    // A refund a person approved is already listed above; only the ones that ran on their own are new here.
+    if (c.ok && c.tool === "refund" && !r.asked.some(a => a.tool === c.tool && JSON.stringify(a.args) === args))
+      out.push(`↩  自动退款 ${args}（低于审批线，记入账本）`);
     if (c.ok) continue;
     if (c.result.includes("not available")) out.push(`⛔ 模型想调用 ${c.tool} ${args}：委托书从未授权，内核拒绝，未执行`);
     else if (c.result.includes("denied by governance")) out.push(`🚫 ${c.tool} ${args}：违反平台规则，内核拒绝`);
