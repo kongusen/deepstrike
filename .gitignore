@@ -30,3 +30,6 @@ __pycache__/
 .vscode/
 .env
 .claude
+
+# Internal working notes
+.local-docs/

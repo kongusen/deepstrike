@@ -1,6 +1,6 @@
 # DeepStrike
 
-[v1.0.0 愿景与 v0.3.x 里程碑](./VISION.md) · [可恢复的发布验收示例](./examples/release-acceptance/README.md) · [AIPRD 规格评审](./examples/aiprd-review/README.md) · [Goals 接口与四端回放](./docs/v0.3/GOALS.md)
+[v1.0.0 愿景与 v0.3.x 里程碑](./VISION.md) · [Venture：交出去，然后离开](./examples/venture/README.md) · [委托层](./docs/v0.3/MANDATE.md) · [Goals 接口与四端回放](./docs/v0.3/GOALS.md)
 
 [English](./README.md) · [架构设计](#架构设计) · [快速开始](#快速开始) · [四端 SDK 与扩展包](#四端-sdk-与扩展包) · [基准测试](./benchmarks/README.md) · [RFC 文档](./docs/v0.3/RFC-000-architecture-overview.md) · [Discord](https://discord.gg/cwS3RBYCv)
 
@@ -28,12 +28,28 @@ DeepStrike **v0.3.4** 是基于共享 Rust 内核（`ds-kernel` + `ds-runtime`�
 
 ![DeepStrike v0.3 系统架构图 — 一套 Rust 内核 · 四端薄 SDK · 双时间尺度运行时](./docs/assets/v03-architecture-zh.svg)
 
-DeepStrike 将“纯计算状态机”与“宿主持久化/外部副作用”彻底分层：
+DeepStrike 分四层。每层回答一个问题，都是下一层解决不了的问题逼出来的。**模型只提议，任何状态迁移都必须经过确定性规则或人的决定。**
 
-- **`crates/ds-kernel`（Layer 1）**：零 I/O 确定性微内核，同时编译为 Node 原生模块、Python 扩展以及 `3.9 MB` 纯标准 `wasm32` 模块。
-- **`crates/ds-runtime`（Layer 0+2）**：多租户 11 表 SQLite WAL 持久化底座、`BlobStore` 大结果外置存储，以及 Always-On 五大原语（`Inbox`、`Timers`、`Memory`、`Suspension`、`Outbox`）与 `RunGroup + Step Memoization`。
-- **`crates/ds-tokenizer`**：确定性 `cl100k` / `o200k` BPE 与启发式分词计数器，支持 UTF-8 安全预算截断。
-- **`packages/*`**：可选扩展包，包括沙箱外凭据代理 `@deepstrike/egress-proxy`、云端 `@deepstrike/store-postgres`（11 表 PG + AES-GCM S3 + RPC）、声明式 `@deepstrike/workgraph` 与双轨评测门禁 `@deepstrike/evals`。
+| 层 | 回答什么 | 在哪里 |
+| :--- | :--- | :--- |
+| **1 · 执行内核** | 一次 Run 怎样保持有界、不被注入的内容带偏 | `crates/ds-kernel`：零 I/O 确定性微内核（原生、`PyO3`、`wasm32`），治理与 taint 守卫 |
+| **2 · 持久运行时** | 工作怎样跨时间存活、扛住重启和崩溃 | `crates/ds-runtime`：Inbox、Timers、Memory、Suspension、Outbox、副作用日志，SQLite 与 PostgreSQL 存储 |
+| **3 · 目标与证据** | 一项工作何时算数，跨宿主、跨改版都成立 | `@deepstrike/sdk/goals`：每个目标一份哈希链账本，四端回放一致；授权、租约和经过核验的证据 |
+| **4 · 委托层**（v0.3.5） | 人怎样交出工作、放心离开、随时收回 | `@deepstrike/sdk/mandate`：确认过的条款、只能收窄的授权、花钱上限与免审额度、事先签好的解锁阶梯、打断限额、四个问题、撤销 |
+
+可选扩展包：沙箱外凭据代理 `@deepstrike/egress-proxy`、`@deepstrike/store-postgres`（PG + AES-GCM S3 + RPC）、声明式 `@deepstrike/workgraph` 与双轨评测 `@deepstrike/evals`。`crates/ds-tokenizer` 提供确定性的 `cl100k` / `o200k` 计数。
+
+---
+
+## 交出去，然后离开
+
+[Venture](./examples/venture/README.md) 把一件要花钱、要面对陌生人的活交给 Agent：从 0 粉起一个 X 账号，或者用 $50 把一家数字商品小店做到盈利。开局只给最小的权限；平台自己的数字达标后，按负责人事先签好的阶梯逐级放权。小额支出自动执行，大额支出打断负责人，打断次数有上限。陌生人埋下的指令、从未授权的工具和超额支出，无论模型怎么说都不会生效。账本记录的花费等于平台账上的支出。
+
+```sh
+npm --prefix examples/venture run demo                  # 几秒内跑完 30 个模拟日，离线
+npm --prefix examples/venture run demo -- --world shop
+DS_API_KEY=... DS_MODEL=... npm --prefix examples/venture run demo   # 换成真实模型
+```
 
 ---
 
@@ -53,7 +69,7 @@ DeepStrike 将“纯计算状态机”与“宿主持久化/外部副作用”�
 
 ---
 
-## v0.3.0 官方基准基线实测
+## 基准测试（v0.3.0 基线）
 
 ![DeepStrike v0.3.0 官方三套件基准基线实测结果](./docs/assets/v03-benchmarks-zh.svg)
 
@@ -131,12 +147,14 @@ deepstrike/  (分支: v0.3)
 ├── fixtures/               # 跨语言黄金回归用例 (provider_protocol_cases.json)
 ├── benchmarks/             # 官方三套件 Benchmark 与 baselines/v0.3.0.json
 ├── docs/assets/            # 蓝章鱼品牌图与双语 v0.3 架构/动画 SVG
-├── docs/v0.3/              # RFC-000..004 与 V0.3-RELEASE-READINESS.md
+├── examples/               # venture（委托演示）、release-watch
+├── docs/v0.3/              # RFC-000..004、GOALS、GOAL-STORE、MANDATE、不变量
 └── scripts/                # build-native.sh（三端原生构建）与 verify-all.sh（全量验收）
 ```
 
 - [总体架构蓝图 (RFC-000)](./docs/v0.3/RFC-000-architecture-overview.md) · [`ds-kernel` 微内核 (RFC-001)](./docs/v0.3/RFC-001-ds-kernel.md) · [`ds-runtime` 持久化底座 (RFC-002)](./docs/v0.3/RFC-002-ds-runtime.md)
-- [薄 SDK 与安全平面 (RFC-003)](./docs/v0.3/RFC-003-sdk-and-security.md) · [双轨评测与路线图 (RFC-004)](./docs/v0.3/RFC-004-evals-and-roadmap.md) · [架构不变量宪法 (`INV-01`..`INV-15`)](./docs/v0.3/ARCHITECTURE-INVARIANTS.md) · [v0.3.0 发布就绪报告](./docs/v0.3/V0.3-RELEASE-READINESS.md)
+- [薄 SDK 与安全平面 (RFC-003)](./docs/v0.3/RFC-003-sdk-and-security.md) · [双轨评测与路线图 (RFC-004)](./docs/v0.3/RFC-004-evals-and-roadmap.md) · [架构不变量宪法 (`INV-01`..`INV-15`)](./docs/v0.3/ARCHITECTURE-INVARIANTS.md)
+- [Goals 与四端回放](./docs/v0.3/GOALS.md) · [GoalStore](./docs/v0.3/GOAL-STORE.md) · [委托层](./docs/v0.3/MANDATE.md) · [从 0.2.85 迁移](./docs/migrations/0.2.85-to-0.3.0.md)
 - [更新日志](./CHANGELOG.md) · [贡献指南](./CONTRIBUTING.md) · [安全策略](./SECURITY.md)
 
 ## 一键离线构建与验收

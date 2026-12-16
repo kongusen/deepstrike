@@ -61,10 +61,9 @@ jobs:
           cargo check -p ds-bindings-py --no-default-features
           cargo check -p deepstrike-sdk --no-default-features
           npm run test:node
-          npm --prefix examples/release-acceptance test
-          npm --prefix examples/aiprd-review test
           npm --prefix examples/release-watch test
-          node --test examples/goal-core/replay.test.mjs
+          npm --prefix examples/venture test
+          node --test examples/venture/replay.test.mjs
           npm run eval:dual-track
           PYTHONPATH=sdks/python python -m pytest sdks/python/tests/ -v
       - name: PostgreSQL store (conformance and Node suites on PostgreSQL)

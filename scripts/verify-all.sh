@@ -33,11 +33,9 @@ cargo check -p deepstrike-sdk --no-default-features --offline
 echo "Running Node, WASM, and extension package suites..."
 npm run test:node
 
-npm --prefix examples/release-acceptance test
-npm --prefix examples/aiprd-review test
 npm --prefix examples/release-watch test
 npm --prefix examples/venture test
-node --test examples/goal-core/replay.test.mjs
+node --test examples/venture/replay.test.mjs
 
 if [[ -n "${DEEPSTRIKE_PG_URL:-}" ]]; then
   echo "Running the PostgreSQL store tests (DEEPSTRIKE_PG_URL is set)..."

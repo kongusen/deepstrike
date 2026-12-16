@@ -53,6 +53,25 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and confirmed terms in `owner.json` (0600), rebuilds `watch.sqlite` from the ledger, and can
   propose an issue for a lagging page that is filed only after the owner approves (`decide`).
 
+### Removed
+
+- **Legacy goal helpers in `@deepstrike/sdk/goals`:** `attemptId`, `recordCheck`, `verifyCheck`,
+  `readEvidence`, `readBytes`, `remaining`, `exhausted`, `gap`, `admit`, `GoalRuntime.run`, the
+  `CheckResult`, `Checks` and `Execution` types, and `Limits.maxAttempts`. They served
+  application-managed ledgers that predate GoalStore. Keep goals in `GoalStore`
+  (`@deepstrike/sdk/goals/store`) and run agents under them with `@deepstrike/sdk/mandate`;
+  `replayGoal`, the ledger types, `GoalRuntime.sync` and `GoalRuntime.notify` remain.
+- **Examples `release-acceptance`, `aiprd-review` and `goal-core`**, the only users of those
+  helpers. Cross-SDK replay of a real ledger now runs on the Venture shop's GoalStore ledger
+  (`examples/venture/replay.test.mjs`).
+- Docs: `MIGRATION-0.2.85-to-0.3.0.md` moved to `docs/migrations/`; the v0.3.0 release
+  readiness report and the earlier durable-work plan moved to `docs/archive/`. `.local-docs/` is
+  no longer tracked.
+
+### Changed
+
+- README (English and Chinese) and VISION describe the four layers and the Venture demo.
+
 ### Fixed
 
 - Mandate token cap: a new dispatch computed its `max_tokens` from the full `budget.tokens`,
@@ -577,7 +596,7 @@ A rewrite. DeepStrike is now a pure run microkernel (`ds-kernel`) and a durable 
 agents asleep at zero tokens and wakes them on inbox events and timers. **Nothing in 0.2.85 is
 source- or state-compatible with this release**: the public API, the package layout and the stored
 formats all change, and 0.3.0 cannot read 0.2.x checkpoints, session logs or memory stores. See
-[`MIGRATION-0.2.85-to-0.3.0.md`](./MIGRATION-0.2.85-to-0.3.0.md). Design: `docs/v0.3/RFC-000`
+[`docs/migrations/0.2.85-to-0.3.0.md`](./docs/migrations/0.2.85-to-0.3.0.md). Design: `docs/v0.3/RFC-000`
 to `RFC-004`.
 
 ### Added

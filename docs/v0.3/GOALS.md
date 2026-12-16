@@ -1,33 +1,25 @@
 # Goals 公共接口与故障回放 · v0.3.x
 
-[发布验收](../../examples/release-acceptance/README.md)和 [AIPRD 评审](../../examples/aiprd-review/README.md)都需要在执行者更换、进程中断或目标改版之后回答三个问题。当前哪些证据有效，已经用了多少预算，还有谁可以结案？
+持续工作在执行者更换、进程中断或目标改版之后，都要回答三个问题：当前哪些证据有效？已经用了多少预算？还有谁可以结案？
 
 **一个目标对应一份按提交顺序排列的事件记录。** 应用先核验本地证据和授权，转换为 `GoalReplay`，再由四端调用同一份 [Rust 回放逻辑](../../crates/ds-runtime/src/goals.rs)。回放不读取时钟，不调用模型，不写数据库，不触发任务。
 
-新增的 [GoalStore 持久化与交接](GOAL-STORE.md)使用同一回放协议。SQLite 和 PostgreSQL 宿主在事务内推进目标，移交后需要重新授权。跨机器交接支持按页续传账本、按分块迁移外部证据，并通过共享的副作用日志核对执行结果。
+[GoalStore 持久化与交接](GOAL-STORE.md)是这份记录的权威存储，[委托层](MANDATE.md)建立在它之上。SQLite 和 PostgreSQL 宿主在事务内推进目标，移交后需要重新授权。跨机器交接支持按页续传账本、按分块迁移外部证据，并通过共享的副作用日志核对执行结果。
 
 ## 接口和边界
 
 | 层 | 对外能力 | 责任 |
 | --- | --- | --- |
-| [TypeScript Goals](../../sdks/typescript/src/goals.ts) | `@deepstrike/sdk/goals` | `GoalContract`、`CheckResult`、`recordCheck`、`verifyCheck`、`remaining`、`gap`、`admit` 和回放接口。通过已有 BlobStore 保存证据，按契约和原始观察重算判定 |
+| [TypeScript Goals](../../sdks/typescript/src/goals.ts) | `@deepstrike/sdk/goals` | 账本类型（`GoalReplay`、`GoalEvent`、`GoalProjection`、`GoalContract`）、`replayGoal` 和 `GoalRuntime.sync / notify` |
 | [ds-runtime](../../crates/ds-runtime/src/goals.rs) | `goals::replay_goal` | 同一目标的版本、派发序号、重复事件、晚到结果、预算、截止、验收缺口和结案条件。WASM 两个构建只编译这一纯函数模块 |
-| [示例宿主](../../examples/goal-core/src/index.ts) | SQLite 事务、WorkGraph、账本转换 | 验证事实来源，在提交工作前持久化额度占用，决定交接、重试与唤醒。对照回放的版本、用量、证据摘要、迟到计数和验收决定，出现分歧时拒绝提交 |
-| 应用 | 规格和发布的业务规则、角色及证据有效期 | 选择检查器，验证签名、证据正文和目标对象，核实当前操作者权限，决定能否改版及是否可以改变预算 |
+| [GoalStore](GOAL-STORE.md) | `@deepstrike/sdk/goals/store` | 在事务内追加事件，授权、领取、续租、提交结果、签收、改版、迁移，每次提交都经过同一份回放 |
+| 应用 | 业务规则、角色及证据有效期 | 选择检查器，验证证据正文和目标对象，核实当前操作者权限，决定能否改版及是否可以改变预算 |
 
-**下沉的条件**是跨宿主必须一致、输入可以完整记录、判定不依赖业务 I/O。没有改变 RunKernel、AgentStore、Inbox、Timer 或 WorkGraph 的接口。目标回放结果不授予执行权。`gap` 只给出候选项，`admit` 校验版本、尝试和额度并生成图 ID。宿主必须在同一事务中核对最新状态、权限和下一笔额度并保存计划。
+**下沉的条件**是跨宿主必须一致、输入可以完整记录、判定不依赖业务 I/O。没有改变 RunKernel、AgentStore、Inbox、Timer 或 WorkGraph 的接口。目标回放结果不授予执行权。
 
 ## 可选的宿主协调
 
-三个示例复用 [GoalRuntime](../../sdks/typescript/src/goal_runtime.ts)。它是 `@deepstrike/sdk/goals` 导出的函数集合，无需注册服务或启动新的调度循环。
-
-| 场景 | 共用部分 | 留给应用的决定 |
-| --- | --- | --- |
-| [发布验收](../../examples/release-acceptance/src/worker.ts) | 执行前检查截止，串行续租，结算前等待最后一次续租 | Inbox、Timer、补查计划和过期证据 |
-| [AIPRD](../../examples/aiprd-review/src/worker.ts) | 领取后执行，提交时重查版本与时钟 | 核对交接后的图 ID，验证文档和签名 |
-| [Release Watch](../../examples/release-watch/src/watch.ts) | 同样的执行边界，按游标增量读取，按事项 ID 投递 | 哪些事件开启新一轮，如何合并提示，何时需要签收 |
-
-`GoalRuntime.run` 接受已获准的尝试。领取、预算和在途记录必须在执行前提交。执行期间可配置 `heartbeat`。续租失败会停止结算。执行中途越过截止时间时，原始结果仍可能需要审计。调用方在 `settle` 的写事务中重读当前状态，使用 `current(version, at)` 区分迟到结果，或交给 `GoalStore.complete` 原子复查授权、版本、租约和截止时间。该函数没有授予任何新权限。
+[GoalRuntime](../../sdks/typescript/src/goal_runtime.ts) 是 `@deepstrike/sdk/goals` 导出的两个函数，无需注册服务或启动新的调度循环：`sync` 按游标增量读取账本，`notify` 按事项 ID 经 Outbox 投递。领取、续租和结算由 GoalStore 负责；把 Agent 放在目标下执行，用[委托层](MANDATE.md)的 `dispatch`。[Release Watch](../../examples/release-watch/src/watch.ts) 用 `sync` 重建视图，用决定队列投递提醒。
 
 ### 日常读取和完整审计
 
@@ -123,7 +115,7 @@ console.log(replayGoal(ledger).status); // awaiting_approval
 | blocked | 宿主明确禁止继续派发本版工作，清空在途项。规格缺陷等待改稿，发布检查达到尝试上限时停止。无剩余额度时显示 `budget_exhausted` |
 | approved | 只有全部机器检查已通过且要求签收时，当前版本的 `actor` 必须匹配负责人。过期版本的决定只计入 `late` |
 | observed | 由管理方记录新输入，`newRound=true` 开始同一契约下的下一轮，`false` 为当前轮的新观测。沿用预算和截止，清空旧通过项和在途资格 |
-| revised | 事件标注旧版本，由负责人确认 `actor` 和完整新 `policy`。版本加一，清空验收与在途项，保留累计用量。AIPRD 允许已签收稿件显式改版，发布示例限制更严 |
+| revised | 事件标注旧版本，由负责人确认 `actor` 和完整新 `policy`。版本加一，清空验收与在途项，保留累计用量。持续委托在某一轮验收后，可以用条款不变的改版重新打开 |
 | cancelled / tick | 取消会关闭目标。tick 记录一次时间推进。截止时间为排他上界，到点的结果不生效。已接受、已取消的历史结论不因后续 tick 改变 |
 
 执行版本 `version` 用于拒绝旧租约和旧签收。契约改版、下一轮和新观测都会推进执行版本。首次出现 `observed` 后，输出增加 `cycle`，分别记录契约版次 `revision`、轮次 `round` 和轮内观测序号 `observation`。三个序号从 1 起算。此前只有 `revised` 的历史沿用已有版本编号。旧日志无需改写。写入新事件前，先升级所有会读取该账本的宿主及原生绑定。
@@ -132,7 +124,7 @@ console.log(replayGoal(ledger).status); // awaiting_approval
 
 输出 `remaining` 按契约顺序排列，`passed` 映射到有效证据摘要，`inFlight` 映射到当前启动序号。空缺口仍可能是 `awaiting_approval`。未提交的最后一笔额度保留在途资格。应用可以细分等待原因，只有 `accepted` 表示验收完成。
 
-**信任边界**。导出的记录包含身份标识、时间和摘要。接收方必须确认来源可信。回放只验证事件之间的约束，无法从一个摘要证明原始内容、权限或签名真实。导出时两个应用均先从本地 BlobStore 复核原始证据，AIPRD 还验证 Ed25519 签字。独立的第三方验签、跨组织身份和多写者日志合并不在当前协议内。
+**信任边界**。导出的记录包含身份标识、时间和摘要。接收方必须确认来源可信。回放只验证事件之间的约束，无法从一个摘要证明原始内容、权限或签名真实。`GoalStore.audit` 导出前会从 BlobStore 复核原始证据。独立的第三方验签、跨组织身份和多写者日志合并不在当前协议内。
 
 ## 如何复现
 
@@ -141,27 +133,20 @@ console.log(replayGoal(ledger).status); // awaiting_approval
 ```sh
 bash scripts/build-native.sh
 npm run build:ts
-npm --prefix examples/release-acceptance test
-npm --prefix examples/aiprd-review test
 cargo test --offline -p deepstrike-sdk --test goal_replay
 PYTHONPATH=sdks/python python3 -m pytest sdks/python/tests/test_goal_replay.py
-node --test sdks/typescript/tests/goal_replay.test.mjs examples/goal-core/replay.test.mjs
+node --test sdks/typescript/tests/goal_replay.test.mjs
+npm --prefix examples/venture run test:replay
 ```
 
-设置 `DEEPSTRIKE_PYTHON` 可指定跨进程测试所用的 Python。对已有目录，可通过以下命令逐事件查看四端共用的状态。只导出持久化事实，临时查询时依赖本机时钟的推断要等宿主提交事件后才会出现。
-
-```sh
-node examples/goal-core/export.mjs release "$RELEASE_DIR" | cargo run --offline --quiet -p deepstrike-sdk --example replay_goal
-node examples/goal-core/export.mjs aiprd "$REVIEW_DIR" | cargo run --offline --quiet -p deepstrike-sdk --example replay_goal
-```
+设置 `DEEPSTRIKE_PYTHON` 可指定跨进程测试所用的 Python。对任一 GoalStore 账本，`store.audit(ref, owner)` 返回的 `ledger` 可以直接交给 `cargo run --offline --quiet -p deepstrike-sdk --example replay_goal`，逐事件查看四端共用的状态。
 
 ## v0.3.x 固定故障集
 
-[40 条共享用例](../../fixtures/goal_replay_cases.json)含 23 条有预期状态的时间线和 17 条必须拒绝的输入。四端均对照预先写好的完整状态或错误码。另用[跨进程测试](../../examples/goal-core/replay.test.mjs)直接生成两份 SQLite 账本，逐次比较 Node、Rust、Python 与两种 WASM 构建的输出。
+[40 条共享用例](../../fixtures/goal_replay_cases.json)含 23 条有预期状态的时间线和 17 条必须拒绝的输入。四端均对照预先写好的完整状态或错误码。另用[跨进程测试](../../examples/venture/replay.test.mjs)让无人小店跑完一个委托，把 GoalStore 账本（含阶梯修订、审批和支出）逐前缀交给 Node、Rust、Python 与两种 WASM 构建，要求输出完全一致。
 
-| 故障演练 | 回放位置 | 机器启动次数 | 测试替身执行的人工操作 | 预期结果 |
-| --- | ---: | ---: | --- | --- |
-| 发布检查已取证未提交就被 SIGKILL，租约过期后接手，补查官网 | 9 | 5 | 无签收或手动恢复 | 同一目标通过，崩溃重做计费，已通过项不重复派发 |
-| AIPRD 在途交接，旧执行者迟到，签收后改版并再次签收 | 14 | 5 | 1 次交接、1 次改版、2 次签收 | 旧结果只计审计，新版独立验收 |
+| 演练 | 内容 | 预期结果 |
+| --- | --- | --- |
+| 无人小店跑到验收 | 21 次派发、3 次阶梯修订、审批与自动退款，46 个账本前缀 | 四端每个前缀的投影相同，最终 `accepted`，`costMicros` 等于店铺账上的支出 |
 
-两次演练均使用测试数据，无模型调用。用量按物理启动次数统计，签字使用临时密钥。这些数字用于故障回归，不能据此推算线上人工耗时、货币成本或生产验收率。
+演练使用离线脚本模型和测试数据，不调用真实模型。这些数字用于回归，不能据此推算线上耗时、货币成本或生产验收率。
