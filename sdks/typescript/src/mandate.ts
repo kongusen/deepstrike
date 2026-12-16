@@ -13,13 +13,14 @@
 import { createHash } from "node:crypto";
 import { collectDecisions, pendingDecisions, type DecisionKind, type DecisionLevel, type PendingDecision } from "./decisions.js";
 import type { RunEvent } from "./events.js";
+import { approvalResolution } from "./tools.js";
 import { resumeAgent, runAgent, type AgentDefinition, type AgentSpec, type RunAgentOptions } from "./facade.js";
 import { GoalRuntime } from "./goals.js";
 import type { Decision, Evidence, GoalUsage } from "./goals.js";
 import { effectRunId, type GoalLease, type GoalRef, type GoalStore, type StoredContract } from "./goal_store.js";
 import type { AgentStore, ToolEffectRecord } from "./native.js";
 import type {
-  GovernancePolicy, OutboxPolicy, PermissionAction, RunOutcome, SideEffect, SuspensionResolution, ToolDef,
+  GovernancePolicy, OutboxPolicy, PermissionAction, RiskClassifier, RunOutcome, SideEffect, SuspensionResolution, ToolDef,
 } from "./types.js";
 
 export type MandateAction = Exclude<PermissionAction, "deny">;
@@ -34,11 +35,11 @@ export interface MandateTerms {
   signOff: "manual" | "automatic";
   /**
    * Tools not listed are denied. A tool above `maxSideEffect` is denied even when listed.
-   * `spend` caps one call of a priced tool, in micro-units of the budget's currency: a call
-   * the host prices above zero runs only if its tool is listed here and the price fits both
-   * this cap and what is left of `budget.costMicros`.
+   * `spend` limits a priced tool, in micro-units of the budget's currency: a call the host
+   * prices above zero runs only if its tool is listed here and the price fits both `cap`
+   * and what is left of `budget.costMicros`.
    */
-  authority: { tools: Record<string, MandateAction>; maxSideEffect?: SideEffect; spend?: Record<string, number> };
+  authority: { tools: Record<string, MandateAction>; maxSideEffect?: SideEffect; spend?: Record<string, SpendLimit> };
   /**
    * `attempts` counts dispatches. The other caps apply to recorded usage across all runs.
    * `costMicros` covers model cost and tool spend together.
@@ -57,6 +58,12 @@ export interface MandateTerms {
   app?: Record<string, unknown>;
 }
 
+/**
+ * `cap`: the most one call may cost. `approveAbove`: calls priced above it wait for a person,
+ * calls at or below it run on their own. It requires the tool's action to be `auto_or_defer`.
+ */
+export interface SpendLimit { cap: number; approveAbove?: number }
+
 export interface Rung {
   name: string;
   /** Metric name to minimum value. Every threshold must be met. */
@@ -64,7 +71,7 @@ export interface Rung {
   /** Replaces the listed entries; everything else stays. */
   grant: {
     tools?: Record<string, MandateAction>;
-    spend?: Record<string, number>;
+    spend?: Record<string, SpendLimit>;
     budget?: Partial<Omit<MandateTerms["budget"], "deadline">>;
   };
 }
@@ -107,7 +114,9 @@ function validTools(tools: unknown) {
   return plain(tools) && Object.entries(tools).every(([name, action]) => toolName(name) && actions.includes(action as string));
 }
 function validSpend(spend: unknown) {
-  return plain(spend) && Object.entries(spend).every(([name, cap]) => toolName(name) && count(cap, 1));
+  return plain(spend) && Object.entries(spend).every(([name, limit]) => toolName(name) && plain(limit) &&
+    Object.keys(limit).every(k => k === "cap" || k === "approveAbove") && count(limit.cap, 1) &&
+    (limit.approveAbove === undefined || (count(limit.approveAbove) && (limit.approveAbove as number) < (limit.cap as number))));
 }
 const budgetKeys = ["attempts", "tokens", "toolCalls", "costMicros"] as const;
 
@@ -145,6 +154,9 @@ function validate(t: MandateTerms) {
   if (!plain(a) || !validTools(a.tools)) fail("invalid_authority");
   only(a, ["tools", "maxSideEffect", "spend"]);
   if (a.spend !== undefined && !validSpend(a.spend)) fail("invalid_authority");
+  // A threshold is only meaningful where the mandate lets small calls run on their own.
+  for (const [name, limit] of Object.entries(a.spend ?? {}))
+    if (limit.approveAbove !== undefined && a.tools[name] !== "auto_or_defer") fail("invalid_authority");
   if (a.maxSideEffect !== undefined && !sideEffects.includes(a.maxSideEffect)) fail("invalid_authority");
   if (!plain(b) || !count(b.attempts, 1)) fail("invalid_budget");
   only(b, ["attempts", "tokens", "toolCalls", "costMicros", "deadline"]);
@@ -325,7 +337,7 @@ export function exhaustedCaps(terms: MandateTerms, usage?: GoalUsage) {
 }
 
 export interface Verdict { verdict: Decision["verdict"]; evidence: Uint8Array | Evidence }
-interface Execution {
+export interface DispatchInput {
   store: GoalStore;
   ref: GoalRef;
   workerKey: string;
@@ -353,7 +365,7 @@ function unwrap(agent: AgentDefinition | AgentSpec): { id: string; spec: AgentSp
     { id: (agent as AgentSpec).id ?? "default-agent", spec: agent as AgentSpec };
 }
 
-async function execute(x: Execution, terms: MandateTerms, start: GoalLease, prior: GoalUsage | undefined,
+async function execute(x: DispatchInput, terms: MandateTerms, start: GoalLease, prior: GoalUsage | undefined,
   carried: GoalUsage | undefined,
   run: (spec: AgentSpec, opts: RunAgentOptions) => Promise<RunOutcome>, runId: string): Promise<DispatchResult> {
   const { store, ref, workerKey, agentStore } = x;
@@ -371,15 +383,20 @@ async function execute(x: Execution, terms: MandateTerms, start: GoalLease, prio
   const before = add(prior ?? zero(), spent);
   const usage = zero();
   let reserved = 0;
-  const charge = (name: string, args: Record<string, unknown>) => {
+  // The price of a call that may run now; throws for one that never may.
+  const quote = (name: string, args: Record<string, unknown>) => {
     const micros = x.price?.(name, args) ?? 0;
     if (!count(micros)) fail("invalid_price");
     if (micros === 0) return 0;
-    const cap = terms.authority.spend?.[name];
+    const cap = terms.authority.spend?.[name]?.cap;
     const limit = terms.budget.costMicros;
     if (cap === undefined || limit === undefined) fail("unbudgeted_spend:" + name);
     if (micros > cap) fail("exceeds_spend_cap:" + name);
     if (before.costMicros + usage.costMicros + reserved + micros > limit) fail("budget_exhausted:costMicros");
+    return micros;
+  };
+  const charge = (name: string, args: Record<string, unknown>) => {
+    const micros = quote(name, args);
     reserved += micros;
     return micros;
   };
@@ -406,6 +423,25 @@ async function execute(x: Execution, terms: MandateTerms, start: GoalLease, prio
       }
     },
   }));
+  // Amount-based approval: the host's price decides whether an `auto_or_defer` call runs or waits.
+  const own = spec.riskClassifier;
+  const thresholds = Object.values(terms.authority.spend ?? {}).some(l => l.approveAbove !== undefined);
+  const riskClassifier: RiskClassifier | undefined = !thresholds ? own : async input => {
+    const limit = terms.authority.spend?.[input.toolName]?.approveAbove;
+    if (limit !== undefined) {
+      let micros: number;
+      try {
+        micros = quote(input.toolName, input.arguments);
+      } catch {
+        // It can never run: let the fence refuse it now instead of asking a person for nothing.
+        return { decision: "allow" };
+      }
+      if (micros > limit)
+        return { decision: "defer", reason: "amount above the mandate's approval threshold", riskHint: "spend_above_threshold" };
+      if (!own) return { decision: "allow" };
+    }
+    return own ? own(input) : { decision: "defer", reason: "auto_or_defer requires a classifier", riskHint: "missing_classifier" };
+  };
   const began = Date.now();
   const onEvent = (event: RunEvent) => {
     if (event.type === "provider_result") {
@@ -426,7 +462,7 @@ async function execute(x: Execution, terms: MandateTerms, start: GoalLease, prio
   const remainingTokens = terms.budget.tokens === undefined ? undefined : terms.budget.tokens - before.tokens;
   let outcome: RunOutcome;
   try {
-    outcome = await run({ ...spec, id, tools: fenced, governance }, {
+    outcome = await run({ ...spec, id, tools: fenced, governance, riskClassifier }, {
       ...x.options, runId, tenantId: ref.tenantId, store: agentStore, onEvent, signal,
       ...(remainingTokens !== undefined ? { budget: { max_tokens: Math.max(1, remainingTokens) } } : {}),
     });
@@ -454,7 +490,7 @@ async function execute(x: Execution, terms: MandateTerms, start: GoalLease, prio
  * Claim `criterion` and run the agent under the mandate. Returns null when there is
  * nothing to claim (busy, accepted, or out of attempts). A suspended run parks the lease.
  */
-export async function dispatch(x: Execution & { criterion: string; goal: string }) {
+export async function dispatch(x: DispatchInput & { criterion: string; goal: string }) {
   const { contract, projection } = await x.store.contractFor(x.ref, x.workerKey);
   const terms = termsOf(contract);
   const caps = exhaustedCaps(terms, projection.usage);
@@ -473,7 +509,7 @@ export async function dispatch(x: Execution & { criterion: string; goal: string 
  * Continue the parked run after its decision. Fails, and never resumes the run, if the
  * mandate was stopped, revoked or revised after the run parked.
  */
-export async function resume(x: Execution & { resolution: SuspensionResolution }) {
+export async function resume(x: DispatchInput & { resolution: SuspensionResolution }) {
   const { contract, projection, lease: parked } = await x.store.contractFor(x.ref, x.workerKey);
   const terms = termsOf(contract);
   if (!parked?.parked) fail("not_parked");
@@ -483,6 +519,35 @@ export async function resume(x: Execution & { resolution: SuspensionResolution }
   return execute(x, terms, lease, projection.usage, run.usage, (spec, opts) => resumeAgent(spec,
     { runId: run.runId, snapshot: suspension.snapshot, suspensionId: run.suspensionId, resolution: x.resolution }, opts),
   run.runId);
+}
+
+/**
+ * What a person must decide for the run parked under the mandate: its approval requests,
+ * or null when no run waits on an approval. Read-only.
+ */
+export async function pending(store: GoalStore, input: {
+  ref: GoalRef; ownerKey: string; agentStore: Pick<AgentStore, "loadSuspension">;
+}) {
+  const head = await store.read(input.ref, input.ownerKey);
+  const parked = head.lease?.parked;
+  if (!parked) return null;
+  const suspension = await input.agentStore.loadSuspension(input.ref.tenantId, parked.suspensionId);
+  if (!suspension || suspension.run_id !== parked.runId || suspension.kind.kind !== "approval") return null;
+  return { runId: parked.runId, suspensionId: parked.suspensionId, criterion: head.lease!.criterion,
+    requests: suspension.kind.requests };
+}
+
+/**
+ * Answer the parked run's approval requests and continue it. `perCall` overrides `approved`
+ * for single calls. Like `resume`, it never continues a run the ledger has since stopped.
+ */
+export async function decide(x: DispatchInput & { approved: boolean; perCall?: Record<string, boolean>; responder: string }) {
+  const { lease } = await x.store.contractFor(x.ref, x.workerKey);
+  if (!lease?.parked) fail("not_parked");
+  const suspension = await x.agentStore.loadSuspension(x.ref.tenantId, lease.parked.suspensionId);
+  if (!suspension || suspension.run_id !== lease.parked.runId) fail("suspension_closed");
+  return resume({ ...x, resolution: approvalResolution(suspension.kind,
+    { approved: x.approved, perCall: x.perCall, responder: x.responder }) });
 }
 
 function runIds(ref: GoalRef, contract: StoredContract, used: number) {

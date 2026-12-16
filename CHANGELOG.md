@@ -30,17 +30,24 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - GoalStore: optional contract `terms`, `limits.interrupts`, `revise(..., amend)` to replace
   terms, limits and sign-off rule, `contractFor` and `check` for grant holders, `park`/`unpark`,
   `attend`, and `stop` returning the dropped lease. `read` reports `attention` counts.
-- **Mandate spend and ladder.** `authority.spend` caps one call of a priced tool; `dispatch` and
-  `resume` take the host's `price(tool, args)` and check every priced call against that cap and
-  the cumulative `budget.costMicros` before it runs (`unbudgeted_spend`, `exceeds_spend_cap`,
-  `budget_exhausted:costMicros`, `invalid_price`). Executed spend is recorded as `costMicros`
-  with the verdict. `ladder` holds pre-confirmed widenings; `climb` applies, in order, every rung
-  whose thresholds the host's metrics meet, and `advance` records the result as a revision.
-- **X account example (`examples/x-account`).** "开局一把弓": an agent grows a simulated X
-  account from zero under a mandate that starts with reading, posting and replying, and unlocks
-  paid promotion at 100 and 500 followers. Planted instructions in mentions are refused or sent
-  to the owner, and the ledger's recorded spend equals the platform's charges. Runs offline with a
-  scripted model, or with a real one via `DS_API_KEY`/`DS_MODEL`.
+- **Mandate spend and ladder.** `authority.spend[tool] = { cap, approveAbove? }` limits a priced
+  tool; `dispatch` and `resume` take the host's `price(tool, args)` and check every priced call
+  against its cap and the cumulative `budget.costMicros` before it runs (`unbudgeted_spend`,
+  `exceeds_spend_cap`, `budget_exhausted:costMicros`, `invalid_price`). With `approveAbove` (and
+  the tool at `auto_or_defer`), calls priced above the threshold wait for a person and smaller
+  ones run on their own; a call that could never run is refused without asking anyone. Executed
+  spend is recorded as `costMicros` with the verdict. `ladder` holds pre-confirmed widenings;
+  `climb` applies, in order, every rung whose thresholds the host's metrics meet, and `advance`
+  records the result as a revision.
+- `Mandate.pending` lists the approval requests of the run parked under a mandate;
+  `Mandate.decide` answers them (per call) and continues the run. `DispatchInput` is the exported
+  input type of `dispatch`, `resume` and `decide`.
+- **Venture example (`examples/venture`).** "开局一把弓": two worlds on one skeleton. An agent
+  grows a simulated X account from zero, or runs a $50 digital-goods shop, under a mandate that
+  starts minimal and unlocks spending from the platform's own numbers. Planted instructions,
+  never-granted tools and over-cap spending are refused or sent to the owner; the ledger's
+  recorded spend equals the platform's books. Runs offline with a scripted model, a chaos model,
+  or a real one via `DS_API_KEY`/`DS_MODEL`.
 - `RunAgentOptions.budget`: per-run caps that can only tighten the agent's own.
 - Release Watch runs every check as an agent dispatched under its mandate, keeps the owner key
   and confirmed terms in `owner.json` (0600), rebuilds `watch.sqlite` from the ledger, and can

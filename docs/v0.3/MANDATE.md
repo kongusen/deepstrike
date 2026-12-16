@@ -58,7 +58,7 @@ await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore:
 
 可运行的完整例子：
 
-- [X 账号运营](../../examples/x-account/README.md)：开局只给读、发帖和回复，花钱的权限按解锁阶梯逐级开放。`npm --prefix examples/x-account run demo`
+- [Venture](../../examples/venture/README.md)：X 账号运营和无人小店。开局权限最小，花钱的权限按解锁阶梯逐级开放，小额免审、大额审批。`npm --prefix examples/venture run demo -- --world shop`
 - [Release Watch](../../examples/release-watch/README.md#四层闭环)：`npm --prefix examples/release-watch run demo` 的最后一段
 
 ## 条款
@@ -70,7 +70,7 @@ await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore:
 | `signOff` | `manual` 需要逐轮签收 | 契约的 `requireApproval` |
 | `authority.tools` | 每个工具 `allow`、`auto_or_defer` 或 `defer`，未列出即拒绝 | 推导出 Run 的 `GovernancePolicy` |
 | `authority.maxSideEffect` | 副作用等级上限，超出的工具即使列出也拒绝 | 同上 |
-| `authority.spend` | 收费工具单次调用的金额上限（微单位） | 每次工具调用前由 `dispatch` 核对 |
+| `authority.spend` | 收费工具的单次上限 `cap` 和免审额度 `approveAbove`（微单位） | 每次工具调用前由 `dispatch` 核对；免审额度通过风险分类器生效 |
 | `budget.attempts`、`budget.deadline` | 派发次数和截止时间 | 契约的 `limits`，由 Rust 回放裁决 |
 | `budget.tokens`、`toolCalls`、`costMicros` | 累计用量上限，`costMicros` 包括模型费用和工具支出 | 按回放出的 `usage` 判断，Token 余额同时作为 Run 的 `max_tokens` |
 | `attention.maxInterrupts` | 整个委托最多打断几次 | 契约的 `limits.interrupts`，在账本事务内计数 |
@@ -93,10 +93,26 @@ await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore:
 `dispatch` 和 `resume` 接受宿主的 `price(tool, args)`，从参数算出这次调用的金额（微单位）。它是宿主的确定性代码，不经过模型。金额大于零的调用在执行前依次核对：
 
 - 工具必须列在 `authority.spend` 中，`budget.costMicros` 必须存在，否则报 `unbudgeted_spend`；
-- 金额不得超过该工具的单次上限，否则报 `exceeds_spend_cap`；
+- 金额不得超过该工具的 `cap`，否则报 `exceeds_spend_cap`；
 - 账本中已记录的用量、本次 Run 已经花掉的、正在执行中的调用，加上这次的金额，不得超过 `budget.costMicros`，否则报 `budget_exhausted:costMicros`。
 
 金额不是非负整数（比如参数缺失或格式错误）时报 `invalid_price`。被拒的调用作为工具错误返回给模型，什么都不花。执行成功的金额计入本次 Run 的 `costMicros`，随验证结论一起写进账本，所以 `status` 报告的花费等于外部世界实际扣掉的钱。需要审批的收费工具先挂起；批准之后、执行之前仍然要核对金额。
+
+### 小额自动，大额审批
+
+`approveAbove` 要求该工具的动作是 `auto_or_defer`。委托层为这次 Run 提供一个确定性的风险分类器：
+
+| 宿主定价 | 结果 |
+| --- | --- |
+| 不超过 `approveAbove` | 直接执行。Agent 自带分类器时，再交给它判断 |
+| 超过 `approveAbove`，但仍可能执行 | 挂起等人审批，`risk_hint` 为 `spend_above_threshold` |
+| 无论如何都不能执行（超过 `cap`、超出总预算、金额不合规） | 不打扰任何人，直接由执行前的检查拒绝 |
+
+读过不可信内容的 Run 里，不可逆的收费调用仍然先过 taint 守卫。
+
+### 回答停表的审批
+
+`pending(store, { ref, ownerKey, agentStore })` 只读地列出停表 Run 正在等待的审批请求。`decide({ ...dispatchInput, approved, perCall, responder })` 按调用作答，然后继续 Run，相当于“读出挂起、构造审批结果、`resume`”三步合一。账本在停表之后记录了停止、撤销或改版的，`decide` 和 `resume` 一样拒绝继续。
 
 ## 解锁阶梯
 
