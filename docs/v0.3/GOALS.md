@@ -59,6 +59,24 @@ await GoalRuntime.sync(store, ref, owner, cursor, (changes, next) =>
 
 `GoalRuntime.notify` 使用已有 AgentStore Outbox，去重键绑定目标、渠道、事项 ID。默认演示使用 24 小时去重窗口。投递采用至少一次语义，最终接收方仍须按事项 ID 去重和复查当前版本。目标关闭不会撤回已发出的消息。应用负责受众与消息内容，生产接入应沿用自己的通知策略。
 
+### 决定队列
+
+[`@deepstrike/sdk/decisions`](../../sdks/typescript/src/decisions.ts) 把等待人处理的事汇成一个只读列表，对应[委托模型](../plans/delegation-model.md)路线第 1 步。它不写入、不调度、不发通知，也不改变任何现有机制。
+
+| 来源 | 决定类型 | 默认级别 | 版本 |
+| --- | --- | --- | --- |
+| Run 审批挂起，包括刚返回给在场用户的挂起 | `approve_calls` | 打断 | 0 |
+| 副作用日志中超过 `settleMs` 仍为 `intent` 的记录 | `reconcile_effect` | 打断 | 0 |
+| Goal `awaiting_approval` | `sign_off` | 摘要 | 目标版本 |
+| Goal `blocked` | `unblock` | 摘要 | 目标版本 |
+| Goal `budget_exhausted` | `budget` | 摘要 | 目标版本 |
+
+事项 ID 为 `JSON.stringify([委托书, 版本, 类型, 来源])`，重启和换宿主后保持不变，可直接作为 `GoalRuntime.notify` 的事项 ID。Run 和副作用尚未绑定委托书版本，版本记为 0，改版后同一项不会换 ID。外部任务和子 Run 的挂起等待的是机器，不进入队列。
+
+`pendingDecisions` 是纯函数，人在场时传入刚收到的挂起即可，不查存储，不读时钟。`collectDecisions` 只调用 `GoalStore.read`、`AgentStore.loadSuspension` 和 `listToolEffects`，并自动纳入该目标各版本 `runEffect` 的日志记录。`settleMs` 至少取写入宿主的最长工具超时加租约时长，否则仍在执行的调用会被报告为结果不明。
+
+当前边界：AgentStore 无法列出挂起，挂起 ID 由宿主提供。每次最多读取 1000 条未决副作用，读满时返回 `truncated: true`。这两点留待授权链（路线第 3 步）解决。
+
 
 
 ## 在四端回放同一份记录

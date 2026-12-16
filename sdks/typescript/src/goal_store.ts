@@ -167,6 +167,11 @@ async function insert(db: GoalConnection, ref: GoalRef, row: Row, receipt?: stri
     [...ids(ref), Number(row.seq), row.body, row.hash, receipt ?? null, row.bytes ? Buffer.from(row.bytes) : null]);
 }
 
+/** Journal run ID of the single irreversible effect of a criterion at a version (`runEffect`). */
+export function effectRunId(ref: GoalRef, version: number, criterion: string) {
+  return "goal:" + sha(JSON.stringify(["effect", ...ids(ref), version, criterion]));
+}
+
 // One locked command may abandon a crashed attempt and start another. Its
 // actions, receipt, evidence and bounded checkpoint commit in one transaction.
 class Change {
@@ -340,8 +345,9 @@ export class GoalStore {
     ref = copy(ref);
     lease = copy(lease);
     const operation = { tool: name(tool), args: sha(args) };
-    const receipt = sha(JSON.stringify(["effect", ...ids(ref), lease.version, lease.criterion]));
-    const id = { tenant_id: ref.tenantId, run_id: "goal:" + receipt, call_id: "effect" };
+    const run_id = effectRunId(ref, lease.version, lease.criterion);
+    const receipt = run_id.slice("goal:".length);
+    const id = { tenant_id: ref.tenantId, run_id, call_id: "effect" };
     const check = () => this.change(ref, c => fence(c.head, key, lease, c.now));
     const first = await this.change(ref, async c => {
       fence(c.head, key, lease, c.now);

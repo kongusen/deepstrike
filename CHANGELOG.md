@@ -6,6 +6,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Decision queue (`@deepstrike/sdk/decisions`).** A read-only list of everything waiting on a
+  person for one mandate: run approval suspensions (including one just returned to a person who
+  is present), journal effects with no recorded outcome after `settleMs`, and goal sign-off,
+  blocked and budget-exhausted states. Item IDs are `[mandate, version, kind, source]` and stay
+  stable across restarts and hosts. `pendingDecisions` is pure; `collectDecisions` uses existing
+  read APIs only. Not loaded by the default entry point. Release Watch uses the queue IDs for
+  sign-off and budget items.
+- `effectRunId` in `@deepstrike/sdk/goals/store`: the journal run ID of a `runEffect` call.
+
 ## [0.3.4] - 2026-12-15
 
 Goals: optional, application-level goal contracts with verified evidence, a deterministic

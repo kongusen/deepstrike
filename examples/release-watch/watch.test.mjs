@@ -168,6 +168,8 @@ test("goal commit survives a failed view transaction and the recovered decision 
   assert.equal(state.used, 2);
   assert.match(state.pending.body, /签收/);
   const { id } = state.pending;
+  // The decision queue ID, rebuilt identically after the view transaction rolled back.
+  assert.equal(id, JSON.stringify(["deepstrike-install", 1, "sign_off", "goal"]));
   assert.equal((await resumed.observe(event(1))).pending.id, id);
   const outbox = SqliteAgentStore.open(join(dir, "outbox.sqlite"));
   await assert.rejects(resumed.forward({
