@@ -36,6 +36,7 @@ npm run test:node
 npm --prefix examples/release-acceptance test
 npm --prefix examples/aiprd-review test
 npm --prefix examples/release-watch test
+npm --prefix examples/x-account test
 node --test examples/goal-core/replay.test.mjs
 
 if [[ -n "${DEEPSTRIKE_PG_URL:-}" ]]; then

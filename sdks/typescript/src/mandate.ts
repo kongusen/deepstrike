@@ -32,13 +32,41 @@ export interface MandateTerms {
   criteria: string[];
   checkerVersion: string;
   signOff: "manual" | "automatic";
-  /** Tools not listed are denied. A tool above `maxSideEffect` is denied even when listed. */
-  authority: { tools: Record<string, MandateAction>; maxSideEffect?: SideEffect };
-  /** `attempts` counts dispatches. The other caps apply to recorded run usage. */
+  /**
+   * Tools not listed are denied. A tool above `maxSideEffect` is denied even when listed.
+   * `spend` caps one call of a priced tool, in micro-units of the budget's currency: a call
+   * the host prices above zero runs only if its tool is listed here and the price fits both
+   * this cap and what is left of `budget.costMicros`.
+   */
+  authority: { tools: Record<string, MandateAction>; maxSideEffect?: SideEffect; spend?: Record<string, number> };
+  /**
+   * `attempts` counts dispatches. The other caps apply to recorded usage across all runs.
+   * `costMicros` covers model cost and tool spend together.
+   */
   budget: { attempts: number; tokens?: number; toolCalls?: number; costMicros?: number; deadline?: number };
   attention?: { maxInterrupts?: number; levels?: Partial<Record<DecisionKind, DecisionLevel>> };
+  /**
+   * Pre-confirmed widenings, applied in order by `advance` once the host's measured metrics
+   * reach every threshold of the next rung. The owner confirms the ladder with the terms;
+   * no model and no fresh signature is involved in climbing it (M-08).
+   */
+  ladder?: Rung[];
+  /** How many rungs of `ladder` are applied. Written by `advance`. */
+  rung?: number;
   /** Application terms (scope, ordering…). Confirmed and recorded, never interpreted here. */
   app?: Record<string, unknown>;
+}
+
+export interface Rung {
+  name: string;
+  /** Metric name to minimum value. Every threshold must be met. */
+  when: Record<string, number>;
+  /** Replaces the listed entries; everything else stays. */
+  grant: {
+    tools?: Record<string, MandateAction>;
+    spend?: Record<string, number>;
+    budget?: Partial<Omit<MandateTerms["budget"], "deadline">>;
+  };
 }
 
 const actions: readonly string[] = ["allow", "auto_or_defer", "defer"];
@@ -75,19 +103,48 @@ function only(o: Record<string, unknown>, keys: string[]) {
 /** A rule pattern is an exact name: the kernel would read a leading or trailing `*` as a glob. */
 const toolName = (s: unknown) => label(s, 128) && !(s as string).startsWith("*") && !(s as string).endsWith("*");
 
+function validTools(tools: unknown) {
+  return plain(tools) && Object.entries(tools).every(([name, action]) => toolName(name) && actions.includes(action as string));
+}
+function validSpend(spend: unknown) {
+  return plain(spend) && Object.entries(spend).every(([name, cap]) => toolName(name) && count(cap, 1));
+}
+const budgetKeys = ["attempts", "tokens", "toolCalls", "costMicros"] as const;
+
+function validateLadder(ladder: unknown, rung: unknown) {
+  if (!Array.isArray(ladder) || !ladder.length) fail("invalid_ladder");
+  for (const r of ladder) {
+    if (!plain(r)) fail("invalid_ladder");
+    only(r, ["name", "when", "grant"]);
+    if (!label(r.name, 128) || !plain(r.when) || !Object.keys(r.when).length ||
+        !Object.entries(r.when).every(([k, v]) => label(k, 128) && typeof v === "number" && Number.isFinite(v)) ||
+        !plain(r.grant)) fail("invalid_ladder");
+    const g = r.grant as Rung["grant"];
+    only(g as Record<string, unknown>, ["tools", "spend", "budget"]);
+    if ((g.tools !== undefined && !validTools(g.tools)) || (g.spend !== undefined && !validSpend(g.spend)))
+      fail("invalid_ladder");
+    if (g.budget !== undefined) {
+      if (!plain(g.budget)) fail("invalid_ladder");
+      only(g.budget, [...budgetKeys]);
+      for (const k of budgetKeys) if (g.budget[k] !== undefined && !count(g.budget[k], k === "attempts" ? 1 : 0))
+        fail("invalid_ladder");
+    }
+  }
+  if (rung !== undefined && (!count(rung) || (rung as number) > ladder.length)) fail("invalid_ladder");
+}
+
 function validate(t: MandateTerms) {
   if (!plain(t)) fail("invalid_terms");
   only(t as unknown as Record<string, unknown>,
-    ["intent", "owner", "criteria", "checkerVersion", "signOff", "authority", "budget", "attention", "app"]);
+    ["intent", "owner", "criteria", "checkerVersion", "signOff", "authority", "budget", "attention", "ladder", "rung", "app"]);
   if (!label(t.intent, 4096) || !label(t.owner) || !label(t.checkerVersion)) fail("invalid_terms");
   if (!Array.isArray(t.criteria) || !t.criteria.length || !t.criteria.every(c => label(c)) ||
       new Set(t.criteria).size !== t.criteria.length) fail("invalid_criteria");
   if (t.signOff !== "manual" && t.signOff !== "automatic") fail("invalid_sign_off");
   const { authority: a, budget: b, attention: n } = t;
-  if (!plain(a) || !plain(a.tools)) fail("invalid_authority");
-  only(a, ["tools", "maxSideEffect"]);
-  for (const [name, action] of Object.entries(a.tools))
-    if (!toolName(name) || !actions.includes(action)) fail("invalid_authority");
+  if (!plain(a) || !validTools(a.tools)) fail("invalid_authority");
+  only(a, ["tools", "maxSideEffect", "spend"]);
+  if (a.spend !== undefined && !validSpend(a.spend)) fail("invalid_authority");
   if (a.maxSideEffect !== undefined && !sideEffects.includes(a.maxSideEffect)) fail("invalid_authority");
   if (!plain(b) || !count(b.attempts, 1)) fail("invalid_budget");
   only(b, ["attempts", "tokens", "toolCalls", "costMicros", "deadline"]);
@@ -100,6 +157,8 @@ function validate(t: MandateTerms) {
     if (n.levels !== undefined && (!plain(n.levels) || Object.entries(n.levels)
       .some(([k, v]) => !kinds.includes(k) || (v !== "interrupt" && v !== "digest")))) fail("invalid_attention");
   }
+  if (t.ladder !== undefined) validateLadder(t.ladder, t.rung);
+  else if (t.rung !== undefined) fail("invalid_ladder");
   if (t.app !== undefined && !plain(t.app)) fail("invalid_terms");
 }
 
@@ -161,6 +220,46 @@ export async function amend(store: GoalStore, input: {
   if (canonical(prior.criteria) !== canonical(terms.criteria) || prior.checkerVersion !== terms.checkerVersion ||
       prior.owner !== terms.owner) fail("criteria_fixed");
   await store.revise(input.ref, input.ownerKey, input.version, input.target, contractFields(terms));
+}
+
+/**
+ * The terms after every rung whose thresholds `metrics` meet, in ladder order, stopping at
+ * the first rung not met. Pure: the same terms and metrics always give the same result.
+ */
+export function climb(terms: MandateTerms, metrics: Record<string, number>) {
+  validate(terms);
+  if (!plain(metrics) || !Object.values(metrics).every(v => typeof v === "number" && Number.isFinite(v)))
+    fail("invalid_metrics");
+  const next = JSON.parse(canonical(terms)) as MandateTerms;
+  const reached: Rung[] = [];
+  const ladder = next.ladder ?? [];
+  let at = next.rung ?? 0;
+  while (at < ladder.length) {
+    const r = ladder[at];
+    if (!Object.entries(r.when).every(([k, min]) => Object.hasOwn(metrics, k) && metrics[k] >= min)) break;
+    next.authority.tools = { ...next.authority.tools, ...r.grant.tools };
+    if (r.grant.spend) next.authority.spend = { ...next.authority.spend, ...r.grant.spend };
+    next.budget = { ...next.budget, ...r.grant.budget };
+    reached.push(r);
+    next.rung = ++at;
+  }
+  return { ...draft(next), reached };
+}
+
+/**
+ * Climb the confirmed ladder with metrics the host measured (never a model's report). Each
+ * climb is a revision, so grants and leases of the old version end. Refused while a run waits
+ * on a decision: the revision would drop it.
+ */
+export async function advance(store: GoalStore, input: { ref: GoalRef; ownerKey: string; metrics: Record<string, number> }) {
+  const head = await store.read(input.ref, input.ownerKey);
+  const status = head.projection.status;
+  if (status === "accepted" || status === "cancelled" || status === "expired") return { reached: [] as Rung[] };
+  const { terms, reached } = climb(termsOf(head.contract), input.metrics);
+  if (!reached.length) return { reached };
+  if (head.lease?.parked) fail("run_parked");
+  await store.revise(input.ref, input.ownerKey, head.contract.version, head.contract.target, contractFields(terms));
+  return { reached, version: head.contract.version + 1, terms };
 }
 
 function resolve(policy: GovernancePolicy, tool: string): PermissionAction {
@@ -236,6 +335,12 @@ interface Execution {
   verify(outcome: RunOutcome, criterion: string): Verdict | Promise<Verdict>;
   /** Optional host policy. Rejected if looser than the mandate; otherwise intersected. */
   governance?: GovernancePolicy;
+  /**
+   * The host's price of one call, in micro-units, from its arguments. Deterministic host
+   * code, never the model. A call priced above zero is checked against `authority.spend`
+   * and `budget.costMicros` before it runs, and its price is recorded as `costMicros`.
+   */
+  price?(tool: string, args: Record<string, unknown>): number;
   leaseMs?: number;
   options?: Omit<RunAgentOptions, "runId" | "store" | "tenantId" | "budget">;
 }
@@ -248,7 +353,8 @@ function unwrap(agent: AgentDefinition | AgentSpec): { id: string; spec: AgentSp
     { id: (agent as AgentSpec).id ?? "default-agent", spec: agent as AgentSpec };
 }
 
-async function execute(x: Execution, terms: MandateTerms, start: GoalLease, carried: GoalUsage | undefined,
+async function execute(x: Execution, terms: MandateTerms, start: GoalLease, prior: GoalUsage | undefined,
+  carried: GoalUsage | undefined,
   run: (spec: AgentSpec, opts: RunAgentOptions) => Promise<RunOutcome>, runId: string): Promise<DispatchResult> {
   const { store, ref, workerKey, agentStore } = x;
   const { id, spec } = unwrap(x.agent);
@@ -260,6 +366,23 @@ async function execute(x: Execution, terms: MandateTerms, start: GoalLease, carr
   let lease = start;
   let renewing: Promise<void> | undefined;
   const abort = new AbortController();
+  const spent = carried ?? zero();
+  // Usage already in the ledger plus what this run carried and spends: the caps are cumulative.
+  const before = add(prior ?? zero(), spent);
+  const usage = zero();
+  let reserved = 0;
+  const charge = (name: string, args: Record<string, unknown>) => {
+    const micros = x.price?.(name, args) ?? 0;
+    if (!count(micros)) fail("invalid_price");
+    if (micros === 0) return 0;
+    const cap = terms.authority.spend?.[name];
+    const limit = terms.budget.costMicros;
+    if (cap === undefined || limit === undefined) fail("unbudgeted_spend:" + name);
+    if (micros > cap) fail("exceeds_spend_cap:" + name);
+    if (before.costMicros + usage.costMicros + reserved + micros > limit) fail("budget_exhausted:costMicros");
+    reserved += micros;
+    return micros;
+  };
   // Every tool call re-checks the ledger: a stop, revocation or revision committed
   // before the call means it never starts, and the run is cancelled.
   const fenced = tools.map(def => ({
@@ -272,10 +395,17 @@ async function execute(x: Execution, terms: MandateTerms, start: GoalLease, carr
         abort.abort(new Error("lease_lost"));
         throw error;
       }
-      return def.execute(args, ctx);
+      // A refused charge is a tool error the model sees; nothing is spent.
+      const micros = charge(def.schema.name, args);
+      try {
+        const result = await def.execute(args, ctx);
+        usage.costMicros += micros;
+        return result;
+      } finally {
+        reserved -= micros;
+      }
     },
   }));
-  const usage = zero();
   const began = Date.now();
   const onEvent = (event: RunEvent) => {
     if (event.type === "provider_result") {
@@ -293,8 +423,7 @@ async function execute(x: Execution, terms: MandateTerms, start: GoalLease, carr
     renewing ??= store.renew(ref, workerKey, lease, leaseMs).then(l => { lease = l; })
       .catch(() => abort.abort(new Error("lease_lost"))).finally(() => { renewing = undefined; });
   }, Math.max(1, Math.floor(leaseMs / 3)));
-  const spent = carried ?? zero();
-  const remainingTokens = terms.budget.tokens === undefined ? undefined : terms.budget.tokens - spent.tokens;
+  const remainingTokens = terms.budget.tokens === undefined ? undefined : terms.budget.tokens - before.tokens;
   let outcome: RunOutcome;
   try {
     outcome = await run({ ...spec, id, tools: fenced, governance }, {
@@ -336,7 +465,8 @@ export async function dispatch(x: Execution & { criterion: string; goal: string 
   if (x.governance) assertWithin(terms, spec.tools ?? [], x.governance);
   const lease = await x.store.claim(x.ref, x.workerKey, contract.version, x.criterion, x.leaseMs ?? 60_000);
   if (!lease) return null;
-  return execute(x, terms, lease, undefined, (spec, opts) => runAgent(spec, x.goal, opts), runIdFor(x.ref, lease.charge));
+  return execute(x, terms, lease, projection.usage, undefined, (spec, opts) => runAgent(spec, x.goal, opts),
+    runIdFor(x.ref, lease.charge));
 }
 
 /**
@@ -344,13 +474,13 @@ export async function dispatch(x: Execution & { criterion: string; goal: string 
  * mandate was stopped, revoked or revised after the run parked.
  */
 export async function resume(x: Execution & { resolution: SuspensionResolution }) {
-  const { contract, lease: parked } = await x.store.contractFor(x.ref, x.workerKey);
+  const { contract, projection, lease: parked } = await x.store.contractFor(x.ref, x.workerKey);
   const terms = termsOf(contract);
   if (!parked?.parked) fail("not_parked");
   const { lease, run } = await x.store.unpark(x.ref, x.workerKey, parked, x.leaseMs ?? 60_000);
   const suspension = await x.agentStore.loadSuspension(x.ref.tenantId, run.suspensionId);
   if (!suspension || suspension.run_id !== run.runId) fail("suspension_closed");
-  return execute(x, terms, lease, run.usage, (spec, opts) => resumeAgent(spec,
+  return execute(x, terms, lease, projection.usage, run.usage, (spec, opts) => resumeAgent(spec,
     { runId: run.runId, snapshot: suspension.snapshot, suspensionId: run.suspensionId, resolution: x.resolution }, opts),
   run.runId);
 }
