@@ -6,6 +6,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-16
+
+Delegation closes the four-layer loop: run, goal, mandate and the person who signs it. An owner
+confirms the digest of the terms; the mandate grants the least authority, caps spending, sends
+large amounts to a person, unlocks pre-confirmed widenings from the host's own numbers, and
+answers who authorized what, which results count, where resources went and whose turn it is from
+the ledger alone. Venture shows it with money, strangers and a model that proposes anything.
+Breaking: the legacy goal helpers and the examples built on them are removed.
+
 ### Added
 
 - **Decision queue (`@deepstrike/sdk/decisions`).** A read-only list of everything waiting on a
@@ -13,8 +22,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   is present), journal effects with no recorded outcome after `settleMs`, and goal sign-off,
   blocked and budget-exhausted states. Item IDs are `[mandate, version, kind, source]` and stay
   stable across restarts and hosts. `pendingDecisions` is pure; `collectDecisions` uses existing
-  read APIs only. Not loaded by the default entry point. Release Watch uses the queue IDs for
-  sign-off and budget items.
+  read APIs only. Not loaded by the default entry point.
 - `effectRunId` in `@deepstrike/sdk/goals/store`: the journal run ID of a `runEffect` call.
 - **Delegation layer (`@deepstrike/sdk/mandate`).** A mandate is a goal whose confirmed terms
   are recorded in its ledger. `draft` normalizes terms (RFC 8785) and computes the digest the
@@ -49,9 +57,6 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   recorded spend equals the platform's books. Runs offline with a scripted model, a chaos model,
   or a real one via `DS_API_KEY`/`DS_MODEL`.
 - `RunAgentOptions.budget`: per-run caps that can only tighten the agent's own.
-- Release Watch runs every check as an agent dispatched under its mandate, keeps the owner key
-  and confirmed terms in `owner.json` (0600), rebuilds `watch.sqlite` from the ledger, and can
-  propose an issue for a lagging page that is filed only after the owner approves (`decide`).
 
 ### Removed
 
@@ -61,8 +66,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   application-managed ledgers that predate GoalStore. Keep goals in `GoalStore`
   (`@deepstrike/sdk/goals/store`) and run agents under them with `@deepstrike/sdk/mandate`;
   `replayGoal`, the ledger types, `GoalRuntime.sync` and `GoalRuntime.notify` remain.
-- **Examples `release-acceptance`, `aiprd-review` and `goal-core`**, the only users of those
-  helpers. Cross-SDK replay of a real ledger now runs on the Venture shop's GoalStore ledger
+- **Examples `release-acceptance`, `aiprd-review`, `goal-core` and `release-watch`.** The
+  first three were the only users of those helpers; Venture replaces Release Watch as the
+  runnable delegation demo. Cross-SDK replay of a real ledger now runs on the Venture shop's GoalStore ledger
   (`examples/venture/replay.test.mjs`).
 - Docs: `MIGRATION-0.2.85-to-0.3.0.md` moved to `docs/migrations/`; the v0.3.0 release
   readiness report and the earlier durable-work plan moved to `docs/archive/`. `.local-docs/` is
