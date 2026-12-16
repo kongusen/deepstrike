@@ -109,6 +109,10 @@ await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore:
 
 设了 `approveAbove` 的工具不再受 taint 守卫约束：免审额度是负责人对这件工具的金额裁定，已随条款摘要确认。Run 读过不可信内容之后，免审额度以内的调用照常执行，超过的仍然挂起等人，不能执行的仍由检查直接拒绝。注入内容最多能促成额度以内的花费，并且受单次上限和总预算约束。如果不接受这个代价，就不要给该工具设 `approveAbove`：动作为 `defer` 时每次都要审批，动作为 `auto_or_defer` 时由 taint 守卫和 Agent 自带的分类器把关。
 
+### 每次都要审批的收费工具
+
+动作为 `defer` 的工具，内核在任何宿主代码看到调用之前就会挂起。若该工具同时设了 `spend`，超过 `cap` 或总预算的调用会先打扰负责人，批准后才被检查拒绝。为避免这种情况，委托层在这次 Run 里把它改为 `auto_or_defer`，并由分类器裁决：可能执行的调用一律挂起等人，不可能执行的调用直接放给执行前的检查拒绝。“每一次可能发生的调用都要人批准”这一点不变。这类工具也不再受 taint 守卫约束，因为可能执行的调用本来就全部交给人。`authority` 和 `assertWithin` 的结果不受影响。
+
 ### 回答停表的审批
 
 `pending(store, { ref, ownerKey, agentStore })` 只读地列出停表 Run 正在等待的审批请求。`decide({ ...dispatchInput, approved, perCall, responder })` 按调用作答，然后继续 Run，相当于“读出挂起、构造审批结果、`resume`”三步合一。账本在停表之后记录了停止、撤销或改版的，`decide` 和 `resume` 一样拒绝继续。

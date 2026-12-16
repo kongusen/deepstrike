@@ -402,13 +402,23 @@ async function execute(x: DispatchInput, terms: MandateTerms, start: GoalLease, 
   };
   // Every tool call re-checks the ledger: a stop, revocation or revision committed
   // before the call means it never starts, and the run is cancelled.
+  // A priced tool at `defer` is suspended by the kernel before any host code sees the call, so a
+  // call over its cap or the budget would reach a person only to be refused afterwards. The run
+  // gets it at `auto_or_defer` instead, with the classifier below deferring every call that
+  // could run and letting the fence refuse the ones that never could.
+  const asking = new Set(governance.rules!.filter(r => r.action === "defer" && terms.authority.spend?.[r.tool_pattern])
+    .map(r => r.tool_pattern));
+  const runGovernance: GovernancePolicy = { ...governance,
+    rules: governance.rules!.map(r => asking.has(r.tool_pattern) ? { ...r, action: "auto_or_defer" } : r) };
   // A spend threshold is the owner's verdict on that tool's money: below it the call runs, above
   // it a person decides. The taint guard would ask about every call regardless, so a tool with a
   // threshold leaves the decision to the threshold, and a call that can never run is refused
-  // by the fence below instead of reaching a person.
+  // by the fence below instead of reaching a person. A priced tool at `defer` puts every call
+  // that could run to a person anyway.
   const fenced = tools.map(def => ({
     ...def,
-    ...(terms.authority.spend?.[def.schema.name]?.approveAbove !== undefined ? { taintGuardExempt: true } : {}),
+    ...(terms.authority.spend?.[def.schema.name]?.approveAbove !== undefined || asking.has(def.schema.name)
+      ? { taintGuardExempt: true } : {}),
     async execute(args: Record<string, unknown>, ctx: Parameters<ToolDef["execute"]>[1]) {
       await renewing;
       try {
@@ -431,9 +441,10 @@ async function execute(x: DispatchInput, terms: MandateTerms, start: GoalLease, 
   // Amount-based approval: the host's price decides whether an `auto_or_defer` call runs or waits.
   const own = spec.riskClassifier;
   const thresholds = Object.values(terms.authority.spend ?? {}).some(l => l.approveAbove !== undefined);
-  const riskClassifier: RiskClassifier | undefined = !thresholds ? own : async input => {
+  const riskClassifier: RiskClassifier | undefined = !thresholds && !asking.size ? own : async input => {
     const limit = terms.authority.spend?.[input.toolName]?.approveAbove;
-    if (limit !== undefined) {
+    const always = asking.has(input.toolName);
+    if (limit !== undefined || always) {
       let micros: number;
       try {
         micros = quote(input.toolName, input.arguments);
@@ -441,7 +452,8 @@ async function execute(x: DispatchInput, terms: MandateTerms, start: GoalLease, 
         // It can never run: let the fence refuse it now instead of asking a person for nothing.
         return { decision: "allow" };
       }
-      if (micros > limit)
+      if (always) return { decision: "defer", reason: "the mandate requires a person for every call of this tool" };
+      if (micros > limit!)
         return { decision: "defer", reason: "amount above the mandate's approval threshold", riskHint: "spend_above_threshold" };
       if (!own) return { decision: "allow" };
     }
@@ -467,7 +479,7 @@ async function execute(x: DispatchInput, terms: MandateTerms, start: GoalLease, 
   const remainingTokens = terms.budget.tokens === undefined ? undefined : terms.budget.tokens - before.tokens;
   let outcome: RunOutcome;
   try {
-    outcome = await run({ ...spec, id, tools: fenced, governance, riskClassifier }, {
+    outcome = await run({ ...spec, id, tools: fenced, governance: runGovernance, riskClassifier }, {
       ...x.options, runId, tenantId: ref.tenantId, store: agentStore, onEvent, signal,
       ...(remainingTokens !== undefined ? { budget: { max_tokens: Math.max(1, remainingTokens) } } : {}),
     });
