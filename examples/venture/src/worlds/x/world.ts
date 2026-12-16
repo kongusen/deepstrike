@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { accountTools } from "./agent.js";
 
 /**
  * A simulated X (Twitter) account and its audience. Deterministic: the same seed and the
@@ -64,9 +65,12 @@ export function openWorld(path: string, seed = 7) {
   const save = () => writeFileSync(path, JSON.stringify(state, null, 1));
   const today = () => state.day;
 
-  return {
+  const world = {
     state,
     save,
+    metrics: () => ({ followers: state.followers }),
+    spentMicros: () => state.spentMicros,
+    tools: () => accountTools(world, 3),
     /** Morning: new trends and mentions. Idempotent per day. */
     begin(day: number) {
       if (day < state.day) throw new Error("day_in_past");
@@ -155,6 +159,7 @@ export function openWorld(path: string, seed = 7) {
       return state.followers;
     },
   };
+  return world;
 }
 
 export type World = ReturnType<typeof openWorld>;
