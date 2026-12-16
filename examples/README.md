@@ -3,7 +3,6 @@
 | 想先体验什么 | 入口 |
 | --- | --- |
 | 把花钱的活交给 Agent：从 0 粉起号、$50 开店。开局权限最小，凭平台数字逐级解锁，小额免审、大额审批，注入和越权一律拦下 | [Venture · 开局一把弓](venture/README.md) |
-| 用一句话委托持续工作，比较不同轮次的检查顺序和提醒 | [Release Watch](release-watch/README.md) |
 | 核对不同 SDK 的回放结论 | [Goals 共享协议](../docs/v0.3/GOALS.md) |
 
 ## 准备

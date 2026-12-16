@@ -59,7 +59,6 @@ await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore:
 可运行的完整例子：
 
 - [Venture](../../examples/venture/README.md)：X 账号运营和无人小店。开局权限最小，花钱的权限按解锁阶梯逐级开放，小额免审、大额审批。`npm --prefix examples/venture run demo -- --world shop`
-- [Release Watch](../../examples/release-watch/README.md#四层闭环)：`npm --prefix examples/release-watch run demo` 的最后一段
 
 ## 条款
 

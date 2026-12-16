@@ -33,7 +33,6 @@ cargo check -p deepstrike-sdk --no-default-features --offline
 echo "Running Node, WASM, and extension package suites..."
 npm run test:node
 
-npm --prefix examples/release-watch test
 npm --prefix examples/venture test
 node --test examples/venture/replay.test.mjs
 

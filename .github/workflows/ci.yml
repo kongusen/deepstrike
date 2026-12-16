@@ -61,7 +61,6 @@ jobs:
           cargo check -p ds-bindings-py --no-default-features
           cargo check -p deepstrike-sdk --no-default-features
           npm run test:node
-          npm --prefix examples/release-watch test
           npm --prefix examples/venture test
           node --test examples/venture/replay.test.mjs
           npm run eval:dual-track
