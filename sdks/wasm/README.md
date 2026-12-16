@@ -1,6 +1,6 @@
 # DeepStrike WebAssembly SDK (`@deepstrike/wasm`)
 
-[Root README](../../README.md) · [中文说明](../../README.zh-CN.md) · [Architecture (RFC-000)](../../docs/v0.3/RFC-000-architecture-overview.md) · [Release Readiness Matrix](../../docs/v0.3/V0.3-RELEASE-READINESS.md)
+[Root README](../../README.md) · [中文说明](../../README.zh-CN.md) · [Architecture (RFC-000)](../../docs/v0.3/RFC-000-architecture-overview.md) · [Release Readiness Matrix](../../docs/archive/v0.3.0-release-readiness.md)
 
 <p align="center">
   <img alt="DeepStrike blue octopus" src="../../docs/assets/deepstrike-octopus-icon.png" width="96" />

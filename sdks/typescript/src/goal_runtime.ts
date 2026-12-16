@@ -1,42 +1,7 @@
-/** Optional host functions. The caller owns admission, business rules and transactions. */
+/** Optional host functions for goal ledgers. The caller owns business rules and transactions. */
 import type { GoalChange, GoalRef, GoalStore } from "./goal_store.js";
 import type { AgentStore } from "./native.js";
 import type { OutboxPolicy, OutboxPriority } from "./types.js";
-
-type Current = (version: number, at?: number) => boolean;
-
-/**
- * Run an already admitted attempt outside its admission transaction. No renewal
- * may race settlement. Re-read authority inside settle, under the writer lock.
- */
-export async function run<T, R>(attempt: {
-  version: number;
-  deadline?: number;
-  now?: () => number;
-  heartbeat?: { everyMs: number; renew(): Promise<void> };
-  execute(active: () => boolean): Promise<T>;
-  settle(result: T, current: Current): Promise<R>;
-}): Promise<R> {
-  const { version, deadline = Infinity, now = Date.now, heartbeat } = attempt;
-  let lost = false;
-  let renewing: Promise<void> | undefined;
-  const current: Current = (v, at = now()) => !lost && version === v && at < deadline;
-  if (!current(version)) throw new Error("attempt_expired");
-  const timer = heartbeat && setInterval(() => {
-    if (renewing || !current(version)) return;
-    renewing = Promise.resolve().then(() => heartbeat.renew())
-      .catch(() => { lost = true; }).finally(() => { renewing = undefined; });
-  }, heartbeat.everyMs);
-  let value: T;
-  try {
-    value = await attempt.execute(() => current(version));
-  } finally {
-    clearInterval(timer);
-    await renewing;
-  }
-  if (lost) throw new Error("attempt_lease_lost");
-  return attempt.settle(value, current);
-}
 
 /** Consume a fixed committed prefix. Advance the durable cursor only in
  * the transaction which applies the page and records its pending work. */

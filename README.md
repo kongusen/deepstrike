@@ -1,6 +1,6 @@
 # DeepStrike
 
-[v1.0.0 vision and v0.3.x milestones (中文)](./VISION.md) · [Recoverable release acceptance example (中文)](./examples/release-acceptance/README.md) · [AIPRD spec review (中文)](./examples/aiprd-review/README.md) · [Goals API and replay (中文)](./docs/v0.3/GOALS.md)
+[v1.0.0 vision and v0.3.x milestones (中文)](./VISION.md) · [Venture: delegate and walk away (中文)](./examples/venture/README.md) · [Delegation layer (中文)](./docs/v0.3/MANDATE.md) · [Goals API and replay (中文)](./docs/v0.3/GOALS.md)
 
 [中文](./README.zh-CN.md) · [Architecture](#architecture) · [Quick Start](#quick-start) · [SDKs & Packages](#four-target-sdks-and-packages) · [Benchmarks](./benchmarks/README.md) · [RFC Docs](./docs/v0.3/RFC-000-architecture-overview.md) · [Discord](https://discord.gg/cwS3RBYCv)
 
@@ -28,12 +28,28 @@ DeepStrike **v0.3.4** is a **dual-timescale Agent OS microkernel & durable Alway
 
 ![DeepStrike v0.3 Architecture — One Rust Core, Four Thin SDKs, Two Timescales](./docs/assets/v03-architecture.svg)
 
-DeepStrike separates pure state transitions from host persistence and side effects:
+DeepStrike is four layers. Each answers one question, and each was forced by a failure the layer below could not handle. **The model only proposes; every state change goes through a deterministic rule or a person's decision.**
 
-- **`crates/ds-kernel` (Layer 1)**: Zero-I/O deterministic run microkernel compiled to native (`napi-rs` + `PyO3`) and `wasm32-unknown-unknown` (`3.9 MB`).
-- **`crates/ds-runtime` (Layer 0+2)**: Multi-tenant 11-table SQLite WAL runtime, `BlobStore` offload, and the 5 Always-On primitives (`Inbox`, `Timers`, `Memory`, `Suspension`, `Outbox`), plus `RunGroup + Step Memoization`.
-- **`crates/ds-tokenizer`**: Deterministic `cl100k` / `o200k` BPE & heuristic token counter with UTF-8 safe budget truncation.
-- **`packages/*`**: Optional out-of-sandbox `@deepstrike/egress-proxy`, `@deepstrike/store-postgres` (11-table PG + AES-GCM S3 + HTTP RPC), `@deepstrike/workgraph` (declarative DAG + 0-token `reduce`), and Dual-Track `@deepstrike/evals`.
+| Layer | Answers | Where |
+| :--- | :--- | :--- |
+| **1 · Run kernel** | How does one run stay bounded and resist injected content? | `crates/ds-kernel`: zero-I/O deterministic microkernel (native, `PyO3`, `wasm32`), governance, taint guard |
+| **2 · Durable runtime** | How does work survive time, restarts and crashes? | `crates/ds-runtime`: Inbox, Timers, Memory, Suspension, Outbox, side-effect journal, SQLite / PostgreSQL stores |
+| **3 · Goals & evidence** | When does work count, across hosts and revisions? | `@deepstrike/sdk/goals`: one hash-chained ledger per goal, replayed identically in four SDKs; grants, leases, verified evidence |
+| **4 · Delegation** (v0.3.5) | How does a person hand work over, leave, and take it back? | `@deepstrike/sdk/mandate`: confirmed terms, authority that only narrows, spend caps and thresholds, a pre-signed unlock ladder, capped interrupts, the four questions, revocation |
+
+Optional packages: out-of-sandbox `@deepstrike/egress-proxy`, `@deepstrike/store-postgres` (PG + AES-GCM S3 + HTTP RPC), `@deepstrike/workgraph` (declarative DAG), and dual-track `@deepstrike/evals`. `crates/ds-tokenizer` provides deterministic `cl100k` / `o200k` counting.
+
+---
+
+## Delegate and Walk Away
+
+[Venture](./examples/venture/README.md) hands an agent a job that spends money and faces strangers: grow an X account from zero, or turn $50 into a profitable digital-goods shop. It starts with the smallest authority; the platform's own numbers unlock more along a ladder the owner signed up front. Small spends run on their own, larger ones interrupt the owner, a capped number of times. Planted instructions, never-granted tools and over-cap spending never act, whatever the model says. The ledger's recorded spend equals the platform's books.
+
+```sh
+npm --prefix examples/venture run demo                  # 30 simulated days in seconds, offline
+npm --prefix examples/venture run demo -- --world shop
+DS_API_KEY=... DS_MODEL=... npm --prefix examples/venture run demo   # with a real model
+```
 
 ---
 
@@ -53,7 +69,7 @@ Keeping `system_stable` frozen and updating `system_knowledge` strictly at compa
 
 ---
 
-## Verified v0.3.0 Benchmarks
+## Benchmarks (v0.3.0 Baseline)
 
 ![DeepStrike v0.3.0 Benchmark Baseline across System Mechanics, DEC-13 Paired A/B, and 30-Day Always-On Endurance](./docs/assets/v03-benchmarks.svg)
 
@@ -131,12 +147,14 @@ deepstrike/  (branch: v0.3)
 ├── fixtures/               # Cross-language golden fixtures (provider_protocol_cases.json)
 ├── benchmarks/             # Official 3-suite benchmark harness & baselines/v0.3.0.json
 ├── docs/assets/            # Brand octopus PNGs & bilingual v0.3 architecture/animation SVGs
-├── docs/v0.3/              # RFC-000..004 & V0.3-RELEASE-READINESS.md
+├── examples/               # venture (delegation demos), release-watch
+├── docs/v0.3/              # RFC-000..004, GOALS, GOAL-STORE, MANDATE, invariants
 └── scripts/                # build-native.sh & verify-all.sh
 ```
 
 - [Architecture Overview (RFC-000)](./docs/v0.3/RFC-000-architecture-overview.md) · [Run Microkernel (RFC-001)](./docs/v0.3/RFC-001-ds-kernel.md) · [Unified Durable Runtime (RFC-002)](./docs/v0.3/RFC-002-ds-runtime.md)
-- [Thin SDKs & Security Plane (RFC-003)](./docs/v0.3/RFC-003-sdk-and-security.md) · [Dual-Track Evals & Roadmap (RFC-004)](./docs/v0.3/RFC-004-evals-and-roadmap.md) · [Architecture Invariants (`INV-01`..`INV-15`)](./docs/v0.3/ARCHITECTURE-INVARIANTS.md) · [v0.3 Release Readiness](./docs/v0.3/V0.3-RELEASE-READINESS.md)
+- [Thin SDKs & Security Plane (RFC-003)](./docs/v0.3/RFC-003-sdk-and-security.md) · [Dual-Track Evals & Roadmap (RFC-004)](./docs/v0.3/RFC-004-evals-and-roadmap.md) · [Architecture Invariants (`INV-01`..`INV-15`)](./docs/v0.3/ARCHITECTURE-INVARIANTS.md)
+- [Goals & Replay](./docs/v0.3/GOALS.md) · [GoalStore](./docs/v0.3/GOAL-STORE.md) · [Delegation Layer](./docs/v0.3/MANDATE.md) · [Migrating from 0.2.85](./docs/migrations/0.2.85-to-0.3.0.md)
 - [Changelog](./CHANGELOG.md) · [Contributing](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md)
 
 ## Quick Offline Build & Verification

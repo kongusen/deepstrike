@@ -5,6 +5,7 @@
   "scripts": {
     "build": "tsc -p ../../sdks/typescript && tsc -p .",
     "demo": "npm run build && node dist/core/demo.js",
-    "test": "npm run build && node --test venture.test.mjs"
+    "test": "npm run build && node --test venture.test.mjs",
+    "test:replay": "npm run build && node --test replay.test.mjs"
   }
 }

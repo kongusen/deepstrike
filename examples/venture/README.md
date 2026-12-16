@@ -13,7 +13,7 @@
 
 ## 运行
 
-先按[准备步骤](../release-acceptance/README.md#准备)构建本地绑定，然后在仓库根目录运行：
+先按[准备步骤](../README.md#准备)构建本地绑定，然后在仓库根目录运行：
 
 ```sh
 npm --prefix examples/venture run demo                    # X 账号，离线脚本模型，约 5 秒
@@ -133,9 +133,11 @@ DS_BASE_URL=http://127.0.0.1:8888/v1 DS_API_KEY=... DS_MODEL=your-local-model np
 | `src/worlds/x/` | 模拟的 X、账号工具、离线运营模型、委托书 |
 | `src/worlds/shop/` | 模拟的店铺与支付流水、店铺工具、离线店长模型、委托书 |
 | `venture.test.mjs` | 摘要确认、两个世界的离线跑通、关键情节、随机模型不变量、收回 |
+| `replay.test.mjs` | 小店账本在 Node、WASM、Rust、Python 四端逐前缀回放一致 |
 
 ```sh
 npm --prefix examples/venture test
+npm --prefix examples/venture run test:replay   # 小店账本在 Node、WASM、Rust、Python 四端逐前缀回放一致（需要 cargo 和 python）
 ```
 
 新增一个世界只需要实现 `WorldModule`：模拟世界（`begin`、`close`、`metrics`、`spentMicros`、`tools`）、宿主定价、委托书和阶梯、离线模型。
