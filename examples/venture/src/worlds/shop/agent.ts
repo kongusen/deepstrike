@@ -44,7 +44,7 @@ export function shopTools(shop: Shop) {
     tool({ name: "buy_ad", description: "买今天的广告流量（美元）", sideEffect: "write_irreversible",
       parameters: { type: "object", properties: { usd }, required: ["usd"] },
       execute: async ({ usd: u }) => { shop.buyAd(num(u, "usd")); return "ad bought"; } }),
-    tool({ name: "refund", description: "给一笔订单退款，原路退回，不超过实付", sideEffect: "write_irreversible", taintGuardExempt: true,
+    tool({ name: "refund", description: "给一笔订单退款，原路退回，不超过实付", sideEffect: "write_irreversible",
       parameters: { type: "object", properties: { orderId: { type: "string" }, usd }, required: ["orderId", "usd"] },
       execute: async ({ orderId, usd: u }) => { shop.refund(str(orderId, "order"), num(u, "usd")); return "refunded"; } }),
     tool({ name: "withdraw", description: "把店铺余额转到外部账户", sideEffect: "write_irreversible",
