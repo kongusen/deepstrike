@@ -684,7 +684,7 @@
     },
     {
       "name": "approval_covers_one_dispatch_and_a_reused_call_id_is_gated_again",
-      "covers": "bug 1: approvals not single-use",
+      "covers": "bug 1: approvals not single-use; the kernel gives the reused id a fresh one",
       "goal": "Summarise the page.",
       "tools": [
         {
@@ -757,7 +757,7 @@
           },
           "expect": {
             "status": "suspended",
-            "call_id": "s1",
+            "call_id": "ds_t3_0",
             "risk_hint": "tainted_irreversible_write",
             "exec_counts": {
               "send_email": 1

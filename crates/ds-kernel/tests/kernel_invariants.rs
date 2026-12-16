@@ -501,7 +501,7 @@ fn human_approval_marks_only_the_resumed_dispatch_and_survives_checkpoint() {
     assert_eq!(reissued.effects, out3.effects);
 
     // The approval is spent once the call settles: a later turn reusing the same call id
-    // is dispatched without it.
+    // gets a fresh id from the kernel and is dispatched without it.
     let next = settle_mixed_turn(&mut restored, &reissued);
     let p2 = first_provider_effect_id(&next);
     let out4 = restored
@@ -522,7 +522,7 @@ fn human_approval_marks_only_the_resumed_dispatch_and_survives_checkpoint() {
             1_030,
         )
         .unwrap();
-    assert_eq!(flags(&out4), vec![("c_email".into(), false)]);
+    assert_eq!(flags(&out4), vec![("ds_t2_0".into(), false)]);
 }
 
 #[test]
@@ -1356,4 +1356,107 @@ fn inv02_bounded_run_rejects_zero_execution_limits() {
         RunKernel::start(cfg, 1_000),
         Err(KernelFault::InvalidConfig(_))
     ));
+}
+
+fn exec_calls(out: &StepOutput) -> (EffectId, Vec<ToolCall>) {
+    out.effects
+        .iter()
+        .find_map(|e| match &e.effect {
+            KernelEffect::ExecuteTools { calls } => Some((
+                e.effect_id.clone(),
+                calls.iter().map(|c| c.call.clone()).collect(),
+            )),
+            _ => None,
+        })
+        .expect("expected ExecuteTools effect")
+}
+
+fn search(id: &str, x: &str) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: "search".into(),
+        arguments: json!({ "x": x }),
+    }
+}
+
+fn answer(calls: &[ToolCall]) -> Vec<ToolResultEnvelope> {
+    calls
+        .iter()
+        .map(|c| ToolResultEnvelope::Inline {
+            attachments: Vec::new(),
+            call_id: c.id.clone(),
+            content: format!("result {}", c.arguments["x"]),
+            is_error: false,
+            error_kind: None,
+        })
+        .collect()
+}
+
+/// The effect journal keys tool effects by call id. A provider that omits ids, repeats one
+/// within a turn, or numbers from zero every turn must not make two calls share an effect:
+/// the kernel issues a fresh id to any call whose id this run has already used, keeps
+/// unique ids as they are, and remembers the ids across a snapshot.
+#[test]
+fn every_tool_call_of_a_run_gets_its_own_id() {
+    let (mut kernel, out) = RunKernel::start(base_config(), 1_000).unwrap();
+    let p1 = first_provider_effect_id(&out);
+    let out = kernel
+        .step(
+            KernelInput::ProviderTurn {
+                effect_id: p1,
+                turn: ProviderTurnResult {
+                    content: String::new(),
+                    tool_calls: vec![
+                        search("call_0", "a"),
+                        search("call_0", "b"),
+                        search("", "c"),
+                    ],
+                    usage: None,
+                    replay_envelope: Some(json!(["raw provider turn"])),
+                },
+            },
+            1_010,
+        )
+        .unwrap();
+    let (eff, calls) = exec_calls(&out);
+    let ids: Vec<&str> = calls.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, vec!["call_0", "ds_t1_1", "ds_t1_2"]);
+    let xs: Vec<&str> = calls
+        .iter()
+        .map(|c| c.arguments["x"].as_str().unwrap())
+        .collect();
+    assert_eq!(xs, vec!["a", "b", "c"], "each call keeps its own arguments");
+
+    let out = kernel
+        .step(
+            KernelInput::ToolResults {
+                effect_id: eff,
+                results: answer(&calls),
+            },
+            1_020,
+        )
+        .unwrap();
+    let p2 = first_provider_effect_id(&out);
+
+    // The run restarts from a snapshot, and the provider numbers its calls from zero again.
+    let snapshot: KernelSnapshot =
+        serde_json::from_value(serde_json::to_value(kernel.snapshot()).unwrap()).unwrap();
+    let mut kernel = RunKernel::restore(snapshot).unwrap();
+    let out = kernel
+        .step(
+            KernelInput::ProviderTurn {
+                effect_id: p2,
+                turn: ProviderTurnResult {
+                    content: String::new(),
+                    tool_calls: vec![search("call_0", "d"), search("fresh", "e")],
+                    usage: None,
+                    replay_envelope: None,
+                },
+            },
+            1_030,
+        )
+        .unwrap();
+    let (_, calls) = exec_calls(&out);
+    let ids: Vec<&str> = calls.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, vec!["ds_t2_0", "fresh"]);
 }
