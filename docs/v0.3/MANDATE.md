@@ -1,0 +1,135 @@
+# 委托层 · v0.3.5
+
+[`@deepstrike/sdk/mandate`](../../sdks/typescript/src/mandate.ts) 把[委托模型](../plans/delegation-model.md)落成一个闭环：负责人确认条款，交出工作，离开；需要人的时候被打断一次；回来时只读账本就能知道进展；随时可以叫停。委托书就是带条款的 Goal 账本，不另建存储。默认入口 `@deepstrike/sdk` 不加载这个模块，即时调用不承担任何开销（M-07）。
+
+```text
+签发委托书 ──► 派发 Run ──► Run 执行（LLM 只提议）──► 宿主验证器裁决
+  条款写入账本   权限由条款推导      每次工具调用都核对账本      用量记回账本
+     ▲                                                          │
+     │   人决定（签收 / 审批 / 对账）◄── 决定队列 ◄──────────────┘
+     │                                  打断次数受条款限制，超出转为摘要
+     └── 终止：账本先提交，再关闭挂起的 Run，列出结果不明的副作用
+```
+
+## 一次完整的委托
+
+```ts
+import { approvalResolution, SqliteAgentStore } from "@deepstrike/sdk";
+import { goalKey, SqliteGoalStore } from "@deepstrike/sdk/goals/store";
+import * as Mandate from "@deepstrike/sdk/mandate";
+
+const goals = new SqliteGoalStore("goals.sqlite");
+const agents = SqliteAgentStore.open("agents.sqlite");
+await goals.migrate();
+
+// 1. 起草并确认。界面展示条款和摘要，负责人提交他看到的摘要。
+const { terms, digest } = Mandate.draft({
+  intent: "帮我盯着发布，页面不一致就提 issue",   // 只记录，不执行
+  owner: "Lin", criteria: ["reported"], checkerVersion: "pages/1", signOff: "manual",
+  authority: { tools: { read_page: "allow", open_issue: "defer" } },  // 未列出的工具一律拒绝
+  budget: { attempts: 8, tokens: 50_000 },
+  attention: { maxInterrupts: 3 },
+});
+// confirmedDigest 是负责人在确认界面上提交的摘要，必须等于 digest。
+const ownerKey = goalKey();
+const ref = { tenantId: "team", goalId: "watch-v0.3.5" };
+await Mandate.issue(goals, { tenantId: ref.tenantId, mandateId: ref.goalId, target: { tag: "v0.3.5" },
+  terms, digest: confirmedDigest, ownerKey });
+
+// 2. 交给执行方。dispatch 领取验收项、按条款派发 Run，挂起时停表。
+const workerKey = await goals.grant(ref, ownerKey, 1, "worker", ["reported"]);
+const result = await Mandate.dispatch({ store: goals, ref, workerKey, agentStore: agents,
+  criterion: "reported", agent, goal: "核对安装页",
+  verify: async (outcome, criterion) => ({ verdict: await check(), evidence: proofBytes }) });
+
+// 3. 人不在场：四个问题都从账本读出，不启动 Run，不调用模型。
+const view = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs: 120_000 });
+await Mandate.deliver(goals, { ref, ownerKey, decisions: view.next.decisions, outbox: agents });
+
+// 4. 人作出决定后继续；撤销、停止或改版之后，这一步会失败，Run 不会继续。
+const s = await agents.loadSuspension(ref.tenantId, view.next.working!.waitingOn!);
+await Mandate.resume({ store: goals, ref, workerKey, agentStore: agents, agent, verify,
+  resolution: approvalResolution(s!.kind, { approved: true, responder: "Lin" }) });
+
+// 5. 签收或叫停。
+await goals.approve(ref, ownerKey, 1, signedBytes);
+await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore: agents });
+```
+
+可运行的完整例子是 [Release Watch](../../examples/release-watch/README.md#四层闭环)：`npm --prefix examples/release-watch run demo` 的最后一段。
+
+## 条款
+
+| 字段 | 含义 | 落在哪里 |
+| --- | --- | --- |
+| `intent` | 负责人的原话 | 只记录，本模块从不执行，也不发给模型 |
+| `owner`、`criteria`、`checkerVersion` | 负责人与验收项 | Goal 契约，整个委托期间不变 |
+| `signOff` | `manual` 需要逐轮签收 | 契约的 `requireApproval` |
+| `authority.tools` | 每个工具 `allow`、`auto_or_defer` 或 `defer`，未列出即拒绝 | 推导出 Run 的 `GovernancePolicy` |
+| `authority.maxSideEffect` | 副作用等级上限，超出的工具即使列出也拒绝 | 同上 |
+| `budget.attempts`、`budget.deadline` | 派发次数和截止时间 | 契约的 `limits`，由 Rust 回放裁决 |
+| `budget.tokens`、`toolCalls`、`costMicros` | Run 用量上限 | 按回放出的 `usage` 判断，Token 余额同时作为 Run 的 `max_tokens` |
+| `attention.maxInterrupts` | 整个委托最多打断几次 | 契约的 `limits.interrupts`，在账本事务内计数 |
+| `attention.levels` | 按决定类型调整级别 | 决定队列 |
+| `app` | 应用自己的条款 | 只记录 |
+
+`draft` 拒绝未知字段，并按 RFC 8785（JCS）规范化后计算 SHA-256 摘要，字段顺序不影响结果。`issue` 和 `amend` 只接受与摘要一致的条款。条款随契约写进 `created` 和 `revised` 条目，`termsOf(contract)` 读回并校验。`amend` 生成新版本：旧版本的授权、租约和证据作废，累计用量保留，可以调整预算和签收方式，验收项和检查器不能改。
+
+## 授权只能收窄
+
+`authority(terms, tools, ...policies)` 对每个工具取条款和所有给定策略中最严格的一项。严格程度从低到高依次为 `allow`、`auto_or_defer`、`defer`、`deny`。默认动作是 `deny`，宿主策略里的否决、限频和参数约束原样保留。`dispatch` 和 `resume` 会把 Agent 自带的 `governance` 也纳入取严。
+
+- 宿主传入的 `governance` 只要比条款宽松，就以 `exceeds_mandate` 拒绝，并且在领取之前拒绝，不消耗派发次数。
+- 带子 Agent 的 Agent 不能派发（`subagents_not_delegable`），因为子 Run 按各自的配置执行，不在委托书的授权范围内。
+- 每次工具调用之前都会核对账本中的租约。停止、撤销或改版一旦提交，下一次工具调用就不会开始。已经发出的请求无法撤回，与 `runEffect` 的边界相同。
+
+## 挂起时停表
+
+Run 因审批挂起时，`dispatch` 调用 `GoalStore.park` 把租约停在这个挂起上。停表期间租约不过期，派发次数照常计入，其他宿主不能领取，提交结果和不可逆操作都会被拒绝。撤销、停止、改版和截止仍然会终止它。`resume` 先调用 `unpark`，账本同意后才加载快照继续 Run。所以撤销与审批竞争时，以账本的提交顺序裁决。
+
+Run 结束时，`dispatch` 关闭它在 AgentStore 中的记录，再调用宿主的 `verify`，由验证器的结论和本次累计用量调用 `complete`。模型输出里的“已完成”不会成为结论（M-08）。Run ID 由目标和派发次数决定，崩溃后重试同一次派发时保持不变，副作用日志因此能识别重复调用。
+
+## 四个问题
+
+`status` 只读检查点和 AgentStore，不启动 Run，也不调用模型。
+
+| 问题 | 字段 |
+| --- | --- |
+| 谁授权了什么 | `who`：负责人、原话、条款摘要、授权边界、有效的 `grant` |
+| 哪些决定仍然有效 | `valid`：状态、已通过的验收项及证据摘要、轮次坐标 |
+| 资源用在了哪里 | `resources`：派发次数、Token、工具调用、费用、时长、打断与摘要次数，以及已用尽的上限。停表中 Run 的用量也计入 |
+| 下一步轮到谁 | `next`：执行方正在做什么或在等哪个挂起，以及决定队列 |
+
+决定队列自动纳入停表的挂起、该委托所有派发和 `runEffect` 留下的未决副作用。Token 等用量上限用尽时，队列里出现 `budget` 事项。
+
+## 打断限额
+
+`deliver` 对每个决定调用 `GoalStore.attend`，按决定 ID 在账本中只记一次。打断达到 `limits.interrupts` 后，后续打断记为摘要。限额在账本事务内判断，并发投递也不会超出。打断项每次调用都会重新交给 Outbox，由 Outbox 按决定 ID 去重，所以投递至少一次，不会因为记账后宕机而丢失。
+
+## 终止
+
+`terminate` 先在账本中提交停止，再关闭停在被丢弃租约上的 Run，最后列出该委托各次派发中结果不明的副作用，供人对账。持续委托的某一轮已验收时，先用条款不变的改版重新打开，再记录取消，这样停止本身也留在账本里。
+
+## 边界
+
+- 账本和 AgentStore 可能是两个数据库，无法在同一事务里提交。终止先提交账本，关闭 Run 在之后进行。中间宕机会留下一条状态仍为挂起的 Run 记录，但它已不在决定队列中，也无法再恢复。
+- `toolCalls` 和 `costMicros` 只在派发前检查，单次 Run 内不截断。`costMicros` 依赖 Agent 的 `estimateCostUsd`。
+- 用量来自 Run 事件：Token 取每轮提供方报告的输入与输出之和，工具调用数取开始执行的次数。
+- 一个目标同时只有一个租约，所以每份委托同时最多一个停表的 Run。
+- 负责人凭据仍是随机密钥，签名和交接留待路线第 6 步。暂停与恢复（第 7 步）未实现。
+
+## 验证
+
+```sh
+node --test packages/store-postgres/tests/mandate.test.mjs
+bash scripts/test-goals-postgres.sh --full
+```
+
+| 场景 | 结果 |
+| --- | --- |
+| 条款摘要 | 字段顺序无关，任一条款变化都会改变摘要。未知字段、通配工具名和未确认的条款都被拒绝 |
+| 授权收窄 | 未列出和超出副作用上限的工具被拒绝。宽松的宿主策略在领取前被拒绝，不消耗次数 |
+| 闭环（SQLite 与 PostgreSQL） | 派发、停表、打断、审批、验证、签收。Token 360、工具调用 2 记入账本，打断限额用尽后转为摘要 |
+| 终止与竞争（SQLite 与 PostgreSQL） | 停表中终止，Run 被关闭，之后到达的审批不能让 Run 继续。Run 执行中途停止，下一次工具调用不会开始 |
+| 改版调整预算 | 预算从 1 提到 3，后续领取跨越多个 16 条的账本分页，迁移到另一数据库后回放一致。撤掉分页修复后此用例以 `invalid_start` 失败 |
+| M-08 随机模型 | 25 个种子，模型随机提议工具、参数和“已全部通过”之类的说法，随机批准、拒绝或终止。被拒绝的工具从未执行，不可逆调用的执行次数不超过批准次数，账本只含规则和签发产生的条目，每条结论都来自宿主验证器，未经签收不会验收 |

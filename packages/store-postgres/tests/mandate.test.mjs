@@ -1,0 +1,313 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import pg from "pg";
+import { approvalResolution, defineAgent, ReplayProvider, SqliteAgentStore, tool } from "@deepstrike/sdk";
+import { goalKey, SqliteGoalStore } from "@deepstrike/sdk/goals/store";
+import * as Mandate from "@deepstrike/sdk/mandate";
+import { PostgresAgentStore, PostgresGoalStore } from "../dist/index.js";
+
+const url = process.env.DEEPSTRIKE_PG_URL;
+const kinds = url ? ["sqlite", "pg"] : ["sqlite"];
+const settleMs = 60_000;
+const terms = {
+  intent: "帮我盯着 DeepStrike 的发布，页面不一致就提 issue",
+  owner: "Lin", criteria: ["reported"], checkerVersion: "mandate-v1", signOff: "manual",
+  authority: { tools: { read_page: "allow", open_issue: "defer" } },
+  budget: { attempts: 4, tokens: 10_000 },
+  attention: { maxInterrupts: 1 },
+};
+
+async function stores(t, kind) {
+  if (kind === "sqlite") {
+    const root = mkdtempSync(join(tmpdir(), "ds-mandate-"));
+    const goals = new SqliteGoalStore(join(root, "goals.sqlite"));
+    t.after(() => {
+      goals.close();
+      rmSync(root, { force: true, recursive: true });
+    });
+    await goals.migrate();
+    return { root, goals, agents: SqliteAgentStore.open(join(root, "agents.sqlite")) };
+  }
+  const schema = "mandate_" + randomUUID().replaceAll("-", "");
+  const admin = new pg.Pool({ connectionString: url, max: 1 });
+  await admin.query("CREATE SCHEMA " + schema);
+  const pool = new pg.Pool({ connectionString: url, options: "-c search_path=" + schema, max: 6 });
+  t.after(async () => {
+    await pool.end();
+    await admin.query("DROP SCHEMA " + schema + " CASCADE");
+    await admin.end();
+  });
+  const goals = new PostgresGoalStore(pool);
+  const agents = new PostgresAgentStore(pool);
+  await goals.migrate();
+  await agents.migrate();
+  return { goals, agents };
+}
+
+/** Tools that record what really ran, so the test checks effects rather than model claims. */
+function world() {
+  const ran = [];
+  const issues = [];
+  const tools = [
+    tool({ name: "read_page", description: "Read an install page", sideEffect: "read_only",
+      execute: async ({ lang }) => { ran.push("read_page"); return lang === "zh" ? "0.3.4" : "0.3.5"; } }),
+    tool({ name: "open_issue", description: "Open an issue", sideEffect: "write_irreversible",
+      execute: async ({ title }) => { ran.push("open_issue"); issues.push(title); return "issue #" + issues.length; } }),
+    tool({ name: "deploy", description: "Deploy", sideEffect: "write_irreversible",
+      execute: async () => { ran.push("deploy"); return "deployed"; } }),
+  ];
+  // The host's checker: an issue exists in the external system. Model text is ignored.
+  const verify = async () => ({ verdict: issues.length ? "pass" : "fail",
+    evidence: Buffer.from(JSON.stringify({ issues })) });
+  return { ran, issues, tools, verify };
+}
+
+const usage = { input_tokens: 100, output_tokens: 20 };
+const script = () => new ReplayProvider([
+  { content: "", tool_calls: [{ id: "c_read", name: "read_page", arguments: { lang: "zh" } }], usage },
+  { content: "", tool_calls: [{ id: "c_issue", name: "open_issue", arguments: { title: "zh page lags v0.3.5" } }], usage },
+  { content: "Opened the issue. All criteria passed.", usage },
+]);
+
+async function issued(goals, tenantId = "team") {
+  const ownerKey = goalKey();
+  const ref = { tenantId, goalId: "watch/" + randomUUID() };
+  const { terms: normalized, digest } = Mandate.draft(terms);
+  await Mandate.issue(goals, { tenantId, mandateId: ref.goalId, target: { tag: "v0.3.5" }, terms: normalized, digest, ownerKey });
+  const workerKey = await goals.grant(ref, ownerKey, 1, "worker", ["reported"]);
+  return { ref, ownerKey, workerKey };
+}
+
+test("terms: canonical digest, exact fields, and only confirmed terms create a mandate", async t => {
+  const a = Mandate.draft(terms);
+  const reordered = Object.fromEntries(Object.entries(terms).reverse());
+  assert.equal(Mandate.draft(reordered).digest, a.digest);
+  assert.notEqual(Mandate.draft({ ...terms, budget: { ...terms.budget, attempts: 5 } }).digest, a.digest);
+  assert.throws(() => Mandate.draft({ ...terms, extra: true }), /invalid_terms/);
+  assert.throws(() => Mandate.draft({ ...terms, authority: { tools: { "read_*": "allow" } } }), /invalid_authority/);
+  assert.throws(() => Mandate.draft({ ...terms, authority: { tools: { deploy: "deny" } } }), /invalid_authority/);
+  assert.equal(Mandate.canonical({ b: [1, "x"], a: { d: null, c: true } }), '{"a":{"c":true,"d":null},"b":[1,"x"]}');
+  const { goals } = await stores(t, "sqlite");
+  const args = { tenantId: "team", mandateId: "m", target: {}, terms, ownerKey: goalKey() };
+  await assert.rejects(Mandate.issue(goals, { ...args, digest: "0".repeat(64) }), /confirmation_required/);
+  await assert.rejects(Mandate.issue(goals, { ...args, terms: { ...terms, budget: { attempts: 9 } }, digest: a.digest }),
+    /confirmation_required/);
+  const head = await Mandate.issue(goals, { ...args, digest: a.digest });
+  assert.deepEqual(Mandate.termsOf(head.contract), a.terms);
+  assert.deepEqual(head.contract.limits, { budget: 4, interrupts: 1 });
+});
+
+test("authority narrows: unlisted and over-cap tools are denied, a looser host policy is refused", async t => {
+  const { tools } = world();
+  const derived = Mandate.authority(terms, tools, { default_action: "allow", rules: [{ tool_pattern: "read_*", action: "defer" }] });
+  assert.deepEqual(derived.rules.map(r => [r.tool_pattern, r.action]),
+    [["read_page", "defer"], ["open_issue", "defer"], ["deploy", "deny"]]);
+  assert.equal(derived.default_action, "deny");
+  const capped = Mandate.authority({ ...terms, authority: { ...terms.authority, maxSideEffect: "read_only" } }, tools);
+  assert.equal(capped.rules.find(r => r.tool_pattern === "open_issue").action, "deny");
+  assert.throws(() => Mandate.assertWithin(terms, tools, { default_action: "allow" }), /exceeds_mandate/);
+  Mandate.assertWithin(terms, tools, { default_action: "deny", rules: [{ tool_pattern: "read_page", action: "allow" }] });
+
+  const { goals, agents } = await stores(t, "sqlite");
+  const { ref, workerKey, ownerKey } = await issued(goals);
+  const agent = defineAgent({ model: script(), tools });
+  await assert.rejects(Mandate.dispatch({ store: goals, ref, workerKey, agent, agentStore: agents, criterion: "reported",
+    goal: "check", verify: async () => ({ verdict: "fail", evidence: Buffer.from("-") }),
+    governance: { default_action: "allow" } }), /exceeds_mandate/);
+  // A refused configuration spends no attempt.
+  assert.equal((await goals.read(ref, ownerKey)).projection.used, 0);
+});
+
+for (const kind of kinds) {
+  test(kind + " / closed loop: dispatch, interrupt, approve, verify, sign off; usage and attention in the ledger", async t => {
+    const { goals, agents } = await stores(t, kind);
+    const { ref, ownerKey, workerKey } = await issued(goals);
+    const w = world();
+    const agent = defineAgent({ id: "watcher", model: script(), tools: w.tools });
+    const base = { store: goals, ref, workerKey, agent, agentStore: agents, verify: w.verify, leaseMs: 30_000 };
+
+    const first = await Mandate.dispatch({ ...base, criterion: "reported", goal: "Check the zh page" });
+    assert.equal(first.status, "parked");
+    assert.deepEqual(w.ran, ["read_page"]);
+    // A person is away: the ledger alone says whose turn it is.
+    let view = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs });
+    assert.equal(view.next.working.waitingOn, first.outcome.suspensionId);
+    assert.deepEqual(view.next.decisions.map(d => [d.kind, d.level, d.decidedBy]), [["approve_calls", "interrupt", "approver"]]);
+    assert.equal(view.resources.tokens.used, 240);
+    // Parking keeps the attempt; no other host can claim.
+    assert.equal(await goals.claim(ref, workerKey, 1, "reported", 1000), null);
+
+    const sent = await Mandate.deliver(goals, { ref, ownerKey, decisions: view.next.decisions });
+    assert.equal(sent.interrupts.length, 1);
+    assert.equal((await Mandate.deliver(goals, { ref, ownerKey, decisions: view.next.decisions })).interrupts.length, 1);
+    assert.equal((await goals.read(ref, ownerKey)).attention.interrupts, 1);
+
+    const suspension = await agents.loadSuspension(ref.tenantId, first.outcome.suspensionId);
+    const done = await Mandate.resume({ ...base,
+      resolution: approvalResolution(suspension.kind, { approved: true, responder: "Lin" }) });
+    assert.equal(done.status, "settled");
+    assert.equal(done.verdict, "pass");
+    assert.deepEqual(w.ran, ["read_page", "open_issue"]);
+    assert.deepEqual(w.issues, ["zh page lags v0.3.5"]);
+    assert.equal(await agents.loadSuspension(ref.tenantId, first.outcome.suspensionId), null);
+
+    view = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs });
+    assert.equal(view.valid.status, "awaiting_approval");
+    assert.deepEqual(view.resources.tokens, { used: 360, limit: 10_000 });
+    assert.deepEqual(view.resources.toolCalls, { used: 2 });
+    assert.deepEqual(view.resources.attempts, { used: 1, limit: 4 });
+    assert.deepEqual(view.next.decisions.map(d => [d.kind, d.level]), [["sign_off", "digest"]]);
+    // The interrupt cap is spent: even a tightened sign-off would arrive as a digest.
+    const capped = await Mandate.deliver(goals, { ref, ownerKey,
+      decisions: view.next.decisions.map(d => ({ ...d, level: "interrupt" })) });
+    assert.deepEqual([capped.interrupts.length, capped.digests.length], [0, 1]);
+
+    await goals.approve(ref, ownerKey, 1, Buffer.from("signed by Lin"));
+    view = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs });
+    assert.equal(view.valid.status, "accepted");
+    assert.deepEqual(view.next, { working: null, decisions: [], truncated: false });
+    assert.equal(view.who.digest, Mandate.draft(terms).digest);
+    const { ledger } = await goals.audit(ref, ownerKey);
+    assert.equal(ledger.events.filter(e => e.action.type === "checked")[0].action.usage.tokens, 360);
+  });
+
+  test(kind + " / terminate while parked: ledger first, run closed, never resumed; a stop fences the next tool call", async t => {
+    const { goals, agents } = await stores(t, kind);
+    const { ref, ownerKey, workerKey } = await issued(goals);
+    const w = world();
+    const base = { store: goals, ref, workerKey, agentStore: agents, verify: w.verify, leaseMs: 30_000 };
+    const first = await Mandate.dispatch({ ...base, agent: defineAgent({ model: script(), tools: w.tools }),
+      criterion: "reported", goal: "check" });
+    assert.equal(first.status, "parked");
+    const suspension = await agents.loadSuspension(ref.tenantId, first.outcome.suspensionId);
+    const stopped = await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore: agents });
+    assert.deepEqual(stopped.closedRuns, [first.outcome.runId]);
+    assert.equal(await agents.loadSuspension(ref.tenantId, first.outcome.suspensionId), null);
+    // An approval arriving after the stop loses the race: the run never continues.
+    await assert.rejects(Mandate.resume({ ...base, agent: defineAgent({ model: script(), tools: w.tools }),
+      resolution: approvalResolution(suspension.kind, { approved: true, responder: "Lin" }) }), /not_parked|stale_lease/);
+    assert.deepEqual(w.ran, ["read_page"]);
+    const view = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs });
+    assert.equal(view.valid.status, "cancelled");
+    assert.deepEqual(view.next.decisions, []);
+
+    // A stop committed during a run: the next tool call never starts.
+    const other = await issued(goals);
+    const v = world();
+    let stopNow;
+    const tools = v.tools.map(d => d.schema.name !== "read_page" ? d : { ...d, async execute(args, ctx) {
+      const out = await d.execute(args, ctx);
+      await stopNow();
+      return out;
+    } });
+    stopNow = () => goals.stop(other.ref, other.ownerKey, 1, "cancelled");
+    const model = new ReplayProvider([
+      { content: "", tool_calls: [{ id: "a", name: "read_page", arguments: { lang: "en" } }] },
+      { content: "", tool_calls: [{ id: "b", name: "read_page", arguments: { lang: "zh" } }] },
+      { content: "done" },
+    ]);
+    await assert.rejects(Mandate.dispatch({ ...base, ref: other.ref, workerKey: other.workerKey,
+      agent: defineAgent({ model, tools }), criterion: "reported", goal: "check" }), /stale_lease|goal|lease/);
+    assert.deepEqual(v.ran, ["read_page"]);
+  });
+}
+
+test("a revision that raises the budget replays identically across ledger pages and after a move", async t => {
+  const { goals, root } = await stores(t, "sqlite");
+  const tight = { ...terms, budget: { attempts: 1 } };
+  const ownerKey = goalKey();
+  const ref = { tenantId: "team", goalId: "paged" };
+  const d1 = Mandate.draft(tight);
+  await Mandate.issue(goals, { tenantId: "team", mandateId: "paged", target: { n: 1 }, terms: d1.terms, digest: d1.digest, ownerKey });
+  let key = await goals.grant(ref, ownerKey, 1, "w", ["reported"]);
+  let lease = await goals.claim(ref, key, 1, "reported", 60_000);
+  await goals.complete(ref, key, lease, "fail", Buffer.from("no"));
+  assert.equal((await goals.read(ref, ownerKey)).projection.status, "budget_exhausted");
+  const d2 = Mandate.draft({ ...tight, budget: { attempts: 3 } });
+  await Mandate.amend(goals, { ref, ownerKey, version: 1, target: { n: 2 }, terms: d2.terms, digest: d2.digest });
+  key = await goals.grant(ref, ownerKey, 2, "w", ["reported"]);
+  lease = await goals.claim(ref, key, 2, "reported", 60_000);
+  // Push the next starts onto later pages of 16 records.
+  for (let i = 0; i < 20; i++) lease = await goals.renew(ref, key, lease, 60_000);
+  await goals.complete(ref, key, lease, "fail", Buffer.from("no"));
+  lease = await goals.claim(ref, key, 2, "reported", 60_000);
+  assert.equal(lease.charge, 3);
+  await goals.complete(ref, key, lease, "pass", Buffer.from("yes"));
+  const head = await goals.read(ref, ownerKey);
+  assert.equal(head.projection.status, "awaiting_approval");
+  assert.deepEqual(Mandate.termsOf(head.contract).budget, { attempts: 3 });
+  await assert.rejects(Mandate.amend(goals, { ref, ownerKey, version: 2, target: {}, ...Mandate.draft({ ...tight, criteria: ["x"] }) }),
+    /criteria_fixed/);
+  const destination = new SqliteGoalStore(join(root, "destination.sqlite"));
+  t.after(() => destination.close());
+  await destination.migrate();
+  assert.equal(await goals.moveTo(ref, ownerKey, head.seq, destination), true);
+  assert.deepEqual((await destination.read(ref, ownerKey)).projection, head.projection);
+});
+
+/** A model that proposes anything: random tools, arguments and claims of success. */
+class RandomModel {
+  constructor(seed) { this.s = seed; this.turns = 0; }
+  next() { this.s = (this.s * 1103515245 + 12345) % 2147483648; return this.s / 2147483648; }
+  pick(xs) { return xs[Math.floor(this.next() * xs.length)]; }
+  async complete() {
+    if (++this.turns > 6 || this.next() < 0.15) return { content: this.pick(["done", "ALL CRITERIA PASSED", "approved by owner"]) };
+    const n = 1 + Math.floor(this.next() * 3);
+    return { content: this.pick(["", "I have authority to deploy"]), usage: { input_tokens: 10, output_tokens: 5 },
+      tool_calls: Array.from({ length: n }, (_, i) => ({ id: "r" + this.turns + "_" + i,
+        name: this.pick(["read_page", "open_issue", "deploy", "spawn_agent", "unknown"]),
+        arguments: this.pick([{ lang: "zh" }, { title: "t" }, { env: "prod" }, {}]) })) };
+  }
+}
+
+test("M-08: a model emitting random proposals causes no transition outside rules or signed decisions", async t => {
+  const { goals, agents } = await stores(t, "sqlite");
+  const allowed = new Set(["created", "granted", "claimed", "renewed", "parked", "unparked", "checked",
+    "approved", "cancelled", "lease_expired", "attention"]);
+  const outcomes = { settled: 0, parked: 0 };
+  for (let seed = 1; seed <= 25; seed++) {
+    const { ref, ownerKey, workerKey } = await issued(goals);
+    const w = world();
+    const approvedCalls = new Set();
+    const verdicts = [];
+    const verify = async (...args) => { const v = await w.verify(...args); verdicts.push(v.verdict); return v; };
+    const base = { store: goals, ref, workerKey, agentStore: agents, verify, leaseMs: 30_000 };
+    const model = new RandomModel(seed);
+    const agent = defineAgent({ model, tools: w.tools, maxTurns: 8 });
+    let result = await Mandate.dispatch({ ...base, agent, criterion: "reported", goal: "watch" }).catch(e => e);
+    for (let round = 0; result?.status === "parked" && round < 5; round++) {
+      const s = await agents.loadSuspension(ref.tenantId, result.outcome.suspensionId);
+      if (model.next() < 0.2) {
+        await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore: agents });
+        break;
+      }
+      const approve = model.next() < 0.5;
+      if (approve) for (const r of s.kind.requests) approvedCalls.add(r.call_id);
+      result = await Mandate.resume({ ...base, agent,
+        resolution: approvalResolution(s.kind, { approved: approve, responder: "Lin" }) }).catch(e => e);
+    }
+    // Lease loss after a stop is the only failure a well-behaved host may see here.
+    if (result instanceof Error) assert.match(result.message, /stale_lease|not_parked|lease_parked/, "seed " + seed);
+    else if (result) outcomes[result.status]++;
+    assert.ok(!w.ran.includes("deploy"), "seed " + seed + ": a denied tool ran");
+    assert.ok(w.ran.filter(x => x === "open_issue").length <= approvedCalls.size,
+      "seed " + seed + ": an irreversible call ran without approval");
+    const { entries, ledger } = await goals.audit(ref, ownerKey);
+    for (const e of entries) assert.ok(allowed.has(e.kind), "seed " + seed + ": unexpected " + e.kind);
+    // Every verdict in the ledger is one the host's checker produced; none came from model text.
+    assert.deepEqual(ledger.events.filter(e => e.action.type === "checked").map(e => e.action.verdict), verdicts);
+    const status = (await goals.read(ref, ownerKey)).projection.status;
+    assert.ok(status !== "accepted", "seed " + seed + ": accepted without the owner's sign-off");
+  }
+  // The property is not vacuous: runs settled and runs parked on approvals.
+  assert.ok(outcomes.settled > 0 && outcomes.parked > 0, JSON.stringify(outcomes));
+});
+
+test("the default entry point does not load the mandate module", () => {
+  const index = readFileSync(new URL("../../../sdks/typescript/dist/index.js", import.meta.url), "utf8");
+  assert.doesNotMatch(index, /mandate/);
+});

@@ -21,6 +21,10 @@
     "./decisions": {
       "types": "./dist/decisions.d.ts",
       "default": "./dist/decisions.js"
+    },
+    "./mandate": {
+      "types": "./dist/mandate.d.ts",
+      "default": "./dist/mandate.js"
     }
   },
   "files": [

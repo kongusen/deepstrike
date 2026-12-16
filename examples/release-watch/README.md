@@ -80,8 +80,33 @@ node "$cli" cancel "$dir"
 
 - `seq` 从 1 连续递增。重复投递相同记录不会重复核对已完成项。序号冲突、跳号、过时的签收都被拒绝。页面值用 `null` 表示未知。新快照取代旧轮次的待签收请求。
 - `status` 表示整份委托是否仍在跟进，`current` 表示最近一轮的验收状态。`notice` 是本次命令新产生的提示，`alert` 保留未解决事项。进程在目标提交后崩溃时，重启后应查询持久化的 `pending`。
-- [委托逻辑](src/watch.ts)使用现有 `SqliteGoalStore`。调用 `observe` 时，新 tag 开启新一轮，同 tag 更新只推进轮内观测。`cycle` 分别给出契约版次、轮次和观测序号。每次变化都清除旧执行权和判定，保持规则和累计预算。每次领取消耗一个检查额度。取消后保留历史验收结果。目录里的 `watch.sqlite` 保存委托和本地管理密钥，`goals.sqlite` 负责目标、授权与证据。请保护整个目录。
+- [委托逻辑](src/watch.ts)使用现有 `SqliteGoalStore`。调用 `observe` 时，新 tag 开启新一轮，同 tag 更新只推进轮内观测。`cycle` 分别给出契约版次、轮次和观测序号。每次变化都清除旧执行权和判定，保持规则和累计预算。每次领取消耗一个检查额度。取消后保留历史验收结果。`owner.json`（0600）保存管理密钥和确认过的条款，首个快照到达时签发委托书，此后条款只以 `goals.sqlite` 为准。`goals.sqlite` 负责条款、目标、授权与证据，`agents.sqlite` 保存 Run 的挂起和副作用日志，`watch.sqlite` 只是可删除的视图。请保护整个目录。
 - [意图识别](src/proposal.ts)只支持一个中文模板。确认摘要防止条款误改，签收按本机负责人名称演示。真实身份签名可参考 [AIPRD 评审](../aiprd-review/README.md)。示例适用于受信任的单机串行调用，按事件推进，无后台采集或自动发布。
+
+## 四层闭环
+
+`npm --prefix examples/release-watch run demo` 的最后一段把四层都走一遍。确认时加上 `report: "issue"`，发现页面滞后时，Agent 可以提议提交 issue，但每个 issue 都要负责人批准。
+
+| 层 | 在这里做什么 |
+| --- | --- |
+| 执行内核 | 每次核对是一次 Run。[页面 Agent](src/agent.ts)用离线脚本代替模型，只会提议读页面和提 issue，可以换成任何 `LLMProvider` |
+| 持久运行时 | 提 issue 是不可逆操作，Run 挂起，快照落盘，进程可以退出 |
+| 目标与证据 | 验收由宿主按快照判定，不看模型的说法。Run 的 Token 和工具调用记进账本 |
+| 委托层 | 条款写入账本并推导 Run 的权限：`read_page` 放行，`open_issue` 每次审批，`deploy` 等未列出的工具拒绝。挂起时停表，审批请求作为打断送达，`mandate` 回答四个问题，`cancel` 先记账再关闭挂起的 Run |
+
+```sh
+echo '{"intent":"帮我盯着 DeepStrike 的发布","scope":"bilingual-install","owner":"Lin","budget":16,"approval":"manual","report":"issue"}' > "$root/request.json"
+node "$cli" propose "$root/request.json"
+node "$cli" confirm "$dir" "$root/request.json" '<fingerprint>'
+echo '{"seq":1,"tag":"v0.3.4","en":"0.3.4","zh":"0.3.3"}' > "$root/page.json"
+node "$cli" observe "$dir" "$root/page.json"      # notice: 请批准提交 issue：…
+node "$cli" decide "$dir" approve Lin             # 或 deny，拒绝则不提交
+node "$cli" mandate "$dir"                        # 四个问题，不调用模型
+rm "$dir/watch.sqlite" && node "$cli" status "$dir"   # 从账本重建
+node "$cli" cancel "$dir"
+```
+
+`fingerprint` 就是委托书条款的摘要，确认后改动任何条款都需要重新确认。签发后修改 `owner.json` 里的条款副本不起作用，签发前修改则与摘要不符而被拒绝。issue 写入目录里的 `issues.jsonl`，代表外部系统。接口见[委托层](../../docs/v0.3/MANDATE.md)。
 
 ## 断点恢复、待办与查询
 

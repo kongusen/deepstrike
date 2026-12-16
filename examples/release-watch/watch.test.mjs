@@ -210,3 +210,85 @@ test("same-tag updates, new rounds and bounded history do not need a full audit"
   await assert.rejects(work.observe(event(1, null)), /event_conflict/);
   await assert.rejects(work.history(-1), /invalid_cursor/);
 });
+
+test("a lagging page interrupts the owner for an issue; only an approved issue is filed", async t => {
+  const { readFileSync: read, statSync } = await import("node:fs");
+  const dir = directory(t);
+  const draft = propose(intent, { ...terms, report: "issue" });
+  const work = delegate(dir, draft, draft.fingerprint);
+  assert.equal(statSync(join(dir, "owner.json")).mode & 0o777, 0o600);
+  const asked = await work.observe(event(1, "0.3.3"));
+  assert.match(asked.notice, /请批准提交 issue：v0\.3\.4 zh 安装页显示 0\.3\.3/);
+  assert.equal(asked.waiting, true);
+  assert.equal(asked.pending.id, JSON.parse(asked.pending.id) && asked.pending.id);
+  assert.equal(JSON.parse(asked.pending.id)[2], "approve_calls");
+  assert.deepEqual(asked.attention, { interrupts: 1, digests: 0 });
+  // Redelivery while the owner decides changes nothing.
+  assert.equal((await openWatch(dir).observe(event(1, "0.3.3"))).used, 2);
+  await assert.rejects(work.decide(true, "Sam"), /wrong_owner/);
+  const filed = await openWatch(dir).decide(true, "Lin");
+  assert.equal(filed.waiting, false);
+  assert.match(filed.alert, /zh 安装页 0\.3\.3/);
+  assert.deepEqual(read(join(dir, "issues.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l).title),
+    ["v0.3.4 zh 安装页显示 0.3.3"]);
+  await assert.rejects(work.decide(true, "Lin"), /no_pending_issue/);
+
+  const second = await work.observe(event(2, "0.3.3"));
+  assert.equal(second.waiting, true);
+  const denied = await work.decide(false, "Lin");
+  assert.equal(denied.waiting, false);
+  assert.equal(read(join(dir, "issues.jsonl"), "utf8").trim().split("\n").length, 1);
+});
+
+test("the view database is disposable: delete it and the ledger restores terms, progress and decisions", async t => {
+  const { writeFileSync: write, readFileSync: read } = await import("node:fs");
+  const dir = directory(t);
+  const draft = propose(intent, { ...terms, approval: "manual" });
+  const work = delegate(dir, draft, draft.fingerprint);
+  await work.observe(event(1, "0.3.3"));
+  const before = await work.observe(event(2));
+  rmSync(join(dir, "watch.sqlite"));
+  const after = await openWatch(dir).status();
+  for (const field of ["terms", "current", "seq", "used", "alert", "cycle", "attention"])
+    assert.deepEqual(after[field], before[field], field);
+  assert.deepEqual(after.rounds.map(r => [r.snapshot.seq, r.checks, r.issue ?? null]),
+    before.rounds.map(r => [r.snapshot.seq, r.checks, r.issue ?? null]));
+  assert.equal(after.pending.id, before.pending.id);
+  // Once issued, the ledger alone holds the terms: an edited owner copy changes nothing.
+  const tamper = path => {
+    const owner = JSON.parse(read(path, "utf8"));
+    owner.terms.budget.attempts = 99;
+    write(path, JSON.stringify(owner));
+  };
+  tamper(join(dir, "owner.json"));
+  assert.equal((await openWatch(dir).status()).terms.budget, 16);
+  // Before issuance, an edited copy no longer matches the digest the owner confirmed.
+  const fresh = directory(t);
+  delegate(fresh, draft, draft.fingerprint);
+  tamper(join(fresh, "owner.json"));
+  await assert.rejects(openWatch(fresh).observe(event(1)), /terms_mismatch/);
+});
+
+test("cancel while an issue awaits approval closes the run in the same command; the approval can no longer land", async t => {
+  const { SqliteAgentStore } = await import("@deepstrike/sdk");
+  const dir = directory(t);
+  const draft = propose(intent, { ...terms, report: "issue" });
+  const work = delegate(dir, draft, draft.fingerprint);
+  const asked = await work.observe(event(1, "0.3.3"));
+  const suspensionId = JSON.parse(asked.pending.id)[3];
+  const cancelled = await work.cancel();
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(cancelled.current, "cancelled");
+  assert.equal(await SqliteAgentStore.open(join(dir, "agents.sqlite")).loadSuspension("demo", suspensionId), null);
+  await assert.rejects(work.decide(true, "Lin"), /cancelled/);
+  assert.equal(existsSync(join(dir, "issues.jsonl")), false);
+});
+
+test("cancelling after an accepted round records the stop in the ledger", async t => {
+  const work = start(t);
+  assert.equal((await work.observe(event(1))).current, "accepted");
+  const stopped = await work.cancel();
+  assert.equal(stopped.current, "cancelled");
+  assert.equal(stopped.seq, 1);
+  assert.deepEqual(stopped.rounds[0].checks, ["en", "zh"]);
+});

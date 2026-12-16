@@ -15,7 +15,8 @@ process.once("message", async ({ ref, key, suspensionIds, runIds, now, settleMs 
   try {
     const queue = await collectDecisions({ goal: { store: goals, ref, ownerKey: key }, agentStore: agents,
       suspensionIds, runIds, now, settleMs });
-    process.send({ queue });
+    const { mandate, items, truncated } = queue;
+    process.send({ queue: { mandate, items, truncated } });
   } catch (error) {
     process.send({ error: String(error?.message ?? error) });
   } finally {

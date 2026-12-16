@@ -75,7 +75,7 @@ await GoalRuntime.sync(store, ref, owner, cursor, (changes, next) =>
 
 `pendingDecisions` 是纯函数，人在场时传入刚收到的挂起即可，不查存储，不读时钟。`collectDecisions` 只调用 `GoalStore.read`、`AgentStore.loadSuspension` 和 `listToolEffects`，并自动纳入该目标各版本 `runEffect` 的日志记录。`settleMs` 至少取写入宿主的最长工具超时加租约时长，否则仍在执行的调用会被报告为结果不明。
 
-当前边界：AgentStore 无法列出挂起，挂起 ID 由宿主提供。每次最多读取 1000 条未决副作用，读满时返回 `truncated: true`。这两点留待授权链（路线第 3 步）解决。
+停在目标租约上的 Run（见 [委托层](MANDATE.md) 的 `park`）记录在账本里，`collectDecisions` 会自动纳入它的挂起和副作用。其他挂起仍由宿主传入 ID，因为 AgentStore 无法列出挂起。每次最多读取 1000 条未决副作用，读满时返回 `truncated: true`。
 
 
 

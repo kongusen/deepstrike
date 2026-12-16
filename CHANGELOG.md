@@ -16,6 +16,29 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   read APIs only. Not loaded by the default entry point. Release Watch uses the queue IDs for
   sign-off and budget items.
 - `effectRunId` in `@deepstrike/sdk/goals/store`: the journal run ID of a `runEffect` call.
+- **Delegation layer (`@deepstrike/sdk/mandate`).** A mandate is a goal whose confirmed terms
+  are recorded in its ledger. `draft` normalizes terms (RFC 8785) and computes the digest the
+  owner confirms; `issue`/`amend` accept only confirmed terms. `authority` derives each run's
+  governance as the strictest of the terms and any host or agent policy (unlisted tools are
+  denied); a looser host policy is refused before any attempt is spent. `dispatch`/`resume` run
+  an agent under the mandate: every tool call is fenced by the goal lease, a suspended run parks
+  the lease, run usage is recorded with the host verifier's verdict. `status` answers the four
+  questions from the ledger without a run or model call; `deliver` records each decision once
+  and turns interrupts beyond `attention.maxInterrupts` into digests; `terminate` commits the
+  stop first, then closes the parked run and lists unresolved effects. Not loaded by the default
+  entry point. See `docs/v0.3/MANDATE.md`.
+- GoalStore: optional contract `terms`, `limits.interrupts`, `revise(..., amend)` to replace
+  terms, limits and sign-off rule, `contractFor` and `check` for grant holders, `park`/`unpark`,
+  `attend`, and `stop` returning the dropped lease. `read` reports `attention` counts.
+- `RunAgentOptions.budget`: per-run caps that can only tighten the agent's own.
+- Release Watch runs every check as an agent dispatched under its mandate, keeps the owner key
+  and confirmed terms in `owner.json` (0600), rebuilds `watch.sqlite` from the ledger, and can
+  propose an issue for a lagging page that is filed only after the owner approves (`decide`).
+
+### Fixed
+
+- GoalStore paged replay (used by `moveTo`) resumed every page under the first contract's
+  policy. A revision that raised the budget made later pages fail with `invalid_start`.
 
 ## [0.3.4] - 2026-12-15
 

@@ -15,11 +15,13 @@ async function run() {
     case "confirm": return delegate(dir, draft(file), confirmation).status();
     case "observe": return work.observe(json(file));
     case "approve": return work.approve(Number(file), confirmation);
+    case "decide": return work.decide(file === "approve", confirmation);
+    case "mandate": return work.mandate();
     case "ack": return work.acknowledge(file);
     case "history": return work.history(Number(file ?? 0), Number(confirmation ?? 64));
     case "status": return work.status();
     case "cancel": return work.cancel();
-    default: throw new Error("use propose, confirm, observe, approve, ack, history, status or cancel");
+    default: throw new Error("use propose, confirm, observe, approve, decide, ack, history, status, mandate or cancel");
   }
 }
 

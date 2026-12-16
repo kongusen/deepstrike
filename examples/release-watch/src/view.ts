@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import type { AgentStore } from "@deepstrike/sdk";
 import { pendingDecisions } from "@deepstrike/sdk/decisions";
 import { GoalRuntime } from "@deepstrike/sdk/goals";
 import type { GoalRef, GoalStore } from "@deepstrike/sdk/goals/store";
@@ -41,7 +42,7 @@ export function pending(db: DatabaseSync) {
 }
 
 export async function inspect(db: DatabaseSync, store: GoalStore, ref: GoalRef,
-  watch: { ownerKey: string; terms: Contract; stopped: boolean }) {
+  watch: { ownerKey: string; terms: Contract; stopped: boolean; agents: Pick<AgentStore, "loadSuspension"> }) {
   const { ownerKey, terms } = watch;
   const row = db.prepare("SELECT body FROM summary WHERE id=1").get();
   const summary: Summary = row ? JSON.parse(String(row.body)) : { cursor: 0, prompts: 0 };
@@ -49,14 +50,17 @@ export async function inspect(db: DatabaseSync, store: GoalStore, ref: GoalRef,
     if (error.message !== "goal_not_found" || summary.cursor) throw error;
     return null;
   });
-  const seq = head?.contract.version ?? 0;
+  // The round is the snapshot's sequence. The ledger version can run ahead of it once,
+  // when a stop reopens an accepted round.
+  const seq = (head?.contract.target as Snapshot | undefined)?.seq ?? 0;
   if (head && head.seq !== summary.cursor) {
     const save = db.prepare("INSERT OR REPLACE INTO observations(seq,body) VALUES (?,?)");
+    const open = db.prepare("INSERT OR IGNORE INTO observations(seq,body) VALUES (?,?)");
     await GoalRuntime.sync(store, ref, ownerKey, summary.cursor, (items, next) => {
       for (const { contract, events } of items) {
         if (contract) {
           const snapshot = contract.target as Snapshot;
-          save.run(snapshot.seq, JSON.stringify({ snapshot, checks: [], approved: false }));
+          open.run(snapshot.seq, JSON.stringify({ snapshot, checks: [], approved: false }));
         }
         for (const { version, action } of events) {
           if (action.type !== "checked" && action.type !== "approved") continue;
@@ -84,20 +88,37 @@ export async function inspect(db: DatabaseSync, store: GoalStore, ref: GoalRef,
   const last = rounds.at(-1);
   const stopped = watch.stopped || head?.projection.status === "cancelled";
   const used = head?.projection.used ?? 0;
-  // Goal decisions come from the shared queue. Page issues and their merging stay here.
+  // Decisions come from the shared queue: a run parked on an issue approval is in the
+  // ledger. Page issues and their merging stay here.
+  const parked = head?.lease?.parked;
+  const suspension = parked ? await watch.agents.loadSuspension(ref.tenantId, parked.suspensionId) : null;
   const [decision] = head ? pendingDecisions({ mandate: ref.goalId,
-    goal: { version: seq, status: head.projection.status } }) : [];
+    goal: { version: head.contract.version, status: head.projection.status },
+    suspensions: suspension ? [suspension] : [] }) : [];
   const awaiting = decision?.kind === "sign_off";
-  const exhausted = used >= terms.budget && !awaiting;
-  const alert = stopped ? undefined : awaiting ? "请签收第 " + seq + " 轮 " + last!.snapshot.tag :
+  const proposal = decision?.kind === "approve_calls"
+    ? (decision.detail.calls as Array<{ tool: string }>).map(c => c.tool).join("、") : undefined;
+  const title = suspension?.kind.kind === "approval"
+    ? (suspension.kind.requests[0]?.arguments_json as { title?: string } | undefined)?.title : undefined;
+  const exhausted = used >= terms.budget && !awaiting && !proposal;
+  const alert = stopped ? undefined : proposal ? "请批准提交 issue：" + (title ?? proposal) :
+    awaiting ? "请签收第 " + seq + " 轮 " + last!.snapshot.tag :
     exhausted ? [last?.issue, "累计检查预算已用完，已停止跟进"].filter(Boolean).join("。") : last?.issue;
   // One outstanding decision per watch. Acknowledging delivery never approves a goal.
+  let attention = head?.attention;
   const prior = pending(db);
   if (prior?.body !== alert) {
     db.exec("DELETE FROM attention");
     if (alert) {
-      // A goal decision keeps its queue ID, even after the view is lost and rebuilt.
-      const id = decision?.kind === "sign_off" || decision?.kind === "budget" ? decision.id : randomUUID();
+      // A queue decision keeps its ID, even after the view is lost and rebuilt, and its
+      // delivery is recorded once in the ledger against the mandate's interrupt allowance.
+      const queued = decision && (proposal || awaiting || (exhausted && decision.kind === "budget"));
+      const id = queued ? decision.id : randomUUID();
+      if (queued) {
+        const { first, level } = await store.attend(ref, ownerKey, decision.id, decision.level);
+        const field = level === "interrupt" ? "interrupts" : "digests";
+        if (first && attention) attention = { ...attention, [field]: attention[field] + 1 };
+      }
       db.prepare("INSERT INTO attention(id,body) VALUES (?,?)").run(id, alert);
       summary.prompts++;
       if (last) {
@@ -110,7 +131,8 @@ export async function inspect(db: DatabaseSync, store: GoalStore, ref: GoalRef,
     db.prepare("INSERT OR REPLACE INTO summary(id,body) VALUES (1,?)").run(JSON.stringify(summary));
   return {
     terms, status: stopped ? "cancelled" : exhausted ? "budget_exhausted" : "watching",
-    current: head?.projection.status, seq, used, alert, pending: pending(db),
+    current: head?.projection.status, seq, used, alert, pending: pending(db), waiting: !!parked,
+    attention,
     cycle: head?.projection.cycle ?? (head ? { revision: head.contract.version, round: 1, observation: 1 } : undefined),
     usage: head?.projection.usage, lastFailure: summary.lastFailure, prompts: summary.prompts, rounds,
   };

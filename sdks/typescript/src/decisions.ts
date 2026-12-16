@@ -106,8 +106,8 @@ const effectPage = 1000;
 
 /**
  * Gather sources through existing read APIs. `GoalStore.read` may commit an observed expiry,
- * as it does for any owner read. Suspension IDs come from the host: AgentStore cannot list
- * them, and runs are not yet linked to a mandate (delegation-model step 3).
+ * as it does for any owner read. A run parked on the goal's lease is found in the ledger.
+ * Other suspension IDs come from the host: AgentStore cannot list them.
  */
 export async function collectDecisions(input: {
   mandate?: string;
@@ -126,8 +126,15 @@ export async function collectDecisions(input: {
   let mandate = input.mandate;
   let goalSource: DecisionSources["goal"];
   const runs = new Set(input.runIds ?? []);
+  const suspensionIds = new Set(input.suspensionIds ?? []);
+  let head: Awaited<ReturnType<GoalStore["read"]>> | undefined;
   if (goal) {
-    const head = await goal.store.read(goal.ref, goal.ownerKey);
+    head = await goal.store.read(goal.ref, goal.ownerKey);
+    const parked = head.lease?.parked;
+    if (parked) {
+      suspensionIds.add(parked.suspensionId);
+      runs.add(parked.runId);
+    }
     mandate ??= goal.ref.goalId;
     goalSource = { version: head.contract.version, status: head.projection.status };
     // Every version: an unknown outcome stays unresolved after a revision.
@@ -137,9 +144,9 @@ export async function collectDecisions(input: {
   const suspensions: Array<NonNullable<DecisionSources["suspensions"]>[number]> = [];
   let effects: ToolEffectRecord[] = [];
   let truncated = false;
-  if (agentStore && (input.suspensionIds?.length || runs.size)) {
+  if (agentStore && (suspensionIds.size || runs.size)) {
     const tenant = text(tenantId, "tenant");
-    for (const id of new Set(input.suspensionIds ?? [])) {
+    for (const id of suspensionIds) {
       const s = await agentStore.loadSuspension(tenant, id);
       if (s) suspensions.push(s);
     }
@@ -155,5 +162,5 @@ export async function collectDecisions(input: {
     mandate: text(mandate, "mandate"), goal: goalSource, suspensions, effects,
     now: input.now ?? Date.now(), settleMs: input.settleMs, levels: input.levels,
   });
-  return { mandate: mandate!, items, truncated };
+  return { mandate: mandate!, items, truncated, head };
 }
