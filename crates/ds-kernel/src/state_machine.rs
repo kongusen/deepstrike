@@ -126,6 +126,9 @@ pub struct RunKernel {
     final_report_turn: bool,
     terminal: Option<RunTerminal>,
     pending_observations: Vec<KernelObservation>,
+    /// Ids of every tool call admitted in this run, seeded history included. The effect
+    /// journal keys tool effects by call id, so two calls sharing an id would share one effect.
+    issued_call_ids: BTreeSet<String>,
 }
 
 impl RunKernel {
@@ -168,6 +171,16 @@ impl RunKernel {
             config.skills.clone(),
         );
         ctx.set_goal_attachments(config.goal_attachments.clone());
+        let issued_call_ids: BTreeSet<String> = config
+            .history
+            .iter()
+            .flat_map(|m| match m {
+                crate::abi::TurnMessage::Assistant { tool_calls, .. } => {
+                    tool_calls.iter().map(|c| c.id.clone()).collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
         // Seeded history lives on in the context's turn units; drop it from the config so a
         // snapshot does not carry it twice.
         ctx.seed_history(std::mem::take(&mut config.history))
@@ -196,6 +209,7 @@ impl RunKernel {
             final_report_turn: false,
             terminal: None,
             pending_observations: Vec::new(),
+            issued_call_ids,
         };
 
         let mut observations = vec![KernelObservation::RunStarted {
@@ -253,6 +267,7 @@ impl RunKernel {
             final_report_turn: snapshot.final_report_turn,
             terminal: snapshot.terminal,
             pending_observations,
+            issued_call_ids: snapshot.issued_call_ids,
         })
     }
 
@@ -279,6 +294,7 @@ impl RunKernel {
             final_report_turn: self.final_report_turn,
             terminal: self.terminal.clone(),
             config: self.config.clone(),
+            issued_call_ids: self.issued_call_ids.clone(),
         }
     }
 
@@ -483,10 +499,37 @@ impl RunKernel {
         })
     }
 
+    /// Gives each call in `turn` an id no other call of this run has: a provider may omit ids,
+    /// repeat one within a turn, or restart its numbering every turn. Ids that are already
+    /// unique are kept, so the provider sees its own ids echoed back. Deterministic, so a
+    /// replayed turn gets the same ids.
+    fn issue_call_ids(&mut self, turn: &mut ProviderTurnResult) {
+        let mut rewritten = false;
+        for (idx, call) in turn.tool_calls.iter_mut().enumerate() {
+            if call.id.trim().is_empty() || self.issued_call_ids.contains(&call.id) {
+                let base = format!("ds_t{}_{}", self.turn, idx);
+                let mut id = base.clone();
+                let mut n = 1;
+                while self.issued_call_ids.contains(&id) {
+                    id = format!("{base}_{n}");
+                    n += 1;
+                }
+                call.id = id;
+                rewritten = true;
+            }
+            self.issued_call_ids.insert(call.id.clone());
+        }
+        // A provider envelope echoes the raw turn, ids included: replaying it would contradict
+        // the ids the tool results now answer, so the turn is rendered from its calls instead.
+        if rewritten {
+            turn.replay_envelope = None;
+        }
+    }
+
     fn handle_provider_turn(
         &mut self,
         effect_id: EffectId,
-        turn: ProviderTurnResult,
+        mut turn: ProviderTurnResult,
     ) -> Result<StepOutput, KernelFault> {
         if self.phase != RunPhase::AwaitingHost {
             return Err(KernelFault::UnexpectedInput {
@@ -502,6 +545,7 @@ impl RunKernel {
             return Err(KernelFault::UnknownEffectId(effect_id.0));
         }
         self.pending_provider_effect = None;
+        self.issue_call_ids(&mut turn);
 
         if let Some(usage) = turn.usage {
             self.budget_used.input_tokens = self

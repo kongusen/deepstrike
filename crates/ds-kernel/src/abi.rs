@@ -951,6 +951,10 @@ pub struct KernelSnapshot {
     pub final_report_turn: bool,
     pub terminal: Option<RunTerminal>,
     pub config: RunConfig,
+    /// Every tool call id this run has issued, so a provider that reuses ids across turns
+    /// (or omits them) still gets a fresh one from the kernel after a restore.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub issued_call_ids: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
