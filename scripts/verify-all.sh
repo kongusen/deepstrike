@@ -42,7 +42,7 @@ if [[ -n "${DEEPSTRIKE_PG_URL:-}" ]]; then
   echo "Running the PostgreSQL store tests (DEEPSTRIKE_PG_URL is set)..."
   bash scripts/test-postgres.sh
 else
-  node --test packages/store-postgres/tests/goals.test.mjs
+  node --test packages/store-postgres/tests/goals.test.mjs packages/store-postgres/tests/decisions.test.mjs
   echo "Skipping the PostgreSQL store tests (set DEEPSTRIKE_PG_URL to run them)."
 fi
 

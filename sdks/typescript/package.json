@@ -17,6 +17,10 @@
     "./goals": {
       "types": "./dist/goals.d.ts",
       "default": "./dist/goals.js"
+    },
+    "./decisions": {
+      "types": "./dist/decisions.d.ts",
+      "default": "./dist/decisions.js"
     }
   },
   "files": [

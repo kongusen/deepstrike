@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { pendingDecisions } from "@deepstrike/sdk/decisions";
 import { GoalRuntime } from "@deepstrike/sdk/goals";
 import type { GoalRef, GoalStore } from "@deepstrike/sdk/goals/store";
 import type { Contract } from "./proposal.js";
@@ -83,7 +84,10 @@ export async function inspect(db: DatabaseSync, store: GoalStore, ref: GoalRef,
   const last = rounds.at(-1);
   const stopped = watch.stopped || head?.projection.status === "cancelled";
   const used = head?.projection.used ?? 0;
-  const awaiting = head?.projection.status === "awaiting_approval";
+  // Goal decisions come from the shared queue. Page issues and their merging stay here.
+  const [decision] = head ? pendingDecisions({ mandate: ref.goalId,
+    goal: { version: seq, status: head.projection.status } }) : [];
+  const awaiting = decision?.kind === "sign_off";
   const exhausted = used >= terms.budget && !awaiting;
   const alert = stopped ? undefined : awaiting ? "请签收第 " + seq + " 轮 " + last!.snapshot.tag :
     exhausted ? [last?.issue, "累计检查预算已用完，已停止跟进"].filter(Boolean).join("。") : last?.issue;
@@ -92,7 +96,9 @@ export async function inspect(db: DatabaseSync, store: GoalStore, ref: GoalRef,
   if (prior?.body !== alert) {
     db.exec("DELETE FROM attention");
     if (alert) {
-      db.prepare("INSERT INTO attention(id,body) VALUES (?,?)").run(randomUUID(), alert);
+      // A goal decision keeps its queue ID, even after the view is lost and rebuilt.
+      const id = decision?.kind === "sign_off" || decision?.kind === "budget" ? decision.id : randomUUID();
+      db.prepare("INSERT INTO attention(id,body) VALUES (?,?)").run(id, alert);
       summary.prompts++;
       if (last) {
         last.attention = alert;
