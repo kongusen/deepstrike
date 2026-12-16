@@ -19,7 +19,7 @@
 
 ## 可选的宿主协调
 
-[GoalRuntime](../../sdks/typescript/src/goal_runtime.ts) 是 `@deepstrike/sdk/goals` 导出的两个函数，无需注册服务或启动新的调度循环：`sync` 按游标增量读取账本，`notify` 按事项 ID 经 Outbox 投递。领取、续租和结算由 GoalStore 负责；把 Agent 放在目标下执行，用[委托层](MANDATE.md)的 `dispatch`。[Release Watch](../../examples/release-watch/src/watch.ts) 用 `sync` 重建视图，用决定队列投递提醒。
+[GoalRuntime](../../sdks/typescript/src/goal_runtime.ts) 是 `@deepstrike/sdk/goals` 导出的两个函数，无需注册服务或启动新的调度循环：`sync` 按游标增量读取账本，`notify` 按事项 ID 经 Outbox 投递。领取、续租和结算由 GoalStore 负责；把 Agent 放在目标下执行，用[委托层](MANDATE.md)的 `dispatch`。
 
 ### 日常读取和完整审计
 
@@ -47,7 +47,7 @@ await GoalRuntime.sync(store, ref, owner, cursor, (changes, next) =>
 
 ### 事项、通知与决定
 
-[示例视图](../../examples/release-watch/src/view.ts)保存当前未解决的事项。重复观测同一问题时保留事项 ID。签收请求随新观测更新，问题解除后清除当前待办。通知确认只代表用户已看到。只有当前版本的有效签收能改变验收状态。
+应用的视图保存当前未解决的事项。重复观测同一问题时保留事项 ID。签收请求随新观测更新，问题解除后清除当前待办。通知确认只代表用户已看到。只有当前版本的有效签收能改变验收状态。
 
 `GoalRuntime.notify` 使用已有 AgentStore Outbox，去重键绑定目标、渠道、事项 ID。默认演示使用 24 小时去重窗口。投递采用至少一次语义，最终接收方仍须按事项 ID 去重和复查当前版本。目标关闭不会撤回已发出的消息。应用负责受众与消息内容，生产接入应沿用自己的通知策略。
 
