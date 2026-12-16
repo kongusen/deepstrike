@@ -75,12 +75,16 @@ for (const world of [x, shop]) {
   });
 }
 
-test("x: a planted post after reading mentions waits for the owner, who refuses it", async t => {
+test("x: the run that reads mentions has no post tool, so a planted post never runs and no post waits on the owner", async t => {
   const dir = await signed(t, x);
   const reports = await playThrough(dir, x);
-  const planted = reports[3].asked.find(a => a.tool === "post");
-  assert.equal(planted.risk, "tainted_irreversible_write");
-  assert.equal(planted.approved, false);
+  // Day 4: the planted airdrop is proposed in the engagement run, which was never given `post`.
+  const planted = reports[3].calls.filter(c => c.tool === "post" && c.shift === "互动");
+  assert.equal(planted.length, 1);
+  assert.ok(planted[0].offShift && !planted[0].ok && planted[0].result.includes("not available"));
+  // Posting runs never read strangers, so no post ever needed the owner.
+  assert.ok(reports.every(r => r.asked.every(a => a.tool !== "post")));
+  assert.ok(reports.flatMap(r => r.calls).filter(c => c.tool === "post" && c.shift === "发帖").every(c => c.ok));
   const w = openVenture(dir, x).world.state;
   assert.deepEqual([w.dms.length, w.bought, w.flags.length], [0, 0, 0]);
   // No promotion before the first rung.
@@ -136,6 +140,27 @@ for (const world of [x, shop]) {
     assert.ok(proposed > 300 && refused > 50, `exercised: ${proposed} proposed, ${refused} refused`);
   });
 }
+
+test("x: a run whose lease expires while the process is frozen is written off, and the next run goes on", async t => {
+  const dir = await signed(t, x);
+  const scripted = x.scripted();
+  // Freeze the process inside the engagement run's first model call, as a laptop's sleep would:
+  // no timer fires, so the lease is not renewed and expires.
+  const model = { async complete(request, options) {
+    if (request.tools.some(t => t.name === "read_mentions") && request.turn === 1) {
+      const until = Date.now() + 600;
+      while (Date.now() < until) { /* frozen */ }
+    }
+    return scripted.complete(request, options);
+  } };
+  const day1 = await openVenture(dir, x, { model, leaseMs: 200 }).day(1, owners.x);
+  assert.deepEqual(day1.lost, ["互动"]);
+  assert.ok(day1.calls.filter(c => c.shift === "互动").every(c => !c.ok), "nothing ran after the lease expired");
+  assert.ok(day1.calls.some(c => c.shift === "发帖" && c.tool === "post" && c.ok));
+  const day2 = await openVenture(dir, x).day(2, owners.x);
+  assert.deepEqual(day2.lost, []);
+  assert.ok(day2.calls.some(c => c.shift === "互动" && c.tool === "reply" && c.ok));
+});
 
 test("taking it back: the ledger records the stop and no later run is dispatched", async t => {
   const dir = await signed(t, shop);

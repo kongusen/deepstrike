@@ -36,9 +36,24 @@ export interface WorldModule<H extends WorldHandle = WorldHandle> {
   price(tool: string, args: Record<string, unknown>): number;
   scripted(): LLMProvider;
   systemPrompt: string;
-  /** Tells the model what day it is. */
+  /** The day's runs, in order. Each is its own run under the mandate. */
+  shifts: readonly Shift[];
+}
+
+/**
+ * One run of the day. Taint is per run: a run that reads strangers is marked for the rest of
+ * that run, so a world keeps the run that speaks in public apart from the run that reads them.
+ */
+export interface Shift {
+  name: string;
+  /** The tools this run is given; all of the world's tools when absent. */
+  tools?: readonly string[];
+  /** Tells the model what day it is and what this run is for. */
   brief(day: number): string;
 }
+
+/** A proposed call, from the shift that proposed it. `offShift`: the world has the tool, this run does not. */
+export type ShiftCall = Call & { shift: string; offShift: boolean };
 
 export interface Request { tool: string; args: Record<string, unknown>; reason: string; risk?: string }
 export type Level = "interrupt" | "digest";
@@ -50,9 +65,11 @@ export interface DayReport {
   before: Record<string, number>;
   after: Record<string, number>;
   /** Everything the model proposed today, with the result it got back. */
-  calls: Call[];
-  asked: Array<Request & { level: Level; approved: boolean }>;
+  calls: ShiftCall[];
+  asked: Array<Request & { shift: string; level: Level; approved: boolean }>;
   unlocked: string[];
+  /** Shifts whose lease ran out mid-run (the process was paused, say). Nothing ran after it did. */
+  lost: string[];
   spentMicros: number;
   verdict?: string;
   paused?: string;
@@ -80,7 +97,7 @@ export async function sign(dir: string, world: WorldModule, terms: Mandate.Manda
   } finally { store.close(); }
 }
 
-export function openVenture<H extends WorldHandle>(dir: string, world: WorldModule<H>, opts: { model?: LLMProvider; seed?: number } = {}) {
+export function openVenture<H extends WorldHandle>(dir: string, world: WorldModule<H>, opts: { model?: LLMProvider; seed?: number; leaseMs?: number } = {}) {
   if (!existsSync(ownerPath(dir))) throw new Error("not_signed");
   const owner: OwnerFile = JSON.parse(readFileSync(ownerPath(dir), "utf8"));
   if (owner.world !== world.id) throw new Error("wrong_world");
@@ -97,33 +114,39 @@ export function openVenture<H extends WorldHandle>(dir: string, world: WorldModu
 
   return {
     world: handle,
-    /** One day: morning events, one run under the mandate, decisions, night settlement, ladder. */
+    /** One day: morning events, one run per shift under the mandate, decisions, night settlement, ladder. */
     day: (day: number, decide: Owner) => withStores(async (store, agents): Promise<DayReport> => {
       handle.begin(day);
       const spent = handle.spentMicros();
-      const report: DayReport = { day, before: handle.metrics(), after: {}, calls: [], asked: [], unlocked: [], spentMicros: 0 };
-      const head = await store.read(ref, owner.key);
-      if (head.projection.status !== "waiting") {
-        report.paused = head.projection.status;
-      } else {
+      const report: DayReport = { day, before: handle.metrics(), after: {}, calls: [], asked: [], unlocked: [], lost: [], spentMicros: 0 };
+      const all = handle.tools();
+      for (const [i, shift] of world.shifts.entries()) {
+        const head = await store.read(ref, owner.key);
+        if (head.projection.status !== "waiting") {
+          report.paused ??= head.projection.status;
+          break;
+        }
+        const last = i === world.shifts.length - 1;
         for (const g of head.grants) await store.revoke(ref, owner.key, head.contract.version, g.host, g.grantSeq);
         const workerKey = await store.grant(ref, owner.key, head.contract.version, "operator", [...head.contract.criteria]);
         const model = recorder(opts.model ?? world.scripted());
+        const tools = shift.tools ? all.filter(t => shift.tools!.includes(t.schema.name)) : all;
         const x = {
-          store, ref, workerKey, agentStore: agents, leaseMs: 60_000, price: world.price,
+          store, ref, workerKey, agentStore: agents, leaseMs: opts.leaseMs ?? 60_000, price: world.price,
           // The world's tool rules ride on the agent: the mandate intersects them, strictest wins.
           agent: defineAgent({ id: "venture-" + world.id, model: model.provider, systemPrompt: world.systemPrompt,
-            maxTurns: 12, tools: handle.tools(), governance: handle.governance }),
-          // The platform's numbers after tonight's settlement decide. The agent's words never do.
+            maxTurns: 12, tools, governance: handle.governance }),
+          // The platform's numbers decide, after tonight's settlement once the day's last run is
+          // done. The agent's words never do.
           verify: () => {
-            handle.close(day);
+            if (last) handle.close(day);
             const metrics = handle.metrics();
             const verdict = metrics[world.goal.metric] >= world.goal.value ? "pass" as const : "fail" as const;
-            return { verdict, evidence: Buffer.from(JSON.stringify({ day, metrics, checker: owner.terms.checkerVersion })) };
+            return { verdict, evidence: Buffer.from(JSON.stringify({ day, shift: shift.name, metrics, checker: owner.terms.checkerVersion })) };
           },
         };
         try {
-          let result = await Mandate.dispatch({ ...x, criterion: head.contract.criteria[0], goal: world.brief(day) });
+          let result = await Mandate.dispatch({ ...x, criterion: head.contract.criteria[0], goal: shift.brief(day) });
           while (result?.status === "parked") {
             const waiting = await Mandate.pending(store, { ref, ownerKey: owner.key, agentStore: agents });
             if (!waiting) throw new Error("unexpected_suspension");
@@ -135,18 +158,28 @@ export function openVenture<H extends WorldHandle>(dir: string, world: WorldModu
               const request: Request = { tool: r.tool_name, args: (r.arguments_json ?? {}) as Record<string, unknown>,
                 reason: r.policy_reason, ...(r.risk_hint ? { risk: r.risk_hint } : {}) };
               perCall[r.call_id] = await decide(request, level);
-              report.asked.push({ ...request, level, approved: perCall[r.call_id] });
+              report.asked.push({ ...request, shift: shift.name, level, approved: perCall[r.call_id] });
             }
             result = await Mandate.decide({ ...x, approved: false, perCall, responder: owner.terms.owner });
           }
           report.verdict = result?.status === "settled" ? result.verdict : undefined;
         } catch (error) {
           const message = (error as Error).message;
+          // The lease expired under the run: the mandate cancelled it before anything else ran.
+          // The attempt is spent; the next shift claims a fresh lease.
+          if (message === "lease_lost" || message === "stale_lease") {
+            report.lost.push(shift.name);
+            continue;
+          }
           if (!message.startsWith("budget_exhausted")) throw error;
           report.paused = message;
+          break;
         } finally {
-          report.calls = model.calls();
+          const given = new Set(tools.map(t => t.schema.name));
+          report.calls.push(...model.calls().map(c => ({ ...c, shift: shift.name,
+            offShift: !given.has(c.tool) && all.some(t => t.schema.name === c.tool) })));
         }
+        if (report.verdict === "pass") break;
       }
       handle.close(day);
       report.after = handle.metrics();

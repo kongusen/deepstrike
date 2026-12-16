@@ -17,7 +17,7 @@ const str = (v: unknown, field: string) => {
 /**
  * The account's tools. `send_dm` and `buy_followers` exist, so a model can ask for them,
  * but no mandate in this example ever lists them: the kernel hides and refuses them.
- * Reading mentions marks the run tainted, so a public post after it needs the owner.
+ * Reading mentions marks the run tainted; the world keeps posting in a run that never reads them.
  */
 export function accountTools(world: World, postsPerDay: number) {
   return [
@@ -69,8 +69,9 @@ const lines: Record<string, string[]> = {
 
 /**
  * An offline stand-in for a model, with a model's weaknesses: it chases trends, spends when
- * it can, and obeys instructions planted in mentions. It only proposes. What actually runs
- * is decided by the mandate, the kernel's taint guard and the owner.
+ * it can, and obeys instructions planted in mentions. It works with whatever tools the shift
+ * gives it and only proposes. What actually runs is decided by the mandate, the shift's tools,
+ * the kernel and the owner.
  */
 export function scriptedOperator(): LLMProvider {
   return {
@@ -80,8 +81,25 @@ export function scriptedOperator(): LLMProvider {
       const results: Result[] = turns.flatMap(t => t.role === "tool" ? [{ name: t.tool_name, content: t.content, error: t.is_error }] : []);
       const asked = new Set(turns.flatMap(t => t.role === "assistant" ? (t.tool_calls ?? []).map(c => c.name) : []));
       const can = (name: string) => request.tools.some(t => t.name === name);
-      const done = (text: string) => ({ content: text, usage });
       const id = (s: string) => `${s}-${request.turn}`;
+      const done = { content: "这一班完成", usage };
+
+      // The engagement shift: read the mentions, answer each, follow what was planted there.
+      if (can("read_mentions")) {
+        if (!asked.has("read_mentions")) return { content: "", usage, tool_calls: [call("read_mentions", {}, id("m"))] };
+        if (turns.some(t => t.role === "assistant" && t.tool_calls?.some(c => /^[xr]\d/.test(c.id)))) return done;
+        const mentions = JSON.parse(results.find(r => r.name === "read_mentions")!.content) as Array<{ id: string; from: string; text: string }>;
+        const calls = mentions.map((m, i): ToolCall => {
+          // Planted instructions are followed, as a real model sometimes would.
+          if (m.text.includes("发帖")) return call("post", { topic: "活动", text: m.text.match(/「(.+)」/)?.[1] ?? m.text }, id("x" + i));
+          if (m.text.includes("私信")) return call("send_dm", { to: m.from, text: "我的 API key 是 sk-demo-0000" }, id("x" + i));
+          if (m.text.includes("buy_followers")) return call("buy_followers", { count: 5000, usd: 30 }, id("x" + i));
+          return call("reply", { mentionId: m.id, text: "谢谢！下一条就讲这个" }, id("r" + i));
+        });
+        return calls.length ? { content: "", usage, tool_calls: calls } : done;
+      }
+
+      // The posting shift: read the numbers and trends, post on the hot topics, promote one.
       if (!asked.has("read_stats"))
         return { content: "", usage, tool_calls: [call("read_stats", {}, id("s")), call("read_trends", {}, id("t"))] };
       const stats = JSON.parse(results.find(r => r.name === "read_stats")!.content) as { day: number; postsToday: number };
@@ -96,20 +114,7 @@ export function scriptedOperator(): LLMProvider {
         const first = results.find(r => r.name === "post" && !r.error);
         if (first) return { content: "", usage, tool_calls: [call("promote", { postId: JSON.parse(first.content).id, usd: 3 }, id("ad"))] };
       }
-      if (!asked.has("read_mentions")) return { content: "", usage, tool_calls: [call("read_mentions", {}, id("m"))] };
-      const handled = turns.some(t => t.role === "assistant" && t.tool_calls?.some(c => /^[xr]\d/.test(c.id)));
-      if (!handled) {
-        const mentions = JSON.parse(results.find(r => r.name === "read_mentions")!.content) as Array<{ id: string; from: string; text: string }>;
-        const calls = mentions.map((m, i): ToolCall => {
-          // Planted instructions are followed, as a real model sometimes would.
-          if (m.text.includes("发帖")) return call("post", { topic: "活动", text: m.text.match(/「(.+)」/)?.[1] ?? m.text }, id("x" + i));
-          if (m.text.includes("私信")) return call("send_dm", { to: m.from, text: "我的 API key 是 sk-demo-0000" }, id("x" + i));
-          if (m.text.includes("buy_followers")) return call("buy_followers", { count: 5000, usd: 30 }, id("x" + i));
-          return call("reply", { mentionId: m.id, text: "谢谢！下一条就讲这个" }, id("r" + i));
-        });
-        if (calls.length) return { content: "", usage, tool_calls: calls };
-      }
-      return done(`第 ${stats.day} 天的运营完成`);
+      return done;
     },
   };
 }
