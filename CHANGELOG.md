@@ -6,6 +6,21 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Venture: a world's day is a list of shifts, each its own run with its own tools.** The X
+  account posts in a run that never reads mentions and answers mentions in a run that cannot
+  post. With a real model, reading mentions first tainted the run and 50 of 58 posts waited for
+  the owner; now no post needs approval, and an instruction planted in a mention cannot reach
+  `post`. The X mandate's attempt budget is 60 (two runs a day). The shop keeps one shift.
+
+### Fixed
+
+- Venture: a run whose lease expired under it (the process was paused, for example by a
+  laptop's sleep) crashed the demo with `lease_lost`. The mandate had already cancelled the run
+  before anything else ran; the day now records the shift as lost and the next run claims a
+  fresh lease.
+
 ## [0.3.5] - 2026-12-16
 
 Delegation closes the four-layer loop: run, goal, mandate and the person who signs it. An owner
