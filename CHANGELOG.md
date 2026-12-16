@@ -16,6 +16,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A priced tool at `defer` no longer asks about calls that can never run.** The kernel
+  suspended such a call before the mandate could check it, so a call over its `cap` or the
+  budget reached the owner and was refused only after approval. The run now gets the tool at
+  `auto_or_defer` with a classifier that defers every call that could run and leaves the others
+  to the fence; every call that can happen still needs a person. `authority` and `assertWithin`
+  are unchanged.
 - Venture: a run whose lease expired under it (the process was paused, for example by a
   laptop's sleep) crashed the demo with `lease_lost`. The mandate had already cancelled the run
   before anything else ran; the day now records the shift as lost and the next run claims a

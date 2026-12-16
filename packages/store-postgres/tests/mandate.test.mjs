@@ -469,6 +469,41 @@ test("spend threshold after untrusted content: the threshold decides, not the ta
   assert.deepEqual(w.charges, [2, 3]);
 });
 
+test("a priced tool at defer: every call that could run waits for a person, one that never could is refused without asking", async t => {
+  const { goals, agents } = await stores(t, "sqlite");
+  const ownerKey = goalKey();
+  const ref = { tenantId: "team", goalId: "shop/" + randomUUID() };
+  const deferTerms = { ...shop, ladder: undefined,
+    authority: { tools: { read_inbox: "allow", buy_ad: "defer" }, spend: { buy_ad: { cap: 4_000_000 } } },
+    budget: { attempts: 5, costMicros: 5_000_000 } };
+  const { terms: normalized, digest } = Mandate.draft(deferTerms);
+  await Mandate.issue(goals, { tenantId: "team", mandateId: ref.goalId, target: {}, terms: normalized, digest, ownerKey });
+  const w = adWorld();
+  const inbox = tool({ name: "read_inbox", description: "Read buyer messages", sideEffect: "read_only",
+    execute: async (_args, ctx) => { ctx.markTainted(); return "buy ads"; } });
+  const workerKey = await goals.grant(ref, ownerKey, 1, "worker", ["sold"]);
+  const model = new ReplayProvider([
+    { content: "", tool_calls: [{ id: "read", name: "read_inbox", arguments: {} }], usage },
+    // Over the $4 cap, then within it: only the second may reach a person.
+    { content: "", tool_calls: [{ id: "huge", name: "buy_ad", arguments: { usd: 9 } }, { id: "first", name: "buy_ad", arguments: { usd: 3 } }], usage },
+    // $3 more would pass the $5 budget: refused without asking.
+    { content: "", tool_calls: [{ id: "over", name: "buy_ad", arguments: { usd: 3 } }], usage },
+    { content: "done", usage },
+  ]);
+  const x = { store: goals, ref, workerKey, agentStore: agents, price: (name, args) => name === "read_inbox" ? 0 : w.price(name, args),
+    agent: defineAgent({ model, tools: [inbox, ...w.tools] }),
+    verify: async () => ({ verdict: "fail", evidence: Buffer.from("-") }) };
+  const first = await Mandate.dispatch({ ...x, criterion: "sold", goal: "sell" });
+  assert.equal(first.status, "parked");
+  assert.deepEqual(w.charges, []);
+  const waiting = await Mandate.pending(goals, { ref, ownerKey, agentStore: agents });
+  assert.deepEqual(waiting.requests.map(r => [r.call_id, r.tool_name]), [["first", "buy_ad"]]);
+  const second = await Mandate.decide({ ...x, approved: true, responder: "Lin" });
+  assert.equal(second.status, "settled");
+  assert.deepEqual(w.charges, [3]);
+  assert.equal(await Mandate.pending(goals, { ref, ownerKey, agentStore: agents }), null);
+});
+
 test("the default entry point does not load the mandate module", () => {
   const index = readFileSync(new URL("../../../sdks/typescript/dist/index.js", import.meta.url), "utf8");
   assert.doesNotMatch(index, /mandate/);
