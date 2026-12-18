@@ -26,7 +26,17 @@ const PNG_B64 = PNG.toString("base64");
 
 function tempStorage() {
   const dir = mkdtempSync(join(tmpdir(), "ds-media-"));
-  return { ...openLocalStorage(dir), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  const storage = openLocalStorage(dir);
+  return {
+    ...storage,
+    async cleanup() {
+      try {
+        await storage.close();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  };
 }
 
 const conversation = [
@@ -88,8 +98,7 @@ test("runtime keeps blob references across runs and hydrates them for the provid
     assert.equal(model.recordedRequests[1].turns[0].attachments[0].data, PNG_B64);
     assert.deepEqual(next.messages.slice(0, 2), first.messages);
   } finally {
-    storage.close();
-    storage.cleanup();
+    await storage.cleanup();
   }
 });
 
@@ -128,7 +137,7 @@ test("goal attachments: bytes go to the blob store, the provider gets them back,
     assert.ok(!snapshot.includes(PNG_B64), "the snapshot holds no image bytes");
     assert.ok(snapshot.includes(sent.blob_ref));
   } finally {
-    storage.cleanup();
+    await storage.cleanup();
   }
 });
 
@@ -152,7 +161,7 @@ test("a tool returns a screenshot with toolResult; the next request carries it",
     assert.equal(toolMsg.attachments[0].data, PNG_B64);
     assert.ok(toolMsg.attachments[0].blob_ref);
   } finally {
-    storage.cleanup();
+    await storage.cleanup();
   }
 });
 
@@ -182,7 +191,7 @@ test("an Always-On inbox event carries attachments and history into its run", as
     assert.deepEqual(req.turns, asRendered(conversation));
     assert.equal(req.state_attachments[0].data, PNG_B64);
   } finally {
-    storage.cleanup();
+    await storage.cleanup();
   }
 });
 
