@@ -146,7 +146,19 @@ async def main():
     trace = await store.load_decision_trace(*scope)
     assert trace["terminal"] and trace["count"] == 9
     events = await replay_stored_decisions(store, *scope)
-    assert events == [entry["event"] for entry in trace["events"]]
+    # Model requests after the first are stored as what changed; replay
+    # returns them whole, bound by the same receipt.
+    compact = 0
+    for entry, event in zip(trace["events"], events, strict=True):
+        raw = entry["event"]
+        if "base" in raw["data"]:
+            compact += 1
+            assert entry["version"] == 2 and "request" not in raw["data"]
+            assert raw["data"]["receipt"] == event["data"]["receipt"]
+            assert {**raw, "data": None} == {**event, "data": None}
+        else:
+            assert raw == event
+    assert compact == 2
     assert [e["kind"] for e in events] == [
         "model", "approval", "tool_results", "model", "child_admitted", "child_settled",
         "tool_results", "model", "terminal",
