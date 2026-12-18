@@ -327,6 +327,9 @@ CREATE TABLE IF NOT EXISTS decision_heads (
     head_blob  BYTEA NOT NULL,
     PRIMARY KEY (tenant_id, agent_id, run_id)
 );
+-- listArchives pages run IDs in byte order, which the primary key's collation may not match.
+CREATE INDEX IF NOT EXISTS idx_decision_heads_list
+    ON decision_heads (tenant_id, agent_id, run_id COLLATE "C");
 
 CREATE TABLE IF NOT EXISTS decision_events (
     tenant_id   TEXT NOT NULL,

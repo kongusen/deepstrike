@@ -102,7 +102,10 @@ export interface RunAgentOptions {
   runId?: string;
   /** Supply explicit turns, oldest first. Use continueFrom instead for a previous result. */
   history?: TurnMessage[];
-  /** Start a fresh run with the prior visible conversation and its trust boundary. */
+  /**
+   * Start a fresh run with the prior visible conversation and its trust boundary. Turns that
+   * context compaction already removed are not carried over; keep them yourself and pass `history`.
+   */
   continueFrom?: CompletedOutcome;
   /** Attachments of the goal, such as images the user sent with it (see `attachment()`). */
   attachments?: Attachment[];
