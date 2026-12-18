@@ -8,6 +8,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Bound mandate operations.** `openMandate` binds the owner and stores. A dispatch can
+  ask a host `review` callback to resolve each approval round. A complete `perCall` map
+  no longer requires a default decision. Both SQLite stores and `openLocalStorage`
+  support TypeScript `using` declarations.
 - **Find archived runs.** `listArchives` / `list_archives` returns a page of run IDs for one
   tenant and agent, including incomplete runs. SQLite, PostgreSQL and the store RPC use
   the same exclusive cursor and binary run ID order.

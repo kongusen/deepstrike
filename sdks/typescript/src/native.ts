@@ -1157,6 +1157,8 @@ export class SqliteAgentStore implements AgentStore {
     return this.handle;
   }
 
+  [Symbol.dispose](): void { this.close(); }
+
   /** Stop accepting calls. Already submitted operations finish on their own handle. */
   close(): void {
     this.handle?.close();

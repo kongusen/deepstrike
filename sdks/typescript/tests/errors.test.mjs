@@ -317,7 +317,8 @@ test("local storage closes once, lets submitted calls finish and surfaces stable
     await assert.rejects(local.store.listTimers("tenant", "agent"),
       error => error instanceof DeepStrikeError && error.code === "store_closed");
     const reopened = openLocalStorage(dir);
-    reopened.close();
+    reopened[Symbol.dispose]();
+    await assert.rejects(reopened.store.listTimers("tenant", "agent"), { code: "store_closed" });
     await assert.rejects(runAgent({ model: new ReplayProvider([]), archive: true }, "read"),
       error => error instanceof DeepStrikeError && error.code === "decision_store_required");
   } finally {

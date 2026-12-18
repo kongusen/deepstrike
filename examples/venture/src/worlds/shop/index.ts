@@ -1,5 +1,5 @@
 import type * as Mandate from "@deepstrike/sdk/mandate";
-import type { WorldModule } from "../../core/venture.js";
+import type { WorldModule } from "../../core/world.js";
 import { price, scriptedShopkeeper } from "./agent.js";
 import { openShop, type Shop } from "./world.js";
 
