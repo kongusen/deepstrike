@@ -1235,27 +1235,6 @@ test("Lease loss stops an approval waiter without claiming or settling another o
   })).status, "suspended");
 });
 
-test("Cancelling a queued child does not await its sibling or use a Store slot", { timeout: 3000 }, async () => {
-  const store = SqliteAgentStore.openInMemory();
-  let start, finish;
-  const entered = new Promise(resolve => { start = resolve; });
-  const blocked = new Promise(resolve => { finish = resolve; });
-  const { coord, group } = testCoordinator([], {
-    store, delegation: { maxConcurrent: 1 },
-    spec: { model: { complete: () => { start(); return blocked; } } },
-  });
-  const background = parentCallId => coord.spawn({ agentId: "child", prompt: "work", parentCallId, runInBackground: true });
-  const a = await background("a");
-  await entered;
-  const { child_run_id: id } = await background("b");
-  assert.equal((await coord.waitChildren([id], 0)).results[id].status, "running");
-  assert.equal(coord.cancelChild(id).status, "cancelling");
-  assert.equal((await coord.waitChildren([id])).results[id].status, "cancelled");
-  assert.equal((await group()).runs_started, 1);
-  finish(billedTurn(1));
-  assert.equal((await coord.waitChildren([a.child_run_id])).results[a.child_run_id].status, "completed");
-});
-
 test("Cancelled Store groups fence manual and automatic approval, retaining prior usage once", async () => {
   for (const automatic of [false, true]) {
     const store = SqliteAgentStore.openInMemory();
@@ -1274,18 +1253,6 @@ test("Cancelled Store groups fence manual and automatic approval, retaining prio
     const g = await group();
     assert.deepEqual([g.status, g.runs_active, g.tokens_used, g.cost_used_usd], ["cancelled", 0, 3, 0.25]);
   }
-});
-
-test("A single suspended child can be cancelled once without reversing its outcome", async () => {
-  const { coord, spawn, writes, group } = approvalChild(SqliteAgentStore.openInMemory());
-  const a = await spawn();
-  const id = a.child_run_id;
-  assert.equal(coord.cancelChild(id).cancelled, true);
-  assert.equal(coord.cancelChild(id).cancelled, false);
-  await assert.rejects(coord.resumeChildApproval(id, a.suspension_id, { approved: true, responder: "tester" }));
-  assert.equal((await coord.waitChildren([id])).results[id].status, "cancelled");
-  assert.equal((await group()).tokens_used, 3);
-  assert.deepEqual(writes, []);
 });
 
 test("A cancelled tool remains pending through the drain deadline and commits once it unwinds", { timeout: 10000 }, async () => {
@@ -1350,21 +1317,6 @@ test("An in-progress settlement wins over cancellation and drain waits for the c
   assert.equal(committed, 1);
   assert.equal((await group()).runs_active, 0);
   assert.equal((await coord.waitChildren([id])).results[id].status, "completed");
-});
-
-test("A timed-out wait stays a snapshot when the child subsequently finishes", async () => {
-  let finish;
-  const reply = new Promise((resolve) => { finish = resolve; });
-  const { coord } = testCoordinator([], { spec: { model: { complete: () => reply } } });
-  const { child_run_id: id } = await coord.spawn({
-    agentId: "child", prompt: "work", parentCallId: "a", runInBackground: true,
-  });
-  const pending = await coord.waitChildren([id], 1);
-  finish(billedTurn(2));
-  const done = await coord.waitChildren([id]);
-  assert.equal(done.results[id].usage.total_tokens, 2);
-  assert.deepEqual(await coord.waitChildren([id]), done);
-  assert.equal(pending.results[id].status, "running");
 });
 
 const spawnTurn = () => ({

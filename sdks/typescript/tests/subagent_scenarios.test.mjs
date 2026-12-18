@@ -17,7 +17,10 @@
 //   wait           ["wait", [result, ...]] in request order.
 //   approve        the latest suspension of a child, or "round": "first". A rejection is
 //                  ["throws", first snake_case code in the message].
-//   cancel, group, notices ("status:detail"), tool_log, reopen (new coordinator, same store).
+//   cancel         [status, cancelled] or [status, error].
+//   group, notices ("status:detail"), tool_log, reopen (new coordinator, same store).
+//   until / release  a tool with "gate": name blocks after it starts. "until" waits for it to
+//                  start and "release" lets it return, so a background child stays running.
 // expect.requests compares only the keys each entry lists. History shows user and assistant
 // text, "call:<tools>" for an assistant tool call and "tool:<result>" for a tool result.
 import assert from "node:assert/strict";
@@ -44,7 +47,15 @@ function delegation(limits, cost) {
   return d;
 }
 
-function buildAgents(sc, toolLog) {
+/** A latch per gate: one waits for the tool to start, the other lets it return. */
+function gate() {
+  const g = {};
+  g.entered = new Promise((resolve) => { g.enter = resolve; });
+  g.released = new Promise((resolve) => { g.release = resolve; });
+  return g;
+}
+
+function buildAgents(sc, toolLog, gates) {
   const models = {};
   const agents = sc.agents.map((a) => {
     models[a.id] = new ReplayProvider(a.replies.map(reply));
@@ -57,7 +68,14 @@ function buildAgents(sc, toolLog) {
       tools: (a.tools ?? []).map((t) => tool({
         name: t.name, description: t.name,
         trustTier: t.trust ?? "host_trusted", sideEffect: t.side_effect ?? "read_only",
-        execute: async (_args, ctx) => { toolLog.push([t.name, Boolean(ctx.tainted)]); return t.result; },
+        execute: async (_args, ctx) => {
+          toolLog.push([t.name, Boolean(ctx.tainted)]);
+          if (t.gate) {
+            gates[t.gate].enter();
+            await gates[t.gate].released;
+          }
+          return t.result;
+        },
       })),
     });
   });
@@ -89,7 +107,8 @@ const pick = (actual, expected) => Object.fromEntries(Object.keys(expected).map(
 async function runScenario(sc, storeKind) {
   const store = storeKind === "sqlite" ? SqliteAgentStore.openInMemory() : undefined;
   const toolLog = [];
-  const { agents, models } = buildAgents(sc, toolLog);
+  const gates = Object.fromEntries(sc.agents.flatMap((a) => a.tools ?? []).filter((t) => t.gate).map((t) => [t.gate, gate()]));
+  const { agents, models } = buildAgents(sc, toolLog, gates);
   const open = (over = {}) => new SubagentCoordinator({
     agents, parentRunId: "parent", parentAgentId: "lead", store,
     tainted: over.tainted ?? Boolean(sc.tainted),
@@ -134,7 +153,7 @@ async function runScenario(sc, storeKind) {
         })));
       } else if (step.cancel) {
         const r = coord.cancelChild(ids[step.cancel]);
-        steps.push([r.status, r.error ?? null]);
+        steps.push(r.error ? [r.status, r.error] : [r.status, Boolean(r.cancelled)]);
       } else if (step.group) {
         steps.push(["group", await group()]);
       } else if (step.notices) {
@@ -144,6 +163,12 @@ async function runScenario(sc, storeKind) {
         })]);
       } else if (step.tool_log) {
         steps.push(["tool_log", structuredClone(toolLog)]);
+      } else if (step.until) {
+        await gates[step.until].entered;
+        steps.push(["entered", step.until]);
+      } else if (step.release) {
+        gates[step.release].release();
+        steps.push(["released", step.release]);
       } else if (step.reopen) {
         coord = open(step.reopen);
         steps.push(["reopened", null]);

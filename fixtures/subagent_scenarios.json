@@ -350,6 +350,93 @@
         ],
         "tool_log": [["first", false], ["second", false]]
       }
+    },
+    {
+      "name": "Cancelling a background child blocked in a tool settles it once the tool unwinds",
+      "stores": ["none", "sqlite"],
+      "agents": [{"id": "child", "tools": [{"name": "slow", "gate": "g1", "result": "ok"}],
+                  "replies": [{"call": "slow", "tokens": 2}, {"text": "done", "tokens": 2}]}],
+      "steps": [
+        {"spawn": "child", "prompt": "work", "call": "a", "as": "c1", "background": true},
+        {"until": "g1"},
+        {"cancel": "c1"},
+        {"release": "g1"},
+        {"wait": ["c1"]},
+        {"notices": true}
+      ],
+      "expect": {
+        "steps": [
+          ["running", null], ["entered", "g1"], ["cancelling", true], ["released", "g1"],
+          ["wait", [["cancelled", "user_requested"]]],
+          ["notices", ["cancelled:user_requested"]]
+        ],
+        "tool_log": [["slow", false]]
+      }
+    },
+    {
+      "name": "A timed wait on a blocked child returns a running snapshot without cancelling it",
+      "agents": [{"id": "child", "tools": [{"name": "slow", "gate": "g1", "result": "ok"}],
+                  "replies": [{"call": "slow", "tokens": 2}, {"text": "done", "tokens": 2}]}],
+      "steps": [
+        {"spawn": "child", "prompt": "work", "call": "a", "as": "c1", "background": true},
+        {"until": "g1"},
+        {"wait": ["c1"], "timeout_ms": 20},
+        {"release": "g1"},
+        {"wait": ["c1"]},
+        {"wait": ["c1"]}
+      ],
+      "expect": {
+        "steps": [
+          ["running", null], ["entered", "g1"], ["wait", [["running", null]]], ["released", "g1"],
+          ["wait", [["completed", "done"]]], ["wait", [["completed", "done"]]]
+        ],
+        "group": {"runs_started": 1, "runs_active": 0, "tokens_used": 4, "cost_used_usd": 0}
+      }
+    },
+    {
+      "name": "Cancelling a queued child does not wait for its running sibling or use a store slot",
+      "delegation": {"max_concurrent": 1},
+      "agents": [{"id": "child", "tools": [{"name": "slow", "gate": "g1", "result": "ok"}],
+                  "replies": [{"call": "slow", "tokens": 2}, {"text": "done", "tokens": 2}]}],
+      "steps": [
+        {"spawn": "child", "prompt": "work", "call": "a", "as": "a", "background": true},
+        {"until": "g1"},
+        {"spawn": "child", "prompt": "work", "call": "b", "as": "b", "background": true},
+        {"wait": ["b"], "timeout_ms": 0},
+        {"cancel": "b"},
+        {"wait": ["b"]},
+        {"group": true},
+        {"release": "g1"},
+        {"wait": ["a"]}
+      ],
+      "expect": {
+        "steps": [
+          ["running", null], ["entered", "g1"], ["running", null], ["wait", [["running", null]]],
+          ["cancelling", true], ["wait", [["cancelled", "user_requested"]]],
+          ["group", {"runs_started": 1, "runs_active": 1, "tokens_used": 0, "cost_used_usd": 0}],
+          ["released", "g1"], ["wait", [["completed", "done"]]]
+        ]
+      }
+    },
+    {
+      "name": "A suspended child is cancelled once and its approval cannot reverse that",
+      "agents": [{"id": "child", "defer": true,
+                  "tools": [{"name": "first", "side_effect": "write_irreversible", "result": "ok"}],
+                  "replies": [{"call": "first", "id": "op0", "tokens": 3}, {"text": "done", "tokens": 2}]}],
+      "steps": [
+        {"spawn": "child", "prompt": "work", "call": "a", "as": "c1"},
+        {"cancel": "c1"},
+        {"cancel": "c1"},
+        {"approve": "c1", "approved": true, "responder": "tester"},
+        {"wait": ["c1"]}
+      ],
+      "expect": {
+        "steps": [
+          ["suspended", ["first"]], ["cancelling", true], ["settling", false],
+          ["throws", "child_not_suspended"], ["wait", [["cancelled", "user_requested"]]]
+        ],
+        "tool_log": [],
+                 "group": {"runs_started": 1, "runs_active": 0, "tokens_used": 3, "cost_used_usd": 0}}
     }
   ]
 }
