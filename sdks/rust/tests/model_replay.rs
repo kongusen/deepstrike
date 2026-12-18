@@ -628,9 +628,14 @@ async fn prepared_can_dispatch_after_an_interruption_before_send() {
     let err = worker().tick_once(Some(1000)).await.err().unwrap();
     assert!(err.to_string().contains("pre-dispatch interruption"));
     assert!(model.sends.lock().unwrap().is_empty());
-    let before = saved_attempt(store.as_ref(), &run);
-    assert_eq!(before.state, ModelAttemptState::Prepared);
-    assert_eq!(before.attempts, 0);
+    // A prepared request is not saved on its own, so nothing marks it as possibly sent.
+    let cp = store.load_run_checkpoint("default", &run).unwrap();
+    assert!(cp.is_none_or(|cp| {
+        cp.snapshot
+            .config
+            .host_metadata
+            .is_none_or(|m| m.get("model_attempt").is_none())
+    }));
     assert!(matches!(
         worker().tick_once(Some(301000)).await.unwrap().outcome,
         Some(RunOutcome::Completed { .. })
@@ -638,7 +643,7 @@ async fn prepared_can_dispatch_after_an_interruption_before_send() {
     assert!(model.lookups.lock().unwrap().is_empty());
     let sent = model.sends.lock().unwrap();
     assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].idempotency_key, before.idempotency_key);
+    assert_eq!(sent[0].attempts, 1);
 }
 
 #[tokio::test]

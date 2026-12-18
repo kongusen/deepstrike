@@ -937,7 +937,10 @@ pub(crate) async fn drive_run_with_cleanup(
                             mode,
                             saved.as_ref(),
                         )?;
-                        if durable_model && saved.is_none() {
+                        // Nothing has been sent yet, so a takeover can rebuild this request from
+                        // the last checkpoint. Save here only to claim an approval; the send
+                        // itself is saved before the provider call.
+                        if durable_model && saved.is_none() && claim_approval {
                             claim_approval = false;
                             save_checkpoint(
                                 ctx,

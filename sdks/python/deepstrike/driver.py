@@ -437,7 +437,9 @@ async def drive_run(
                         "op": "model_prepare", "scope": scope, "request": request, "mode": mode, "saved": pending,
                         "model_id": provider_model_id(ctx.provider), "previous_digest": previous,
                     })
-                    if durable and pending is None:
+                    # Nothing has been sent yet, so a takeover can rebuild this request from the
+                    # last checkpoint. Save here only to claim an approval; the send is saved later.
+                    if durable and pending is None and claim_approval:
                         claim_approval = False
                         await _save_checkpoint(ctx, kernel, previous, attempt=prepared)
                     pending = None

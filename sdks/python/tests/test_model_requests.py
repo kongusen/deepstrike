@@ -179,29 +179,30 @@ async def test_recovery_refuses_changed_model_mode_or_corrupt_state(monkeypatch)
     assert len(transport.calls) == 1 and not transport.lookups
 
 
-async def test_prepared_checkpoint_is_safe_to_send_and_response_replaces_attempt(monkeypatch):
+async def test_unsent_request_is_safe_to_send_and_response_replaces_attempt(monkeypatch):
+    # A prepared request is not saved on its own. Crash before the send is committed.
     store = SqliteAgentStore.open_in_memory()
     await push(store)
     save = store.save_run_checkpoint
     states = []
 
     async def interrupt(cmd):
-        await save(cmd)
         meta = cmd["snapshot"]["config"]["host_metadata"]
         assert not ("model_attempt" in meta and "model_decision" in meta)
         states.append(meta.get("model_attempt", {}).get("state", "response"))
         if len(states) == 1:
-            raise RuntimeError("lost preparation ack")
+            raise RuntimeError("crash before dispatch")
+        await save(cmd)
 
     monkeypatch.setattr(store, "save_run_checkpoint", interrupt)
     plain = ReplayProvider([RESPONSE])
     plain.model_id = REQUESTS["model_id"]
     provider = RecoveryProvider(plain)
-    with pytest.raises(RuntimeError, match="lost preparation ack"):
+    with pytest.raises(RuntimeError, match="crash before dispatch"):
         await worker(store, provider, 0).tick_once()
     assert not plain.recorded_requests
     assert (await worker(store, provider, 1).tick_once())["outcome"]["output"] == "done"
-    assert states == ["prepared", "sent", "response"] and len(plain.recorded_requests) == 1
+    assert states == ["sent", "sent", "response"] and len(plain.recorded_requests) == 1
 
 
 async def test_plain_transport_cannot_claim_idempotency_or_lookup():

@@ -544,7 +544,9 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
         op: "model_prepare", scope: modelScope(ctx, call.effect_id), request: capture,
         model_id: providerModelId(ctx.provider), previous_digest: previous, mode, saved: pending,
       });
-      if (durable && !pending) await saveCheckpoint(undefined, attempt);
+      // Nothing has been sent yet, so a takeover can rebuild this request from the last
+      // checkpoint. Save here only to claim an approval; the send itself is saved below.
+      if (durable && !pending && claimApproval) await saveCheckpoint(undefined, attempt);
       pending = undefined;
       claimApproval = false;
     } else if (!replay && (claimApproval || needsCheckpoint(ctx, blocking)) && ctx.store) {
