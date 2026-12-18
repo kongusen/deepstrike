@@ -1,8 +1,14 @@
+import { createHash, randomUUID } from "node:crypto";
 import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type {
   AgentStore,
   BlobStore,
+  ChildRunAuthority,
+  ChildRunAuthorityCmd,
+  GroupSlotOutcome,
+  ListChildRunsCmd,
+  StoredChild,
   ClaimOutboxCmd,
   ListToolEffectsCmd,
   MemorySlot,
@@ -10,7 +16,10 @@ import type {
   RunCheckpoint,
   SaveRunCheckpointCmd,
   ToolEffectRecord,
+  SubagentPlans,
 } from "@deepstrike/sdk";
+import { hostPlanSubagent } from "@deepstrike/sdk";
+import { invokeStore, type AtomicRpcStore, type RpcReceipt } from "./rpc_dispatch.js";
 import { S3BlobStore } from "./s3_blob_store.js";
 
 export interface RpcRequest {
@@ -59,10 +68,15 @@ function extractBearer(headers: Record<string, string | undefined>): string | un
 }
 
 function extractIdempotencyKey(headers: Record<string, string | undefined>): string | undefined {
+  let key: string | undefined;
   for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === "x-idempotency-key" && v) return v;
+    if (!/^(x-)?idempotency-key$/i.test(k) || v === undefined) continue;
+    if (!v.trim() || (key !== undefined && v !== key)) {
+      throw new RpcClientError("Empty or conflicting idempotency keys", 400, "bad_request");
+    }
+    key = v;
   }
-  return undefined;
+  return key;
 }
 
 function mapBackendError(err: unknown): RpcResponse {
@@ -89,8 +103,17 @@ function mapBackendError(err: unknown): RpcResponse {
   return { status: 500, headers: { "content-type": "application/json" }, body: { error: msg, code: "internal_error" } };
 }
 
+function replayError(code: Exclude<RpcReceipt, { result: unknown }>["error"]): RpcResponse {
+  const error = {
+    idempotency_conflict: "Idempotency key reused for a different request",
+    claim_replayed: "Outbox claim already issued",
+    stale_lease: "Wakeup claim is no longer current",
+  }[code];
+  return { status: 409, headers: { "content-type": "application/json" }, body: { code, error } };
+}
+
 export class DatabaseServiceHandler {
-  private readonly idemCache = new Map<string, RpcResponse>();
+  private readonly idemCache = new Map<string, { digest: string; result: Promise<RpcResponse> }>();
 
   constructor(private readonly opts: DatabaseServiceOptions) {}
 
@@ -106,18 +129,69 @@ export class DatabaseServiceHandler {
     return null;
   }
 
+  // Authenticate before entering the cache. A key identifies one request,
+  // including concurrent retries, never a later mutation with a different body.
+  private async once(
+    req: RpcRequest, token: string | undefined, perform: () => Promise<RpcResponse>,
+    storeBinding?: SubagentPlans["rpc"],
+  ): Promise<RpcResponse> {
+    const key = extractIdempotencyKey(req.headers);
+    if (!key) return perform();
+    const cacheKey = storeBinding?.key_hash ?? createHash("sha256").update(JSON.stringify([req.path, token, key])).digest("hex");
+    const digest = storeBinding?.request_hash ?? createHash("sha256").update(JSON.stringify(req.body, (_, value) =>
+      value !== null && typeof value === "object" && !Array.isArray(value)
+        ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]]))
+        : value,
+    )).digest("hex");
+    const previous = this.idemCache.get(cacheKey);
+    if (previous) {
+      if (previous.digest !== digest) {
+        return replayError("idempotency_conflict");
+      }
+      const response = await previous.result;
+      if (storeBinding && storeBinding.policy !== "receipt" && response.status === 200) {
+        // No way to recheck lease generation and inbox membership on this backend.
+        const { action } = hostPlanSubagent({ op: "rpc_receipt", plan: storeBinding,
+          result: (response.body as { result: unknown }).result, replay: { wall_ms: 0, created_at_ms: 0 },
+        });
+        if (action !== "replay") return replayError(action === "claim_replayed" ? action : "stale_lease");
+      }
+      return structuredClone(response);
+    }
+    const result = perform().catch(mapBackendError);
+    this.idemCache.set(cacheKey, { digest, result });
+    const response = await result;
+    if (response.status !== 200) this.idemCache.delete(cacheKey);
+    if (this.idemCache.size > 2000) {
+      const firstKey = this.idemCache.keys().next().value;
+      if (firstKey) this.idemCache.delete(firstKey);
+    }
+    return structuredClone(response);
+  }
+
   async handleRpc(req: RpcRequest): Promise<RpcResponse> {
     if (req.method !== "POST") {
       return { status: 400, headers: { "content-type": "application/json" }, body: { error: "POST required", code: "bad_request" } };
     }
 
     const token = extractBearer(req.headers);
-    const idemKey = extractIdempotencyKey(req.headers);
-    if (idemKey) {
-      const cached = this.idemCache.get(`${req.path}:${token ?? ""}:${idemKey}`);
-      if (cached) return cached;
+    if (req.path.startsWith("/v1/store/")) {
+      // The store API mixes positional (tenantId) and command (tenant_id)
+      // parameters. Authorize just one scope, including any embedded proof.
+      const scopes = [
+        req.body?.tenant_id, req.body?.tenantId,
+        (req.body?.lease as { tenant_id?: unknown } | undefined)?.tenant_id,
+        (req.body?.parent_lease as { tenant_id?: unknown } | undefined)?.tenant_id,
+        (req.body?.claim as { tenant_id?: unknown } | undefined)?.tenant_id,
+      ].filter((id) => id !== undefined);
+      if (scopes.some((id) => typeof id !== "string" || !id.trim() || id !== scopes[0])) {
+        return {
+          status: 403,
+          headers: { "content-type": "application/json" },
+          body: { error: "Forbidden: tenant_id mismatch", code: "forbidden_tenant" },
+        };
+      }
     }
-
     const body = req.body ?? {};
     const ok = (result: unknown): RpcResponse => ({
       status: 200,
@@ -137,7 +211,7 @@ export class DatabaseServiceHandler {
             const denied = this.checkTenant(token, tenantId);
             if (denied) return denied;
             const buf = Buffer.from(String(body.data_base64 ?? ""), "base64");
-            response = ok(await this.opts.blobStore.put(tenantId, buf));
+            return await this.once(req, token, async () => ok(await this.opts.blobStore!.put(tenantId, buf)));
           } else if (op === "readRange") {
             const blobRef = String(body.blob_ref ?? "");
             const { tenantId } = S3BlobStore.parseBlobRef(blobRef);
@@ -154,7 +228,7 @@ export class DatabaseServiceHandler {
             const { tenantId } = S3BlobStore.parseBlobRef(blobRef);
             const denied = this.checkTenant(token, tenantId);
             if (denied) return denied;
-            response = ok(await this.opts.blobStore.delete(blobRef));
+            return await this.once(req, token, async () => ok(await this.opts.blobStore!.delete(blobRef)));
           } else {
             response = { status: 400, headers: { "content-type": "application/json" }, body: { error: `Unknown blob op '${op}'`, code: "bad_request" } };
           }
@@ -177,6 +251,7 @@ export class DatabaseServiceHandler {
           return undefined;
         };
 
+        const reqTenant = tenantFromBody();
         const isPollMethod = method === "pollDueTimers" || method === "pollExpiredSuspensions";
         const pollTenantId = isPollMethod ? tenantIdFromPoll() : undefined;
         if (isPollMethod) {
@@ -205,7 +280,6 @@ export class DatabaseServiceHandler {
             };
           }
         } else {
-          const reqTenant = tenantFromBody();
           const denied = this.checkTenant(token, reqTenant);
           if (denied) return denied;
           if ((method === "commitSuspension" || method === "completeRun") && Array.isArray(body.follow_up_inbox_events)) {
@@ -222,62 +296,17 @@ export class DatabaseServiceHandler {
           }
         }
 
-        switch (method) {
-          case "pushInbox": response = ok(await s.pushInbox(body as unknown as Parameters<AgentStore["pushInbox"]>[0])); break;
-          case "claimNextWakeup": response = ok(await s.claimNextWakeup(body as Parameters<AgentStore["claimNextWakeup"]>[0])); break;
-          case "claimNextReadyWakeup": response = ok(await s.claimNextReadyWakeup(body as Parameters<AgentStore["claimNextReadyWakeup"]>[0])); break;
-          case "renewLease": response = ok(await s.renewLease(body as Parameters<AgentStore["renewLease"]>[0])); break;
-          case "ackWakeup": await s.ackWakeup(body as Parameters<AgentStore["ackWakeup"]>[0]); response = ok(null); break;
-          case "nackWakeup": await s.nackWakeup(body as Parameters<AgentStore["nackWakeup"]>[0]); response = ok(null); break;
-          case "upsertTimer": response = ok(await s.upsertTimer(body)); break;
-          case "cancelTimer": response = ok(await s.cancelTimer(String(body.tenantId), String(body.agentId), String(body.name), Number(body.nowMs))); break;
-          case "listTimers": response = ok(await s.listTimers(String(body.tenantId), String(body.agentId))); break;
-          case "pollDueTimers": {
-            const rows = await s.pollDueTimers(Number(body.nowMs), pollTenantId);
-            response = ok(rows);
-            break;
-          }
-          case "createRunGroup": response = ok(await s.createRunGroup(body)); break;
-          case "getRunGroup": response = ok(await s.getRunGroup(String(body.tenantId), String(body.groupId))); break;
-          case "acquireGroupSlot": response = ok(await s.acquireGroupSlot(body)); break;
-          case "cancelRunGroup": response = ok(await s.cancelRunGroup(String(body.tenantId), String(body.groupId), String(body.reason), Number(body.nowMs))); break;
-          case "createRun": await s.createRun(body); response = ok(null); break;
-          case "commitSuspension": await s.commitSuspension(body as Parameters<AgentStore["commitSuspension"]>[0]); response = ok(null); break;
-          case "loadSuspension": response = ok(await s.loadSuspension(String(body.tenantId), String(body.suspensionId))); break;
-          case "pollExpiredSuspensions": {
-            const rows = await s.pollExpiredSuspensions(Number(body.nowMs), pollTenantId);
-            response = ok(rows);
-            break;
-          }
-          case "completeRun": await s.completeRun(body as Parameters<AgentStore["completeRun"]>[0]); response = ok(null); break;
-          case "saveRunCheckpoint": await s.saveRunCheckpoint(body as unknown as SaveRunCheckpointCmd); response = ok(null); break;
-          case "loadRunCheckpoint": response = ok(await s.loadRunCheckpoint(String(body.tenantId), String(body.runId))); break;
-          case "beginToolEffect": response = ok(await s.beginToolEffect(body as Parameters<AgentStore["beginToolEffect"]>[0])); break;
-          case "finishToolEffect": await s.finishToolEffect(body as Parameters<AgentStore["finishToolEffect"]>[0]); response = ok(null); break;
-          case "listToolEffects":
-            if (!s.listToolEffects) throw new Error("the backing store does not implement listToolEffects");
-            response = ok(await s.listToolEffects(body as unknown as ListToolEffectsCmd));
-            break;
-          case "enqueueOutbox": response = ok(await s.enqueueOutbox(body as Parameters<AgentStore["enqueueOutbox"]>[0])); break;
-          case "claimDueOutbox": response = ok(await s.claimDueOutbox(body as unknown as ClaimOutboxCmd)); break;
-          case "markOutboxDelivered": await s.markOutboxDelivered(body as Parameters<AgentStore["markOutboxDelivered"]>[0]); response = ok(null); break;
-          case "markOutboxFailed": await s.markOutboxFailed(body as Parameters<AgentStore["markOutboxFailed"]>[0]); response = ok(null); break;
-          case "listOutbox": response = ok(await s.listOutbox(String(body.tenantId), String(body.agentId))); break;
-          case "upsertMemory": response = ok(await s.upsertMemory(body)); break;
-          case "getMemory": response = ok(await s.getMemory(String(body.tenantId), String(body.agentId), String(body.recordId))); break;
-          case "listMemoryIndex": response = ok(await s.listMemoryIndex(String(body.tenantId), String(body.agentId))); break;
-          case "searchMemory": response = ok(await s.searchMemory(String(body.tenantId), String(body.agentId), String(body.query), Number(body.topK))); break;
-          case "listMemoryDocuments": response = ok(await s.listMemoryDocuments(String(body.tenantId), String(body.agentId), body.slot as MemorySlot | undefined)); break;
-          case "upsertSkill": response = ok(await s.upsertSkill(body)); break;
-          case "listSkillCatalog": response = ok(await s.listSkillCatalog(String(body.tenantId), String(body.agentId))); break;
-          case "getSkillBody": response = ok(await s.getSkillBody(String(body.tenantId), String(body.agentId), String(body.skillName))); break;
-          case "appendAudit": response = ok(await s.appendAudit(body)); break;
-          case "listAudit": response = ok(await s.listAudit(String(body.tenantId), String(body.agentId), Number(body.sinceSeq), Number(body.limit))); break;
-          case "syncMemoryDir": response = ok(await s.syncMemoryDir(String(body.tenantId), String(body.agentId), String(body.dirPath), Number(body.nowMs))); break;
-          case "loadSkillsDir": response = ok(await s.loadSkillsDir(String(body.tenantId), String(body.scopeId), String(body.dirPath), Number(body.nowMs))); break;
-          default:
-            response = { status: 400, headers: { "content-type": "application/json" }, body: { error: `Unknown store method '${method}'`, code: "bad_request" } };
+        const tenant_id = isPollMethod ? pollTenantId ?? null : reqTenant;
+        const key = extractIdempotencyKey(req.headers);
+        const perform = async () => ok(await invokeStore(s, method, tenant_id, body));
+        if (!key || hostPlanSubagent({ op: "rpc", method }).policy === "live") return await perform();
+        const binding = { tenant_id, key, body };
+        if ("rpcOnce" in s && typeof s.rpcOnce === "function") {
+          const receipt = await (s as AtomicRpcStore).rpcOnce({ method, binding });
+          return "result" in receipt ? ok(receipt.result) : replayError(receipt.error);
         }
+        // Third-party stores without an atomic RPC hook only deduplicate in this process.
+        return await this.once(req, token, perform, hostPlanSubagent({ op: "rpc", method, binding }));
       } else {
         response = { status: 400, headers: { "content-type": "application/json" }, body: { error: `Unknown route '${req.path}'`, code: "bad_request" } };
       }
@@ -285,13 +314,6 @@ export class DatabaseServiceHandler {
       response = mapBackendError(err);
     }
 
-    if (idemKey && response.status === 200) {
-      this.idemCache.set(`${req.path}:${token ?? ""}:${idemKey}`, response);
-      if (this.idemCache.size > 2000) {
-        const firstKey = this.idemCache.keys().next().value;
-        if (firstKey) this.idemCache.delete(firstKey);
-      }
-    }
     return response;
   }
 }
@@ -394,8 +416,18 @@ async function callRpc<T>(
   if (opts.bearerToken) headers.authorization = `Bearer ${opts.bearerToken}`;
   if (opts.idempotencyKey) headers["x-idempotency-key"] = opts.idempotencyKey;
 
+  // A caller can reuse or mutate a command object while a request is in flight.
+  // Every retry must send the same wire body with the original key.
+  const wire = opts.idempotencyKey ? JSON.stringify(body) : undefined;
   for (let attempt = 0; ; attempt++) {
-    const res = await transport({ method: "POST", path, headers, body });
+    let res: RpcResponse;
+    try {
+      res = await transport({ method: "POST", path, headers: { ...headers }, body: wire ? JSON.parse(wire) : body });
+    } catch (error) {
+      if (!wire || attempt >= maxRetries || error instanceof RpcClientError) throw error;
+      await new Promise((r) => setTimeout(r, 10 * (attempt + 1)));
+      continue;
+    }
     if (res.status >= 200 && res.status < 300) {
       return (res.body as { result: T }).result;
     }
@@ -418,12 +450,15 @@ export interface RemoteRpcClientOptions {
   transport?: RpcTransport;
   bearerToken?: string;
   maxRetries?: number;
+  /** Stable operation key for a retried store mutation across client restarts. */
+  idempotencyKey?: (method: string, body: Readonly<Record<string, unknown>>) => string | undefined;
 }
 
 export class RemoteRpcAgentStore implements AgentStore {
   private readonly transport: RpcTransport;
   private readonly bearerToken?: string;
   private readonly maxRetries: number;
+  private readonly operationKey: RemoteRpcClientOptions["idempotencyKey"];
 
   constructor(opts: RemoteRpcClientOptions) {
     if (!opts.transport && !opts.baseUrl) {
@@ -432,13 +467,22 @@ export class RemoteRpcAgentStore implements AgentStore {
     this.transport = opts.transport ?? createFetchTransport(opts.baseUrl!);
     this.bearerToken = opts.bearerToken;
     this.maxRetries = opts.maxRetries ?? 2;
+    this.operationKey = opts.idempotencyKey;
   }
 
-  private rpc<T>(method: string, body: Record<string, unknown>, idemKey?: string): Promise<T> {
+  private async rpc<T>(method: string, body: Record<string, unknown>): Promise<T> {
+    let key: string | undefined;
+    if ((this.operationKey || this.maxRetries > 0) && hostPlanSubagent({ op: "rpc", method }).policy !== "live") {
+      key = this.operationKey?.(method, body);
+      if (key !== undefined && (!key.trim() || key.startsWith("ds-retry-v1:"))) {
+        throw new RpcClientError("Invalid or reserved idempotency key", 400, "bad_request");
+      }
+      if (this.maxRetries > 0) key ??= "ds-retry-v1:" + randomUUID();
+    }
     return callRpc<T>(this.transport, `/v1/store/${method}`, body, {
       bearerToken: this.bearerToken,
       maxRetries: this.maxRetries,
-      idempotencyKey: idemKey,
+      idempotencyKey: key,
     });
   }
 
@@ -449,6 +493,7 @@ export class RemoteRpcAgentStore implements AgentStore {
   ackWakeup(cmd: Parameters<AgentStore["ackWakeup"]>[0]) { return this.rpc<void>("ackWakeup", cmd as unknown as Record<string, unknown>); }
   nackWakeup(cmd: Parameters<AgentStore["nackWakeup"]>[0]) { return this.rpc<void>("nackWakeup", cmd as unknown as Record<string, unknown>); }
   upsertTimer(cmd: Record<string, unknown>) { return this.rpc<Record<string, unknown>>("upsertTimer", cmd); }
+  cancelFollowup(tenantId: string, agentId: string, name: string, nowMs: number) { return this.rpc<boolean>("cancelFollowup", { tenantId, agentId, name, nowMs }); }
   cancelTimer(tenantId: string, agentId: string, name: string, nowMs: number) { return this.rpc<boolean>("cancelTimer", { tenantId, agentId, name, nowMs }); }
   listTimers(tenantId: string, agentId: string) { return this.rpc<Array<Record<string, unknown>>>("listTimers", { tenantId, agentId }); }
   pollDueTimers(nowMs: number, tenantId?: string) {
@@ -459,7 +504,9 @@ export class RemoteRpcAgentStore implements AgentStore {
   }
   createRunGroup(cmd: Record<string, unknown>) { return this.rpc<Record<string, unknown>>("createRunGroup", cmd); }
   getRunGroup(tenantId: string, groupId: string) { return this.rpc<Record<string, unknown> | null>("getRunGroup", { tenantId, groupId }); }
-  acquireGroupSlot(cmd: Record<string, unknown>) { return this.rpc<{ MemoHit?: { output_json: unknown }; Admitted?: { tainted: boolean } }>("acquireGroupSlot", cmd); }
+  acquireGroupSlot(cmd: Record<string, unknown>) { return this.rpc<GroupSlotOutcome>("acquireGroupSlot", cmd); }
+  listChildRuns(cmd: ListChildRunsCmd) { return this.rpc<StoredChild[]>("listChildRuns", { ...cmd }); }
+  childRunAuthority(cmd: ChildRunAuthorityCmd) { return this.rpc<ChildRunAuthority>("childRunAuthority", cmd as unknown as Record<string, unknown>); }
   cancelRunGroup(tenantId: string, groupId: string, reason: string, nowMs: number) { return this.rpc<number>("cancelRunGroup", { tenantId, groupId, reason, nowMs }); }
   createRun(cmd: Record<string, unknown>) { return this.rpc<void>("createRun", cmd); }
   commitSuspension(cmd: Parameters<AgentStore["commitSuspension"]>[0]) { return this.rpc<void>("commitSuspension", cmd as unknown as Record<string, unknown>); }

@@ -123,6 +123,70 @@ test("authority narrows: unlisted and over-cap tools are denied, a looser host p
 });
 
 for (const kind of kinds) {
+  test(kind + " / stale approval cannot follow a reused call id into another attempt", async t => {
+    const { goals, agents } = await stores(t, kind);
+    const { ref, ownerKey, workerKey } = await issued(goals);
+    const w = world();
+    const model = new ReplayProvider(["original", "changed"].flatMap(title => [
+      { content: "", tool_calls: [{ id: "same-call", name: "open_issue", arguments: { title } }], usage },
+      { content: "done", usage },
+    ]));
+    const x = { store: goals, ref, workerKey, agentStore: agents, agent: defineAgent({ model, tools: w.tools }),
+      verify: w.verify, criterion: "reported", goal: "check" };
+    const first = await Mandate.dispatch(x);
+    const suspensionId = first.outcome.suspensionId;
+    const resolution = approvalResolution(first.outcome.suspensionKind, { approved: true, responder: "Lin" });
+    await Mandate.decide({ ...x, suspensionId, approved: false, responder: "Lin" });
+    const second = await Mandate.dispatch(x);
+    const current = second.outcome.suspensionId;
+    assert.notEqual(current, suspensionId);
+    await assert.rejects(Mandate.resume({ ...x, suspensionId, resolution }), /stale_suspension/);
+    await assert.rejects(Mandate.decide({ ...x, suspensionId, approved: true, responder: "Lin" }), /stale_suspension/);
+    await assert.rejects(Mandate.decide({ ...x, approved: true, responder: "Lin" }), /stale_suspension/);
+    await assert.rejects(Mandate.resume({ ...x, suspensionId: current,
+      resolution: { ...resolution, decisions: [...resolution.decisions, ...resolution.decisions] } }), /not pending/);
+    await assert.rejects(Mandate.resume({ ...x, suspensionId: current,
+      resolution: { kind: "timed_out", reason: "premature" } }), /premature suspension timeout/);
+    const approval = { ...x, suspensionId: current, approved: true, responder: "Lin" };
+    await assert.rejects(Mandate.decide({ ...approval, governance: { default_action: "deny" } }),
+      /resume_contract_changed/);
+    const altered = w.tools.map(def => def.schema.name === "open_issue" ? { ...def, sideEffect: "read_only" } : def);
+    await assert.rejects(Mandate.decide({ ...approval, agent: defineAgent({ model, tools: altered }) }),
+      /resume_contract_changed/);
+    const saved = await agents.loadSuspension(ref.tenantId, current);
+    const copy = structuredClone(saved);
+    const turn = copy.snapshot.turn_settlement;
+    copy.kind.requests[0].arguments_json.title = "another";
+    turn.active_suspension.kind = copy.kind;
+    turn.assistant_turn.tool_calls[0].arguments.title = "another";
+    const save = value => agents.commitSuspension({ ...value, lease: null, acked_inbox_ids: [], now_ms: Date.now() });
+    await save(copy);
+    await assert.rejects(Mandate.decide(approval), /resume_contract_changed/);
+    await save(saved);
+    assert.equal((await Mandate.pending(goals, { ref, ownerKey, agentStore: agents })).suspensionId, current);
+    assert.deepEqual(w.issues, []);
+    await Mandate.decide({ ...x, suspensionId: current, approved: true, responder: "Lin" });
+    assert.deepEqual(w.issues, ["changed"]);
+  });
+
+  test(kind + " / an older parked lease still checks the snapshot policy before unpark", async t => {
+    const { goals, agents } = await stores(t, kind);
+    const { ref, workerKey } = await issued(goals);
+    const w = world();
+    const park = goals.park.bind(goals);
+    goals.park = (ref, key, lease, { resumeDigest, ...legacy }) => park(ref, key, lease, legacy);
+    const x = { store: goals, ref, workerKey, agentStore: agents, agent: defineAgent({ model: script(), tools: w.tools }),
+      verify: w.verify, criterion: "reported", goal: "check" };
+    const result = await Mandate.dispatch(x);
+    assert.equal(result.lease.parked.resumeDigest, undefined);
+    const approval = { ...x, suspensionId: result.outcome.suspensionId, approved: true, responder: "Lin" };
+    await assert.rejects(Mandate.decide({ ...approval, governance: { default_action: "deny" } }),
+      /resume_contract_changed/);
+    assert.deepEqual(w.issues, []);
+    assert.equal((await Mandate.decide(approval)).status, "settled");
+    assert.deepEqual(w.issues, ["zh page lags v0.3.5"]);
+  });
+
   test(kind + " / closed loop: dispatch, interrupt, approve, verify, sign off; usage and attention in the ledger", async t => {
     const { goals, agents } = await stores(t, kind);
     const { ref, ownerKey, workerKey } = await issued(goals);
@@ -147,7 +211,7 @@ for (const kind of kinds) {
     assert.equal((await goals.read(ref, ownerKey)).attention.interrupts, 1);
 
     const suspension = await agents.loadSuspension(ref.tenantId, first.outcome.suspensionId);
-    const done = await Mandate.resume({ ...base,
+    const done = await Mandate.resume({ ...base, suspensionId: first.outcome.suspensionId,
       resolution: approvalResolution(suspension.kind, { approved: true, responder: "Lin" }) });
     assert.equal(done.status, "settled");
     assert.equal(done.verdict, "pass");
@@ -188,7 +252,7 @@ for (const kind of kinds) {
     assert.deepEqual(stopped.closedRuns, [first.outcome.runId]);
     assert.equal(await agents.loadSuspension(ref.tenantId, first.outcome.suspensionId), null);
     // An approval arriving after the stop loses the race: the run never continues.
-    await assert.rejects(Mandate.resume({ ...base, agent: defineAgent({ model: script(), tools: w.tools }),
+    await assert.rejects(Mandate.resume({ ...base, suspensionId: first.outcome.suspensionId, agent: defineAgent({ model: script(), tools: w.tools }),
       resolution: approvalResolution(suspension.kind, { approved: true, responder: "Lin" }) }), /not_parked|stale_lease/);
     assert.deepEqual(w.ran, ["read_page"]);
     const view = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs });
@@ -287,7 +351,7 @@ test("M-08: a model emitting random proposals causes no transition outside rules
       }
       const approve = model.next() < 0.5;
       if (approve) for (const r of s.kind.requests) approvedCalls.add(r.call_id);
-      result = await Mandate.resume({ ...base, agent,
+      result = await Mandate.resume({ ...base, agent, suspensionId: result.outcome.suspensionId,
         resolution: approvalResolution(s.kind, { approved: approve, responder: "Lin" }) }).catch(e => e);
     }
     // Lease loss after a stop is the only failure a well-behaved host may see here.
@@ -424,7 +488,7 @@ test("spend threshold: small calls run on their own, larger ones wait for a pers
   const waiting = await Mandate.pending(goals, { ref, ownerKey, agentStore: agents });
   assert.equal(waiting.suspensionId, first.outcome.suspensionId);
   assert.deepEqual(waiting.requests.map(r => [r.tool_name, r.risk_hint]), [["buy_ad", "spend_above_threshold"]]);
-  const second = await Mandate.decide({ ...x, approved: false, perCall: { big: true }, responder: "Lin" });
+  const second = await Mandate.decide({ ...x, suspensionId: waiting.suspensionId, approved: false, perCall: { big: true }, responder: "Lin" });
   // $3 approved and spent.
   // $9 is over the $4 cap: refused without asking anyone.
   assert.equal(second.status, "settled");
@@ -432,7 +496,7 @@ test("spend threshold: small calls run on their own, larger ones wait for a pers
   const view = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs });
   assert.equal(view.resources.costMicros.used, 5_000_000);
   assert.equal(await Mandate.pending(goals, { ref, ownerKey, agentStore: agents }), null);
-  await assert.rejects(Mandate.decide({ ...x, approved: true, responder: "Lin" }), /not_parked/);
+  await assert.rejects(Mandate.decide({ ...x, suspensionId: waiting.suspensionId, approved: true, responder: "Lin" }), /not_parked/);
 });
 
 test("spend threshold after untrusted content: the threshold decides, not the taint guard", async t => {
@@ -465,7 +529,7 @@ test("spend threshold after untrusted content: the threshold decides, not the ta
   // Only $3 waits, and for its amount.
   const waiting = await Mandate.pending(goals, { ref, ownerKey, agentStore: agents });
   assert.deepEqual(waiting.requests.map(r => [r.tool_name, r.risk_hint]), [["buy_ad", "spend_above_threshold"]]);
-  await Mandate.decide({ ...x, approved: true, responder: "Lin" });
+  await Mandate.decide({ ...x, suspensionId: waiting.suspensionId, approved: true, responder: "Lin" });
   assert.deepEqual(w.charges, [2, 3]);
 });
 
@@ -498,7 +562,7 @@ test("a priced tool at defer: every call that could run waits for a person, one 
   assert.deepEqual(w.charges, []);
   const waiting = await Mandate.pending(goals, { ref, ownerKey, agentStore: agents });
   assert.deepEqual(waiting.requests.map(r => [r.call_id, r.tool_name]), [["first", "buy_ad"]]);
-  const second = await Mandate.decide({ ...x, approved: true, responder: "Lin" });
+  const second = await Mandate.decide({ ...x, suspensionId: waiting.suspensionId, approved: true, responder: "Lin" });
   assert.equal(second.status, "settled");
   assert.deepEqual(w.charges, [3]);
   assert.equal(await Mandate.pending(goals, { ref, ownerKey, agentStore: agents }), null);
