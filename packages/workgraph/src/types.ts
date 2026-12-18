@@ -54,6 +54,9 @@ export interface WorkNodeState {
   error?: string;
   runId?: string;
   suspensionId?: string;
+  /** Bind a resumed approval to the admitted step and the original pending calls. */
+  inputDigest?: string;
+  suspensionDigest?: string;
   memoHit?: boolean;
   tokensUsed?: number;
 }
