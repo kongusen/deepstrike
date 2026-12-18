@@ -48,7 +48,7 @@ test("shop ledger (ladder revisions, approvals, spend) replays identically in fo
   assert.deepEqual(rust.trim().split("\n").map(line => JSON.parse(line)), expected, "rust");
   const py = execFileSync(python, ["-c", `
 import json, sys
-from deepstrike import replay_goal
+from deepstrike.advanced import replay_goal
 log = json.load(sys.stdin)
 print(json.dumps([replay_goal({**log, "events": log["events"][:i+1]}) for i in range(len(log["events"]))]))
 `], { ...options, input, env: { ...process.env, PYTHONPATH: join(cwd, "sdks/python") } });

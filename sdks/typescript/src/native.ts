@@ -1,3 +1,4 @@
+import { DeepStrikeError } from "./error.js";
 import type { GoalReplay, GoalProjection } from "./goals.js";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
@@ -77,6 +78,7 @@ interface NativeRunKernelRaw {
 }
 
 interface NativeRuntimeStoreRaw {
+  close(): void;
   rpcOnce(inputJson: string): Promise<string>;
   pushInbox(cmdJson: string): Promise<string>;
   claimNextWakeup(cmdJson: string): Promise<string | null>;
@@ -1130,10 +1132,18 @@ export interface AgentStore {
 }
 
 export class SqliteAgentStore implements AgentStore {
-  private readonly raw: NativeRuntimeStoreRaw;
-  private constructor(raw: NativeRuntimeStoreRaw) {
-    this.raw = raw;
+  private constructor(private handle: NativeRuntimeStoreRaw | undefined) {}
+  private get raw(): NativeRuntimeStoreRaw {
+    if (!this.handle) throw new DeepStrikeError("store_closed", "store_closed: open a new SQLite store.");
+    return this.handle;
   }
+
+  /** Stop accepting calls. Already submitted operations finish on their own handle. */
+  close(): void {
+    this.handle?.close();
+    this.handle = undefined;
+  }
+
   static open(dbPath: string): SqliteAgentStore {
     return new SqliteAgentStore(loadNative().NativeRuntimeStore.open(dbPath));
   }

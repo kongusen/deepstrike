@@ -1,9 +1,10 @@
+import { DeepStrikeError } from "./error.js";
 import { hostPlanSubagent, type AgentStore, type RunArchive } from "./native.js";
 
 /** A failed archive write must also interrupt any parent awaiting this run. */
-export class DecisionArchiveError extends Error {
-  constructor(cause: unknown) {
-    super(cause instanceof Error ? cause.message : String(cause), { cause });
+export class DecisionArchiveError extends DeepStrikeError {
+  constructor(cause: unknown, code = "decision_archive_error") {
+    super(code, cause instanceof Error ? cause.message : String(cause), { cause });
   }
 }
 
@@ -12,7 +13,7 @@ export function archiveStore(store: AgentStore | undefined, agentId: string): Ag
   if (typeof store?.appendDecision !== "function" || typeof store.loadDecisionTrace !== "function") {
     throw new DecisionArchiveError(
       `decision_store_required: agent '${agentId}' needs a store with appendDecision and loadDecisionTrace. ` +
-      "Pass a store to runAgent or use createRuntime({ store }).",
+      "Pass a store to runAgent or use createRuntime({ store }).", "decision_store_required",
     );
   }
   return store;

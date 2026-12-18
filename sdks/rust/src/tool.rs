@@ -172,6 +172,57 @@ impl ToolDef {
     }
 }
 
+/// Build a host-trusted, read-only tool. Set the side effect explicitly for writes.
+pub struct ToolBuilder {
+    name: String,
+    description: String,
+    parameters: Value,
+    trust_tier: TrustTier,
+    side_effect: SideEffect,
+}
+
+impl ToolBuilder {
+    pub fn new(name: impl Into<String>, description: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            parameters: json!({"type":"object","properties":{}}),
+            trust_tier: TrustTier::HostTrusted,
+            side_effect: SideEffect::ReadOnly,
+        }
+    }
+
+    pub fn parameters(mut self, parameters: Value) -> Self {
+        self.parameters = parameters;
+        self
+    }
+
+    pub fn trust_tier(mut self, tier: TrustTier) -> Self {
+        self.trust_tier = tier;
+        self
+    }
+
+    pub fn side_effect(mut self, effect: SideEffect) -> Self {
+        self.side_effect = effect;
+        self
+    }
+
+    pub fn execute<F, Fut>(self, func: F) -> ToolDef
+    where
+        F: Fn(Value, ToolContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<String, String>> + Send + 'static,
+    {
+        fn_tool(
+            self.name,
+            self.description,
+            self.parameters,
+            self.trust_tier,
+            self.side_effect,
+            func,
+        )
+    }
+}
+
 pub fn fn_tool<F, Fut>(
     name: impl Into<String>,
     description: impl Into<String>,

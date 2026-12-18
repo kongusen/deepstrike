@@ -1973,3 +1973,20 @@ async fn inbox_retry_validates_the_entire_batch_and_keeps_each_goal() {
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
     assert!(!worker.tick_once(Some(13)).await.unwrap().woke);
 }
+
+#[tokio::test]
+async fn tool_builder_defaults_and_archive_error_code() {
+    let lookup =
+        ds_sdk::ToolBuilder::new("lookup", "Read").execute(|_, _| async { Ok("found".into()) });
+    assert_eq!(lookup.trust_tier, TrustTier::HostTrusted);
+    assert_eq!(lookup.side_effect, SideEffect::ReadOnly);
+    assert_eq!(
+        lookup.schema.parameters,
+        serde_json::json!({"type":"object","properties":{}})
+    );
+    let spec = AgentSpec::new("test", Arc::new(ReplayProvider::from_results([])))
+        .with_tools([lookup])
+        .with_archive();
+    let error: ds_sdk::DeepStrikeError = spec.run("Read").await.unwrap_err();
+    assert_eq!(error.code(), "decision_store_required");
+}

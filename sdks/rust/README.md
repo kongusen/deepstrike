@@ -22,8 +22,7 @@ Add the workspace crate in `Cargo.toml` and define a stateless `AgentSpec` with 
 
 ```rust
 use std::sync::Arc;
-use ds_sdk::{AgentSpec, OpenAiProvider, SideEffect, TrustTier, fn_tool};
-use serde_json::json;
+use ds_sdk::{AgentSpec, OpenAiProvider, ToolBuilder};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -32,14 +31,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("OPENAI_MODEL")?,
     ));
 
-    let read_release = fn_tool(
-        "read_release",
-        "Read the team's latest release note.",
-        json!({ "type": "object", "properties": {} }),
-        TrustTier::HostTrusted,
-        SideEffect::ReadOnly,
-        |_args, _ctx| async { Ok("R17 shipped on May 8. Offline search is now available.".into()) },
-    );
+    let read_release = ToolBuilder::new("read_release", "Read the team's latest release note.")
+        .execute(|_, _| async { Ok("R17 shipped on May 8. Offline search is now available.".into()) });
 
     let spec = AgentSpec::new("brief-editor", provider).with_tools([read_release]);
     let outcome = spec.run("Use read_release. What shipped and when?").await?;

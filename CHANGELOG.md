@@ -8,6 +8,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Typed tools and local storage lifecycle.** TypeScript accepts Standard Schema v1 validators,
+  Python infers inputs for bare `@tool`, and Rust adds `ToolBuilder`. Local storage supports
+  `close()` in TypeScript and Python, plus Python context managers. Use `await SqliteGoalStore.open(path)`
+  for a migrated goal store. Host errors such as a missing archive store expose
+  `DeepStrikeError.code` (Rust `SdkError::code()`).
 - **Retain the result of a live run.** Iterate `streamAgent` or `stream_agent`, then await
   `outcome()` for the result, including any suspension, or `text()` for the final output.
   Rust also provides `into_outcome` to take ownership. Existing TypeScript `.next()` callers

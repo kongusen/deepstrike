@@ -270,3 +270,49 @@ async def test_cancelling_during_backoff_stops_the_retry() -> None:
         assert server.calls == 1
     finally:
         server.close()
+
+
+async def test_inferred_tool_validates_named_arguments_and_injects_context():
+    calls = []
+
+    @tool
+    async def refund(order_id: str, amount: float, *, ctx, flags: list[bool] | None = None):
+        """Refund a purchase."""
+        calls.append((order_id, amount, flags, ctx["call_id"]))
+        return order_id
+
+    assert refund.schema["name"] == "refund"
+    assert refund.schema["description"] == "Refund a purchase."
+    schema = refund.schema["parameters"]
+    assert schema["required"] == ["order_id", "amount"]
+    assert "ctx" not in schema["properties"]
+    assert schema["properties"]["amount"] == {"type": "number"}
+    for invalid in ({"amount": True}, {"amount": "1"}, {"flags": [1]}, {"ctx": {}}, {"extra": 3}):
+        with pytest.raises(ToolError) as err:
+            await refund.fn({"order_id": "r1", "amount": 1, **invalid}, {})
+        assert err.value.code == "invalid_tool_arguments"
+    assert not calls
+    model = ReplayProvider([
+        {"content": "", "tool_calls": [{"id": "a", "name": "refund",
+          "arguments": {"order_id": "r1", "amount": 1.5}}]},
+        {"content": "Done"},
+    ])
+    result = await define_agent(model=model, tools=[refund]).run("Refund")
+    assert result["status"] == "completed"
+    assert calls == [("r1", 1.5, None, "a")]
+
+
+async def test_close_contexts_and_structured_host_errors(tmp_path):
+    from deepstrike import DeepStrikeError, open_local_storage
+
+    async with open_local_storage(str(tmp_path)) as local:
+        assert await local.store.list_timers("test", "agent") == []
+    local.close()
+    with pytest.raises(DeepStrikeError) as closed:
+        await local.store.list_timers("test", "agent")
+    assert closed.value.code == "store_closed"
+    with open_local_storage(str(tmp_path)) as reopened:
+        assert await reopened.store.list_timers("test", "agent") == []
+    with pytest.raises(DeepStrikeError) as error:
+        await define_agent(model=ReplayProvider([]), archive=True).run("read")
+    assert error.value.code == "decision_store_required"

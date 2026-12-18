@@ -1,3 +1,4 @@
+import { DeepStrikeError } from "./error.js";
 import { randomUUID } from "node:crypto";
 import { driveRun, type DriveRunMode } from "./driver.js";
 import type { RunEvent } from "./events.js";
@@ -32,7 +33,7 @@ import type {
   WakeupBatch,
 } from "./types.js";
 
-export class FlowSuspendedError extends Error {
+export class FlowSuspendedError extends DeepStrikeError {
   readonly runId: string;
   readonly suspensionId: string;
   readonly suspensionKind: unknown;
@@ -46,7 +47,7 @@ export class FlowSuspendedError extends Error {
     stepKey: string;
     snapshot: unknown;
   }) {
-    super(`durableFlow step '${opts.stepKey}' suspended on '${opts.suspensionId}'`);
+    super("suspended", `durableFlow step '${opts.stepKey}' suspended on '${opts.suspensionId}'`);
     this.name = "FlowSuspendedError";
     this.runId = opts.runId;
     this.suspensionId = opts.suspensionId;
@@ -143,9 +144,9 @@ export interface AlwaysOnWorkerOptions {
  * The worker could not renew its lease mid-run, so another worker may now own the agent.
  * The run was stopped before its next effect; the wakeup is retried once the lease is free.
  */
-export class LeaseLostError extends Error {
+export class LeaseLostError extends DeepStrikeError {
   constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
+    super("lease_lost", message, options);
     this.name = "LeaseLostError";
   }
 }

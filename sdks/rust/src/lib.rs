@@ -31,7 +31,7 @@ pub use ds_runtime::goals::{
 pub use ds_runtime::model_archive::{ArchivedEvent, RunArchive};
 #[cfg(feature = "sqlite")]
 pub use ds_store_sqlite;
-pub use error::SdkError;
+pub use error::{SdkError, SdkError as DeepStrikeError};
 pub use events::{EventCallback, RunEvent, RunLineage};
 pub use facade::{
     AgentRuntime, AgentScheduleSpec, AgentSpec, ApprovalInput, CallApprovalOverride, MountedAgent,
@@ -50,7 +50,7 @@ pub use subagents::{
     ChildApprovalFn, ChildApprovalRequest, CostEstimatorFn, DelegationPolicy, SubagentContextMode,
     SubagentMemoryPolicy, SubagentPolicy,
 };
-pub use tool::{SideEffect, ToolContext, ToolDef, ToolError, TrustTier, fn_tool};
+pub use tool::{SideEffect, ToolBuilder, ToolContext, ToolDef, ToolError, TrustTier, fn_tool};
 pub use worker::{
     BackgroundErrorFn, BackgroundErrorInfo, BackgroundPhase, DeliverFn, ShouldWakeFn, TickReport,
 };

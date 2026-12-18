@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterable, Literal
 
+from .errors import DeepStrikeError
 from .attachments import (
     hydrate_request_attachments,
     is_child_runs_pending,
@@ -104,8 +105,10 @@ class DriveRunContext:
     check_child_archive: Callable[[], None] | None = None
 
 
-class DecisionArchiveError(RuntimeError):
+class DecisionArchiveError(DeepStrikeError):
     """A failed archive write must never become a child tool result."""
+
+    code = "decision_archive_error"
 
 
 def archive_store(enabled: bool, store: AgentStore | None, agent_id: str) -> AgentStore | None:
@@ -115,7 +118,8 @@ def archive_store(enabled: bool, store: AgentStore | None, agent_id: str) -> Age
     if not all(callable(getattr(store, name, None)) for name in ("append_decision", "load_decision_trace")):
         raise DecisionArchiveError(
             f"decision_store_required: agent '{agent_id}' needs a store with append_decision and "
-            "load_decision_trace. Pass store= to run_agent or use create_runtime(store=...)."
+            "load_decision_trace. Pass store= to run_agent or use create_runtime(store=...).",
+            code="decision_store_required",
         )
     return store
 

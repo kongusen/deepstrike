@@ -5,10 +5,11 @@ export {
   type LocalStorageBundle, type MountedAgentHandle, type ResumeAgentInput, type RunAgentOptions,
   type RunStream, type RuntimeRunOptions, type TickReport,
 } from "./facade.js";
+export { DeepStrikeError } from "./error.js";
 export { readArchive } from "./archive.js";
 export { SqliteAgentStore, type AgentStore, type ArchivedEvent, type BlobStore, type RunArchive } from "./native.js";
 export { createOtelEventSink, type OtelSpanLike, type RunEvent } from "./events.js";
-export { approvalResolution, childRunsResolution, tool, ToolError } from "./tools.js";
+export { approvalResolution, childRunsResolution, tool, ToolError, type StandardToolSchema } from "./tools.js";
 export { attachment, toolResult, type ToolResultWithAttachments } from "./attachments.js";
 export {
   AnthropicProvider, GeminiProvider, OpenAIProvider, OpenAIResponsesProvider, ReplayProvider,

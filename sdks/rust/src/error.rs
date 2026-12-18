@@ -61,11 +61,45 @@ pub enum SdkError {
         snapshot: Box<ds_kernel::KernelSnapshot>,
     },
 
+    #[error("snapshot belongs to another run")]
+    SnapshotRunMismatch,
+
     #[error("{0}")]
     Other(String),
 }
 
 impl SdkError {
+    /// Stable host error category. Detailed provider errors remain available via provider_error().
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Kernel(_) => "kernel_fault",
+            Self::Runtime(ds_runtime::RuntimeError::FencingRejected(_)) | Self::LeaseLost(_) => {
+                "lease_lost"
+            }
+            Self::Runtime(_) => "runtime_error",
+            Self::DecisionArchive(error)
+                if matches!(error.as_ref(),
+                    ds_runtime::RuntimeError::InvalidInput(message) if message.starts_with("decision_store_required:")
+                ) =>
+            {
+                "decision_store_required"
+            }
+            Self::DecisionArchive(_) => "decision_archive_error",
+            Self::ChildSettlement { .. } => "child_settlement_failed",
+            Self::ChildAuthority(_) => "child_authority_lost",
+            Self::StaleChildApproval => "stale_child_approval",
+            Self::ChildApprovalExpired => "child_approval_expired",
+            Self::ChildCancelled => "cancelled",
+            Self::ChildGroupCancelled => "group_cancelled",
+            Self::Provider(_) | Self::ProviderCall(_) => "provider_error",
+            Self::Http(_) => "http_error",
+            Self::Serialization(_) => "serialization_error",
+            Self::Suspended { .. } => "suspended",
+            Self::SnapshotRunMismatch => "snapshot_run_mismatch",
+            Self::Other(_) => "sdk_error",
+        }
+    }
+
     /// The [`ProviderError`](crate::ProviderError) of a failed model call, if this is one.
     pub fn provider_error(&self) -> Option<&crate::provider_error::ProviderError> {
         match self {

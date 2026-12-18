@@ -46,6 +46,20 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+## Typed tool inputs
+
+```python
+@tool
+async def lookup(order_id: str, include_items: bool = False):
+    """Read an order."""
+    return await read_order(order_id, include_items)
+```
+
+Use `@tool` or `@tool(side_effect="write_irreversible")` to infer and validate keyword arguments.
+The SDK supports strings, numbers, booleans, lists, literals and unions. Defaults make arguments
+optional. A parameter named `ctx` receives the host's `ToolContext`. For other schemas, keep using
+`@tool(name, description, parameters=...)` with a dictionary argument.
+
 ## Conversations, Images and Streaming (since 0.3.1)
 
 ```python
@@ -94,6 +108,9 @@ and `await runtime.resume(editor, result, resolution)` use the runtime's storage
 For inbox work use `mounted.resolve_approval`. Set `archive=True` to read a verified history with
 `await mounted.read_archive(run_id)` or `await runtime.read_archive(editor.id, run_id)`. These
 histories can contain sensitive prompts and tool results.
+
+Use `with open_local_storage(path) as storage:` or `async with` to close the SQLite handle
+when the block ends. Stop any running scheduler before leaving the block.
 
 Worker loops, driver functions, store plans and provider recovery now live in
 `deepstrike.advanced`, for example `from deepstrike.advanced import AlwaysOnWorker`.

@@ -10,6 +10,7 @@
  * M-08: a model only proposes. Acceptance comes from the host's `verify`, sign-off and
  * approvals from people, and every state change from GoalStore's deterministic rules.
  */
+import { DeepStrikeError } from "./error.js";
 import { archiveStore } from "./archive.js";
 import { createHash } from "node:crypto";
 import { collectDecisions, pendingDecisions, type DecisionKind, type DecisionLevel, type PendingDecision } from "./decisions.js";
@@ -84,8 +85,8 @@ const sideEffects: readonly SideEffect[] = ["read_only", "write_reversible", "wr
 const kinds: readonly string[] = ["approve_calls", "reconcile_effect", "sign_off", "unblock", "budget"];
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 
-function fail(code: string): never {
-  throw new Error(code);
+function fail(code: string, detail?: string): never {
+  throw new DeepStrikeError(code, detail === undefined ? code : `${code}:${detail}`);
 }
 
 /** RFC 8785 (JCS) for JSON values: sorted keys, ECMAScript number and string forms. */
@@ -410,9 +411,9 @@ async function execute(x: DispatchInput, terms: MandateTerms, plan: ReturnType<t
     if (micros === 0) return 0;
     const cap = terms.authority.spend?.[name]?.cap;
     const limit = terms.budget.costMicros;
-    if (cap === undefined || limit === undefined) fail("unbudgeted_spend:" + name);
-    if (micros > cap) fail("exceeds_spend_cap:" + name);
-    if (before.costMicros + usage.costMicros + reserved + micros > limit) fail("budget_exhausted:costMicros");
+    if (cap === undefined || limit === undefined) fail("unbudgeted_spend", name);
+    if (micros > cap) fail("exceeds_spend_cap", name);
+    if (before.costMicros + usage.costMicros + reserved + micros > limit) fail("budget_exhausted", "costMicros");
     return micros;
   };
   const charge = (name: string, args: Record<string, unknown>) => {
@@ -436,7 +437,7 @@ async function execute(x: DispatchInput, terms: MandateTerms, plan: ReturnType<t
       try {
         await store.check(ref, workerKey, lease);
       } catch (error) {
-        abort.abort(new Error("lease_lost"));
+        abort.abort(new DeepStrikeError("lease_lost"));
         throw error;
       }
       // A refused charge is a tool error the model sees; nothing is spent.
@@ -486,7 +487,7 @@ async function execute(x: DispatchInput, terms: MandateTerms, plan: ReturnType<t
   const signal = x.options?.signal ? AbortSignal.any([x.options.signal, abort.signal]) : abort.signal;
   const timer = setInterval(() => {
     renewing ??= store.renew(ref, workerKey, lease, leaseMs).then(l => { lease = l; })
-      .catch(() => abort.abort(new Error("lease_lost"))).finally(() => { renewing = undefined; });
+      .catch(() => abort.abort(new DeepStrikeError("lease_lost"))).finally(() => { renewing = undefined; });
   }, Math.max(1, Math.floor(leaseMs / 3)));
   const remainingTokens = terms.budget.tokens === undefined ? undefined : terms.budget.tokens - before.tokens;
   // Freeze the amount on the first attempt. A lost reply must retry the same duration too.
@@ -577,7 +578,7 @@ export async function dispatch(x: DispatchInput & { criterion: string; goal: str
   const terms = termsOf(contract);
   if (abandoned) await closeAttempt(x.agentStore, x.ref, abandoned, "abandoned");
   const caps = exhaustedCaps(terms, projection.usage);
-  if (caps.length) fail("budget_exhausted:" + caps.join(","));
+  if (caps.length) fail("budget_exhausted", caps.join(","));
   // Reject before claiming, so a refused configuration spends no attempt.
   const plan = planDispatch(x, terms);
   if (active) return null;

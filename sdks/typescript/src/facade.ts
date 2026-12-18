@@ -1,3 +1,4 @@
+import { DeepStrikeError } from "./error.js";
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -210,7 +211,7 @@ function runBudget(maxTurns: number | undefined, caps: RunConfig["budget"]): Run
     max_wall_clock_ms: caps.max_wall_clock_ms };
   for (const [k, v] of Object.entries(budget)) {
     if (v === undefined) delete budget[k as keyof typeof budget];
-    else if (!Number.isSafeInteger(v) || v < 1) throw new Error("invalid_budget");
+    else if (!Number.isSafeInteger(v) || v < 1) throw new DeepStrikeError("invalid_budget", "invalid_budget: use positive integer limits.");
   }
   return budget;
 }
@@ -412,7 +413,7 @@ export async function resumeAgent(
     trigger_trust?: string;
     delegation_lineage?: { group_id: string; depth: number };
   } } };
-  if (snapshot.run_id !== input.runId) throw new Error("snapshot belongs to another run");
+  if (snapshot.run_id !== input.runId) throw new DeepStrikeError("snapshot_run_mismatch", "snapshot belongs to another run");
   const metadata = snapshot.config.host_metadata;
   const saved = metadata?.delegation_lineage;
   const { ctx, coordinator } = coordinatedContext(id, spec, input.runId, {
@@ -432,7 +433,7 @@ export async function listUnresolvedToolEffects(
   store: AgentStore,
   opts: { tenantId?: string; runId?: string; limit?: number } = {},
 ): Promise<ToolEffectRecord[]> {
-  if (!store.listToolEffects) throw new Error("this AgentStore does not implement listToolEffects");
+  if (!store.listToolEffects) throw new DeepStrikeError("unsupported_store", "this AgentStore does not implement listToolEffects");
   return store.listToolEffects({
     tenant_id: opts.tenantId ?? "default",
     run_id: opts.runId ?? null,
@@ -505,16 +506,15 @@ export interface LocalStorageBundle {
   readonly dataDir: string;
   readonly store: SqliteAgentStore;
   readonly blobStore: LocalFsBlobStore;
+  close(): void;
 }
 
 /** Explicit convenience factory for local SQLite + LocalFsBlobStore storage outside Agent definitions. */
 export function openLocalStorage(dataDir: string): LocalStorageBundle {
   mkdirSync(dataDir, { recursive: true });
-  return {
-    dataDir,
-    store: SqliteAgentStore.open(join(dataDir, "agent.db")),
-    blobStore: new LocalFsBlobStore(join(dataDir, "blobs")),
-  };
+  const blobStore = new LocalFsBlobStore(join(dataDir, "blobs"));
+  const store = SqliteAgentStore.open(join(dataDir, "agent.db"));
+  return { dataDir, store, blobStore, close: () => store.close() };
 }
 
 export type TickReport = {
@@ -624,7 +624,7 @@ export class AgentRuntime {
   mount(agent: AgentDefinition | AgentSpec): MountedAgentHandle {
     const { id, spec } = unwrapSpec(agent);
     if (this.mounted.has(id)) {
-      throw new Error(`Agent '${id}' is already mounted on this runtime`);
+      throw new DeepStrikeError("already_mounted", `Agent '${id}' is already mounted on this runtime`);
     }
     this.agentDescriptions.set(id, spec.description ?? spec.systemPrompt?.slice(0, 120) ?? "Persistent peer agent");
 
@@ -735,10 +735,10 @@ export class AgentRuntime {
       },
       resolveApproval: async (suspensionId, decision) => {
         if (!decision.responder || !decision.responder.trim()) {
-          throw new Error("Approval responder must not be empty");
+          throw new DeepStrikeError("invalid_responder", "Approval responder must not be empty");
         }
         const loaded = await this.store.loadSuspension(this.tenantId, suspensionId);
-        if (!loaded) throw new Error(`No suspended run for '${suspensionId}'`);
+        if (!loaded) throw new DeepStrikeError("suspension_not_found", `No suspended run for '${suspensionId}'`);
         const res = await this.store.pushInbox(hostPlanApproval({
           suspension: loaded,
           scope: { tenant_id: this.tenantId, agent_id: id, suspension_id: suspensionId },
