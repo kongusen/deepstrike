@@ -9,7 +9,7 @@ use ds_kernel::{
     SuspensionResolution, ToolResultEnvelope, TurnMessage,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A replacement host must not silently drop an audit obligation pinned
@@ -147,7 +147,10 @@ impl Entry {
 
     fn validate(&self, tenant: &str, agent: &str, run: &str) -> Result<(), RuntimeError> {
         let e = &self.event;
-        if self.version != 1
+        let compact = e.data.get("base").is_some();
+        let version = if compact { 2 } else { 1 };
+        if self.version != version
+            || (compact && (e.kind != "model" || e.data.get("request").is_some()))
             || self.seq == 0
             || e.tenant_id != tenant
             || e.agent_id != agent
@@ -488,8 +491,135 @@ impl State {
     }
 }
 
+/// Digests of the last archived model request. The next request is stored
+/// as the fields and trailing turns that changed since then, so a long run's
+/// archive grows with what it adds rather than with every resent prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shape {
+    seq: usize,
+    fields: BTreeMap<String, String>,
+    turns: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Base {
+    seq: usize,
+    turns: usize,
+    same: Vec<String>,
+    request: Map<String, Value>,
+}
+
+fn request_parts(request: &Value) -> Result<(&Map<String, Value>, &Vec<Value>), RuntimeError> {
+    let fields = request.as_object().ok_or_else(invalid)?;
+    let turns = fields
+        .get("turns")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
+    Ok((fields, turns))
+}
+
+impl Shape {
+    fn of(seq: usize, request: &Value) -> Result<Self, RuntimeError> {
+        let (fields, turns) = request_parts(request)?;
+        Ok(Self {
+            seq,
+            fields: fields
+                .iter()
+                .filter(|(k, _)| *k != "turns")
+                .map(|(k, v)| (k.clone(), digest(v.clone())))
+                .collect(),
+            turns: turns.iter().map(|t| digest(t.clone())).collect(),
+        })
+    }
+
+    /// `data` holds a full, normalized model decision; `next` is its shape.
+    fn compact(&self, next: &Shape, data: &Value) -> Result<Value, RuntimeError> {
+        let mut out = data.as_object().ok_or_else(invalid)?.clone();
+        let request = out.remove("request").ok_or_else(invalid)?;
+        let (fields, turns) = request_parts(&request)?;
+        let kept = self
+            .turns
+            .iter()
+            .zip(&next.turns)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let same: Vec<&String> = next
+            .fields
+            .iter()
+            .filter(|(k, v)| self.fields.get(*k) == Some(v))
+            .map(|(k, _)| k)
+            .collect();
+        let mut changed: Map<String, Value> = fields
+            .iter()
+            .filter(|(k, _)| *k != "turns" && !same.contains(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        changed.insert("turns".into(), json!(turns[kept..]));
+        out.insert(
+            "base".into(),
+            json!({"seq": self.seq, "turns": kept, "same": same, "request": changed}),
+        );
+        Ok(Value::Object(out))
+    }
+}
+
+/// Rebuild a compact model entry from the previous model request.
+fn expand(
+    event: &DecisionEvent,
+    previous: Option<&(usize, Value)>,
+) -> Result<DecisionEvent, RuntimeError> {
+    let mut data = event.data.as_object().ok_or_else(corrupt)?.clone();
+    let base: Base = data
+        .remove("base")
+        .and_then(|b| Base::deserialize(b).ok())
+        .ok_or_else(corrupt)?;
+    let (seq, previous) = previous.ok_or_else(corrupt)?;
+    let (fields, turns) = request_parts(previous).map_err(|_| corrupt())?;
+    if base.seq != *seq || base.turns > turns.len() {
+        return Err(corrupt());
+    }
+    let mut request = Map::new();
+    for key in base.same {
+        let value = fields
+            .get(&key)
+            .filter(|_| key != "turns")
+            .ok_or_else(corrupt)?;
+        request.insert(key, value.clone());
+    }
+    let mut changed = base.request;
+    let Some(Value::Array(added)) = changed.remove("turns") else {
+        return Err(corrupt());
+    };
+    for (key, value) in changed {
+        if request.insert(key, value).is_some() {
+            return Err(corrupt());
+        }
+    }
+    let mut all = turns[..base.turns].to_vec();
+    all.extend(added);
+    request.insert("turns".into(), Value::Array(all));
+    data.insert("request".into(), Value::Object(request));
+    Ok(DecisionEvent {
+        data: Value::Object(data),
+        ..event.clone()
+    })
+}
+
+/// Everything rebuilt from the rows alone.
+struct Replayed {
+    state: State,
+    shape: Option<Shape>,
+    events: Vec<DecisionEvent>,
+}
+
 impl DecisionTrace {
-    fn verify(&self, tenant_id: &str, agent_id: &str, run_id: &str) -> Result<State, RuntimeError> {
+    fn verify(
+        &self,
+        tenant_id: &str,
+        agent_id: &str,
+        run_id: &str,
+    ) -> Result<Replayed, RuntimeError> {
         if self.tenant_id != tenant_id
             || self.agent_id != agent_id
             || self.run_id != run_id
@@ -501,6 +631,9 @@ impl DecisionTrace {
         let mut state = State::default();
         let mut previous = None;
         let mut seen = BTreeSet::new();
+        let mut request: Option<(usize, Value)> = None;
+        let mut shape = None;
+        let mut events = Vec::with_capacity(self.events.len());
         for (i, row) in self.events.iter().enumerate() {
             row.validate(tenant_id, agent_id, run_id)?;
             if row.seq != i + 1
@@ -509,13 +642,27 @@ impl DecisionTrace {
             {
                 return Err(corrupt());
             }
-            state.apply(&row.event)?;
+            let event = if row.version == 2 {
+                expand(&row.event, request.as_ref())?
+            } else {
+                row.event.clone()
+            };
+            state.apply(&event)?;
+            if event.kind == "model" {
+                shape = Some(Shape::of(row.seq, &event.data["request"])?);
+                request = Some((row.seq, event.data["request"].clone()));
+            }
+            events.push(event);
             previous = Some(row.digest.as_str());
         }
         if previous != Some(self.digest.as_str()) || state.terminal != self.terminal {
             return Err(corrupt());
         }
-        Ok(state)
+        Ok(Replayed {
+            state,
+            shape,
+            events,
+        })
     }
 
     pub fn replay(
@@ -524,8 +671,7 @@ impl DecisionTrace {
         agent_id: &str,
         run_id: &str,
     ) -> Result<Vec<DecisionEvent>, RuntimeError> {
-        self.verify(tenant_id, agent_id, run_id)?;
-        Ok(self.events.iter().map(|e| e.event.clone()).collect())
+        Ok(self.verify(tenant_id, agent_id, run_id)?.events)
     }
 }
 
@@ -539,18 +685,21 @@ pub struct Link {
 pub struct Head {
     tail: Link,
     state: State,
+    /// The last model request, absent until the first one is archived.
+    shape: Option<Shape>,
     checksum: String,
 }
 
 impl Head {
     fn checksum(&self, tenant: &str, agent: &str, run: &str) -> String {
         digest(json!([
-            "decision-head-v1",
+            "decision-head-v2",
             tenant,
             agent,
             run,
             self.tail,
-            self.state
+            self.state,
+            self.shape
         ]))
     }
 }
@@ -590,6 +739,24 @@ pub struct Write {
     pub entry: Entry,
 }
 
+/// A stored model entry may be compact. Its receipt binds the request digest,
+/// so compare everything else and check the retried request against it.
+fn same_event(old: &DecisionEvent, new: &DecisionEvent) -> Result<bool, RuntimeError> {
+    if new.kind != "model" {
+        return Ok(digest(json!(old)) == digest(json!(new)));
+    }
+    let d: Decision = parse(&new.data)?;
+    let strip = |e: &DecisionEvent| {
+        let mut e = e.clone();
+        if let Some(data) = e.data.as_object_mut() {
+            data.remove("request");
+            data.remove("base");
+        }
+        digest(json!(e))
+    };
+    Ok(digest(json!(d.request)) == d.receipt.request_digest && strip(old) == strip(new))
+}
+
 impl Append {
     /// A missing write acknowledges an identical entry even after completion.
     /// Stores serialize this decision and both writes under one scope lock.
@@ -597,13 +764,13 @@ impl Append {
         let key = self.event.key()?;
         self.event.normalize()?;
         let e = &self.event;
-        let (count, previous_digest, mut state) = match self.head {
-            None if self.tail.is_none() => (0, None, State::default()),
+        let (count, previous_digest, mut state, shape) = match self.head {
+            None if self.tail.is_none() => (0, None, State::default(), None),
             Some(h)
                 if self.tail.as_ref() == Some(&h.tail)
                     && h.checksum == h.checksum(&e.tenant_id, &e.agent_id, &e.run_id) =>
             {
-                (h.tail.seq, Some(h.tail.digest), h.state)
+                (h.tail.seq, Some(h.tail.digest), h.state, h.shape)
             }
             _ => return Err(corrupt()),
         };
@@ -613,7 +780,7 @@ impl Append {
             if old.seq > count || old.key != key {
                 return Err(corrupt());
             }
-            if digest(json!(old.event)) != digest(json!(e)) {
+            if !same_event(&old.event, e)? {
                 return Err(RuntimeError::RevisionConflict(
                     "decision_event_conflict".into(),
                 ));
@@ -621,9 +788,19 @@ impl Append {
             return Ok(None);
         }
         state.apply(e)?;
+        let seq = count.checked_add(1).ok_or_else(corrupt)?;
+        let (version, shape) = if e.kind == "model" {
+            let next = Shape::of(seq, &e.data["request"])?;
+            if let Some(last) = &shape {
+                self.event.data = last.compact(&next, &self.event.data)?;
+            }
+            (if shape.is_some() { 2 } else { 1 }, Some(next))
+        } else {
+            (1, shape)
+        };
         let mut entry = Entry {
-            version: 1,
-            seq: count.checked_add(1).ok_or_else(corrupt)?,
+            version,
+            seq,
             key,
             previous_digest,
             digest: String::new(),
@@ -637,6 +814,7 @@ impl Append {
                 digest: entry.digest.clone(),
             },
             state,
+            shape,
             checksum: String::new(),
         };
         head.checksum = head.checksum(&e.tenant_id, &e.agent_id, &e.run_id);
@@ -678,7 +856,8 @@ impl Read {
                 .map(Row::checked)
                 .collect::<Result<_, _>>()?,
         };
-        if trace.verify(&trace.tenant_id, &trace.agent_id, &trace.run_id)? != head.state {
+        let replayed = trace.verify(&trace.tenant_id, &trace.agent_id, &trace.run_id)?;
+        if replayed.state != head.state || head.shape != replayed.shape {
             return Err(corrupt());
         }
         Ok(Some(trace))

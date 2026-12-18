@@ -75,6 +75,10 @@ fn native_archive_checks_the_head_and_links_before_replay() {
         if i == 0 {
             assert_eq!(&write["entry"]["event"], e);
         }
+        if i == 2 {
+            assert_eq!(write["entry"]["version"], 2);
+            assert_eq!(write["entry"]["event"]["data"]["base"]["seq"], 1);
+        }
         head = write["head"].clone();
         tail = json!({"seq":i+1,"digest":write["entry"]["digest"]});
         rows.push(
@@ -95,7 +99,157 @@ fn native_archive_checks_the_head_and_links_before_replay() {
     let mut replay = json!({"op":"decision_replay","tenant_id":"default","agent_id":"review","run_id":"trace","trace":trace});
     let verified = plan(replay.clone());
     assert_eq!(verified[0], events[0]);
+    assert_eq!(verified[2], events[2]);
     assert_eq!(verified[3]["data"]["usage"]["elapsed_ms"], 0);
     replay["trace"]["events"][1]["event"]["data"]["results"][0]["content"] = json!("changed");
     assert!(plan_json(&replay.to_string()).is_err());
+}
+
+/// A long run resends every earlier turn, tool list and system prompt. Each
+/// stored model entry keeps only what changed and replay rebuilds the rest.
+struct LongRun {
+    head: Value,
+    tail: Value,
+    rows: Vec<Value>,
+    stored: usize,
+    resent: usize,
+    events: Vec<Value>,
+    turns: Vec<Value>,
+    previous: Option<String>,
+}
+
+impl LongRun {
+    fn new() -> Self {
+        Self {
+            head: Value::Null,
+            tail: Value::Null,
+            rows: Vec::new(),
+            stored: 0,
+            resent: 0,
+            events: Vec::new(),
+            turns: Vec::new(),
+            previous: None,
+        }
+    }
+
+    fn append(&mut self, e: Value) -> Value {
+        let write = plan(
+            json!({"op":"decision_append","event":e,"head":self.head,"tail":self.tail,"existing":null}),
+        );
+        let seq = self.rows.len() + 1;
+        self.head = write["head"].clone();
+        self.tail = json!({"seq":seq,"digest":write["entry"]["digest"]});
+        self.stored += write["entry"].to_string().len();
+        self.resent += e.to_string().len();
+        self.rows.push(json!({"seq":seq,"key":write["entry"]["key"],"digest":write["entry"]["digest"],"entry":write["entry"]}));
+        self.events.push(e);
+        write["entry"].clone()
+    }
+
+    /// One model turn proposing `lookup`, then its result.
+    fn turn(&mut self, template: &Value) -> Value {
+        let turn = self.events.iter().filter(|e| e["kind"] == "model").count() as u32 + 1;
+        let call = format!("c{turn}");
+        let mut request: ds_kernel::PreparedRequest =
+            serde_json::from_value(template.clone()).unwrap();
+        request.turn = turn;
+        request.state_turn = format!("[TASK STATE]\nturn: {turn}\n");
+        request.turns = serde_json::from_value(json!(self.turns)).unwrap();
+        let response: ds_kernel::ProviderTurnResult = serde_json::from_value(json!({
+            "content": "", "tool_calls": [{"id": call, "name": "lookup", "arguments": {"n": turn}}],
+            "usage": {"input_tokens": 3, "output_tokens": 1, "cache_read_tokens": 0, "cache_write_tokens": 0}
+        }))
+        .unwrap();
+        let scope = ds_runtime::model::Scope {
+            tenant_id: "default".into(),
+            agent_id: "review".into(),
+            run_id: "trace".into(),
+            effect_id: format!("m{turn}"),
+        };
+        let receipt = ds_runtime::model::Receipt::record(
+            scope,
+            &request,
+            response,
+            "mock-v1".into(),
+            1000,
+            self.previous.clone(),
+        )
+        .unwrap();
+        self.previous = Some(receipt.digest.clone());
+        let entry = self.append(event(
+            "model",
+            json!({"request": request, "receipt": receipt}),
+        ));
+        let output = format!("found {turn} {}", "x".repeat(200));
+        self.append(event(
+            "tool_results",
+            json!({"effect_id":format!("t{turn}"),"type":"tool_results","results":[
+                {"kind":"inline","call_id":call,"content":output,"is_error":false,"error_kind":null}
+            ]}),
+        ));
+        self.turns
+            .push(json!({"role":"assistant","content":"","tool_calls":[
+                {"id":call,"name":"lookup","arguments":{"n":turn}}
+            ]}));
+        self.turns.push(json!({"role":"tool","call_id":call,"tool_name":"lookup","content":output,"is_error":false}));
+        entry
+    }
+
+    fn replay(&self) -> Vec<Value> {
+        let trace = plan(
+            json!({"op":"decision_read","tenant_id":"default","agent_id":"review","run_id":"trace","head":self.head,"rows":self.rows}),
+        );
+        plan(json!({"op":"decision_replay","tenant_id":"default","agent_id":"review","run_id":"trace","trace":trace}))
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+}
+
+fn template() -> Value {
+    let decisions: Vec<Value> =
+        serde_json::from_str(include_str!("../../../fixtures/model_decisions.json")).unwrap();
+    decisions[1]["request"].clone()
+}
+
+#[test]
+fn a_long_archived_run_stores_each_request_as_what_changed() {
+    let template = template();
+    let mut run = LongRun::new();
+    let first = run.turn(&template);
+    assert_eq!(first["version"], 1);
+    assert!(first["event"]["data"]["request"].is_object());
+    let mut sizes = Vec::new();
+    for _ in 1..40 {
+        let entry = run.turn(&template);
+        assert_eq!(entry["version"], 2);
+        let base = &entry["event"]["data"]["base"];
+        assert!(entry["event"]["data"].get("request").is_none());
+        assert_eq!(base["request"]["turns"].as_array().unwrap().len(), 2);
+        assert!(base["same"].as_array().unwrap().contains(&json!("tools")));
+        sizes.push(entry.to_string().len());
+    }
+    // Resending the prefix grows quadratically; each stored entry stays flat.
+    assert!(sizes[38] < sizes[0] + 64, "{sizes:?}");
+    assert!(
+        run.stored * 4 < run.resent,
+        "{} vs {}",
+        run.stored,
+        run.resent
+    );
+    assert_eq!(run.replay(), run.events);
+
+    // A retry after a lost acknowledgement matches the compact row.
+    let i = run.events.len() - 2;
+    let retry = json!({"op":"decision_append","event":run.events[i],"head":run.head,"tail":run.tail,"existing":run.rows[i]});
+    assert!(plan(retry.clone()).is_null());
+    let mut changed = retry;
+    changed["event"]["data"]["request"]["state_turn"] = json!("tampered");
+    assert!(plan_json(&changed.to_string()).is_err());
+
+    // Rows that disagree with their base are refused on read.
+    let mut rows = run.rows.clone();
+    rows[4]["entry"]["event"]["data"]["base"]["turns"] = json!(3);
+    let read = json!({"op":"decision_read","tenant_id":"default","agent_id":"review","run_id":"trace","head":run.head,"rows":rows});
+    assert!(plan_json(&read.to_string()).is_err());
 }
