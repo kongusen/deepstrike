@@ -28,6 +28,10 @@ pub use ds_runtime::goals::{
     self, Cycle as GoalCycle, GoalReplay, Projection as GoalProjection, Usage as GoalUsage,
     replay_goal,
 };
+pub use ds_runtime::model::{
+    Decision as ModelDecision, Receipt as ModelReceipt, replay_model_decisions,
+};
+pub use ds_runtime::reconciliation::{EffectLookup, ExternalReceipt};
 #[cfg(feature = "sqlite")]
 pub use ds_store_sqlite;
 pub use error::SdkError;
@@ -35,8 +39,8 @@ pub use events::{EventCallback, RunEvent, RunLineage};
 pub use facade::{
     AgentRuntime, AgentScheduleSpec, AgentSpec, ApprovalInput, CallApprovalOverride, MountedAgent,
     ResolveToolEffect, RunAgentOptions, approval_resolution, build_approval_decisions,
-    child_runs_resolution, list_unresolved_tool_effects, resolve_tool_effect, resume_agent,
-    run_agent,
+    child_runs_resolution, list_unresolved_tool_effects, reconcile_tool_effect,
+    resolve_tool_effect, resume_agent, run_agent,
 };
 #[cfg(feature = "sqlite")]
 pub use facade::{LocalStorage, open_local_storage};
@@ -45,6 +49,7 @@ pub use provider::{
     OpenAiResponsesProvider, ProviderDelta, ReplayProvider, ReplayTurn, normalize_provider_turn,
     normalize_provider_turn_json, openai_max_tokens_param,
 };
+pub use provider::{DecisionRecorder, RecordingProvider};
 pub use provider_error::{ProviderError, ProviderErrorKind, ProviderRetry};
 pub use security::{
     RiskClassification, RiskClassifier, RiskClassifierInput, RuleRiskClassifier, build_isolated_env,

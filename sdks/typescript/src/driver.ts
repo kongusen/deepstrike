@@ -1,3 +1,4 @@
+import { providerModelId } from "./providers.js";
 import { createHash } from "node:crypto";
 import {
   hydrateRequestAttachments,
@@ -7,8 +8,9 @@ import {
   offloadConfigAttachments,
 } from "./attachments.js";
 import type { RunEvent } from "./events.js";
+import type { SubagentCoordinator } from "./subagents.js";
 import type { AgentStore, BlobStore } from "./native.js";
-import { RunKernelHandle } from "./native.js";
+import { hostPlanMemory, hostPlanSubagent, RunKernelHandle } from "./native.js";
 import { formatToolError, formatToolOutputWithBlob, ToolRegistry } from "./tools.js";
 import type {
   AuthorizedToolCall,
@@ -19,6 +21,8 @@ import type {
   LLMProvider,
   MemoryProposalHandler,
   MemorySlot,
+  ModelDecision,
+  ProviderTurnResult,
   PreparedRequest,
   ProviderDelta,
   ResourceOpRequest,
@@ -71,6 +75,34 @@ export interface DriveRunContext {
   signal?: AbortSignal;
   /** Cooperative run cancellation signal mapped to `KernelInput::Cancel`. */
   cancelSignal?: AbortSignal;
+  /** A delegated run checks its execution right at dispatch and inherits any new group taint. */
+  childOwnerId?: string;
+  coordinator?: SubagentCoordinator;
+  checkpointDelegations?: boolean;
+  checkChildExecution?: (waiting?: boolean) => Promise<boolean>;
+  yieldToChildren?: () => Promise<boolean>;
+  reenterAfterChildren?: (signal: AbortSignal) => Promise<boolean>;
+  onInterruptedUsage?: (usage: Record<string, unknown>) => void;
+  /** The worker's suspension commit releases its lease, including authority over children. */
+  beforeLeaseRelease?: (handoff: boolean) => Promise<void>;
+}
+
+async function checkChildExecution(ctx: DriveRunContext, batchSignal?: AbortSignal, waiting = false): Promise<void> {
+  batchSignal?.throwIfAborted();
+  if (await ctx.checkChildExecution?.(waiting)) ctx.tainted = true;
+  batchSignal?.throwIfAborted();
+  ctx.signal?.throwIfAborted();
+  ctx.cancelSignal?.throwIfAborted();
+}
+
+/** A rejected sibling must not publish a terminal child while another call is unwinding. */
+async function gatherEffects<T>(ctx: DriveRunContext, work: Promise<T>[]): Promise<T[]> {
+  try {
+    return await Promise.all(work);
+  } catch (err) {
+    if (ctx.checkChildExecution) await Promise.allSettled(work);
+    throw err;
+  }
 }
 
 export type DriveRunMode =
@@ -86,12 +118,18 @@ export type DriveRunMode =
  * asked again names its calls anew.
  */
 function needsCheckpoint(ctx: DriveRunContext, effects: StepOutput["effects"]): boolean {
-  if (!ctx.store || !ctx.lease) return false;
-  return effects.some(
-    (env) =>
-      env.effect.type === "execute_tools" &&
-      env.effect.calls.some((c) => ctx.tools.get(c.call.name)?.sideEffect === "write_irreversible"),
-  );
+  if (!ctx.store) return false;
+  const calls: [string, boolean][] = [];
+  for (const { effect } of effects) {
+    if (effect.type !== "execute_tools") continue;
+    for (const { call } of effect.calls) {
+      calls.push([call.name, ctx.tools.get(call.name)?.sideEffect === "write_irreversible"]);
+    }
+  }
+  return hostPlanSubagent({
+    op: "checkpoint", durable_child: Boolean(ctx.childOwnerId), leased: Boolean(ctx.lease),
+    durable_delegations: Boolean(ctx.checkpointDelegations), calls,
+  }).save;
 }
 
 type KernelCancelReason =
@@ -120,7 +158,8 @@ function normalizeCancelReason(reason: unknown): KernelCancelReason {
 function canonicalJsonValue(val: unknown): unknown {
   if (Array.isArray(val)) return val.map(canonicalJsonValue);
   if (val && typeof val === "object") {
-    const out: Record<string, unknown> = {};
+    // Preserve every JSON key in legacy root effect hashes, including __proto__.
+    const out: Record<string, unknown> = Object.create(null);
     for (const k of Object.keys(val as Record<string, unknown>).sort()) {
       const child = (val as Record<string, unknown>)[k];
       if (child !== undefined) out[k] = canonicalJsonValue(child);
@@ -226,6 +265,24 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     ctx.maxRunWallMs !== undefined ? Date.now() + Math.max(1, ctx.maxRunWallMs) : undefined;
   let kernel: RunKernelHandle;
   let step: StepOutput;
+  let replay: ModelDecision["receipt"] | undefined;
+  let previous = startOrResume.mode === "start" ? undefined
+    : (startOrResume.snapshot as {config: RunConfig}).config.host_metadata?.model_cursor as string | undefined;
+  const takeSnapshot = () => {
+    const snapshot = kernel.snapshot() as { config: RunConfig; budget_used: Record<string, unknown> };
+    ctx.coordinator?.saveNoticeCursor(snapshot);
+    ctx.onInterruptedUsage?.(snapshot.budget_used);
+    if (previous) snapshot.config.host_metadata = { ...snapshot.config.host_metadata, model_cursor: previous };
+    return snapshot;
+  };
+  const saveCheckpoint = async (receipt?: ModelDecision["receipt"]) => {
+    const snapshot = takeSnapshot();
+    if (receipt) snapshot.config.host_metadata = { ...snapshot.config.host_metadata, model_decision: receipt };
+    await ctx.store!.saveRunCheckpoint({
+      tenant_id: ctx.tenantId, run_id: ctx.runId, agent_id: ctx.agentId, tainted: isTainted(ctx),
+      snapshot, lease: ctx.lease ?? null, ...(ctx.childOwnerId && { owner_id: ctx.childOwnerId }), now_ms: nowFn(),
+    });
+  };
   latchTaint(ctx);
   // Forward the host's taint latch to the kernel before it records another turn, so findings
   // carried from tainted turns are kept apart from the model's own conclusions.
@@ -244,6 +301,9 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     return merged;
   };
 
+  // Consume a leased approval before any resumed effect, including a read or provider call.
+  let claimApproval = startOrResume.mode === "resume" && Boolean(ctx.lease) &&
+    Boolean((startOrResume.snapshot as { config?: { host_metadata?: { approval_claim?: string } } })?.config?.host_metadata?.approval_claim);
   if (startOrResume.mode === "start") {
     const config = await offloadConfigAttachments(startOrResume.config, ctx.tenantId, ctx.blobStore);
     const started = RunKernelHandle.start(config, nowFn());
@@ -256,8 +316,17 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     syncKernelTaint();
     step = withTaintObservations(kernel.step(startOrResume.input, nowFn()));
   } else {
-    kernel = RunKernelHandle.restore(startOrResume.snapshot);
-    latchSnapshotTaint(ctx, startOrResume.snapshot);
+    // Never forward a consumed receipt into a later checkpoint or suspension.
+    const stored = startOrResume.snapshot as { config: RunConfig };
+    let snapshot = stored;
+    if (stored.config.host_metadata && Object.hasOwn(stored.config.host_metadata, "model_decision")) {
+      const { model_decision, ...rest } = stored.config.host_metadata;
+      if (!model_decision) throw new Error("model_decision_mismatch");
+      replay = model_decision as ModelDecision["receipt"];
+      snapshot = { ...stored, config: { ...stored.config, host_metadata: rest } };
+    }
+    kernel = RunKernelHandle.restore(snapshot);
+    latchSnapshotTaint(ctx, snapshot);
     syncKernelTaint();
     step = withTaintObservations(kernel.outstandingEffects());
   }
@@ -346,60 +415,30 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
         throw new Error("kernel entered suspended phase without Suspend effect");
       }
       const spec = suspEff.effect as { type: "suspend" } & SuspensionSpec;
-      const snapshot = kernel.snapshot();
+      const snapshot = takeSnapshot();
       if (ctx.store) {
-        const now = nowFn();
-        const followUpEvents: Array<{
-          tenant_id: string;
-          agent_id: string;
-          source: string;
-          kind: string;
-          trigger_trust?: "trusted" | "untrusted_external";
-          dedupe_key?: string;
-          priority?: number;
-          payload_json: unknown;
-          available_at_ms: number;
-          now_ms: number;
-        }> = [];
-        if (spec.kind.kind === "child_runs" && spec.kind.metadata) {
-          const pd = spec.kind.metadata.peer_dispatch as
-            | {
-                target_agent_id?: string;
-                dedupe_key?: string;
-                priority?: number;
-                trigger_trust?: "trusted" | "untrusted_external";
-                payload?: Record<string, unknown>;
-              }
-            | undefined;
-          if (pd && typeof pd.target_agent_id === "string" && pd.payload && typeof pd.payload === "object") {
-            const payload: Record<string, unknown> = { ...pd.payload, reply_to_suspension_id: spec.suspension_id };
-            const effectiveTainted =
-              isTainted(ctx) || Boolean(payload.tainted) || pd.trigger_trust === "untrusted_external";
-            if (effectiveTainted) {
-              payload.tainted = true;
-            }
-            const trust: "trusted" | "untrusted_external" = effectiveTainted
-              ? "untrusted_external"
-              : (pd.trigger_trust ?? "trusted");
-            followUpEvents.push({
-              tenant_id: ctx.tenantId,
-              agent_id: pd.target_agent_id,
-              source: "agent",
-              kind: "peer_request",
-              trigger_trust: trust,
-              ...(pd.dedupe_key ? { dedupe_key: pd.dedupe_key } : {}),
-              priority: pd.priority ?? 70,
-              payload_json: payload,
-              available_at_ms: now,
-              now_ms: now,
-            });
-          }
+        const handoff = spec.kind.kind === "child_runs" && !!spec.kind.metadata?.delegation_wait_v1;
+        if (!handoff) {
+          const metadata = (snapshot as { config: RunConfig }).config.host_metadata;
+          if (metadata) delete metadata.delegation_pending;
         }
-        await ctx.store.commitSuspension({
+        if (ctx.beforeLeaseRelease) {
+          await ctx.beforeLeaseRelease(handoff);
+          ctx.signal?.throwIfAborted();
+        }
+        const now = nowFn();
+        const followUpEvents = !handoff && spec.kind.kind === "child_runs"
+          ? hostPlanSubagent({
+              op: "peer_dispatch", tenant_id: ctx.tenantId, suspension_id: spec.suspension_id,
+              kind: spec.kind, tainted: isTainted(ctx), now_ms: now,
+            })
+          : [];
+        const cmd: Parameters<AgentStore["commitSuspension"]>[0] = {
           tenant_id: ctx.tenantId,
           run_id: ctx.runId,
           agent_id: ctx.agentId,
           lease: ctx.lease ?? null,
+          ...(ctx.childOwnerId && { owner_id: ctx.childOwnerId }),
           suspension_id: spec.suspension_id,
           kind: spec.kind,
           expires_at_ms: spec.expires_at_ms ?? null,
@@ -409,7 +448,13 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
           ...(followUpEvents.length > 0 ? { follow_up_inbox_events: followUpEvents } : {}),
           tainted: isTainted(ctx),
           now_ms: now,
-        });
+        };
+        if (handoff) {
+          const event = hostPlanSubagent({ op: "wait_dispatch", cmd });
+          if (!event) throw new Error("unleased_child_wait");
+          cmd.follow_up_inbox_events = [event];
+        }
+        await ctx.store.commitSuspension(cmd);
       }
       emit(ctx, {
         type: "suspended",
@@ -442,35 +487,72 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
       }
     }
 
-    if (needsCheckpoint(ctx, blocking) && ctx.store) {
-      await ctx.store.saveRunCheckpoint({
-        tenant_id: ctx.tenantId,
-        run_id: ctx.runId,
-        agent_id: ctx.agentId,
-        tainted: isTainted(ctx),
-        snapshot: kernel.snapshot(),
-        lease: ctx.lease ?? null,
-        now_ms: nowFn(),
-      });
+    const call = blocking.length === 1 && blocking[0].effect.type === "call_provider" ? blocking[0] : undefined;
+    if (replay && !call) throw new Error("model_decision_mismatch");
+    if (!replay && (claimApproval || needsCheckpoint(ctx, blocking)) && ctx.store) {
+      claimApproval = false;
+      await saveCheckpoint();
     }
+    // Keep the request before hydration and before any provider or user callback can mutate it.
+    const durable = Boolean(ctx.store && (ctx.lease || ctx.childOwnerId));
+    const capture = call && (durable || replay || ctx.provider.recordModelDecision)
+      ? structuredClone(call.effect as PreparedRequest & { type?: string }) : undefined;
+    if (capture) delete capture.type;
 
     // Let `raceWithInterrupts` settle the race before aborting `providerStop`, so a provider
     // reacting to `signal` never beats the clean `cancelled` / `LeaseLostError` settlement.
     const providerStop = new AbortController();
+    const work = replay && call && capture
+      ? replayProvider(ctx, call.effect_id, capture, replay, providerStop.signal, previous)
+      : dispatchStep(blocking, ctx, nowFn, providerStop.signal);
     const raced = await raceWithInterrupts(
-      Promise.all(
-        blocking.map((env) => dispatchBlockingEffect(env.effect_id, env.effect, ctx, nowFn, providerStop.signal)),
-      ),
+      work,
       ctx.signal,
       ctx.cancelSignal,
       wallDeadline,
       providerStop,
-    );
+    ).catch(err => {
+      // A rejected dispatch can still follow a billed provider turn.
+      ctx.onInterruptedUsage?.((kernel.snapshot() as { budget_used: Record<string, unknown> }).budget_used);
+      throw err;
+    });
     ctx.signal?.throwIfAborted();
 
     if (raced.kind === "cancelled") {
+      // Keep the child in cancelling until its outstanding calls acknowledge
+      // cancellation. The coordinator bounds how long the parent waits.
+      if (ctx.checkChildExecution && ctx.cancelSignal?.aborted) await work.catch(() => {});
       step = kernel.step({ type: "cancel", reason: raced.reason }, nowFn());
       continue;
+    }
+
+    if (call) {
+      const { turn } = raced.inputs[0] as { turn: ProviderTurnResult };
+      if (capture) {
+        const receipt = replay ?? hostPlanSubagent({
+          op: "model_record", scope: modelScope(ctx, call.effect_id), request: capture, response: turn,
+          model_id: providerModelId(ctx.provider), recorded_at_ms: nowFn(), previous_digest: previous,
+        });
+        if (durable && !replay) await saveCheckpoint(receipt);
+        ctx.signal?.throwIfAborted();
+        if (ctx.provider.recordModelDecision) await ctx.provider.recordModelDecision(structuredClone({ request: capture, receipt }));
+        ctx.signal?.throwIfAborted();
+        previous = receipt.digest;
+        // Apply exactly the committed response even if a callback retained a mutable reference.
+        raced.inputs[0] = { type: "provider_turn", effect_id: call.effect_id, turn: receipt.response };
+      }
+      if (replay) {
+        emit(ctx, { type: "provider_replayed", runId: ctx.runId, turn: replay.turn, effectId: call.effect_id,
+          digest: replay.digest, tsMs: nowFn() });
+        replay = undefined;
+      } else {
+        emit(ctx, {
+          type: "provider_result", runId: ctx.runId, turn: kernel.turn(), effectId: call.effect_id,
+          toolCallCount: turn.tool_calls?.length ?? 0, inputTokens: turn.usage?.input_tokens,
+          outputTokens: turn.usage?.output_tokens, cacheReadTokens: turn.usage?.cache_read_tokens,
+          cacheWriteTokens: turn.usage?.cache_write_tokens, tsMs: nowFn(),
+        });
+      }
     }
 
     if (ctx.pollControl) {
@@ -556,16 +638,50 @@ async function raceWithInterrupts<T>(
   }
 }
 
+function modelScope(ctx: DriveRunContext, effect_id: string) {
+  return { tenant_id: ctx.tenantId, agent_id: ctx.agentId, run_id: ctx.runId, effect_id };
+}
+
+async function replayProvider(ctx: DriveRunContext, effect_id: string, request: PreparedRequest,
+  receipt: ModelDecision["receipt"], signal: AbortSignal, previous_digest?: string): Promise<unknown[]> {
+  const turn = hostPlanSubagent({ op: "model_replay", scope: modelScope(ctx, effect_id), request, receipt, previous_digest });
+  if (ctx.checkChildExecution) await checkChildExecution(ctx, signal);
+  ctx.onPreparedRequest?.(structuredClone(request));
+  return [{ type: "provider_turn", effect_id, turn }];
+}
+
+async function dispatchStep(
+  effects: StepOutput["effects"], ctx: DriveRunContext, now: () => number, signal: AbortSignal,
+): Promise<unknown[]> {
+  const dispatch = ({ effect, effect_id }: StepOutput["effects"][number]) =>
+    dispatchBlockingEffect(effect_id, effect, ctx, now, signal);
+  // The kernel emits one host call batch alongside any resource operations.
+  // Finish those operations before giving up the parent's execution right.
+  if (ctx.yieldToChildren) {
+    for (const [i, { effect, effect_id }] of effects.entries()) {
+      if (effect.type !== "execute_tools") continue;
+      const { yield_for } = hostPlanSubagent({ op: "execution_batch", calls: effect.calls.map(c => c.call) });
+      if (!yield_for.some(Boolean)) continue;
+      const results = await gatherEffects(ctx, effects.filter((_, j) => i !== j).map(dispatch));
+      results.splice(i, 0, await dispatchBlockingEffect(effect_id, effect, ctx, now, signal, yield_for));
+      return results;
+    }
+  }
+  return gatherEffects(ctx, effects.map(dispatch));
+}
+
 async function dispatchBlockingEffect(
   effectId: string,
   effect: KernelEffect,
   ctx: DriveRunContext,
   nowFn: () => number,
-  providerSignal?: AbortSignal,
+  providerSignal: AbortSignal,
+  waits?: boolean[],
 ): Promise<unknown> {
   if (effect.type === "call_provider") {
     const { type: _type, ...prepared } = effect;
     const request = await hydrateRequestAttachments(prepared, ctx.blobStore);
+    if (ctx.checkChildExecution) await checkChildExecution(ctx, providerSignal);
     ctx.onPreparedRequest?.(request);
     emit(ctx, { type: "provider_called", runId: ctx.runId, turn: effect.turn, effectId, tsMs: nowFn() });
     const onDelta = ctx.onEvent
@@ -576,36 +692,39 @@ async function dispatchBlockingEffect(
       ...(onDelta ? { onDelta } : {}),
       ...(providerSignal ? { signal: providerSignal } : {}),
     });
-    emit(ctx, {
-      type: "provider_result",
-      runId: ctx.runId,
-      turn: effect.turn,
-      effectId,
-      toolCallCount: turn.tool_calls?.length ?? 0,
-      inputTokens: turn.usage?.input_tokens,
-      outputTokens: turn.usage?.output_tokens,
-      cacheReadTokens: turn.usage?.cache_read_tokens,
-      cacheWriteTokens: turn.usage?.cache_write_tokens,
-      tsMs: nowFn(),
-    });
     return { type: "provider_turn", effect_id: effectId, turn };
   }
 
   if (effect.type === "execute_tools") {
+    // Classifiers, tool dispatch and child permits can complete out of order.
+    // Allocate from the kernel's original call order before any of them run.
+    await ctx.coordinator?.prepareBatch(effect.calls.map(({ call }) => ({ id: call.id, name: call.name })));
     // Taint is judged per batch: a run tainted at batch start taints every call, and an untrusted
     // call taints the calls batched with it, whose results would share a context with its output.
     const taintedAtBatchStart = isTainted(ctx);
     const untrusted = effect.calls.map((c) => ctx.tools.get(c.call.name)?.trustTier === "mcp_external");
     const untrustedCount = untrusted.filter(Boolean).length;
-    const results = await Promise.all(
-      effect.calls.map((c, i) =>
-        executeAuthorizedCall(c, ctx, nowFn, taintedAtBatchStart || untrustedCount - (untrusted[i] ? 1 : 0) > 0),
-      ),
-    );
+    const results: ToolResultEnvelope[] = new Array(effect.calls.length);
+    const execute = (waiting: boolean) => gatherEffects(ctx, effect.calls.map(async (c, i) => {
+      if (Boolean(waits?.[i]) !== waiting) return;
+      results[i] = await executeAuthorizedCall(
+        c, ctx, nowFn, taintedAtBatchStart || untrustedCount - (untrusted[i] ? 1 : 0) > 0,
+        ctx.checkChildExecution ? providerSignal : undefined, waiting,
+      );
+    }));
+    await execute(false);
+    if (waits) {
+      providerSignal.throwIfAborted();
+      if (await ctx.yieldToChildren!()) ctx.tainted = true;
+      await execute(true);
+      providerSignal.throwIfAborted();
+      if (await ctx.reenterAfterChildren!(providerSignal)) ctx.tainted = true;
+    }
     return { type: "tool_results", effect_id: effectId, results };
   }
 
   if (effect.type === "resource_op") {
+    if (ctx.checkChildExecution) await checkChildExecution(ctx, providerSignal);
     const startedAt = Date.now();
     emit(ctx, {
       type: "resource_op_start",
@@ -614,7 +733,7 @@ async function dispatchBlockingEffect(
       op: effect.op,
       tsMs: nowFn(),
     });
-    const result = await executeResourceOp(effect, ctx, nowFn);
+    const result = await executeResourceOp(effect, ctx, nowFn, providerSignal);
     const resObj = result as { op?: string; accepted?: boolean };
     const isError = resObj.op === "error" || (resObj.op === "memory_proposed" && !resObj.accepted);
     emit(ctx, {
@@ -637,6 +756,8 @@ async function executeAuthorizedCall(
   ctx: DriveRunContext,
   nowFn: () => number,
   taintedForCall: boolean,
+  batchSignal?: AbortSignal,
+  waiting = false,
 ): Promise<ToolResultEnvelope> {
   const { call, requires_risk_check } = authCall;
 
@@ -716,6 +837,11 @@ async function executeAuthorizedCall(
 
   // Checked outside the try below: a lease stop must abort the run, not become a tool error result.
   ctx.signal?.throwIfAborted();
+  if (ctx.checkChildExecution) {
+    await checkChildExecution(ctx, batchSignal, waiting);
+    const deferred = taintGuardDefer(ctx, def, authCall, isTainted(ctx));
+    if (deferred) return deferred;
+  }
 
   const startedAt = Date.now();
   emit(ctx, {
@@ -728,15 +854,22 @@ async function executeAuthorizedCall(
   });
 
   const useJournal = Boolean(ctx.store && def.sideEffect === "write_irreversible");
+  const idempotencyKey = def.sideEffect === "write_irreversible"
+    ? hostPlanSubagent({ op: "effect_key", tenant_id: ctx.tenantId, run_id: ctx.runId, call_id: call.id })
+    : undefined;
   if (useJournal && ctx.store) {
+    const digest = hostPlanSubagent({ op: "tool_digest", arguments: call.arguments }).digest;
+    const legacy = !ctx.childOwnerId && call.arguments != null ? sha256Canonical(call.arguments) : undefined;
     const journalOutcome = await ctx.store.beginToolEffect({
       tenant_id: ctx.tenantId,
       run_id: ctx.runId,
       call_id: call.id,
       tool_name: call.name,
-      args_sha256: sha256Canonical(call.arguments),
+      args_sha256: digest,
+      ...(legacy && legacy !== digest && { legacy_args_sha256: legacy }),
       side_effect: def.sideEffect,
       lease: ctx.lease ?? null,
+      ...(ctx.childOwnerId && { owner_id: ctx.childOwnerId }),
       now_ms: nowFn(),
     });
     if (journalOutcome.status === "already_committed") {
@@ -778,17 +911,30 @@ async function executeAuthorizedCall(
     }
   }
 
+  // A revocation may commit while the intent reply is in flight.
+  if (ctx.checkChildExecution) {
+    if (useJournal) {
+      await checkChildExecution(ctx, batchSignal);
+      const deferred = taintGuardDefer(ctx, def, authCall, isTainted(ctx));
+      if (deferred) return deferred;
+    }
+    ctx.cancelSignal?.throwIfAborted();
+  }
+  // A root worker can lose its lease while waiting for the intent write too.
+  ctx.signal?.throwIfAborted();
   const toolTimeoutMs = def.timeoutMs ?? ctx.defaultToolTimeoutMs;
   const timeoutCtrl = toolTimeoutMs !== undefined ? new AbortController() : undefined;
-  const merged = createCombinedSignal([ctx.signal, ctx.cancelSignal, timeoutCtrl?.signal]);
+  const merged = createCombinedSignal([ctx.signal, ctx.cancelSignal, batchSignal, timeoutCtrl?.signal]);
   let toolTimer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
+  let toolReturned = false;
 
   try {
     const execPromise = Promise.resolve(
       def.execute(call.arguments, {
         runId: ctx.runId,
         callId: call.id,
+        ...(idempotencyKey && { idempotencyKey }),
         signal: merged.signal,
         tainted: isTainted(ctx),
         markTainted: () => {
@@ -809,6 +955,7 @@ async function executeAuthorizedCall(
             }),
           ])
         : await execPromise;
+    toolReturned = true;
 
     ctx.signal?.throwIfAborted();
     if (def.trustTier === "mcp_external") {
@@ -869,6 +1016,7 @@ async function executeAuthorizedCall(
         status: "committed",
         result_envelope_json: env,
         lease: ctx.lease ?? null,
+        ...(ctx.childOwnerId && { owner_id: ctx.childOwnerId }),
         now_ms: nowFn(),
       });
     }
@@ -886,7 +1034,9 @@ async function executeAuthorizedCall(
     });
     return env;
   } catch (err) {
-    if (ctx.signal?.aborted) {
+    // A successful external call may still fail to serialize or persist its
+    // receipt. Keep the original intent for reconciliation, never write failed.
+    if (ctx.signal?.aborted || (useJournal && toolReturned)) {
       throw err;
     }
     if (timedOut) {
@@ -910,14 +1060,20 @@ async function executeAuthorizedCall(
         error_kind: "recoverable",
       };
     }
-    const failed: ToolResultEnvelope = {
+    const content = formatToolError(err);
+    const code = (err as { code?: unknown } | null)?.code;
+    const unknown = idempotencyKey && hostPlanSubagent({
+      op: "effect_error", call_id: call.id, tool_name: call.name, error: content,
+      code: typeof code === "string" ? code : undefined,
+    });
+    const failed: ToolResultEnvelope = unknown || {
       kind: "inline",
       call_id: call.id,
-      content: formatToolError(err),
+      content,
       is_error: true,
       error_kind: "recoverable",
     };
-    if (useJournal && ctx.store && !ctx.cancelSignal?.aborted) {
+    if (useJournal && ctx.store && !ctx.cancelSignal?.aborted && !unknown) {
       // Recorded with the error, so a retry of this call replays the failure instead of running
       // the irreversible tool a second time.
       await ctx.store.finishToolEffect({
@@ -927,6 +1083,7 @@ async function executeAuthorizedCall(
         status: "failed",
         result_envelope_json: failed,
         lease: ctx.lease ?? null,
+        ...(ctx.childOwnerId && { owner_id: ctx.childOwnerId }),
         now_ms: nowFn(),
       });
     }
@@ -937,7 +1094,7 @@ async function executeAuthorizedCall(
       toolName: call.name,
       isError: true,
       durationMs: Date.now() - startedAt,
-      effectOutcome: useJournal ? "proceed" : undefined,
+      effectOutcome: useJournal ? (unknown ? "in_flight_unknown" : "proceed") : undefined,
       tsMs: nowFn(),
     });
     return failed;
@@ -954,6 +1111,7 @@ async function executeResourceOp(
   op: ResourceOpRequest,
   ctx: DriveRunContext,
   nowFn: () => number,
+  signal: AbortSignal,
 ): Promise<unknown> {
   try {
     if (op.op === "read_payload_page") {
@@ -985,17 +1143,9 @@ async function executeResourceOp(
       return { op: "memory_content", call_id: op.call_id, content: JSON.stringify(hits) };
     }
     if (op.op === "propose_memory") {
-      if (isTainted(ctx) && !ctx.onMemoryProposal) {
-        return {
-          op: "memory_proposed",
-          call_id: op.call_id,
-          record_id: "",
-          accepted: false,
-          message: "memory writes are blocked for tainted runs",
-        };
-      }
+      let decision;
       if (ctx.onMemoryProposal) {
-        const decision = await ctx.onMemoryProposal({
+        const d = await ctx.onMemoryProposal({
           runId: ctx.runId,
           tenantId: ctx.tenantId,
           agentId: ctx.agentId,
@@ -1006,39 +1156,17 @@ async function executeResourceOp(
           content: op.content,
           derivedFrom: op.derived_from,
         });
-        const shouldPersist = decision.accepted && (decision.persist ?? decision.recordId === undefined);
-        if (!shouldPersist) {
-          return {
-            op: "memory_proposed",
-            call_id: op.call_id,
-            record_id: decision.recordId ?? "",
-            accepted: decision.accepted,
-            message: decision.message ?? (decision.accepted ? "memory proposal accepted" : "memory proposal rejected"),
-          };
-        }
-        if (!ctx.store) return { op: "error", call_id: op.call_id, message: "AgentStore not configured" };
-        const doc = await ctx.store.upsertMemory({
-          tenant_id: ctx.tenantId,
-          agent_id: ctx.agentId,
-          slot: op.slot,
-          name: op.name,
-          summary: op.summary,
-          body_markdown: op.content,
-          pinned: false,
-          source_run_id: ctx.runId,
-          updated_by: "model",
-          ...(ctx.lease ? { lease: ctx.lease } : {}),
-          now_ms: nowFn(),
-        });
-        return {
-          op: "memory_proposed",
-          call_id: op.call_id,
-          record_id: String(doc.id ?? decision.recordId ?? `${op.slot}-${op.name}`),
-          accepted: true,
-          message: decision.message ?? "memory persisted",
-        };
+        decision = { accepted: d.accepted, persist: d.persist, record_id: d.recordId, message: d.message };
       }
+      const { persist, ...plan } = hostPlanMemory({ op: "proposal", tainted: isTainted(ctx), decision });
+      const result = { op: "memory_proposed", call_id: op.call_id, ...plan };
+      if (!persist) return result;
       if (!ctx.store) return { op: "error", call_id: op.call_id, message: "AgentStore not configured" };
+      // A callback can outlive the dispatch. Check local cancellation here and
+      // send both kinds of authority to the store for atomic validation.
+      signal.throwIfAborted();
+      ctx.signal?.throwIfAborted();
+      ctx.cancelSignal?.throwIfAborted();
       const doc = await ctx.store.upsertMemory({
         tenant_id: ctx.tenantId,
         agent_id: ctx.agentId,
@@ -1049,15 +1177,11 @@ async function executeResourceOp(
         pinned: false,
         source_run_id: ctx.runId,
         updated_by: "model",
+        lease: ctx.lease,
+        owner_id: ctx.childOwnerId,
         now_ms: nowFn(),
       });
-      return {
-        op: "memory_proposed",
-        call_id: op.call_id,
-        record_id: String(doc.id ?? `${op.slot}-${op.name}`),
-        accepted: true,
-        message: "memory persisted",
-      };
+      return { ...result, record_id: String(doc.id ?? (plan.record_id || `${op.slot}-${op.name}`)) };
     }
     return { op: "error", call_id: (op as { call_id: string }).call_id, message: "unknown resource_op" };
   } catch (err) {

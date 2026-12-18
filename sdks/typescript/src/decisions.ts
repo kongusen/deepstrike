@@ -81,6 +81,7 @@ export function pendingDecisions(input: DecisionSources): PendingDecision[] {
   // Only approvals wait on a person. External jobs and child runs wait on machines.
   for (const s of input.suspensions ?? []) {
     if (s.kind.kind !== "approval") continue;
+    if (s.expires_at_ms != null && (s.expires_at_ms === 0 || (input.now != null && input.now >= s.expires_at_ms))) continue;
     add(0, "approve_calls", text(s.suspension_id, "suspension"), "approver", {
       ...(s.run_id ? { runId: s.run_id } : {}),
       calls: s.kind.requests.map(r => ({ callId: r.call_id, tool: r.tool_name, reason: r.policy_reason })),

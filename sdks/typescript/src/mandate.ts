@@ -14,13 +14,14 @@ import { createHash } from "node:crypto";
 import { collectDecisions, pendingDecisions, type DecisionKind, type DecisionLevel, type PendingDecision } from "./decisions.js";
 import type { RunEvent } from "./events.js";
 import { approvalResolution } from "./tools.js";
+import { waitContracts } from "./subagents.js";
 import { resumeAgent, runAgent, type AgentDefinition, type AgentSpec, type RunAgentOptions } from "./facade.js";
 import { GoalRuntime } from "./goals.js";
 import type { Decision, Evidence, GoalUsage } from "./goals.js";
 import { effectRunId, type GoalLease, type GoalRef, type GoalStore, type StoredContract } from "./goal_store.js";
-import type { AgentStore, ToolEffectRecord } from "./native.js";
+import { hostPlanSubagent, type AgentStore, type ToolEffectRecord } from "./native.js";
 import type {
-  GovernancePolicy, OutboxPolicy, PermissionAction, RiskClassifier, RunOutcome, SideEffect, SuspensionResolution, ToolDef,
+  GovernancePolicy, OutboxPolicy, PermissionAction, RiskClassifier, RunOutcome, SideEffect, SuspensionKind, SuspensionResolution, ToolDef,
 } from "./types.js";
 
 export type MandateAction = Exclude<PermissionAction, "deny">;
@@ -365,16 +366,30 @@ function unwrap(agent: AgentDefinition | AgentSpec): { id: string; spec: AgentSp
     { id: (agent as AgentSpec).id ?? "default-agent", spec: agent as AgentSpec };
 }
 
-async function execute(x: DispatchInput, terms: MandateTerms, start: GoalLease, prior: GoalUsage | undefined,
-  carried: GoalUsage | undefined,
-  run: (spec: AgentSpec, opts: RunAgentOptions) => Promise<RunOutcome>, runId: string): Promise<DispatchResult> {
-  const { store, ref, workerKey, agentStore } = x;
+/** Compute the effective authority before spending an attempt or consuming a parked lease. */
+function planDispatch(x: DispatchInput, terms: MandateTerms) {
   const { id, spec } = unwrap(x.agent);
   // Child runs would follow their own specs, outside this mandate's authority.
   if (spec.subagents?.length) fail("subagents_not_delegable");
   const tools = spec.tools ?? [];
   if (x.governance) assertWithin(terms, tools, x.governance);
   const governance = authority(terms, tools, spec.governance, x.governance);
+  // A priced call must pass the spending cap before it can reach a person.
+  const asking = new Set(governance.rules!.filter(r => r.action === "defer" && terms.authority.spend?.[r.tool_pattern])
+    .map(r => r.tool_pattern));
+  const runGovernance: GovernancePolicy = { ...governance,
+    rules: governance.rules!.map(r => asking.has(r.tool_pattern) ? { ...r, action: "auto_or_defer" } : r) };
+  const contract = waitContracts([{ ...spec, id, governance }])[id];
+  const binding = [contract, Boolean(x.price), Boolean(spec.riskClassifier)];
+  const resumeDigest = (kind: SuspensionKind) => sha(canonical(["mandate-resume-v1", binding, kind]));
+  return { id, spec, tools, asking, runGovernance, resumeDigest };
+}
+
+async function execute(x: DispatchInput, terms: MandateTerms, plan: ReturnType<typeof planDispatch>,
+  start: GoalLease, prior: GoalUsage | undefined, carried: GoalUsage | undefined,
+  run: (spec: AgentSpec, opts: RunAgentOptions) => Promise<RunOutcome>, runId: string): Promise<DispatchResult> {
+  const { store, ref, workerKey, agentStore } = x;
+  const { id, spec, tools, asking, runGovernance, resumeDigest } = plan;
   let lease = start;
   let renewing: Promise<void> | undefined;
   const abort = new AbortController();
@@ -402,14 +417,6 @@ async function execute(x: DispatchInput, terms: MandateTerms, start: GoalLease, 
   };
   // Every tool call re-checks the ledger: a stop, revocation or revision committed
   // before the call means it never starts, and the run is cancelled.
-  // A priced tool at `defer` is suspended by the kernel before any host code sees the call, so a
-  // call over its cap or the budget would reach a person only to be refused afterwards. The run
-  // gets it at `auto_or_defer` instead, with the classifier below deferring every call that
-  // could run and letting the fence refuse the ones that never could.
-  const asking = new Set(governance.rules!.filter(r => r.action === "defer" && terms.authority.spend?.[r.tool_pattern])
-    .map(r => r.tool_pattern));
-  const runGovernance: GovernancePolicy = { ...governance,
-    rules: governance.rules!.map(r => asking.has(r.tool_pattern) ? { ...r, action: "auto_or_defer" } : r) };
   // A spend threshold is the owner's verdict on that tool's money: below it the call runs, above
   // it a person decides. The taint guard would ask about every call regardless, so a tool with a
   // threshold leaves the decision to the threshold, and a call that can never run is refused
@@ -491,7 +498,8 @@ async function execute(x: DispatchInput, terms: MandateTerms, start: GoalLease, 
   const total = add(spent, usage);
   if (abort.signal.aborted) fail("lease_lost");
   if (outcome.status === "suspended") {
-    const parked = await store.park(ref, workerKey, lease, { runId, suspensionId: outcome.suspensionId!, usage: total });
+    const parked = await store.park(ref, workerKey, lease, { runId, suspensionId: outcome.suspensionId!, usage: total,
+      resumeDigest: resumeDigest(outcome.suspensionKind!) });
     return { status: "parked", outcome, lease: parked, usage: total };
   }
   // Close the run row so a resolved suspension never lingers in the queue.
@@ -513,29 +521,44 @@ export async function dispatch(x: DispatchInput & { criterion: string; goal: str
   const caps = exhaustedCaps(terms, projection.usage);
   if (caps.length) fail("budget_exhausted:" + caps.join(","));
   // Reject before claiming, so a refused configuration spends no attempt.
-  const { spec } = unwrap(x.agent);
-  if (spec.subagents?.length) fail("subagents_not_delegable");
-  if (x.governance) assertWithin(terms, spec.tools ?? [], x.governance);
+  const plan = planDispatch(x, terms);
   const lease = await x.store.claim(x.ref, x.workerKey, contract.version, x.criterion, x.leaseMs ?? 60_000);
   if (!lease) return null;
-  return execute(x, terms, lease, projection.usage, undefined, (spec, opts) => runAgent(spec, x.goal, opts),
+  return execute(x, terms, plan, lease, projection.usage, undefined, (spec, opts) => runAgent(spec, x.goal, opts),
     runIdFor(x.ref, lease.charge));
 }
 
-/**
- * Continue the parked run after its decision. Fails, and never resumes the run, if the
- * mandate was stopped, revoked or revised after the run parked.
- */
-export async function resume(x: DispatchInput & { resolution: SuspensionResolution }) {
+/** The exact round presented to the responder by pending() or dispatch(). */
+interface ParkedInput extends DispatchInput {
+  suspensionId: string;
+}
+
+async function continueParked(x: ParkedInput, resolve: (kind: SuspensionKind) => SuspensionResolution) {
+  const { suspensionId } = x;
   const { contract, projection, lease: parked } = await x.store.contractFor(x.ref, x.workerKey);
   const terms = termsOf(contract);
   if (!parked?.parked) fail("not_parked");
+  if (parked.parked.suspensionId !== suspensionId) fail("stale_suspension");
+  const plan = planDispatch(x, terms);
+  const suspension = await x.agentStore.loadSuspension(x.ref.tenantId, suspensionId);
+  if (!suspension || suspension.tenant_id !== x.ref.tenantId || suspension.agent_id !== plan.id ||
+      suspension.run_id !== parked.parked.runId || suspension.suspension_id !== suspensionId) fail("suspension_closed");
+  if (parked.parked.resumeDigest !== undefined && plan.resumeDigest(suspension.kind) !== parked.parked.resumeDigest)
+    fail("resume_contract_changed");
+  // Only consume the observed generation after validating the entire result.
+  // Invalid input leaves the original round available for the responder.
+  const resolution = hostPlanSubagent({
+    op: "validate_resume", loaded: suspension, governance: plan.runGovernance,
+    resolution: resolve(suspension.kind), now_ms: Date.now(),
+  });
   const { lease, run } = await x.store.unpark(x.ref, x.workerKey, parked, x.leaseMs ?? 60_000);
-  const suspension = await x.agentStore.loadSuspension(x.ref.tenantId, run.suspensionId);
-  if (!suspension || suspension.run_id !== run.runId) fail("suspension_closed");
-  return execute(x, terms, lease, projection.usage, run.usage, (spec, opts) => resumeAgent(spec,
-    { runId: run.runId, snapshot: suspension.snapshot, suspensionId: run.suspensionId, resolution: x.resolution }, opts),
-  run.runId);
+  return execute(x, terms, plan, lease, projection.usage, run.usage, (spec, opts) => resumeAgent(spec,
+    { runId: run.runId, snapshot: suspension.snapshot, suspensionId, resolution }, opts), run.runId);
+}
+
+/** Continue only the suspension the host actually reviewed. */
+export async function resume(x: ParkedInput & { resolution: SuspensionResolution }) {
+  return continueParked(x, () => x.resolution);
 }
 
 /**
@@ -549,7 +572,9 @@ export async function pending(store: GoalStore, input: {
   const parked = head.lease?.parked;
   if (!parked) return null;
   const suspension = await input.agentStore.loadSuspension(input.ref.tenantId, parked.suspensionId);
-  if (!suspension || suspension.run_id !== parked.runId || suspension.kind.kind !== "approval") return null;
+  if (!suspension || suspension.run_id !== parked.runId || suspension.suspension_id !== parked.suspensionId ||
+      suspension.tenant_id !== input.ref.tenantId || suspension.kind.kind !== "approval" ||
+      (suspension.expires_at_ms != null && Date.now() >= suspension.expires_at_ms)) return null;
   return { runId: parked.runId, suspensionId: parked.suspensionId, criterion: head.lease!.criterion,
     requests: suspension.kind.requests };
 }
@@ -558,13 +583,9 @@ export async function pending(store: GoalStore, input: {
  * Answer the parked run's approval requests and continue it. `perCall` overrides `approved`
  * for single calls. Like `resume`, it never continues a run the ledger has since stopped.
  */
-export async function decide(x: DispatchInput & { approved: boolean; perCall?: Record<string, boolean>; responder: string }) {
-  const { lease } = await x.store.contractFor(x.ref, x.workerKey);
-  if (!lease?.parked) fail("not_parked");
-  const suspension = await x.agentStore.loadSuspension(x.ref.tenantId, lease.parked.suspensionId);
-  if (!suspension || suspension.run_id !== lease.parked.runId) fail("suspension_closed");
-  return resume({ ...x, resolution: approvalResolution(suspension.kind,
-    { approved: x.approved, perCall: x.perCall, responder: x.responder }) });
+export async function decide(x: ParkedInput & { approved: boolean; perCall?: Record<string, boolean>; responder: string }) {
+  return continueParked(x, kind => approvalResolution(kind,
+    { approved: x.approved, perCall: x.perCall, responder: x.responder }));
 }
 
 function runIds(ref: GoalRef, contract: StoredContract, used: number) {

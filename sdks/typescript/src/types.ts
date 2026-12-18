@@ -231,6 +231,8 @@ export interface RunConfig {
 export interface ToolExecutionContext {
   runId: string;
   callId: string;
+  /** For irreversible calls, send this key to the external service and retain it with its receipt. */
+  idempotencyKey?: string;
   /** Aborts when the run must stop (for example, the worker lost its lease or cancelled). */
   signal?: AbortSignal;
   /** The run has processed untrusted content. */
@@ -283,7 +285,25 @@ export interface ProviderCallOptions {
   signal?: AbortSignal;
 }
 
+/** Portable, sensitive model I/O. Exposed only to a host-provided recorder. */
+export interface ModelDecision {
+  request: PreparedRequest;
+  receipt: {
+    version: number;
+    scope: { tenant_id: string; agent_id: string; run_id: string; effect_id: string };
+    turn: number;
+    model_id: string;
+    recorded_at_ms: number;
+    previous_digest: string | null;
+    request_digest: string;
+    response: ProviderTurnResult;
+    digest: string;
+  };
+}
+
 export interface LLMProvider {
+  /** May run again after a crash. Deduplicate by receipt.scope and verify receipt.digest. */
+  recordModelDecision?(decision: ModelDecision): void | Promise<void>;
   complete(request: PreparedRequest, options?: ProviderCallOptions): Promise<ProviderTurnResult>;
 }
 
@@ -487,7 +507,12 @@ export type ChildApprovalHandler = (
 ) => ApprovalInput | Promise<ApprovalInput>;
 
 export interface DelegationPolicy {
+  /** Reserve at most this many cumulative tokens per child, including standalone calls. */
+  maxTokensPerChild?: number;
+  /** Maximum simultaneous child executions across the delegation tree. */
   maxConcurrent?: number;
+  /** Optional cap on all unfinished children, including parked approvals and waiting parents. */
+  maxUnfinished?: number;
   maxDepth?: number;
   maxTotalRuns?: number;
   maxTotalTokens?: number;
@@ -495,6 +520,12 @@ export interface DelegationPolicy {
   estimateCostUsd?: (usage: Record<string, unknown>) => number;
   allowBackground?: boolean;
   sharedMemoryAgentId?: string;
+  /** Store-backed workers and facades persist children by default. Explicit true also
+   * keeps parked approvals across parent suspension and enables standalone recovery. */
   durableChildRuns?: boolean;
+  /** Leased Workers only. Park the parent, execute child work and resume on separate ticks. */
+  durableChildWaits?: boolean;
+  /** Maximum time to wait for an automatic approval. Default 5 minutes. Zero rejects immediately. */
+  approvalTimeoutMs?: number;
   onChildApproval?: ChildApprovalHandler;
 }

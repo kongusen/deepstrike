@@ -9,6 +9,28 @@ pub enum SdkError {
     #[error("runtime error: {0}")]
     Runtime(#[from] ds_runtime::RuntimeError),
 
+    #[error("child_settlement_failed: {run_id}: {source}")]
+    ChildSettlement {
+        run_id: String,
+        #[source]
+        source: ds_runtime::RuntimeError,
+    },
+
+    #[error("child_authority_lost: {0}")]
+    ChildAuthority(#[source] ds_runtime::RuntimeError),
+
+    #[error("stale_child_approval")]
+    StaleChildApproval,
+
+    #[error("child_approval_expired")]
+    ChildApprovalExpired,
+
+    #[error("cancelled")]
+    ChildCancelled,
+
+    #[error("group_cancelled")]
+    ChildGroupCancelled,
+
     #[error("provider error: {0}")]
     Provider(String),
 

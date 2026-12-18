@@ -257,6 +257,7 @@ async fn rust_sdk_passes_cross_language_host_scenarios() {
                 };
                 store
                     .begin_tool_effect(BeginToolEffectCmd {
+                        owner_id: None,
                         tenant_id: "default".into(),
                         run_id: run_id.clone(),
                         call_id: call_id.clone(),
@@ -270,6 +271,7 @@ async fn rust_sdk_passes_cross_language_host_scenarios() {
                 if sc["preseed_status"].as_str().unwrap() == "committed" {
                     store
                         .finish_tool_effect(FinishToolEffectCmd {
+                            owner_id: None,
                             tenant_id: "default".into(),
                             run_id: run_id.clone(),
                             call_id: call_id.clone(),

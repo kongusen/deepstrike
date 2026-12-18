@@ -94,6 +94,8 @@ impl From<ToolError> for String {
 pub struct ToolContext {
     pub run_id: String,
     pub call_id: String,
+    /// Send this key with irreversible requests and retain it with the receipt.
+    pub idempotency_key: Option<String>,
     /// The run's taint when the call started.
     pub tainted: bool,
     /// The run's live taint flag; set it through [`ToolContext::mark_tainted`].
@@ -303,10 +305,8 @@ pub fn create_always_on_tools(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let delay = args
-                    .get("delay_seconds")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(60);
+                let next_fire = ds_runtime::delivery::followup_time(now, &args["delay_seconds"])
+                    .map_err(|e| e.to_string())?;
                 let reason = args
                     .get("reason")
                     .and_then(|v| v.as_str())
@@ -320,7 +320,7 @@ pub fn create_always_on_tools(
                         name,
                         cron_expr: None,
                         timezone: "UTC".into(),
-                        next_fire_at_ms: Some(now + delay * 1000),
+                        next_fire_at_ms: Some(next_fire),
                         missed_policy: MissedPolicy::Coalesce,
                         payload_json: json!({ "reason": reason }),
                         created_by: "model".into(),
@@ -354,7 +354,7 @@ pub fn create_always_on_tools(
             async move {
                 let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let ok = s
-                    .cancel_timer(&tid, &aid, name, now)
+                    .cancel_followup(&tid, &aid, name, now)
                     .map_err(|e| e.to_string())?;
                 Ok(json!({ "cancelled": ok }).to_string())
             }

@@ -5,12 +5,11 @@ import { childRunsPending, offloadPayloadAttachments } from "./attachments.js";
 import { driveRun } from "./driver.js";
 import type { DriveRunContext } from "./driver.js";
 import type { RunEvent } from "./events.js";
-import { hostMergeOutboxPolicy, LocalFsBlobStore, SqliteAgentStore } from "./native.js";
+import { hostPlanApproval, hostPlanSubagent, hostMergeOutboxPolicy, LocalFsBlobStore, SqliteAgentStore } from "./native.js";
 import type { AgentStore, BlobStore, ToolEffectRecord } from "./native.js";
-import { createSubagentTools, SubagentCoordinator } from "./subagents.js";
+import { createSubagentTools, hasDelegations, SubagentCoordinator } from "./subagents.js";
 import { approvalResolution, buildApprovalDecisions, childRunsResolution, tool, ToolRegistry } from "./tools.js";
 import type {
-  ApprovalDecision,
   ApprovalInput,
   Attachment,
   ControlPoller,
@@ -218,15 +217,41 @@ export async function runAgent(
 ): Promise<RunOutcome> {
   const { id, spec } = unwrapSpec(agent);
   const runId = opts?.runId ?? `run-${randomUUID()}`;
+  const { ctx, coordinator } = coordinatedContext(id, spec, runId, opts);
+  const config: RunConfig = {
+    run_id: runId,
+    goal,
+    ...(coordinator && opts?.lineage && { host_metadata: {
+      delegation_lineage: { group_id: opts.lineage.groupId, depth: opts.lineage.depth },
+    } }),
+    ...(opts?.attachments?.length ? { goal_attachments: opts.attachments } : {}),
+    ...(opts?.history?.length ? { history: opts.history } : {}),
+    system_prompt: spec.systemPrompt ?? "You are a helpful assistant.",
+    directives: spec.directives ?? [],
+    ...(opts?.initialKnowledge?.length ? { initial_knowledge: opts.initialKnowledge } : {}),
+    ...(opts?.memoryIndex?.length ? { memory_index: opts.memoryIndex } : {}),
+    ...(opts?.memoryWritesEnabled !== undefined ? { memory_writes_enabled: opts.memoryWritesEnabled } : {}),
+    skills: spec.skills ?? [],
+    tools: ctx.tools.schemas(),
+    governance: spec.governance,
+    budget: runBudget(spec.maxTurns, opts?.budget),
+  };
+  return driveCoordinated(ctx, coordinator, { mode: "start", config });
+}
+
+function coordinatedContext(
+  id: string, spec: AgentSpec, runId: string, opts?: Omit<RunAgentOptions, "runId">, snapshot?: unknown,
+) {
   const baseTools = spec.tools ?? [];
 
   let coordinator: SubagentCoordinator | undefined;
   let tools = baseTools;
   const baseCtx = runContext(id, spec, new ToolRegistry(baseTools), runId, opts);
 
-  if (spec.subagents?.length) {
+  if (spec.subagents?.length || hasDelegations(snapshot)) {
     coordinator = new SubagentCoordinator({
-      agents: spec.subagents,
+      agents: spec.subagents ?? [],
+      persistByDefault: true,
       parentRunId: runId,
       parentAgentId: id,
       tenantId: baseCtx.tenantId,
@@ -248,11 +273,12 @@ export async function runAgent(
   const userPrepared = baseCtx.onPreparedRequest;
   const ctx: DriveRunContext = {
     ...baseCtx,
+    coordinator,
     tools: registry,
     pollControl: coordinator
       ? async (info) => {
           const u = userPoll ? (await userPoll(info)) ?? [] : [];
-          return [...u, ...coordinator!.drainNotices()];
+          return [...u, ...coordinator!.drainVisibleNotices()];
         }
       : userPoll,
     onPreparedRequest: coordinator
@@ -263,25 +289,20 @@ export async function runAgent(
       : userPrepared,
   };
 
-  const config: RunConfig = {
-    run_id: runId,
-    goal,
-    ...(opts?.attachments?.length ? { goal_attachments: opts.attachments } : {}),
-    ...(opts?.history?.length ? { history: opts.history } : {}),
-    system_prompt: spec.systemPrompt ?? "You are a helpful assistant.",
-    directives: spec.directives ?? [],
-    ...(opts?.initialKnowledge?.length ? { initial_knowledge: opts.initialKnowledge } : {}),
-    ...(opts?.memoryIndex?.length ? { memory_index: opts.memoryIndex } : {}),
-    ...(opts?.memoryWritesEnabled !== undefined ? { memory_writes_enabled: opts.memoryWritesEnabled } : {}),
-    skills: spec.skills ?? [],
-    tools: registry.schemas(),
-    governance: spec.governance,
-    budget: runBudget(spec.maxTurns, opts?.budget),
-  };
+  return { ctx, coordinator };
+}
+
+async function driveCoordinated(
+  ctx: DriveRunContext, coordinator: SubagentCoordinator | undefined, mode: Parameters<typeof driveRun>[1],
+): Promise<RunOutcome> {
+  let outcome: RunOutcome | undefined;
   try {
-    return await driveRun(ctx, { mode: "start", config });
+    if (mode.mode !== "start") coordinator?.restoreParentContext(mode.snapshot);
+    await coordinator?.restoreChildren();
+    outcome = await driveRun(ctx, mode);
+    return outcome;
   } finally {
-    coordinator?.cancelAll("parent_finished");
+    await coordinator?.cancelAll(outcome?.status === "suspended" ? "parent_suspended" : "parent_finished");
   }
 }
 
@@ -355,8 +376,14 @@ export async function resumeAgent(
   opts?: Omit<RunAgentOptions, "runId">,
 ): Promise<RunOutcome> {
   const { id, spec } = unwrapSpec(agent);
-  const registry = new ToolRegistry(spec.tools ?? []);
-  return driveRun(runContext(id, spec, registry, input.runId, opts), {
+  const saved = (input.snapshot as { config?: { host_metadata?: {
+    delegation_lineage?: { group_id: string; depth: number };
+  } } })?.config?.host_metadata?.delegation_lineage;
+  const { ctx, coordinator } = coordinatedContext(id, spec, input.runId, saved ? {
+    ...opts, lineage: { ...opts?.lineage, agentId: id, groupId: saved.group_id, depth: saved.depth },
+  } : opts, input.snapshot);
+  if ((input.snapshot as { context?: { tainted?: boolean } })?.context?.tainted) coordinator?.markTainted();
+  return driveCoordinated(ctx, coordinator, {
     mode: "resume",
     snapshot: input.snapshot,
     input: {
@@ -367,7 +394,7 @@ export async function resumeAgent(
   });
 }
 
-/** A human decision on an approval suspension (moved to `types.ts` / `tools.ts`, re-exported above). */
+/** List unresolved irreversible calls for host reconciliation. */
 export async function listUnresolvedToolEffects(
   store: AgentStore,
   opts: { tenantId?: string; runId?: string; limit?: number } = {},
@@ -379,6 +406,31 @@ export async function listUnresolvedToolEffects(
     status: "intent",
     limit: opts.limit ?? 100,
   });
+}
+
+export type EffectLookup = Readonly<ToolEffectRecord & { idempotency_key: string }>;
+export type ExternalReceipt =
+  | { outcome: "pending" }
+  | { outcome: "committed" | "failed"; idempotency_key: string; receipt_id: string; content: string };
+
+/**
+ * Query an external system for a journaled intent. The lookup must be read-only
+ * and return a verified receipt carrying the key sent with the original request.
+ * Inconclusive evidence returns null and leaves the intent open. Retrying the
+ * same receipt after a lost acknowledgement is safe.
+ */
+export async function reconcileToolEffect(
+  store: AgentStore,
+  intent: ToolEffectRecord,
+  lookup: (query: EffectLookup) => ExternalReceipt | Promise<ExternalReceipt>,
+  nowMs?: number,
+): Promise<"committed" | "failed" | null> {
+  const original = { ...intent };
+  const receipt = await lookup(hostPlanSubagent({ op: "effect_lookup", intent: original }));
+  const cmd = hostPlanSubagent({ op: "reconcile", intent: original, receipt, now_ms: nowMs ?? Date.now() });
+  if (!cmd) return null;
+  await store.finishToolEffect(cmd);
+  return cmd.status;
 }
 
 export interface ResolveToolEffectInput {
@@ -395,7 +447,7 @@ export interface ResolveToolEffectInput {
 /**
  * Records the outcome of an irreversible call that `listUnresolvedToolEffects` returned. A later
  * retry of the call replays `content` (as an error when `outcome` is `failed`) instead of
- * reporting an unknown outcome. Replaces any outcome already recorded for the call.
+ * reporting an unknown outcome. A conflicting terminal result is rejected.
  */
 export async function resolveToolEffect(store: AgentStore, input: ResolveToolEffectInput): Promise<void> {
   const failed = input.outcome === "failed";
@@ -649,30 +701,16 @@ export class AgentRuntime {
         }
         const loaded = await this.store.loadSuspension(this.tenantId, suspensionId);
         if (!loaded) throw new Error(`No suspended run for '${suspensionId}'`);
-        if (loaded.agent_id !== id) {
-          throw new Error(`Suspension '${suspensionId}' belongs to agent '${loaded.agent_id}', not '${id}'`);
-        }
-        if (loaded.kind.kind !== "approval") {
-          throw new Error(`Suspension '${suspensionId}' is not an approval`);
-        }
-        const decisions: ApprovalDecision[] = buildApprovalDecisions(loaded.kind.requests, decision);
-        const res = await this.store.pushInbox({
-          tenant_id: this.tenantId,
-          agent_id: id,
-          source: "approval",
-          kind: "suspension_resolved",
-          trigger_trust: "trusted",
-          dedupe_key: `resolve:${suspensionId}`,
-          priority: 90,
-          payload_json: {
-            suspension_id: suspensionId,
-            run_id: loaded.run_id,
-            decisions,
-            abort_turn_on_deny: Boolean(decision.abortTurnOnDeny),
-          },
-          available_at_ms: this.nowFn(),
+        const res = await this.store.pushInbox(hostPlanApproval({
+          suspension: loaded,
+          scope: { tenant_id: this.tenantId, agent_id: id, suspension_id: suspensionId },
+          approved: decision.approved,
+          responder: decision.responder,
+          reason: decision.reason,
+          per_call: decision.perCall,
+          abort_turn_on_deny: decision.abortTurnOnDeny,
           now_ms: this.nowFn(),
-        });
+        }));
         this.notifyWakeup();
         return res;
       },
@@ -880,7 +918,12 @@ export class AgentRuntime {
             this.notifyWakeup();
           }
 
-          const agentIds = [...this.mounted.keys()];
+          const lanes = new Map<string, InternalMounted>();
+          for (const handle of this.mounted.values()) {
+            const lane = handle.worker.childDispatchLane;
+            if (lane) lanes.set(lane, handle);
+          }
+          const agentIds = [...this.mounted.keys(), ...lanes.keys()];
           while (this.schedulerRunning && agentIds.length > 0 && this.activeTasks.size < this.maxConcurrentRuns) {
             const batch = await this.store.claimNextReadyWakeup({
               tenant_id: this.tenantId,
@@ -893,7 +936,7 @@ export class AgentRuntime {
               ...(this.maxCoalescedTokens !== undefined ? { max_coalesced_tokens: this.maxCoalescedTokens } : {}),
             });
             if (!batch) break;
-            const handle = this.mounted.get(batch.primary.agent_id);
+            const handle = this.mounted.get(batch.primary.agent_id) ?? lanes.get(batch.primary.agent_id);
             if (!handle) {
               await this.store.nackWakeup({
                 lease: batch.lease,
