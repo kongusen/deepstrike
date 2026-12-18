@@ -492,6 +492,27 @@
         ],
         "requests": {"child": [{}]},
         "group": {"status": "cancelled", "runs_started": 1, "runs_active": 0, "tokens_used": 2}}
+        },
+    {
+      "name": "A child keeps spawn_agent after an approval resume, and a policy without spawning never offers it",
+      "stores": ["none", "sqlite"],
+      "agents": [
+        {"id": "helper", "replies": []},
+        {"id": "planner", "defer": true, "subagents": ["helper"],
+         "tools": [{"name": "deploy", "side_effect": "write_irreversible", "result": "deployed"}],
+         "replies": [{"call": "deploy", "id": "d1", "tokens": 3}, {"text": "planned", "tokens": 2}]},
+        {"id": "solo", "subagents": ["helper"], "policy": {"can_spawn_subagents": false},
+         "replies": [{"text": "alone", "tokens": 2}]}
+      ],
+      "steps": [
+        {"spawn": "planner", "prompt": "plan", "call": "p", "as": "planner"},
+        {"approve": "planner", "approved": true, "responder": "alice"},
+        {"spawn": "solo", "prompt": "work", "call": "s"}
+      ],
+      "expect": {
+        "steps": [["suspended", ["deploy"]], ["completed", "planned"], ["completed", "alone"]],
+        "requests": {"planner": [{"spawn": true}, {"spawn": true}], "solo": [{"spawn": false}]}
+      }
     }
   ]
 }

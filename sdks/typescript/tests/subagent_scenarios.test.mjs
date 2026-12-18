@@ -10,7 +10,8 @@
 //                  (TypeScript and Python throw, Rust returns NaN). "infinite" returns Infinity.
 //   agents         id, replies, optional policy, max_turns, defer (default_action defer) and tools
 //                  (name, trust, side_effect, result). A reply is {"text", "tokens"} or
-//                  {"call", "id", "tokens"}: input = tokens - 1 and output = 1.
+//                  {"call", "id", "tokens"}: input = tokens - 1 and output = 1. subagents lists
+//                  the ids of agents defined earlier, which the agent may delegate to.
 // Steps, each recorded as [kind, value]:
 //   spawn / send   the child result: [status, error ?? output], or ["suspended", tool names].
 //                  An error beside nonempty output appends the output: [status, error, output].
@@ -25,6 +26,7 @@
 //                  start and "release" lets it return, so a background child stays running.
 // expect.requests compares only the keys each entry lists. History shows user and assistant
 // text, "call:<tools>" for an assistant tool call and "tool:<result>" for a tool result.
+// "spawn" says whether the request offered spawn_agent.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -59,11 +61,13 @@ function gate() {
 
 function buildAgents(sc, toolLog, gates) {
   const models = {};
+  const byId = {};
   const agents = sc.agents.map((a) => {
     models[a.id] = new ReplayProvider(a.replies.map(reply));
-    return defineAgent({
+    return byId[a.id] = defineAgent({
       id: a.id,
       model: models[a.id],
+      ...(a.subagents && { subagents: a.subagents.map((id) => byId[id]) }),
       ...(a.max_turns && { maxTurns: a.max_turns }),
       ...(a.policy && { subagentPolicy: camel(a.policy) }),
       ...(a.defer && { governance: { default_action: "defer" } }),
@@ -102,6 +106,7 @@ const projectRequest = (r) => ({
   artifact: r.system_knowledge.includes("blob:detail"),
   history: r.turns.map(projectHistory),
   writes: r.tools.some((t) => t.name === "propose_memory"),
+  spawn: r.tools.some((t) => t.name === "spawn_agent"),
 });
 
 const pick = (actual, expected) => Object.fromEntries(Object.keys(expected).map((k) => [k, actual[k]]));

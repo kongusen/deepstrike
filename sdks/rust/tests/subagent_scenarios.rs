@@ -136,6 +136,17 @@ fn build_agents(
                 ..Default::default()
             });
         }
+        if let Some(ids) = a["subagents"].as_array() {
+            let nested = ids.iter().map(|id| {
+                let id = id.as_str().unwrap();
+                agents
+                    .iter()
+                    .find(|s: &&AgentSpec| s.id == id)
+                    .cloned()
+                    .expect("defined earlier")
+            });
+            spec = spec.with_subagents(nested.collect::<Vec<_>>());
+        }
         agents.push(spec);
     }
     (agents, models)
@@ -189,6 +200,7 @@ fn project_request(r: &PreparedRequest) -> Value {
         "artifact": r.system_knowledge.contains("blob:detail"),
         "history": history,
         "writes": r.tools.iter().any(|t| t.name == "propose_memory"),
+        "spawn": r.tools.iter().any(|t| t.name == "spawn_agent"),
     })
 }
 

@@ -76,18 +76,22 @@ def _make_tool(spec: dict[str, Any], log: list[list[Any]], gates: dict[str, _Gat
 def _build_agents(sc: dict[str, Any], log: list[list[Any]], gates: dict[str, _Gate]):
     models: dict[str, ReplayProvider] = {}
     agents = []
+    by_id: dict[str, Any] = {}
     for a in sc["agents"]:
         models[a["id"]] = ReplayProvider([_reply(r) for r in a["replies"]])
         extra: dict[str, Any] = {}
+        if a.get("subagents"):
+            extra["subagents"] = [by_id[i] for i in a["subagents"]]
         if a.get("max_turns"):
             extra["max_turns"] = a["max_turns"]
         if a.get("policy"):
             extra["subagent_policy"] = a["policy"]
         if a.get("defer"):
             extra["governance"] = {"default_action": "defer"}
-        agents.append(define_agent(
+        by_id[a["id"]] = define_agent(
             id=a["id"], model=models[a["id"]], tools=[_make_tool(t, log, gates) for t in a.get("tools", [])], **extra,
-        ))
+        )
+        agents.append(by_id[a["id"]])
     return agents, models
 
 
@@ -114,6 +118,7 @@ def _project_request(r: dict[str, Any]) -> dict[str, Any]:
         "artifact": "blob:detail" in r["system_knowledge"],
         "history": [_project_history(m) for m in r["turns"]],
         "writes": any(t["name"] == "propose_memory" for t in r["tools"]),
+        "spawn": any(t["name"] == "spawn_agent" for t in r["tools"]),
     }
 
 
