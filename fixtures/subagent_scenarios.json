@@ -1,66 +1,354 @@
 {
+  "about": "Coordinator scenarios run unchanged by the TypeScript, Python and Rust SDKs. See the format notes in sdks/typescript/tests/subagent_scenarios.test.mjs.",
   "parent_request": {
     "turn": 1, "system_stable": "", "system_knowledge": "", "state_turn": "PARENT_SUMMARY",
     "turns": [{"role": "user", "content": "PARENT_PREFIX"}],
     "tools": [], "estimated_tokens": 0, "kernel_text_tokens": 0, "allow_tools": true,
     "fingerprint": {"system_stable_hash": "", "system_knowledge_hash": "", "turn_unit_hashes": []}
   },
-  "replies": [
-    {"content": "first", "tool_calls": [], "usage": {"input_tokens": 2, "output_tokens": 2}},
-    {"content": "second", "tool_calls": [], "usage": {"input_tokens": 3, "output_tokens": 3}}
-  ],
   "scenarios": [
     {
       "name": "A denied background follow-up leaves room for a foreground answer at the exact limits",
-      "context_mode": "inherit_summary", "tainted": false, "allow_memory_writes": true,
-      "limits": {"max_total_runs": 2, "max_total_tokens": 10, "max_total_cost_usd": 1.25},
-      "expected": {
+      "parent_request": true,
+      "delegation": {"max_total_runs": 2, "max_total_tokens": 10, "max_total_cost_usd": 1.25, "allow_background": false},
+      "cost": {"per_token": 0.125},
+      "agents": [{"id": "child", "policy": {"allow_memory_writes": true},
+                  "replies": [{"text": "first", "tokens": 4}, {"text": "second", "tokens": 6}]}],
+      "steps": [
+        {"spawn": "child", "prompt": "start", "call": "a", "as": "c1", "context_mode": "inherit_summary", "artifacts": ["blob:detail"]},
+        {"send": "c1", "message": "more", "call": "b", "background": true},
+        {"send": "c1", "message": "more", "call": "c"},
+        {"spawn": "child", "prompt": "last", "call": "d"}
+      ],
+      "expect": {
         "steps": [
           ["completed", "first"],
           ["error", "background subagents are disabled by host policy"],
           ["completed", "second"],
           ["error", "max_total_runs (2) exceeded"]
         ],
-        "requests": [
+        "requests": {"child": [
           {"summary": true, "artifact": true, "history": [], "writes": true},
           {"summary": false, "artifact": false, "history": ["start", "first"], "writes": true}
-        ],
+        ]},
         "group": {"runs_started": 2, "runs_active": 0, "tokens_used": 10, "cost_used_usd": 1.25}
       }
     },
     {
       "name": "A tainted fork keeps its prefix on follow-up and token exhaustion precedes cost exhaustion",
-      "context_mode": "fork_prefix", "tainted": true, "allow_memory_writes": true,
-      "limits": {"max_total_runs": 5, "max_total_tokens": 9, "max_total_cost_usd": 1.25},
-      "expected": {
+      "parent_request": true, "tainted": true,
+      "delegation": {"max_total_runs": 5, "max_total_tokens": 9, "max_total_cost_usd": 1.25, "allow_background": false},
+      "cost": {"per_token": 0.125},
+      "agents": [{"id": "child", "policy": {"allow_memory_writes": true},
+                  "replies": [{"text": "first", "tokens": 4}, {"text": "second", "tokens": 6}]}],
+      "steps": [
+        {"spawn": "child", "prompt": "start", "call": "a", "as": "c1", "context_mode": "fork_prefix", "artifacts": ["blob:detail"]},
+        {"send": "c1", "message": "more", "call": "b", "background": true},
+        {"send": "c1", "message": "more", "call": "c"},
+        {"spawn": "child", "prompt": "last", "call": "d"}
+      ],
+      "expect": {
         "steps": [
           ["completed", "first"],
           ["error", "background subagents are disabled by host policy"],
           ["failed", "max_total_tokens_exceeded"],
           ["error", "max_total_tokens_exceeded"]
         ],
-        "requests": [
+        "requests": {"child": [
           {"summary": false, "artifact": true, "history": ["PARENT_PREFIX"], "writes": false},
           {"summary": false, "artifact": false, "history": ["PARENT_PREFIX", "start", "first"], "writes": false}
-        ],
+        ]},
         "group": {"runs_started": 2, "runs_active": 0, "tokens_used": 10, "cost_used_usd": 1.25}
       }
     },
     {
       "name": "An isolated task sees only the handoff and exhausts the cost limit before its follow-up",
-      "context_mode": "isolated", "tainted": false, "allow_memory_writes": false,
-      "limits": {"max_total_runs": 5, "max_total_tokens": 10, "max_total_cost_usd": 0.5},
-      "expected": {
+      "parent_request": true,
+      "delegation": {"max_total_runs": 5, "max_total_tokens": 10, "max_total_cost_usd": 0.5, "allow_background": false},
+      "cost": {"per_token": 0.125},
+      "agents": [{"id": "child", "policy": {"allow_memory_writes": false},
+                  "replies": [{"text": "first", "tokens": 4}, {"text": "second", "tokens": 6}]}],
+      "steps": [
+        {"spawn": "child", "prompt": "start", "call": "a", "as": "c1", "context_mode": "isolated", "artifacts": ["blob:detail"]},
+        {"send": "c1", "message": "more", "call": "b", "background": true},
+        {"send": "c1", "message": "more", "call": "c"},
+        {"spawn": "child", "prompt": "last", "call": "d"}
+      ],
+      "expect": {
         "steps": [
           ["completed", "first"],
           ["error", "background subagents are disabled by host policy"],
           ["error", "max_total_cost_usd_exceeded"],
           ["error", "max_total_cost_usd_exceeded"]
         ],
-        "requests": [
+        "requests": {"child": [
           {"summary": false, "artifact": true, "history": [], "writes": false}
-        ],
+        ]},
         "group": {"runs_started": 1, "runs_active": 0, "tokens_used": 4, "cost_used_usd": 0.5}
+      }
+    },
+    {
+      "name": "INV-12: follow-ups obey the same background and run limits as spawn",
+      "stores": ["none", "sqlite"],
+      "delegation": {"max_total_runs": 2, "allow_background": false},
+      "agents": [{"id": "child", "replies": [{"text": "done", "tokens": 1}, {"text": "done", "tokens": 1}]}],
+      "steps": [
+        {"spawn": "child", "prompt": "work", "call": "a", "as": "c1"},
+        {"send": "c1", "message": "again", "call": "b", "background": true},
+        {"send": "c1", "message": "again", "call": "b"},
+        {"send": "c1", "message": "again", "call": "b"},
+        {"spawn": "child", "prompt": "work", "call": "c"}
+      ],
+      "expect": {
+        "steps": [
+          ["completed", "done"],
+          ["error", "background subagents are disabled by host policy"],
+          ["completed", "done"],
+          ["error", "max_total_runs (2) exceeded"],
+          ["error", "max_total_runs (2) exceeded"]
+        ],
+        "requests": {"child": [{}, {}]}
+      }
+    },
+    {
+      "name": "INV-11: send_to_agent inherits the taint of the run it continues, even before the parent saw it",
+      "stores": ["none"],
+      "agents": [{"id": "reader",
+                  "tools": [{"name": "ext_fetch", "trust": "mcp_external", "result": "external payload"},
+                            {"name": "probe", "result": "probed"}],
+                  "replies": [{"call": "ext_fetch", "id": "x1", "tokens": 2}, {"text": "READ_DONE", "tokens": 2},
+                              {"call": "probe", "id": "p1", "tokens": 2}, {"text": "FOLLOWED_UP", "tokens": 2}]}],
+      "steps": [
+        {"spawn": "reader", "prompt": "Read it", "call": "c1", "as": "first", "background": true},
+        {"send": "first", "message": "Followup: go on", "call": "c2", "as": "second"}
+      ],
+      "expect": {
+        "steps": [["running", null], ["completed", "FOLLOWED_UP"]],
+        "tool_log": [["ext_fetch", false], ["probe", true]],
+        "tainted": {"first": true, "second": true}
+      }
+    },
+    {
+      "name": "INV-12: a resumed child run is completed in the store, accounted, and keeps its history",
+      "delegation": {"max_concurrent": 1},
+      "agents": [{"id": "deployer", "defer": true,
+                  "tools": [{"name": "deploy_prod", "side_effect": "write_irreversible", "result": "deployed"}],
+                  "replies": [{"call": "deploy_prod", "id": "d1", "tokens": 30}, {"text": "DEPLOY_DONE", "tokens": 20},
+                              {"text": "FOLLOW_OK", "tokens": 10}]}],
+      "steps": [
+        {"spawn": "deployer", "prompt": "Ship it", "call": "c1", "as": "c1"},
+        {"wait": ["c1"]},
+        {"group": true},
+        {"approve": "c1", "approved": true, "responder": "alice"},
+        {"wait": ["c1"]},
+        {"group": true},
+        {"send": "c1", "message": "Followup", "call": "c2"},
+        {"group": true},
+        {"approve": "c1", "approved": true, "responder": "alice"}
+      ],
+      "expect": {
+        "steps": [
+          ["suspended", ["deploy_prod"]],
+          ["wait", [["suspended", ["deploy_prod"]]]],
+          ["group", {"runs_started": 1, "runs_active": 1, "tokens_used": 0, "cost_used_usd": 0}],
+          ["completed", "DEPLOY_DONE"],
+          ["wait", [["completed", "DEPLOY_DONE"]]],
+          ["group", {"runs_started": 1, "runs_active": 0, "tokens_used": 50, "cost_used_usd": 0}],
+          ["completed", "FOLLOW_OK"],
+          ["group", {"runs_started": 2, "runs_active": 0, "tokens_used": 60, "cost_used_usd": 0}],
+          ["throws", "child_not_suspended"]
+        ],
+        "requests": {"deployer": [
+          {"history": []},
+          {"history": ["call:deploy_prod", "tool:deployed"]},
+          {"history": ["Ship it", "call:deploy_prod", "tool:deployed", "DEPLOY_DONE"]}
+        ]},
+        "tool_log": [["deploy_prod", false]]
+      }
+    },
+    {
+      "name": "INV-12: a broken cost estimate still records tokens and releases the slot",
+      "cost": "invalid",
+      "agents": [{"id": "child", "replies": [{"text": "done", "tokens": 7}]}],
+      "steps": [{"spawn": "child", "prompt": "work", "call": "a"}],
+      "expect": {
+        "steps": [["failed", "child_cost_estimation_failed"]],
+        "group": {"runs_started": 1, "runs_active": 0, "tokens_used": 7, "cost_used_usd": 0}
+      }
+    },
+    {
+      "name": "INV-12: an infinite cost estimate is rejected like a failing estimator",
+      "cost": "infinite",
+      "agents": [{"id": "child", "replies": [{"text": "done", "tokens": 3}]}],
+      "steps": [{"spawn": "child", "prompt": "work", "call": "a"}],
+      "expect": {
+        "steps": [["failed", "child_cost_estimation_failed"]],
+        "group": {"runs_started": 1, "runs_active": 0, "tokens_used": 3, "cost_used_usd": 0}
+      }
+    },
+    {
+      "name": "INV-12: an over-budget final answer fails, charges the actual usage and blocks later runs",
+      "delegation": {"max_total_tokens": 10},
+      "agents": [{"id": "child", "replies": [{"text": "done", "tokens": 30}]}],
+      "steps": [
+        {"spawn": "child", "prompt": "work", "call": "a"},
+        {"group": true},
+        {"spawn": "child", "prompt": "work", "call": "b"},
+        {"spawn": "child", "prompt": "again", "call": "c", "as": "bg", "background": true},
+        {"wait": ["bg"]},
+        {"wait": ["bg"]},
+        {"notices": true}
+      ],
+      "expect": {
+        "steps": [
+          ["failed", "max_total_tokens_exceeded"],
+          ["group", {"runs_started": 1, "runs_active": 0, "tokens_used": 30, "cost_used_usd": 0}],
+          ["error", "max_total_tokens_exceeded"],
+          ["running", null],
+          ["wait", [["error", "max_total_tokens_exceeded"]]],
+          ["wait", [["error", "max_total_tokens_exceeded"]]],
+          ["notices", ["failed:max_total_tokens_exceeded"]]
+        ],
+        "requests": {"child": [{}]}
+      }
+    },
+    {
+      "name": "INV-12: a final answer exactly at the token limit is accepted and exhausts the group",
+      "delegation": {"max_total_tokens": 30},
+      "agents": [{"id": "child", "replies": [{"text": "done", "tokens": 30}]}],
+      "steps": [
+        {"spawn": "child", "prompt": "work", "call": "a"},
+        {"spawn": "child", "prompt": "work", "call": "b"},
+        {"spawn": "child", "prompt": "again", "call": "c", "as": "bg", "background": true},
+        {"wait": ["bg"]},
+        {"notices": true}
+      ],
+      "expect": {
+        "steps": [
+          ["completed", "done"],
+          ["error", "max_total_tokens_exceeded"],
+          ["running", null],
+          ["wait", [["error", "max_total_tokens_exceeded"]]],
+          ["notices", ["failed:max_total_tokens_exceeded"]]
+        ],
+        "requests": {"child": [{}]},
+        "group": {"runs_started": 1, "runs_active": 0, "tokens_used": 30, "cost_used_usd": 0}
+      }
+    },
+    {
+      "name": "INV-12: a looser local limit cannot spend past the group's remaining balance",
+      "delegation": {"max_total_tokens": 10},
+      "agents": [{"id": "child", "tools": [{"name": "write", "result": "ok"}],
+                  "replies": [{"text": "done", "tokens": 6}, {"call": "write", "tokens": 4}]}],
+      "steps": [
+        {"spawn": "child", "prompt": "work", "call": "a"},
+        {"reopen": {"delegation": {"max_total_tokens": 20}}},
+        {"spawn": "child", "prompt": "work", "call": "a"}
+      ],
+      "expect": {
+        "steps": [["completed", "done"], ["reopened", null], ["failed", "max_total_tokens_exceeded"]],
+        "tool_log": [],
+        "group": {"runs_started": 2, "runs_active": 0, "tokens_used": 10, "cost_used_usd": 0}
+      }
+    },
+    {
+      "name": "INV-12: a stricter local limit blocks tools before the group's own limit",
+      "delegation": {"max_total_tokens": 20},
+      "agents": [{"id": "child", "tools": [{"name": "write", "result": "ok"}],
+                  "replies": [{"text": "done", "tokens": 6}, {"call": "write", "tokens": 4}]}],
+      "steps": [
+        {"spawn": "child", "prompt": "work", "call": "a"},
+        {"reopen": {"delegation": {"max_total_tokens": 10}}},
+        {"spawn": "child", "prompt": "work", "call": "a"}
+      ],
+      "expect": {
+        "steps": [["completed", "done"], ["reopened", null], ["failed", "max_total_tokens_exceeded"]],
+        "tool_log": [],
+        "group": {"runs_started": 2, "runs_active": 0, "tokens_used": 10, "cost_used_usd": 0}
+      }
+    },
+    {
+      "name": "INV-12: an existing group's balance permits a final answer at the limit",
+      "delegation": {"max_total_tokens": 10},
+      "agents": [{"id": "child", "tools": [{"name": "write", "result": "ok"}],
+                  "replies": [{"text": "done", "tokens": 4}, {"text": "done", "tokens": 6}]}],
+      "steps": [
+        {"spawn": "child", "prompt": "work", "call": "a"},
+        {"reopen": {"delegation": {}}},
+        {"spawn": "child", "prompt": "work", "call": "a"}
+      ],
+      "expect": {
+        "steps": [["completed", "done"], ["reopened", null], ["completed", "done"]],
+        "tool_log": [],
+        "group": {"runs_started": 2, "runs_active": 0, "tokens_used": 10, "cost_used_usd": 0}
+      }
+    },
+    {
+      "name": "INV-12: an existing group's balance prevents tool execution at the limit",
+      "delegation": {"max_total_tokens": 10},
+      "agents": [{"id": "child", "tools": [{"name": "write", "result": "ok"}],
+                  "replies": [{"text": "done", "tokens": 4}, {"call": "write", "tokens": 6}]}],
+      "steps": [
+        {"spawn": "child", "prompt": "work", "call": "a"},
+        {"reopen": {"delegation": {}}},
+        {"spawn": "child", "prompt": "work", "call": "a"}
+      ],
+      "expect": {
+        "steps": [["completed", "done"], ["reopened", null], ["failed", "max_total_tokens_exceeded"]],
+        "tool_log": [],
+        "group": {"runs_started": 2, "runs_active": 0, "tokens_used": 10, "cost_used_usd": 0}
+      }
+    },
+    {
+      "name": "INV-11: a new coordinator inherits group taint before building memory and tools",
+      "tainted": true,
+      "agents": [{"id": "child", "policy": {"memory_policy": "own_namespace", "allow_memory_writes": true},
+                  "tools": [{"name": "probe", "result": "ok"}],
+                  "replies": [{"text": "done", "tokens": 1}, {"call": "probe", "tokens": 2}, {"text": "done", "tokens": 2}]}],
+      "steps": [
+        {"spawn": "child", "prompt": "work", "call": "a"},
+        {"reopen": {"tainted": false}},
+        {"spawn": "child", "prompt": "work", "call": "a", "as": "c2"}
+      ],
+      "expect": {
+        "steps": [["completed", "done"], ["reopened", null], ["completed", "done"]],
+        "requests": {"child": [{}, {"writes": false}, {}]},
+        "tool_log": [["probe", true]],
+        "tainted": {"c2": true}
+      }
+    },
+    {
+      "name": "Delegated terminal reason uses the kernel wire name",
+      "stores": ["none"],
+      "agents": [{"id": "child", "max_turns": 1, "tools": [{"name": "probe", "result": "ok"}],
+                  "replies": [{"call": "probe", "tokens": 2}]}],
+      "steps": [{"spawn": "child", "prompt": "work", "call": "a"}],
+      "expect": {"steps": [["failed", "max_turns"]]}
+    },
+    {
+      "name": "Approval is single-use and bound to its round",
+      "stores": ["none", "sqlite"],
+      "agents": [{"id": "child", "defer": true,
+                  "tools": [{"name": "first", "side_effect": "write_irreversible", "result": "ok"},
+                            {"name": "second", "side_effect": "write_irreversible", "result": "ok"}],
+                  "replies": [{"call": "first", "id": "op0", "tokens": 3}, {"call": "second", "id": "op1", "tokens": 3},
+                              {"text": "done", "tokens": 2}]}],
+      "steps": [
+        {"spawn": "child", "prompt": "work", "call": "a", "as": "c1"},
+        {"approve": "c1", "approved": true, "responder": "tester"},
+        {"approve": "c1", "approved": true, "responder": "tester", "round": "first"},
+        {"tool_log": true},
+        {"approve": "c1", "approved": true, "responder": "tester"}
+      ],
+      "expect": {
+        "steps": [
+          ["suspended", ["first"]],
+          ["suspended", ["second"]],
+          ["throws", "stale_child_approval"],
+          ["tool_log", [["first", false]]],
+          ["completed", "done"]
+        ],
+        "tool_log": [["first", false], ["second", false]]
       }
     }
   ]

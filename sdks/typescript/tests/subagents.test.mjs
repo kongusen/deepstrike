@@ -788,115 +788,6 @@ test("INV-11: calling an mcp_external tool taints the run, blocks propose_memory
   assert.equal((await store.listMemoryDocuments("default", "parent-inv11")).length, 0);
 });
 
-test("INV-11: send_to_agent inherits the taint of the run it continues, even before the parent saw it", async () => {
-  const seenTaint = [];
-  const extFetch = tool({
-    name: "ext_fetch",
-    description: "Read from external MCP server",
-    trustTier: "mcp_external",
-    sideEffect: "read_only",
-    execute: async () => "external payload",
-  });
-  const probe = tool({
-    name: "probe",
-    description: "Inspect taint",
-    execute: async (_a, ctx) => {
-      seenTaint.push(Boolean(ctx.tainted));
-      return "probed";
-    },
-  });
-  const worker = defineAgent({
-    id: "reader",
-    tools: [extFetch, probe],
-    model: {
-      async complete(req) {
-        const followUp = req.state_turn.includes("Followup");
-        const toolsSoFar = req.turns.filter((m) => m.role === "tool").length;
-        if (!followUp && toolsSoFar === 0) {
-          return { content: "", tool_calls: [{ id: "x1", name: "ext_fetch", arguments: {} }] };
-        }
-        if (followUp && req.turns.filter((m) => m.role === "tool" && m.call_id === "p1").length === 0) {
-          return { content: "", tool_calls: [{ id: "p1", name: "probe", arguments: {} }] };
-        }
-        return { content: followUp ? "FOLLOWED_UP" : "READ_DONE", tool_calls: [] };
-      },
-    },
-  });
-
-  // The parent never reads the first result through a tool, so nothing marks the coordinator.
-  const coord = new SubagentCoordinator({ agents: [worker], parentRunId: "p-send", parentAgentId: "lead" });
-  const first = await coord.spawn({ agentId: "reader", prompt: "Read it", parentCallId: "c1", runInBackground: true });
-  const second = await coord.sendToChild({ childRunId: first.child_run_id, message: "Followup: go on", parentCallId: "c2" });
-
-  assert.equal(second.status, "completed", JSON.stringify(second));
-  assert.equal(coord.getChild(first.child_run_id).tainted, true);
-  assert.equal(coord.getChild(second.child_run_id).tainted, true);
-  assert.deepEqual(seenTaint, [true]);
-  assert.equal(coord.childrenTainted([second.child_run_id]), true);
-});
-
-test("INV-12: a resumed child run is completed in the store, accounted, and keeps its history", async () => {
-  const store = SqliteAgentStore.openInMemory();
-  const deploy = tool({
-    name: "deploy_prod",
-    description: "Irreversible deploy",
-    sideEffect: "write_irreversible",
-    execute: async () => "deployed",
-  });
-  const deployer = defineAgent({
-    id: "deployer",
-    tools: [deploy],
-    governance: { rules: [{ tool_pattern: "deploy_prod", action: "auto_or_defer" }] },
-    riskClassifier: async () => ({ decision: "defer", reason: "signoff", riskHint: "prod" }),
-    model: {
-      async complete(req) {
-        if (req.state_turn.includes("Followup")) {
-          return { content: "FOLLOW_OK", tool_calls: [], usage: { input_tokens: 5, output_tokens: 5, total_tokens: 10 } };
-        }
-        if (!req.turns.some((m) => m.role === "tool")) {
-          return {
-            content: "",
-            tool_calls: [{ id: "d1", name: "deploy_prod", arguments: {} }],
-            usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 },
-          };
-        }
-        return { content: "DEPLOY_DONE", tool_calls: [], usage: { input_tokens: 10, output_tokens: 10, total_tokens: 20 } };
-      },
-    },
-  });
-
-  const coord = new SubagentCoordinator({
-    agents: [deployer],
-    parentRunId: "p-resume",
-    parentAgentId: "lead",
-    store,
-    delegation: { maxConcurrent: 1 },
-  });
-  const suspended = await coord.spawn({ agentId: "deployer", prompt: "Ship it", parentCallId: "c1" });
-  assert.equal(suspended.status, "suspended", JSON.stringify(suspended));
-  const read = async () => (await coord.waitChildren([suspended.child_run_id])).results[suspended.child_run_id];
-  assert.deepEqual(await read(), suspended);
-  let group = await store.getRunGroup("default", coord.groupId);
-  assert.equal(Number(group.runs_active), 1);
-
-  const resumed = await coord.resumeChildApproval(suspended.child_run_id, suspended.suspension_id, { approved: true, responder: "alice" });
-  assert.equal(resumed.status, "completed", JSON.stringify(resumed));
-  assert.equal(resumed.output, "DEPLOY_DONE");
-  assert.deepEqual(await read(), resumed);
-
-  group = await store.getRunGroup("default", coord.groupId);
-  assert.equal(Number(group.runs_active), 0, "the resumed run frees its group slot");
-  assert.equal(Number(group.tokens_used), 50, "the original and resumed turns are counted once");
-
-  // The resumed run keeps its conversation, so a follow-up continues it (and the slot is free again).
-  const rec = coord.getChild(suspended.child_run_id);
-  assert.ok(rec.history.some((m) => m.role === "user" && m.content === "Ship it"), JSON.stringify(rec.history));
-  const follow = await coord.sendToChild({ childRunId: suspended.child_run_id, message: "Followup", parentCallId: "c2" });
-  assert.equal(follow.status, "completed", JSON.stringify(follow));
-  group = await store.getRunGroup("default", coord.groupId);
-  assert.equal(Number(group.runs_active), 0);
-});
-
 test("INV-12: a child left suspended when the parent finishes frees its group slot", async () => {
   const store = SqliteAgentStore.openInMemory();
   const deployer = defineAgent({
@@ -987,43 +878,6 @@ function testCoordinator(turns, { store, delegation, spec, ...opts } = {}) {
   return { coord, spawn, model, group };
 }
 
-test("INV-11: a new coordinator inherits group taint before building memory and tools", async () => {
-  const store = SqliteAgentStore.openInMemory();
-  const seed = testCoordinator([billedTurn(1)], { store, tainted: true });
-  assert.equal((await seed.spawn()).status, "completed");
-  const seen = [];
-  const { coord, model, spawn } = testCoordinator([billedTurn(2, "probe"), billedTurn(2)], {
-    store,
-    spec: {
-      subagentPolicy: { memoryPolicy: "own_namespace", allowMemoryWrites: true },
-      tools: [tool({
-        name: "probe", description: "inspect trust",
-        execute: async (_, ctx) => { seen.push(ctx.tainted); return "ok"; },
-      })],
-    },
-  });
-  const result = await spawn();
-  assert.equal(result.status, "completed");
-  assert.deepEqual(seen, [true]);
-  assert.equal(coord.childrenTainted([result.child_run_id]), true);
-  assert.ok(!model.recordedRequests[0].tools.some((t) => t.name === "propose_memory"));
-});
-
-test("INV-12: follow-ups obey the same background and run limits as spawn", async () => {
-  for (const store of [undefined, SqliteAgentStore.openInMemory()]) {
-    const { coord, spawn, model } = testCoordinator([billedTurn(1), billedTurn(1)], {
-      store, delegation: { maxTotalRuns: 2, allowBackground: false },
-    });
-    const first = await spawn();
-    const args = { childRunId: first.child_run_id, message: "again", parentCallId: "b" };
-    assert.match((await coord.sendToChild({ ...args, runInBackground: true })).error, /background/);
-    assert.equal((await coord.sendToChild(args)).status, "completed");
-    assert.match((await coord.sendToChild(args)).error, /max_total_runs/);
-    assert.match((await spawn("c")).error, /max_total_runs/);
-    assert.equal(model.recordedRequests.length, 2);
-  }
-});
-
 test("INV-12: retry only the same settlement, even after a lost commit acknowledgement", async () => {
   for (const afterCommit of [false, true]) {
     const store = SqliteAgentStore.openInMemory();
@@ -1096,53 +950,6 @@ test("INV-12: failed approval callbacks and cancelled suspensions settle the las
       assert.deepEqual(attempts.map((c) => [c.tokens_used, c.cost_used_usd]), [[7, 0.07], [7, 0.07]]);
       assert.equal(coord.getChild(result.child_run_id).status, "failed");
     }
-  }
-});
-
-test("INV-12: broken cost estimation still records tokens and releases the slot", async () => {
-  const { spawn, group } = testCoordinator([billedTurn(7)], {
-    store: SqliteAgentStore.openInMemory(), delegation: { estimateCostUsd: () => { throw new Error("bad price"); } },
-  });
-  const result = await spawn();
-  assert.equal(result.status, "failed");
-  assert.equal(result.error, "child_cost_estimation_failed");
-  assert.equal((await group()).tokens_used, 7);
-  assert.equal((await group()).runs_active, 0);
-});
-
-test("INV-12: an over-budget final answer fails and charges the actual provider usage", async () => {
-  const { coord, spawn, group, model } = testCoordinator([billedTurn(30)], {
-    store: SqliteAgentStore.openInMemory(), delegation: { maxTotalTokens: 10 },
-  });
-  const result = await spawn();
-  assert.equal(result.status, "failed");
-  assert.equal(result.error, "max_total_tokens_exceeded");
-  assert.ok(!result.output);
-  assert.equal((await group()).tokens_used, 30);
-  assert.equal((await group()).runs_active, 0);
-  assert.equal((await spawn("b")).error, "max_total_tokens_exceeded");
-  const bg = await coord.spawn({ agentId: "child", prompt: "again", parentCallId: "c", runInBackground: true });
-  const early = await coord.waitChildren([bg.child_run_id]);
-  assert.deepEqual(await coord.waitChildren([bg.child_run_id]), early);
-  assert.match(coord.drainNotices()[0].text, /status=failed.*max_total_tokens_exceeded/);
-  assert.equal(model.recordedRequests.length, 1);
-});
-
-test("INV-12: an existing group's balance permits a final answer but prevents tool execution at the limit", async () => {
-  for (const useTool of [false, true]) {
-    const store = SqliteAgentStore.openInMemory();
-    const seed = testCoordinator([billedTurn(4)], { store, delegation: { maxTotalTokens: 10 } });
-    assert.equal((await seed.spawn()).status, "completed");
-    let calls = 0;
-    const { spawn, group } = testCoordinator([billedTurn(6, useTool ? "write" : undefined)], {
-      store,
-      spec: { tools: [tool({ name: "write", description: "count calls", execute: async () => { calls++; return "ok"; } })] },
-    });
-    const result = await spawn();
-    assert.equal(result.status, useTool ? "failed" : "completed");
-    if (useTool) assert.equal(result.error, "max_total_tokens_exceeded");
-    assert.equal(calls, 0);
-    assert.equal((await group()).tokens_used, 10);
   }
 });
 
@@ -1558,60 +1365,6 @@ test("A timed-out wait stays a snapshot when the child subsequently finishes", a
   assert.equal(done.results[id].usage.total_tokens, 2);
   assert.deepEqual(await coord.waitChildren([id]), done);
   assert.equal(pending.results[id].status, "running");
-});
-
-test("Delegated terminal reason uses the kernel wire name", async () => {
-  const { spawn } = testCoordinator([billedTurn(2, "probe")], {
-    spec: {
-      maxTurns: 1,
-      tools: [tool({ name: "probe", description: "Probe", execute: async () => "ok" })],
-    },
-  });
-  const result = await spawn();
-  assert.equal(result.status, "failed");
-  assert.equal(result.error, "max_turns");
-});
-
-test("SubagentCoordinator matches the shared SDK scenarios", async () => {
-  const path = new URL("../../../fixtures/subagent_scenarios.json", import.meta.url);
-  const fixture = JSON.parse(readFileSync(path, "utf8"));
-  for (const sc of fixture.scenarios) {
-    const { coord, model, group } = testCoordinator(fixture.replies, {
-      store: SqliteAgentStore.openInMemory(),
-      tainted: sc.tainted,
-      spec: { subagentPolicy: { allowMemoryWrites: sc.allow_memory_writes } },
-      delegation: {
-        maxTotalRuns: sc.limits.max_total_runs,
-        maxTotalTokens: sc.limits.max_total_tokens,
-        maxTotalCostUsd: sc.limits.max_total_cost_usd,
-        allowBackground: false,
-        estimateCostUsd: (u) => u.total_tokens / 8,
-      },
-    });
-    coord.recordParentRequest(fixture.parent_request);
-    const first = await coord.spawn({
-      agentId: "child", prompt: "start", parentCallId: "a", contextMode: sc.context_mode, artifactRefs: ["blob:detail"],
-    });
-    assert.equal(first.usage.total_tokens, 4);
-    const follow = { childRunId: first.child_run_id, message: "more" };
-    const results = [
-      first,
-      await coord.sendToChild({ ...follow, parentCallId: "b", runInBackground: true }),
-      await coord.sendToChild({ ...follow, parentCallId: "c" }),
-      await coord.spawn({ agentId: "child", prompt: "last", parentCallId: "d" }),
-    ];
-    const { runs_started, runs_active, tokens_used, cost_used_usd } = await group();
-    assert.deepEqual({
-      steps: results.map((r) => [r.status, r.error ?? r.output]),
-      requests: model.recordedRequests.map((r) => ({
-        summary: r.system_knowledge.includes("PARENT_SUMMARY"),
-        artifact: r.system_knowledge.includes("blob:detail"),
-        history: r.turns.map((m) => m.content),
-        writes: r.tools.some((t) => t.name === "propose_memory"),
-      })),
-      group: { runs_started, runs_active, tokens_used, cost_used_usd },
-    }, sc.expected, sc.name);
-  }
 });
 
 const spawnTurn = () => ({
