@@ -519,7 +519,8 @@ impl KernelTaintSync {
 }
 
 pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutcome, SdkError> {
-    drive_run_with_cleanup(ctx, mode, &mut None, DriveScope::default()).await
+    let out = drive_run_with_cleanup(ctx, mode, &mut None, DriveScope::default()).await;
+    crate::archive::finish(ctx, out)
 }
 
 /// Private Store authority. A child can write only under its own owner id,
@@ -572,10 +573,25 @@ type EffectFuture<'a> =
 /// Other hosts use the public driver without a cleanup hook.
 pub(crate) async fn drive_run_with_cleanup(
     ctx: &DriveRunContext,
-    mode: DriveMode,
+    mut mode: DriveMode,
     cleanup: &mut Option<RunCleanup<'_>>,
     scope: DriveScope<'_>,
 ) -> Result<RunOutcome, SdkError> {
+    let archive = crate::archive::Archive::for_context(ctx);
+    let metadata = match &mut mode {
+        DriveMode::Start(config) => &mut config.host_metadata,
+        DriveMode::Checkpoint(snapshot) | DriveMode::Resume { snapshot, .. } => {
+            &mut snapshot.config.host_metadata
+        }
+    };
+    crate::archive::check_archive(metadata.as_ref(), archive.is_some())?;
+    if archive.is_some() {
+        metadata
+            .get_or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| SdkError::Other("invalid host_metadata".into()))?
+            .insert("decision_archive".into(), Value::Bool(true));
+    }
     let live_tainted = ctx
         .taint_cell
         .clone()
@@ -613,6 +629,28 @@ pub(crate) async fn drive_run_with_cleanup(
             RunKernel::start(cfg, (ctx.now_fn)())?
         }
         DriveMode::Resume { snapshot, input } => {
+            let resolved = if let Some(log) = &archive
+                && let Some(spec) = snapshot
+                    .turn_settlement
+                    .as_ref()
+                    .and_then(|s| s.active_suspension.as_ref())
+                && let KernelInput::SuspensionResolved {
+                    suspension_id,
+                    resolution,
+                } = &input
+            {
+                Some((
+                    log,
+                    if matches!(spec.kind, SuspensionKind::Approval { .. }) {
+                        "approval"
+                    } else {
+                        "tool_resolution"
+                    },
+                    json!({"suspension_id":suspension_id,"kind":spec.kind,"resolution":resolution}),
+                ))
+            } else {
+                None
+            };
             // The kernel snapshot records taint (INV-11), so a resume needs no store.
             if snapshot.context.tainted {
                 live_tainted.store(true, Ordering::SeqCst);
@@ -621,6 +659,11 @@ pub(crate) async fn drive_run_with_cleanup(
             restore_taint(ctx, &input, &live_tainted)?;
             taint_sync.sync(&mut k, &live_tainted, (ctx.now_fn)())?;
             let s = taint_sync.merge(k.step(input, (ctx.now_fn)())?);
+            // A rejected suspension resolution must never become replay evidence.
+            if let Some((log, kind, data)) = resolved {
+                ensure_lease_held(ctx)?;
+                log.append(kind, data)?;
+            }
             (k, s)
         }
         DriveMode::Checkpoint(mut snapshot) => {
@@ -661,6 +704,9 @@ pub(crate) async fn drive_run_with_cleanup(
     );
 
     loop {
+        if let Some(coordinator) = scope.coordinator {
+            coordinator.check_archive()?;
+        }
         ensure_lease_held(ctx)?;
         emit_observations(ctx, &step.observations)?;
 
@@ -906,7 +952,11 @@ pub(crate) async fn drive_run_with_cleanup(
                     } else {
                         None
                     };
-                    if attempt.is_some() || recorder.is_some() || replayed.is_some() {
+                    if attempt.is_some()
+                        || recorder.is_some()
+                        || archive.is_some()
+                        || replayed.is_some()
+                    {
                         captured = Some((binding, req.clone()));
                     }
                     let blob_store = ctx.blob_store.clone();
@@ -1240,6 +1290,9 @@ pub(crate) async fn drive_run_with_cleanup(
                 continue;
             }
         };
+        if let Some(coordinator) = scope.coordinator {
+            coordinator.check_archive()?;
+        }
         ensure_lease_held(ctx)?;
 
         if let [KernelInput::ProviderTurn { effect_id, turn }] = next_inputs.as_mut_slice() {
@@ -1271,9 +1324,16 @@ pub(crate) async fn drive_run_with_cleanup(
                 *turn = receipt.response.clone();
                 let digest = receipt.digest.clone();
                 previous = Some(digest.clone());
-                if let Some(record) = recorder {
-                    record(&model::Decision { request, receipt })?;
-                    ensure_lease_held(ctx)?;
+                if recorder.is_some() || archive.is_some() {
+                    let decision = model::Decision { request, receipt };
+                    if let Some(log) = &archive {
+                        log.append("model", serde_json::to_value(&decision)?)?;
+                        ensure_lease_held(ctx)?;
+                    }
+                    if let Some(record) = recorder {
+                        record(&decision)?;
+                        ensure_lease_held(ctx)?;
+                    }
                 }
                 if was_replayed {
                     emit_event(
@@ -1307,6 +1367,17 @@ pub(crate) async fn drive_run_with_cleanup(
             }
         }
 
+        if let Some(log) = &archive {
+            for input in &next_inputs {
+                let kind = match input {
+                    KernelInput::ToolResults { .. } => "tool_results",
+                    KernelInput::ResourceResult { .. } => "resource_result",
+                    _ => continue,
+                };
+                log.append(kind, serde_json::to_value(input)?)?;
+                ensure_lease_held(ctx)?;
+            }
+        }
         if let Some(ref poller) = ctx.poll_control {
             for cmd in (poller)().await {
                 let ctrl_step = kernel.step(KernelInput::HostControl(cmd), (ctx.now_fn)())?;

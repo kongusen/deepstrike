@@ -52,6 +52,7 @@ from .providers import (
     RecoveryProvider,
     ReplayProvider,
     replay_model_decisions,
+    replay_stored_decisions,
 )
 from .security import (
     EgressCredentialBinding,
@@ -111,6 +112,7 @@ __all__ = [
     "RecoveryProvider",
     "ReplayProvider",
     "replay_model_decisions",
+    "replay_stored_decisions",
     "RunKernelHandle",
     "SqliteAgentStore",
     "ToolDef",

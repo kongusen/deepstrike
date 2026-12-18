@@ -18,6 +18,8 @@ import {
   type BeginToolEffectOutcome,
   type ChildRunAuthority,
   type ChildRunAuthorityCmd,
+  type DecisionEvent,
+  type DecisionTrace,
   type DelegationBinding,
   type GroupSlotOutcome,
   type ListChildRunsCmd,
@@ -40,6 +42,7 @@ import {
 } from "@deepstrike/sdk";
 import { PassthroughCodec, type StorageCodec } from "./codec.js";
 import { getPgInitSql } from "./migrations.js";
+import { appendEvent, readTrace } from "./decision_archive.js";
 import { invokeStore, type RpcCommand, type RpcReceipt } from "./rpc_dispatch.js";
 
 export interface PgQueryResult<R = Record<string, unknown>> {
@@ -1829,6 +1832,15 @@ export class PostgresAgentStore implements AgentStore {
       snapshot: JSON.parse(this.codec.decode(row.snapshot_blob as Buffer).toString("utf8")),
       saved_at_ms: num(row.updated_at),
     };
+  }
+
+  async appendDecision(event: DecisionEvent): Promise<void> {
+    const frozen: DecisionEvent = JSON.parse(JSON.stringify(event));
+    await this.withTx(client => appendEvent(client, this.codec, frozen));
+  }
+
+  async loadDecisionTrace(tenantId: string, agentId: string, runId: string): Promise<DecisionTrace | null> {
+    return readTrace(this.pool, this.codec, tenantId, agentId, runId);
   }
 
   // ── Irreversible tool effects ─────────────────────────────────────────────

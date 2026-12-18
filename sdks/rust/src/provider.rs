@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use ds_kernel::{
     Attachment, PreparedRequest, ProviderTurnResult, TokenUsage, ToolCall, TurnMessage,
 };
+use ds_runtime::AgentStore;
 use ds_runtime::model::{Attempt, Recovery, RecoveryMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -44,6 +45,10 @@ pub type DeltaSink = Arc<dyn Fn(ProviderDelta) + Send + Sync>;
 
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
+    /// Complete decision history is opt-in and can include sensitive prompts and results.
+    fn decision_store(&self) -> Option<Arc<dyn AgentStore>> {
+        None
+    }
     /// A host may explicitly opt in to retaining sensitive model I/O.
     fn decision_recorder(&self) -> Option<&DecisionRecorder> {
         None
@@ -116,7 +121,8 @@ pub type DecisionRecorder =
 /// The driver may deliver the same receipt after a crash. Key the sink by scope and verify its digest.
 pub struct RecordingProvider {
     provider: Arc<dyn LlmProvider>,
-    record: Box<DecisionRecorder>,
+    record: Option<Box<DecisionRecorder>>,
+    archive: Option<Arc<dyn AgentStore>>,
 }
 
 impl RecordingProvider {
@@ -126,15 +132,33 @@ impl RecordingProvider {
     ) -> Self {
         Self {
             provider,
-            record: Box::new(record),
+            record: Some(Box::new(record)),
+            archive: None,
+        }
+    }
+
+    /// Archive this agent's decisions and its direct child lifecycle events.
+    /// To include a child's own prompts and replies, wrap its provider separately.
+    pub fn persistent(provider: Arc<dyn LlmProvider>, store: Arc<dyn AgentStore>) -> Self {
+        Self {
+            provider,
+            record: None,
+            archive: Some(store),
         }
     }
 }
 
 #[async_trait]
 impl LlmProvider for RecordingProvider {
+    fn decision_store(&self) -> Option<Arc<dyn AgentStore>> {
+        self.archive
+            .clone()
+            .or_else(|| self.provider.decision_store())
+    }
     fn decision_recorder(&self) -> Option<&DecisionRecorder> {
-        Some(self.record.as_ref())
+        self.record
+            .as_deref()
+            .or_else(|| self.provider.decision_recorder())
     }
     fn model_id(&self) -> &str {
         self.provider.model_id()
@@ -215,6 +239,9 @@ impl RecoveryProvider {
 
 #[async_trait]
 impl LlmProvider for RecoveryProvider {
+    fn decision_store(&self) -> Option<Arc<dyn AgentStore>> {
+        self.provider.decision_store()
+    }
     fn decision_recorder(&self) -> Option<&DecisionRecorder> {
         self.provider.decision_recorder()
     }

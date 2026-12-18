@@ -3,6 +3,8 @@ import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type {
   AgentStore,
+  DecisionEvent,
+  DecisionTrace,
   BlobStore,
   ChildRunAuthority,
   ChildRunAuthorityCmd,
@@ -523,6 +525,10 @@ export class RemoteRpcAgentStore implements AgentStore {
   completeRun(cmd: Parameters<AgentStore["completeRun"]>[0]) { return this.rpc<void>("completeRun", cmd as unknown as Record<string, unknown>); }
   saveRunCheckpoint(cmd: SaveRunCheckpointCmd) { return this.rpc<void>("saveRunCheckpoint", cmd as unknown as Record<string, unknown>); }
   loadRunCheckpoint(tenantId: string, runId: string) { return this.rpc<RunCheckpoint | null>("loadRunCheckpoint", { tenantId, runId }); }
+  appendDecision(event: DecisionEvent) { return this.rpc<void>("appendDecision", structuredClone({ ...event })); }
+  loadDecisionTrace(tenantId: string, agentId: string, runId: string) {
+    return this.rpc<DecisionTrace | null>("loadDecisionTrace", { tenantId, agentId, runId });
+  }
   beginToolEffect(cmd: Parameters<AgentStore["beginToolEffect"]>[0]) { return this.rpc<ReturnType<AgentStore["beginToolEffect"]> extends Promise<infer R> ? R : never>("beginToolEffect", cmd as unknown as Record<string, unknown>); }
   beginBusinessEffect(cmd: Parameters<NonNullable<AgentStore["beginBusinessEffect"]>>[0]) {
     return this.rpc<Awaited<ReturnType<AgentStore["beginToolEffect"]>>>("beginBusinessEffect", cmd);

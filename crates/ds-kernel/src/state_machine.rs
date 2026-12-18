@@ -603,21 +603,25 @@ impl RunKernel {
     /// repeat one within a turn, or restart its numbering every turn. Ids that are already
     /// unique are kept, so the provider sees its own ids echoed back. Deterministic, so a
     /// replayed turn gets the same ids.
-    fn issue_call_ids(&mut self, turn: &mut ProviderTurnResult) {
+    pub fn issue_call_ids(
+        issued: &mut BTreeSet<String>,
+        turn_number: u32,
+        turn: &mut ProviderTurnResult,
+    ) {
         let mut rewritten = false;
         for (idx, call) in turn.tool_calls.iter_mut().enumerate() {
-            if call.id.trim().is_empty() || self.issued_call_ids.contains(&call.id) {
-                let base = format!("ds_t{}_{}", self.turn, idx);
+            if call.id.trim().is_empty() || issued.contains(&call.id) {
+                let base = format!("ds_t{turn_number}_{idx}");
                 let mut id = base.clone();
                 let mut n = 1;
-                while self.issued_call_ids.contains(&id) {
+                while issued.contains(&id) {
                     id = format!("{base}_{n}");
                     n += 1;
                 }
                 call.id = id;
                 rewritten = true;
             }
-            self.issued_call_ids.insert(call.id.clone());
+            issued.insert(call.id.clone());
         }
         // A provider envelope echoes the raw turn, ids included: replaying it would contradict
         // the ids the tool results now answer, so the turn is rendered from its calls instead.
@@ -647,7 +651,7 @@ impl RunKernel {
         self.pending_provider_effect = None;
         self.pending_provider_notices = None;
         self.replay_provider = false;
-        self.issue_call_ids(&mut turn);
+        Self::issue_call_ids(&mut self.issued_call_ids, self.turn, &mut turn);
 
         if let Some(usage) = turn.usage {
             self.budget_used.input_tokens = self

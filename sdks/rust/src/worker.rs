@@ -731,6 +731,16 @@ impl AlwaysOnWorker {
             .as_ref()
             .map(|c| &c.snapshot)
             .or_else(|| loaded.as_ref().map(|s| &s.snapshot));
+        let archive = crate::archive::Archive::new(
+            self.opts.provider.as_ref(),
+            tenant_id,
+            &self.opts.agent_id,
+            &run_id,
+        );
+        crate::archive::check_archive(
+            parent_snapshot.and_then(|s| s.config.host_metadata.as_ref()),
+            archive.is_some(),
+        )?;
         let lineage = parent_snapshot
             .and_then(|s| s.config.host_metadata.as_ref())
             .and_then(|m| m.get("delegation_lineage"));
@@ -777,6 +787,7 @@ impl AlwaysOnWorker {
                 },
                 Some(lease_guard.clone()),
                 Some(batch.lease.clone()),
+                archive,
             );
             if dispatch.is_none() {
                 all_tools.extend(create_subagent_tools(coord.clone()));
@@ -979,7 +990,7 @@ impl AlwaysOnWorker {
             lease_guard.check()?;
         }
         Ok(Some((
-            out?,
+            crate::archive::finish(&ctx, out)?,
             host_metadata,
             taint_cell.load(Ordering::SeqCst),
         )))

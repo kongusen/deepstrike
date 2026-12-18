@@ -178,6 +178,26 @@ pub trait AgentStore: Send + Sync {
         run_id: &str,
     ) -> Result<Option<RunCheckpoint>, RuntimeError>;
 
+    /// Opt-in archival of sensitive model I/O, retained after the run closes.
+    fn append_decision(
+        &self,
+        _event: crate::model_archive::DecisionEvent,
+    ) -> Result<(), RuntimeError> {
+        Err(RuntimeError::InvalidInput(
+            "store does not support decision archives".into(),
+        ))
+    }
+    fn load_decision_trace(
+        &self,
+        _tenant_id: &str,
+        _agent_id: &str,
+        _run_id: &str,
+    ) -> Result<Option<crate::model_archive::DecisionTrace>, RuntimeError> {
+        Err(RuntimeError::InvalidInput(
+            "store does not support decision archives".into(),
+        ))
+    }
+
     // ── Outbox (Start Quiet) ────────────────────────────────────────────────
     fn enqueue_outbox(&self, cmd: EnqueueOutboxCmd) -> Result<OutboxEnqueueResult, RuntimeError>;
     /// Claims this agent's due messages (status `sending` until the claim expires).

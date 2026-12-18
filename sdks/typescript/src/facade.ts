@@ -250,6 +250,7 @@ function coordinatedContext(
 
   if (spec.subagents?.length || hasDelegations(snapshot)) {
     coordinator = new SubagentCoordinator({
+      decisionStore: spec.model.decisionStore,
       agents: spec.subagents ?? [],
       persistByDefault: true,
       parentRunId: runId,

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypeVar
 
 from .attachments import child_runs_pending
-from .driver import ChildExecutionAction, DriveRunContext, drive_run
+from .driver import ChildExecutionAction, DecisionArchiveError, DriveRunContext, check_archive, drive_run
 from .native import AgentStore, BlobStore, host_plan_subagent, now_ms
 from .tools import ToolDef, ToolRegistry, tool
 
@@ -216,6 +216,7 @@ class SubagentCoordinator:
         depth: int = 0,
         tainted: bool = False,
         store: AgentStore | None = None,
+        decision_store: AgentStore | None = None,
         blob_store: BlobStore | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         parent_cancel_event: asyncio.Event | None = None,
@@ -234,6 +235,8 @@ class SubagentCoordinator:
         self.depth = depth
         self.tainted = bool(tainted)
         self._store = store
+        self._decision_store = decision_store
+        self._archive_failure: DecisionArchiveError | None = None
         self._blob_store = blob_store
         self._on_event = on_event
         self._parent_cancel_event = parent_cancel_event
@@ -470,6 +473,12 @@ class SubagentCoordinator:
                     raise RuntimeError(f"invalid_child_hierarchy: {rid}")
                 seen.add(rid)
                 spec = self._check_contract(agents.get(row["agent_id"]), row["request"], rid)
+                if suspension := row.get("suspension"):
+                    check_archive(spec.model, suspension["snapshot"])
+                elif getattr(spec.model, "decision_store", None) is None:
+                    checkpoint = await self._store.load_run_checkpoint(self.tenant_id, rid)
+                    if checkpoint:
+                        check_archive(spec.model, checkpoint["snapshot"])
                 pending.append((rid, {a.id: a for a in spec.subagents}))
         return direct
 
@@ -514,6 +523,42 @@ class SubagentCoordinator:
                     reason = self._unconfirmed_write(f"child_admission_unconfirmed: {record.run_id}: {err}")
                     raise _LostAuthority(reason) from err
             raise
+
+    def check_archive(self) -> None:
+        if self._archive_failure is not None:
+            raise self._archive_failure
+
+    async def _archive_child(
+        self, record: ChildRunRecord, terminal: dict[str, Any] | None = None,
+    ) -> None:
+        """Publish child lifecycle events to the parent's scope, never its model transcript."""
+        if self._decision_store is None:
+            return
+        self.check_archive()
+        self._check_lease()
+        data: dict[str, Any] = {"child_run_id": record.run_id, "agent_id": record.agent_id}
+        if terminal is None:
+            data["parent_call_id"] = record.parent_call_id
+            data["token_grant"] = record.token_grant
+        else:
+            data.update(status=terminal["status"], output=terminal.get("output") or "",
+                        tokens_used=int((record.usage or {}).get("total_tokens") or 0))
+        try:
+            await record._finish_store_write(self._decision_store.append_decision({
+                "tenant_id": self.tenant_id, "agent_id": self.parent_agent_id, "run_id": self.parent_run_id,
+                "kind": "child_settled" if terminal is not None else "child_admitted", "data": data,
+            }))
+        except Exception as err:
+            self._archive_failure = DecisionArchiveError(self._unconfirmed_write(str(err)))
+            raise self._archive_failure from err
+
+    async def _recover_result(self, record: ChildRunRecord, stored: dict[str, Any]) -> dict[str, Any]:
+        record.token_grant = stored.get("token_grant")
+        await self._archive_child(record)
+        result = self._load_result(record, stored)
+        if record.status != "suspended":
+            await self._archive_child(record, result)
+        return result
 
     def _load_result(self, record: ChildRunRecord, stored: dict[str, Any]) -> dict[str, Any]:
         record.status = stored["status"]
@@ -620,6 +665,8 @@ class SubagentCoordinator:
                     self._expect_notice(rec, submitted=True)
                     queued.append(rec)
                 elif self._needs_driver(row):
+                    rec.token_grant = row.get("token_grant")
+                    await self._archive_child(rec)
                     self._expect_notice(rec, submitted=True)
                     if row["status"] == "suspended":
                         # Cancellation while queued still needs the exact pending claim.
@@ -628,7 +675,7 @@ class SubagentCoordinator:
                         rec.snapshot = rec.approval_requests = rec.suspension_id = None
                     rec.task = asyncio.create_task(self._execute_child_run(rec, recovered=row))
                 else:
-                    self._load_result(rec, row)
+                    await self._recover_result(rec, row)
                     if rec.background and entry["replay"]:
                         self._expect_notice(rec, submitted=True)
                         self._push_notice(rec, rec.suspension_id or rec.output or rec.error or "")
@@ -673,7 +720,7 @@ class SubagentCoordinator:
             if rec.task and not rec.task.done():
                 active[rec.task] = rec.run_id
         if not active:
-            return
+            return self.check_archive()
         # asyncio.wait leaves pending tasks alive, including on timeout.
         _, pending = await asyncio.wait(active, timeout=_DRAIN_TIMEOUT_S)
         if pending:
@@ -683,6 +730,7 @@ class SubagentCoordinator:
             result = task.result()
             if result["status"] == "failed" and result["error"].startswith("child_settlement_failed"):
                 raise RuntimeError(result["error"])
+        self.check_archive()
 
     async def _ensure_group(self) -> dict[str, Any] | None:
         if self._store is None:
@@ -974,7 +1022,8 @@ class SubagentCoordinator:
                         if "Recovered" in slot:
                             recovered = slot["Recovered"]["child"]
                             if not self._needs_driver(recovered):
-                                return self._load_result(record, recovered)
+                                return await self._recover_result(record, recovered)
+                            record.token_grant = recovered.get("token_grant")
                             permit.release()
                         elif "Admitted" not in slot:
                             raise RuntimeError("invalid_child_admission")
@@ -984,6 +1033,7 @@ class SubagentCoordinator:
                             if record.token_grant is not None:
                                 remaining_tokens = record.token_grant
                     admitted = True
+                    await self._archive_child(record)
 
                 checkpoint = None
                 parked = None
@@ -1061,6 +1111,7 @@ class SubagentCoordinator:
                 child_tools = list(spec.tools)
                 nested_specs = spec.subagents if context["can_spawn"] else []
                 saved = (checkpoint or resume or parked or {}).get("snapshot")
+                check_archive(spec.model, saved)
                 if nested_specs or (self.durable and has_saved_delegation(saved)):
                     nested = SubagentCoordinator(
                         agents=nested_specs,
@@ -1071,6 +1122,7 @@ class SubagentCoordinator:
                         depth=child_depth,
                         tainted=child_tainted,
                         store=self._store,
+                        decision_store=getattr(spec.model, "decision_store", None),
                         blob_store=self._blob_store,
                         on_event=self._on_event,
                         parent_cancel_event=record.cancel_event,
@@ -1171,6 +1223,8 @@ class SubagentCoordinator:
                     prepare_batch=nested.prepare_batch if nested is not None else None,
                     delegation_cursor=nested.delegation_cursor if nested is not None else None,
                     before_commit_suspension=_drain_nested if nested is not None and self.durable else None,
+                    before_archive_terminal=_drain_nested if nested is not None else None,
+                    check_child_archive=nested.check_archive if nested is not None else None,
                     poll_control=_merged_poll_control if (nested is not None or spec.poll_control is not None) else None,
                     on_memory_proposal=_taint_mem_guard if child_tainted else spec.on_memory_proposal,
                     lineage=lineage,
@@ -1227,7 +1281,10 @@ class SubagentCoordinator:
                 admitted = False
                 return await self._settle_child_run(record, outcome, last_turns=last_child_turns)
             except (Exception, asyncio.CancelledError) as err:
-                lost = isinstance(err, _LostAuthority)
+                if isinstance(err, DecisionArchiveError) and self._archive_failure is None:
+                    self._archive_failure = err
+                    self._unconfirmed_write(str(err))
+                lost = isinstance(err, (_LostAuthority, DecisionArchiveError))
                 cancelled = not lost and (isinstance(err, asyncio.CancelledError) or record.cancel_event.is_set())
                 status = "cancelled" if cancelled else "failed"
                 reason = record.cancel_reason if cancelled else str(err)
@@ -1439,10 +1496,11 @@ class SubagentCoordinator:
                 if publication["error"]:
                     raise RuntimeError(publication["error"])
                 if publication["reason"]:
-                    return {"status": publication["status"], "reason": publication["reason"]}
+                    outcome = {"status": publication["status"], "reason": publication["reason"]}
             except Exception as err:
                 reason = self._unconfirmed_write(f"child_settlement_failed: {record.run_id}: {err}")
                 return {"status": "failed", "reason": reason}
+        await self._archive_child(record, outcome)
         return outcome
 
     async def _settle_child_run(

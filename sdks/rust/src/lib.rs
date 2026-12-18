@@ -1,5 +1,6 @@
 //! DeepStrike v0.3.5 thin Rust SDK over `ds-kernel` + `ds-runtime`.
 
+mod archive;
 pub mod attachments;
 pub mod driver;
 pub mod error;
@@ -12,6 +13,7 @@ pub mod subagents;
 pub mod tool;
 pub mod worker;
 
+pub use archive::replay_stored_decisions;
 pub use attachments::{
     CHILD_RUNS_PENDING_BRAND, TOOL_RESULT_BRAND, attachment, child_runs_pending,
     child_runs_pending_with_metadata, tool_result,
@@ -32,6 +34,7 @@ pub use ds_runtime::model::{
     Attempt as ModelAttempt, AttemptState as ModelAttemptState, Decision as ModelDecision,
     Receipt as ModelReceipt, Recovery as ModelRecovery, RecoveryMode, replay_model_decisions,
 };
+pub use ds_runtime::model_archive::{DecisionEvent, DecisionTrace};
 pub use ds_runtime::reconciliation::{EffectLookup, ExternalReceipt};
 #[cfg(feature = "sqlite")]
 pub use ds_store_sqlite;

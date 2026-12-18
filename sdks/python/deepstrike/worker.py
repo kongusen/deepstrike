@@ -5,7 +5,7 @@ import inspect
 import uuid
 from typing import TYPE_CHECKING, Any, Callable
 
-from .driver import DriveRunContext, drive_run
+from .driver import DriveRunContext, check_archive, drive_run
 from .native import (
     AgentStore,
     BlobStore,
@@ -478,6 +478,7 @@ class AlwaysOnWorker:
         if not isinstance(payload_obj, dict):
             payload_obj = {}
         saved = (checkpoint or loaded or {}).get("snapshot")
+        check_archive(self._provider, saved)
         saved_cfg = (saved or {}).get("config") or {}
         saved_lineage = (saved_cfg.get("host_metadata") or {}).get("delegation_lineage") or {}
         group_id = saved_lineage.get("group_id") or payload_obj.get("group_id") or f"grp:{run_id}"
@@ -507,6 +508,7 @@ class AlwaysOnWorker:
                 depth=depth,
                 tainted=is_tainted,
                 store=self._store,
+                decision_store=getattr(self._provider, "decision_store", None),
                 blob_store=self._blob_store,
                 on_event=self._on_event,
                 parent_cancel_event=self._cancel_event,
@@ -668,6 +670,8 @@ class AlwaysOnWorker:
                 lineage=lineage,
                 on_prepared_request=coordinator.record_parent_request if coordinator is not None else None,
                 before_commit_suspension=(lambda: _drain_children("parent_suspended")) if coordinator is not None else None,
+                before_archive_terminal=_drain_children if coordinator is not None else None,
+                check_child_archive=coordinator.check_archive if coordinator is not None else None,
                 durable_child_runs=coordinator is not None and coordinator.durable,
                 prepare_batch=coordinator.prepare_batch if coordinator is not None else None,
                 delegation_cursor=coordinator.delegation_cursor if coordinator is not None else None,

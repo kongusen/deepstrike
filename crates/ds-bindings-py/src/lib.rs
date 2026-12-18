@@ -425,6 +425,25 @@ impl NativeRuntimeStore {
         }
     }
 
+    fn append_decision(&self, py: Python<'_>, event_json: &str) -> PyResult<()> {
+        let event = serde_json::from_str(event_json).map_err(to_py_err)?;
+        py.allow_threads(|| self.inner.append_decision(event))
+            .map_err(to_py_err)
+    }
+
+    fn load_decision_trace(
+        &self,
+        py: Python<'_>,
+        tenant_id: &str,
+        agent_id: &str,
+        run_id: &str,
+    ) -> PyResult<Option<String>> {
+        py.allow_threads(|| self.inner.load_decision_trace(tenant_id, agent_id, run_id))
+            .map_err(to_py_err)?
+            .map(|trace| serde_json::to_string(&trace).map_err(to_py_err))
+            .transpose()
+    }
+
     fn load_suspension(
         &self,
         py: Python<'_>,

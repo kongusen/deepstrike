@@ -353,6 +353,11 @@ async fn drive_agent(
         DriveMode::Resume { snapshot, .. } | DriveMode::Checkpoint(snapshot) => Some(snapshot),
         DriveMode::Start(_) => None,
     };
+    let archive = crate::archive::Archive::for_context(&ctx);
+    crate::archive::check_archive(
+        parent_snapshot.and_then(|s| s.config.host_metadata.as_ref()),
+        archive.is_some(),
+    )?;
     if !spec.subagents.is_empty() || parent_snapshot.is_some_and(SubagentCoordinator::was_enabled) {
         let saved = parent_snapshot
             .and_then(|s| s.config.host_metadata.as_ref())
@@ -391,6 +396,7 @@ async fn drive_agent(
             },
             None,
             None,
+            archive,
         );
         coord.restore_parent_context(&mode);
         coord.restore_children().await?;
@@ -447,7 +453,7 @@ async fn drive_agent(
             coord.cancel_all("parent_finished").await?;
         }
     }
-    out
+    crate::archive::finish(&ctx, out)
 }
 
 fn run_context(

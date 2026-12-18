@@ -96,11 +96,35 @@ class DriveRunContext:
     before_managed_wait: Callable[[], None] | None = None
     # A nested drive can release its execution permit while waiting for descendants.
     coordinate_child_execution: Callable[[ChildExecutionAction], Awaitable[None]] | None = None
+    # Publish all admitted child outcomes before sealing a recorded parent.
+    before_archive_terminal: Callable[[], Awaitable[None]] | None = None
+    check_child_archive: Callable[[], None] | None = None
+
+
+class DecisionArchiveError(RuntimeError):
+    """A failed archive write must never become a child tool result."""
+
+
+def check_archive(provider: LLMProvider, saved: dict[str, Any] | None) -> None:
+    store = getattr(provider, "decision_store", None)
+    if store is not None and not callable(getattr(store, "append_decision", None)):
+        raise DecisionArchiveError("decision_store_required")
+    if saved is not None:
+        try:
+            host_plan_subagent({
+                "op": "archive_check", "metadata": (saved.get("config") or {}).get("host_metadata"),
+                "enabled": store is not None,
+            })
+        except Exception as err:
+            raise DecisionArchiveError(str(err)) from err
 
 
 def _snapshot(kernel: RunKernelHandle, ctx: DriveRunContext, previous: str | None) -> dict[str, Any]:
     """Persist the delivered notice prefix with the parent state it affected."""
     saved = kernel.snapshot()
+    if getattr(ctx.provider, "decision_store", None) is not None:
+        config = saved["config"]
+        config["host_metadata"] = {**(config.get("host_metadata") or {}), "decision_archive": True}
     if previous:
         config = saved["config"]
         config["host_metadata"] = {**(config.get("host_metadata") or {}), "model_cursor": previous}
@@ -170,6 +194,22 @@ async def drive_run(
     replay = None
     pending = None
     recorder = getattr(ctx.provider, "record_model_decision", None)
+    archive = getattr(ctx.provider, "decision_store", None)
+    check_archive(ctx.provider, checkpoint or snapshot)
+
+    async def record(kind: str, data: dict[str, Any]) -> None:
+        if ctx.ensure_active is not None:
+            ctx.ensure_active()
+        try:
+            await archive.append_decision({
+                "tenant_id": ctx.tenant_id, "agent_id": ctx.agent_id, "run_id": ctx.run_id,
+                "kind": kind, "data": copy.deepcopy(data),
+            })
+        except Exception as err:
+            raise DecisionArchiveError(str(err)) from err
+        if ctx.ensure_active is not None:
+            ctx.ensure_active()
+
     durable = ctx.store is not None and (ctx.owner_id is not None or ctx.lease is not None)
     taint_sync = _KernelTaintSync(ctx)
     if config is not None:
@@ -181,6 +221,14 @@ async def drive_run(
         await _restore_taint(ctx, resume_input)
         taint_sync.sync(kernel)
         step = taint_sync.merge(kernel.step(resume_input, ctx.now_fn()))
+        if archive is not None:
+            active = (snapshot.get("turn_settlement") or {}).get("active_suspension") or {}
+            kind = active.get("kind") or {}
+            if kind:
+                await record("approval" if kind["kind"] == "approval" else "tool_resolution", {
+                    "suspension_id": resume_input["suspension_id"], "kind": kind,
+                    "resolution": resume_input["resolution"],
+                })
     elif checkpoint is not None:
         metadata = checkpoint["config"].get("host_metadata") or {}
         if "model_decision" in metadata or "model_attempt" in metadata:
@@ -253,6 +301,12 @@ async def drive_run(
                 return {"status": "failed", "run_id": ctx.run_id, "reason": "missing complete effect"}
             reason = done["reason"]
             status = "completed" if reason == "completed" else ("cancelled" if reason == "cancelled" else "failed")
+            if archive is not None:
+                if ctx.before_archive_terminal is not None:
+                    await ctx.before_archive_terminal()
+                await record("terminal", {
+                    "status": status, "output": done.get("output", ""), "usage": done.get("usage"),
+                })
             _emit(
                 ctx,
                 {
@@ -374,7 +428,7 @@ async def drive_run(
                 request = {k: v for k, v in call["effect"].items() if k != "type"}
                 scope = {"tenant_id": ctx.tenant_id, "agent_id": ctx.agent_id, "run_id": ctx.run_id,
                          "effect_id": call["effect_id"]}
-                if durable or replay is not None or recorder:
+                if durable or replay is not None or recorder or archive is not None:
                     capture = copy.deepcopy(request)
                 mode = getattr(ctx.provider, "recovery_mode", "resend")
                 prepared = None
@@ -424,6 +478,8 @@ async def drive_run(
                     await _save_checkpoint(ctx, kernel, previous, receipt)
                 if ctx.ensure_active is not None:
                     ctx.ensure_active()
+                if archive is not None:
+                    await record("model", {"request": capture, "receipt": receipt})
                 if recorder:
                     recorded = recorder(copy.deepcopy({"request": capture, "receipt": receipt}))
                     if inspect.isawaitable(recorded):
@@ -443,6 +499,13 @@ async def drive_run(
                     "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
                     "cache_read_tokens": usage.get("cache_read_tokens"), "cache_write_tokens": usage.get("cache_write_tokens"),
                 })
+
+        if ctx.check_child_archive is not None:
+            ctx.check_child_archive()
+        if archive is not None:
+            for inp in inputs:
+                if inp["type"] in ("tool_results", "resource_result"):
+                    await record(inp["type"], inp)
 
         if ctx.poll_control is not None:
             raw_cmds = ctx.poll_control({"run_id": ctx.run_id, "turn": kernel.turn()})
@@ -1122,7 +1185,7 @@ async def _execute_call(
             "is_error": True,
             "error_kind": "recoverable",
         }
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, DecisionArchiveError):
         raise
     except Exception as err:
         # Encoding or persisting a receipt can fail after the tool succeeded.

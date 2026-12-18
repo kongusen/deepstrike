@@ -318,3 +318,24 @@ CREATE TABLE IF NOT EXISTS tool_business_calls (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tool_business_origin
     ON tool_business_calls(tenant_id, business_key_hash) WHERE is_origin = 1;
+
+-- Opt-in decision archives survive run checkpoint deletion.
+CREATE TABLE IF NOT EXISTS decision_heads (
+    tenant_id  TEXT NOT NULL,
+    agent_id   TEXT NOT NULL,
+    run_id     TEXT NOT NULL,
+    head_blob  BYTEA NOT NULL,
+    PRIMARY KEY (tenant_id, agent_id, run_id)
+);
+
+CREATE TABLE IF NOT EXISTS decision_events (
+    tenant_id   TEXT NOT NULL,
+    agent_id    TEXT NOT NULL,
+    run_id      TEXT NOT NULL,
+    seq         BIGINT NOT NULL CHECK(seq > 0),
+    event_key   TEXT NOT NULL,
+    digest      TEXT NOT NULL,
+    event_blob  BYTEA NOT NULL,
+    PRIMARY KEY (tenant_id, agent_id, run_id, seq),
+    UNIQUE (tenant_id, agent_id, run_id, event_key)
+);

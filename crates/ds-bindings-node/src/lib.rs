@@ -630,6 +630,32 @@ impl NativeRuntimeStore {
     }
 
     #[napi]
+    pub fn append_decision(&self, event_json: String) -> AsyncTask<VoidTask> {
+        let store = Arc::clone(&self.inner);
+        spawn_void(move || {
+            let event = serde_json::from_str(&event_json).map_err(to_napi_err)?;
+            store.append_decision(event).map_err(to_napi_err)
+        })
+    }
+
+    #[napi]
+    pub fn load_decision_trace(
+        &self,
+        tenant_id: String,
+        agent_id: String,
+        run_id: String,
+    ) -> AsyncTask<BlockingTask<Option<String>>> {
+        let store = Arc::clone(&self.inner);
+        spawn_blocking(move || {
+            store
+                .load_decision_trace(&tenant_id, &agent_id, &run_id)
+                .map_err(to_napi_err)?
+                .map(|trace| serde_json::to_string(&trace).map_err(to_napi_err))
+                .transpose()
+        })
+    }
+
+    #[napi]
     pub fn load_suspension(
         &self,
         tenant_id: String,

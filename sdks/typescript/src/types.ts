@@ -328,6 +328,8 @@ export type ModelRecovery =
   | { outcome: "completed"; idempotency_key: string; response: ProviderTurnResult };
 
 export interface LLMProvider {
+  /** Opt-in store for the full decision chain. May contain private model and tool I/O. */
+  readonly decisionStore?: import("./native.js").AgentStore;
   readonly modelId?: string;
   readonly recoveryMode?: RecoveryMode;
   /** Use attempt.idempotency_key for every transmission to a keyed provider. */

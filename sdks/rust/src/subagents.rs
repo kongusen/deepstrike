@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ds_kernel::{
     ApprovalDecision, ApprovalRequestItem, BudgetConfig, BudgetUsage, HostControlCommand,
@@ -20,6 +20,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::{Duration, Instant, timeout_at};
 use uuid::Uuid;
 
+use crate::archive::Archive;
 use crate::driver::{
     CancelToken, ControlPoller, DriveMode, DriveRunContext, DriveScope, LeaseGuard,
     MemoryProposalDecision, MemoryProposalFn, NowFn, PreparedRequestFn, RunCleanup, RunOutcome,
@@ -476,6 +477,8 @@ pub struct SubagentCoordinator {
     /// Shared with the parent run's `DriveRunContext::taint_cell`: the parent's taint flows to
     /// children it spawns, and a child's taint flows back with its output (INV-11).
     tainted: Arc<AtomicBool>,
+    archive: Option<Archive>,
+    archive_failure: OnceLock<Arc<RuntimeError>>,
     store: Option<Arc<dyn AgentStore>>,
     blob_store: Option<Arc<dyn BlobStore>>,
     on_event: Option<EventCallback>,
@@ -502,15 +505,16 @@ impl SubagentCoordinator {
             .get_or_insert_with(Default::default)
             .durable_child_runs
             .get_or_insert(false);
-        Self::with_guard(opts, None, None)
+        Self::with_guard(opts, None, None, None)
     }
 
     pub(crate) fn with_guard(
         opts: SubagentCoordinatorOptions,
         lease_guard: Option<LeaseGuard>,
         parent_lease: Option<LeaseToken>,
+        archive: Option<Archive>,
     ) -> Arc<Self> {
-        Self::with_parent(opts, lease_guard, parent_lease, None)
+        Self::with_parent(opts, lease_guard, parent_lease, None, archive)
     }
 
     fn with_parent(
@@ -518,6 +522,7 @@ impl SubagentCoordinator {
         lease_guard: Option<LeaseGuard>,
         parent_lease: Option<LeaseToken>,
         parent: Option<&Self>,
+        archive: Option<Archive>,
     ) -> Arc<Self> {
         let mut delegation = opts.delegation.unwrap_or_default();
         let max_concurrent = delegation.max_concurrent.max(1);
@@ -541,6 +546,8 @@ impl SubagentCoordinator {
             group_id,
             depth: opts.depth,
             tainted: Arc::new(AtomicBool::new(opts.tainted)),
+            archive,
+            archive_failure: OnceLock::new(),
             store: opts.store,
             blob_store: opts.blob_store,
             on_event: opts.on_event,
@@ -632,9 +639,20 @@ impl SubagentCoordinator {
         }
     }
 
+    // Archive failures must stop the parent, never become a model-visible tool result.
+    pub(crate) fn check_archive(&self) -> Result<(), SdkError> {
+        if let Some(error) = self.archive_failure.get() {
+            return Err(SdkError::DecisionArchive(error.clone()));
+        }
+        Ok(())
+    }
+
     // Propagate rejection to the whole worker immediately, even when the
     // renewal task has not yet observed a lost lease.
     fn observe_fencing(&self, error: &SdkError) -> bool {
+        if let SdkError::DecisionArchive(err) = error {
+            let _ = self.archive_failure.set(err.clone());
+        }
         let rejected = matches!(
             error,
             SdkError::Runtime(RuntimeError::FencingRejected(_))
@@ -649,7 +667,9 @@ impl SubagentCoordinator {
         let uncertain = self.durable()
             && matches!(
                 error,
-                SdkError::ChildAuthority(_) | SdkError::ChildSettlement { .. }
+                SdkError::ChildAuthority(_)
+                    | SdkError::ChildSettlement { .. }
+                    | SdkError::DecisionArchive(_)
             );
         if (rejected || uncertain)
             && let Some(guard) = &self.lease_guard
@@ -847,6 +867,7 @@ impl SubagentCoordinator {
             }
         });
         let outputs = crate::driver::join_all_try(calls.collect()).await?;
+        self.check_archive()?;
         self.save_queued(
             snapshot
                 .config
@@ -1046,6 +1067,7 @@ impl SubagentCoordinator {
                 unfinished.join(", ")
             )));
         }
+        self.check_archive()?;
         errors.sort();
         errors
             .into_iter()
@@ -1099,6 +1121,36 @@ impl SubagentCoordinator {
 
     /// Estimate outside the lock. Apply the runtime's decision to the latest shared
     /// balance atomically, then retry only the idempotent store command.
+    fn archive_admission(
+        &self,
+        run_id: &str,
+        parent_call_id: &str,
+        agent_id: &str,
+        grant: Option<u64>,
+    ) -> Result<(), SdkError> {
+        if let Some(log) = &self.archive {
+            log.append(
+                "child_admitted",
+                json!({"child_run_id":run_id,"parent_call_id":parent_call_id,"agent_id":agent_id,"token_grant":grant}),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn archive_settlement(
+        &self,
+        run_id: &str,
+        agent_id: &str,
+        status: &str,
+        output: &str,
+        tokens_used: u64,
+    ) -> Result<(), SdkError> {
+        if let Some(log) = &self.archive {
+            log.append("child_settled", json!({"child_run_id":run_id,"agent_id":agent_id,"status":status,"output":output,"tokens_used":tokens_used}))?;
+        }
+        Ok(())
+    }
+
     fn complete_child(
         &self,
         run_id: &str,
@@ -1188,6 +1240,18 @@ impl SubagentCoordinator {
                 plan.reason = Some(reason);
                 plan.suppress_output = true;
             }
+        }
+        if self.archive.is_some() {
+            let agent_id = self.children.lock().unwrap_or_else(|e| e.into_inner())[run_id]
+                .agent_id
+                .clone();
+            self.archive_settlement(
+                run_id,
+                &agent_id,
+                plan.status.as_str(),
+                if plan.suppress_output { "" } else { output },
+                tokens_used,
+            )?;
         }
         Ok(plan)
     }
@@ -1608,6 +1672,23 @@ impl SubagentCoordinator {
         rec.goal = call.goal.clone();
         rec.start_history = call.history.clone().unwrap_or_default();
         let output = row.output_json.as_ref().unwrap_or(&Value::Null);
+        // A crash after a Store transition can precede the corresponding append.
+        // The runtime deduplicates these events by child run and verifies their data.
+        self.archive_admission(
+            &row.run_id,
+            &call.parent_call_id,
+            &row.agent_id,
+            row.token_grant,
+        )?;
+        if matches!(row.status.as_str(), "completed" | "cancelled" | "failed") {
+            self.archive_settlement(
+                &row.run_id,
+                &row.agent_id,
+                &row.status,
+                output["output"].as_str().unwrap_or(""),
+                output["usage"]["total_tokens"].as_u64().unwrap_or(0),
+            )?;
+        }
         if row.tainted || output["tainted"] == true {
             self.mark_tainted();
         }
@@ -1698,6 +1779,21 @@ impl SubagentCoordinator {
                 row.request["contract_digest"] == sa::contract_digest(&child_contract(spec))
             })
             .ok_or_else(|| SdkError::Other("child_contract_changed".into()))?;
+        if spec.provider.decision_store().is_none() {
+            if let Some(loaded) = &row.suspension {
+                crate::archive::check_archive(
+                    loaded.snapshot.config.host_metadata.as_ref(),
+                    false,
+                )?;
+            } else if let Some(checkpoint) =
+                store.load_run_checkpoint(&self.tenant_id, &row.run_id)?
+            {
+                crate::archive::check_archive(
+                    checkpoint.snapshot.config.host_metadata.as_ref(),
+                    false,
+                )?;
+            }
+        }
         for child in store.list_child_runs(ListChildRunsCmd {
             tenant_id: self.tenant_id.clone(),
             group_id: self.group_id.clone(),
@@ -1971,6 +2067,9 @@ impl SubagentCoordinator {
                         }
                     }
                     needs_settlement = true;
+                    if self.archive.is_some() && recovered.is_none() {
+                        self.archive_admission(&child_run_id, &call.parent_call_id, &spec.id, self.token_grant(&child_run_id))?;
+                    }
                 }
 
                 let restoring = recovered.is_some();
@@ -2058,6 +2157,11 @@ impl SubagentCoordinator {
                         Some(RunOutcome::Suspended { snapshot, .. }) => Some(snapshot.as_ref()),
                         _ => None,
                     });
+                let child_archive = Archive::new(spec.provider.as_ref(), &self.tenant_id, &spec.id, &child_run_id);
+                crate::archive::check_archive(
+                    parent_snapshot.and_then(|s| s.config.host_metadata.as_ref()),
+                    child_archive.is_some(),
+                )?;
                 if (context.can_spawn && !spec.subagents.is_empty()) || parent_snapshot.is_some_and(Self::was_enabled) {
                     let nested = SubagentCoordinator::with_parent(SubagentCoordinatorOptions {
                         agents: spec.subagents.clone(),
@@ -2073,7 +2177,7 @@ impl SubagentCoordinator {
                         parent_cancel: Some(child_cancel.clone()),
                         delegation: Some(self.delegation.clone()),
                         now_fn: self.now_fn.clone(),
-                    }, self.lease_guard.clone(), self.parent_lease.clone(), Some(&self));
+                    }, self.lease_guard.clone(), self.parent_lease.clone(), Some(&self), child_archive);
                     if let Some(snapshot) = parent_snapshot {
                         nested.restore_parent_snapshot(snapshot);
                     }
@@ -2316,7 +2420,9 @@ impl SubagentCoordinator {
                     }
                     cleanup.await?;
                 }
-                driven.map(ChildDispatch::Outcome)
+                // This run's terminal describes its kernel. The parent records
+                // the authoritative settlement after budgeting and cancellation.
+                crate::archive::finish(&ctx, driven).map(ChildDispatch::Outcome)
             }.await;
 
             if let Some(wh) = watch_handle {
@@ -2332,6 +2438,7 @@ impl SubagentCoordinator {
                     || matches!(
                         err,
                         SdkError::ChildAuthority(_)
+                            | SdkError::DecisionArchive(_)
                             | SdkError::StaleChildApproval
                             | SdkError::LeaseLost(_)
                     ))

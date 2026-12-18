@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import pg from "pg";
-import { approvalResolution, defineAgent, ReplayProvider, SqliteAgentStore, tool } from "@deepstrike/sdk";
+import { approvalResolution, defineAgent, persistentProvider, ReplayProvider, replayStoredDecisions, SqliteAgentStore, tool } from "@deepstrike/sdk";
 import { goalKey, SqliteGoalStore } from "@deepstrike/sdk/goals/store";
 import * as Mandate from "@deepstrike/sdk/mandate";
 import { PostgresAgentStore, PostgresGoalStore } from "../dist/index.js";
@@ -123,6 +123,49 @@ test("authority narrows: unlisted and over-cap tools are denied, a looser host p
 });
 
 for (const kind of kinds) {
+  test(kind + " / persistent replay binds the effective mandate once across approval and settlement", async t => {
+    const { goals, agents } = await stores(t, kind);
+    const { ref, workerKey } = await issued(goals);
+    const w = world();
+    const model = script();
+    const agent = defineAgent({ id: "watcher", model: persistentProvider(model, agents), tools: w.tools });
+    const base = { store: goals, ref, workerKey, agent, agentStore: agents, verify: w.verify };
+    const parked = await Mandate.dispatch({ ...base, criterion: "reported", goal: "Check the zh page" });
+    assert.equal(parked.status, "parked");
+    const scope = [ref.tenantId, agent.id, parked.outcome.runId];
+    const prefix = await agents.loadDecisionTrace(...scope);
+    assert.equal(prefix.terminal, false);
+    assert.deepEqual(prefix.events.map(row => row.event.kind), ["mandate", "model", "tool_results", "model"]);
+    const mandate = prefix.events[0].event;
+    assert.equal(mandate.data.mandate_id, ref.goalId);
+    assert.equal(mandate.data.version, 1);
+    assert.equal(mandate.data.terms_digest, Mandate.draft(terms).digest);
+    assert.equal(mandate.data.criterion, "reported");
+    assert.equal(mandate.data.charge, parked.lease.charge);
+    assert.deepEqual(mandate.data.governance, Mandate.authority(terms, w.tools));
+    const done = await Mandate.decide({
+      ...base, suspensionId: parked.outcome.suspensionId, approved: true, responder: "Lin",
+    });
+    assert.equal(done.verdict, "pass");
+    const trace = await agents.loadDecisionTrace(...scope);
+    assert.equal(trace.terminal, true);
+    assert.deepEqual(trace.events.slice(0, prefix.count), prefix.events);
+    const events = await replayStoredDecisions(agents, ...scope);
+    assert.deepEqual(events.map(e => e.kind), [
+      "mandate", "model", "tool_results", "model", "approval", "tool_results", "model", "terminal",
+    ]);
+    assert.equal(events[4].data.suspension_id, parked.outcome.suspensionId);
+    assert.equal(events[4].data.resolution.decisions[0].call_id, "c_issue");
+    assert.equal(events[5].data.results[0].content, "issue #1");
+    assert.equal(events[7].data.usage.total_tokens, 360);
+    await assert.rejects(agents.appendDecision({
+      ...mandate, data: { ...mandate.data, version: 2 },
+    }), /decision_event_conflict/);
+    assert.deepEqual(await agents.loadDecisionTrace(...scope), trace);
+    assert.equal(model.recordedRequests.length, 3);
+    assert.deepEqual(w.ran, ["read_page", "open_issue"]);
+  });
+
   test(kind + " / stale approval cannot follow a reused call id into another attempt", async t => {
     const { goals, agents } = await stores(t, kind);
     const { ref, ownerKey, workerKey } = await issued(goals);

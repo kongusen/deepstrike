@@ -2,13 +2,17 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use ds_kernel::{PreparedRequest, ProviderTurnResult};
+use ds_kernel::{
+    GovernancePolicy, PermissionAction, PermissionRule, PreparedRequest, ProviderTurnResult,
+};
 use ds_runtime::model::Dispatch;
 use ds_runtime::{AgentStore, PushInboxCmd, RuntimeError, StorageCodec};
 use ds_sdk::{
-    AlwaysOnWorker, AlwaysOnWorkerOptions, DeltaSink, LlmProvider, ModelAttempt, ModelAttemptState,
-    ModelDecision, ModelRecovery, RecordingProvider, RecoveryMode, ReplayProvider, ReplayTurn,
-    RunEvent, RunOutcome, SdkError, SideEffect, TrustTier, fn_tool, replay_model_decisions,
+    AgentSpec, AlwaysOnWorker, AlwaysOnWorkerOptions, ApprovalInput, DeltaSink, LlmProvider,
+    ModelAttempt, ModelAttemptState, ModelDecision, ModelRecovery, RecordingProvider, RecoveryMode,
+    ReplayProvider, ReplayTurn, RunAgentOptions, RunEvent, RunOutcome, SdkError, SideEffect,
+    TrustTier, approval_resolution, fn_tool, replay_model_decisions, replay_stored_decisions,
+    resume_agent, run_agent,
 };
 use ds_store_sqlite::SqliteAgentStore;
 use serde_json::{Value, json};
@@ -53,13 +57,13 @@ fn enqueue(store: &dyn AgentStore) -> String {
 #[tokio::test]
 async fn recover_after_model_receipt_before_completion() {
     let store = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
-    enqueue(store.as_ref());
+    let run = enqueue(store.as_ref());
     let model = Arc::new(ReplayProvider::from_results([frames()[1]
         .receipt
         .response
         .clone()]));
     let trace = Arc::new(Mutex::new(Vec::new()));
-    let run = |fail| {
+    let worker = |fail| {
         let saved = trace.clone();
         let provider = RecordingProvider::new(model.clone(), move |d| {
             saved.lock().unwrap().push(d.clone());
@@ -71,22 +75,52 @@ async fn recover_after_model_receipt_before_completion() {
         AlwaysOnWorker::new(AlwaysOnWorkerOptions::new(
             "review",
             store.clone(),
-            Arc::new(provider),
+            Arc::new(RecordingProvider::persistent(
+                Arc::new(provider),
+                store.clone(),
+            )),
         ))
     };
-    let failure = run(true).tick_once(Some(1000)).await.err().unwrap();
+    let failure = worker(true).tick_once(Some(1000)).await.err().unwrap();
     assert!(failure.to_string().contains("lost ack"));
+    let checkpoint = store.load_run_checkpoint("default", &run).unwrap().unwrap();
+    assert_eq!(
+        checkpoint.snapshot.config.host_metadata.unwrap()["decision_archive"],
+        true
+    );
+    let ordinary = AlwaysOnWorker::new(AlwaysOnWorkerOptions::new(
+        "review",
+        store.clone(),
+        model.clone(),
+    ));
+    let error = ordinary.tick_once(Some(301000)).await.err().unwrap();
+    assert!(
+        error.to_string().contains("decision_archive_required"),
+        "{error}"
+    );
+    let prefix = store
+        .load_decision_trace("default", "review", &run)
+        .unwrap()
+        .unwrap();
+    assert!(!prefix.terminal);
+    assert_eq!(prefix.count, 1);
     let Some(RunOutcome::Completed {
         run_id,
         output,
         usage,
-    }) = run(false).tick_once(Some(301000)).await.unwrap().outcome
+    }) = worker(false).tick_once(Some(601000)).await.unwrap().outcome
     else {
         panic!("expected committed model response")
     };
     assert_eq!(output, "done");
     assert_eq!(usage.total_tokens, 7);
     assert_eq!(model.recorded_requests().len(), 1);
+    let archived = replay_stored_decisions(store.as_ref(), "default", "review", &run_id).unwrap();
+    assert_eq!(
+        archived.iter().map(|d| d.kind.as_str()).collect::<Vec<_>>(),
+        ["model", "terminal"]
+    );
+    assert_eq!(archived[1].data["output"], "done");
     assert!(
         store
             .load_run_checkpoint("default", &run_id)
@@ -103,6 +137,253 @@ async fn recover_after_model_receipt_before_completion() {
 }
 
 #[tokio::test]
+async fn approval_and_delegation_are_replayable_without_reexecuting_the_child() {
+    for record_child in [false, true] {
+        let store = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
+        let mut delegation = frames()[0].receipt.response.clone();
+        delegation.tool_calls[0].name = "spawn_agent".into();
+        delegation.tool_calls[0].arguments = json!({"agent_id":"leaf","prompt":"check"});
+        let model = Arc::new(ReplayProvider::from_results([
+            delegation,
+            frames()[1].receipt.response.clone(),
+        ]));
+        let mut answer = frames()[1].receipt.response.clone();
+        answer.content = "verified".into();
+        let leaf = Arc::new(ReplayProvider::from_results([answer]));
+        let child_provider: Arc<dyn LlmProvider> = if record_child {
+            Arc::new(RecordingProvider::persistent(leaf.clone(), store.clone()))
+        } else {
+            leaf.clone()
+        };
+        let parent = AgentSpec::new(
+            "review",
+            Arc::new(RecordingProvider::persistent(model.clone(), store.clone())),
+        )
+        .with_subagents([AgentSpec::new("leaf", child_provider)])
+        .with_governance(GovernancePolicy {
+            rules: vec![PermissionRule {
+                tool_pattern: "spawn_agent".into(),
+                action: PermissionAction::Defer,
+            }],
+            ..Default::default()
+        });
+        let opts = || RunAgentOptions {
+            store: Some(store.clone()),
+            ..Default::default()
+        };
+        let RunOutcome::Suspended {
+            run_id,
+            spec,
+            snapshot,
+        } = run_agent(&parent, "read", opts()).await.unwrap()
+        else {
+            panic!("delegation should wait for approval")
+        };
+        assert_eq!(
+            snapshot.config.host_metadata.as_ref().unwrap()["decision_archive"],
+            true
+        );
+        let resolution =
+            approval_resolution(&spec.kind, &ApprovalInput::new(true, "operator")).unwrap();
+        let mut plain = parent.clone();
+        plain.provider = model.clone();
+        let error = resume_agent(
+            &plain,
+            &run_id,
+            *snapshot.clone(),
+            spec.suspension_id.clone(),
+            resolution.clone(),
+            opts(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("decision_archive_required"));
+        let mut wrong = spec.suspension_id.clone();
+        wrong.0.push('!');
+        assert!(
+            resume_agent(
+                &parent,
+                &run_id,
+                *snapshot.clone(),
+                wrong,
+                resolution.clone(),
+                opts()
+            )
+            .await
+            .is_err()
+        );
+        let replay =
+            || replay_stored_decisions(store.as_ref(), "default", "review", &run_id).unwrap();
+        assert_eq!(replay().len(), 1);
+        assert!(leaf.recorded_requests().is_empty());
+        let outcome = resume_agent(
+            &parent,
+            &run_id,
+            *snapshot,
+            spec.suspension_id.clone(),
+            resolution.clone(),
+            opts(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, RunOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        let decisions = replay();
+        assert_eq!(
+            decisions
+                .iter()
+                .map(|d| d.kind.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "model",
+                "approval",
+                "child_admitted",
+                "child_settled",
+                "tool_results",
+                "model",
+                "terminal"
+            ]
+        );
+        assert_eq!(decisions[1].data["suspension_id"], spec.suspension_id.0);
+        assert_eq!(decisions[1].data["resolution"], json!(resolution));
+        assert_eq!(decisions[2].data["agent_id"], "leaf");
+        assert_eq!(
+            decisions[2].data["child_run_id"],
+            decisions[3].data["child_run_id"]
+        );
+        assert_eq!(decisions[3].data["status"], "completed");
+        assert_eq!(decisions[3].data["output"], "verified");
+        assert_eq!(decisions[3].data["tokens_used"], 7);
+        assert_eq!(decisions[6].data["usage"]["total_tokens"], 11);
+        let child_id = decisions[2].data["child_run_id"].as_str().unwrap();
+        if record_child {
+            let child =
+                replay_stored_decisions(store.as_ref(), "default", "leaf", child_id).unwrap();
+            assert_eq!(
+                child.iter().map(|d| d.kind.as_str()).collect::<Vec<_>>(),
+                ["model", "terminal"]
+            );
+            assert_eq!(child[1].data["output"], "verified");
+        } else {
+            assert!(
+                store
+                    .load_decision_trace("default", "leaf", child_id)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(leaf.recorded_requests().len(), 1);
+        assert_eq!(model.recorded_requests().len(), 2);
+    }
+}
+
+struct InterruptArchive(&'static str, &'static str, std::sync::atomic::AtomicBool);
+
+impl StorageCodec for InterruptArchive {
+    fn encode(&self, plain: &[u8]) -> Result<Vec<u8>, RuntimeError> {
+        if let Ok(value) = serde_json::from_slice::<Value>(plain)
+            && value["event"]["agent_id"] == self.0
+            && value["event"]["kind"] == self.1
+            && self.2.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(RuntimeError::Codec("archive interruption".into()));
+        }
+        Ok(plain.to_vec())
+    }
+
+    fn decode(&self, stored: &[u8]) -> Result<Vec<u8>, RuntimeError> {
+        Ok(stored.to_vec())
+    }
+}
+
+#[tokio::test]
+async fn interrupted_delegation_archive_stops_parent_and_recovers_each_transition_once() {
+    for (agent, kind) in [
+        ("review", "child_admitted"),
+        ("leaf", "model"),
+        ("leaf", "terminal"),
+        ("review", "child_settled"),
+        ("review", "tool_results"),
+        ("review", "terminal"),
+    ] {
+        let store = Arc::new(
+            SqliteAgentStore::open_in_memory()
+                .unwrap()
+                .with_codec(Arc::new(InterruptArchive(agent, kind, true.into()))),
+        );
+        let run = enqueue(store.as_ref());
+        let mut delegation = frames()[0].receipt.response.clone();
+        delegation.tool_calls[0].name = "spawn_agent".into();
+        delegation.tool_calls[0].arguments = json!({"agent_id":"leaf","prompt":"check"});
+        let model = Arc::new(ReplayProvider::from_results([
+            delegation,
+            frames()[1].receipt.response.clone(),
+        ]));
+        let leaf = Arc::new(ReplayProvider::from_results([frames()[1]
+            .receipt
+            .response
+            .clone()]));
+        let worker = |record_child| {
+            let provider: Arc<dyn LlmProvider> = if record_child {
+                Arc::new(RecordingProvider::persistent(leaf.clone(), store.clone()))
+            } else {
+                leaf.clone()
+            };
+            let mut opts = AlwaysOnWorkerOptions::new(
+                "review",
+                store.clone(),
+                Arc::new(RecordingProvider::persistent(model.clone(), store.clone())),
+            );
+            opts.subagents = vec![AgentSpec::new("leaf", provider)];
+            AlwaysOnWorker::new(opts)
+        };
+        let err = worker(true).tick_once(Some(1000)).await.err().unwrap();
+        assert!(
+            err.to_string().contains("archive interruption"),
+            "{agent} {kind}: {err}"
+        );
+        if agent == "leaf" {
+            let err = worker(false).tick_once(Some(301000)).await.err().unwrap();
+            assert!(
+                err.to_string().contains("decision_archive_required"),
+                "{agent} {kind}: {err}"
+            );
+        }
+        let result = worker(true).tick_once(Some(601000)).await.unwrap().outcome;
+        assert!(
+            matches!(result, Some(RunOutcome::Completed { .. })),
+            "{agent} {kind}: {result:?}"
+        );
+        let decisions = replay_stored_decisions(store.as_ref(), "default", "review", &run).unwrap();
+        assert_eq!(
+            decisions
+                .iter()
+                .map(|d| d.kind.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "model",
+                "child_admitted",
+                "child_settled",
+                "tool_results",
+                "model",
+                "terminal"
+            ]
+        );
+        assert_eq!(decisions[2].data["status"], "completed");
+        let child_id = decisions[1].data["child_run_id"].as_str().unwrap();
+        let child = replay_stored_decisions(store.as_ref(), "default", "leaf", child_id).unwrap();
+        assert_eq!(
+            child.iter().map(|d| d.kind.as_str()).collect::<Vec<_>>(),
+            ["model", "terminal"]
+        );
+        assert_eq!(leaf.recorded_requests().len(), 1);
+        assert_eq!(model.recorded_requests().len(), 2);
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires model checkpoints from the TypeScript and Python processes"]
 async fn cross_sdk_model_replay() {
     let path = std::env::var("DS_MODEL_DB").unwrap();
@@ -116,7 +397,14 @@ async fn cross_sdk_model_replay() {
     assert_eq!(turns[1].content, "done");
     let provider = Arc::new(ReplayProvider::from_results([]));
     let events = Arc::new(Mutex::new(Vec::new()));
-    let mut opts = AlwaysOnWorkerOptions::new("review", store.clone(), provider.clone());
+    let mut opts = AlwaysOnWorkerOptions::new(
+        "review",
+        store.clone(),
+        Arc::new(RecordingProvider::persistent(
+            provider.clone(),
+            store.clone(),
+        )),
+    );
     let observed = events.clone();
     opts.on_event = Some(Arc::new(move |ev| observed.lock().unwrap().push(ev)));
     let worker = AlwaysOnWorker::new(opts);
@@ -129,6 +417,24 @@ async fn cross_sdk_model_replay() {
     assert_eq!(usage.total_tokens, 11);
     assert!(!worker.tick_once(Some(601000)).await.unwrap().woke);
     assert!(provider.recorded_requests().is_empty());
+    let archived = replay_stored_decisions(store.as_ref(), "default", "review", run_id).unwrap();
+    assert!(
+        store
+            .load_decision_trace("default", "review", run_id)
+            .unwrap()
+            .unwrap()
+            .terminal
+    );
+    assert_eq!(
+        archived.iter().map(|d| d.kind.as_str()).collect::<Vec<_>>(),
+        ["model", "tool_results", "model", "terminal"]
+    );
+    assert_eq!(archived[0].data, json!(trace[0]));
+    assert_eq!(archived[1].data["results"][0]["content"], "found");
+    assert_eq!(archived[1].data["results"][0]["call_id"], "a");
+    assert_eq!(archived[2].data, json!(trace[1]));
+    assert_eq!(archived[3].data["output"], "done");
+    assert_eq!(archived[3].data["usage"]["total_tokens"], 11);
     assert!(
         store
             .load_run_checkpoint("default", run_id)

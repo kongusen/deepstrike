@@ -1,4 +1,4 @@
-import { hostPlanSubagent } from "./native.js";
+import { hostPlanSubagent, type AgentStore, type DecisionEvent } from "./native.js";
 import type {
   Attachment,
   LLMProvider,
@@ -28,6 +28,7 @@ export function providerModelId(provider: LLMProvider): string {
 /** Preserve class method receivers and optional capabilities across adapters. */
 function providerAdapter(provider: LLMProvider): LLMProvider {
   return {
+    decisionStore: provider.decisionStore,
     modelId: providerModelId(provider), recoveryMode: provider.recoveryMode,
     complete: provider.complete.bind(provider), completeKeyed: provider.completeKeyed?.bind(provider),
     lookup: provider.lookup?.bind(provider), recordModelDecision: provider.recordModelDecision?.bind(provider),
@@ -43,6 +44,22 @@ export function recoveryProvider(provider: LLMProvider, mode: "resend" | "reconc
 /** Opt in to a portable transcript. The sink may receive a turn again after a crash. */
 export function recordingProvider(provider: LLMProvider, record: NonNullable<LLMProvider["recordModelDecision"]>) {
   return { ...providerAdapter(provider), recordModelDecision: record };
+}
+
+/** Persist each observed decision before the run advances. */
+export function persistentProvider(provider: LLMProvider, store: AgentStore): LLMProvider {
+  if (!store.appendDecision || !store.loadDecisionTrace) throw new Error("decision_store_required");
+  return { ...providerAdapter(provider), decisionStore: store };
+}
+
+/** Verify and return an ordered prefix. Inspect loadDecisionTrace().terminal for completion. */
+export async function replayStoredDecisions(
+  store: AgentStore, tenant_id: string, agent_id: string, run_id: string,
+): Promise<DecisionEvent[]> {
+  if (!store.loadDecisionTrace) throw new Error("decision_store_required");
+  const trace = await store.loadDecisionTrace(tenant_id, agent_id, run_id);
+  if (!trace) throw new Error("decision_trace_not_found");
+  return hostPlanSubagent({ op: "decision_replay", tenant_id, agent_id, run_id, trace });
 }
 
 /** Pure verification and replay of a run's recorded proposals. No tool or model is called. */

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { childRunsPending } from "./attachments.js";
-import { driveRun } from "./driver.js";
+import { DecisionArchiveError, driveRun } from "./driver.js";
 import type { RunEvent } from "./events.js";
 import type { AgentDefinition, AgentSpec } from "./facade.js";
 import {
@@ -40,6 +40,8 @@ export function hasDelegations(snapshot: unknown): boolean {
 }
 
 export interface SubagentCoordinatorOptions {
+  /** The parent run's opt-in decision log, independent of the child's provider. */
+  decisionStore?: AgentStore;
   agents: Array<AgentDefinition | AgentSpec>;
   parentRunId: string;
   parentAgentId: string;
@@ -281,6 +283,31 @@ function formatChildHistory(
  * - enforces tiered context (`isolated` | `inherit_summary` | `fork_prefix`) and memory policies
  */
 export class SubagentCoordinator {
+  private archiveFailure?: Error;
+
+  private async archiveChild(record: ChildRunRecord, terminal?: {status: string; output?: string}) {
+    const store = this.opts.decisionStore;
+    if (!store) return;
+    if (this.archiveFailure) throw this.archiveFailure;
+    try {
+      await store.appendDecision!({
+        tenant_id: this.tenantId, agent_id: this.parentAgentId, run_id: this.parentRunId,
+        kind: terminal ? "child_settled" : "child_admitted",
+        data: { child_run_id: record.runId, agent_id: record.agentId,
+          ...(terminal ? { status: terminal.status, output: terminal.output ?? "",
+            tokens_used: Number(record.usage?.total_tokens ?? 0) }
+            : { parent_call_id: record.parentCallId, token_grant: record.tokenGrant ?? null }) },
+      });
+    } catch (err) {
+      this.archiveFailure = new DecisionArchiveError(err);
+      this.opts.onLeaseLost?.(this.archiveFailure);
+      throw this.archiveFailure;
+    }
+  }
+
+  checkArchive() {
+    if (this.archiveFailure) throw this.archiveFailure;
+  }
   public readonly groupId: string;
   public readonly tenantId: string;
   public readonly parentRunId: string;
@@ -371,6 +398,7 @@ export class SubagentCoordinator {
   /** No child row exists yet if the parent crashed just after checkpointing. */
   restoreParentContext(snapshot: unknown): void {
     const saved = snapshot as { config: RunConfig; turn: number; context: { turns: unknown[] }; settlement_state_turn?: string };
+    hostPlanSubagent({ op: "archive_check", metadata: saved?.config?.host_metadata, enabled: Boolean(this.opts.decisionStore) });
     const pending = saved?.config?.host_metadata?.delegation_pending;
     if (Array.isArray(pending) && pending.length) {
       if (!this.opts.workerWaitMode) throw new Error("durable_child_waits_disabled");
@@ -692,6 +720,10 @@ export class SubagentCoordinator {
         throw new Error("child_contract_changed");
       }
       seen.add(child.run_id);
+      const saved = child.suspension?.snapshot ?? (!spec.model.decisionStore
+        ? (await this.opts.store!.loadRunCheckpoint(this.tenantId, child.run_id))?.snapshot : undefined);
+      if (saved) hostPlanSubagent({ op: "archive_check", metadata: (saved as ChildSnapshot).config?.host_metadata,
+        enabled: Boolean(spec.model.decisionStore) });
       const descendants = await this.opts.store!.listChildRuns({
         tenant_id: this.tenantId, group_id: this.groupId, parent_run_id: child.run_id,
       });
@@ -813,6 +845,7 @@ export class SubagentCoordinator {
   private async recover(record: ChildRunRecord, child: StoredChild, replay = false): Promise<Record<string, unknown>> {
     const { request, suspension, resume } = child;
     record.tokenGrant = child.token_grant;
+    if (this.opts.decisionStore) await this.archiveChild(record);
     if (record.background && (replay || child.status === "running" || (suspension && this.delegation.onChildApproval))) {
       if (!this.noticeSlots.has(record)) this.reserveNotice(record, Number(request.batch ?? ++this.batch), Number(request.index ?? 0));
     }
@@ -827,6 +860,7 @@ export class SubagentCoordinator {
     if (child.status === "completed" || child.status === "failed" || child.status === "cancelled") {
       record.status = child.status;
       record.usage = output?.usage;
+      if (this.opts.decisionStore) await this.archiveChild(record, {status: child.status, output: output?.output});
       if (child.status === "completed") {
         record.output = output?.output ?? "";
         record.history = output?.history ?? [];
@@ -1029,6 +1063,7 @@ export class SubagentCoordinator {
           record.tokenGrant = slot.Admitted.token_grant ?? record.tokenGrant;
           remainingTokens = record.tokenGrant ?? remainingTokens;
         }
+        if (!recovered && this.opts.decisionStore) await this.archiveChild(record);
         admitted = true;
       }
 
@@ -1067,6 +1102,7 @@ export class SubagentCoordinator {
       const saved = checkpoint?.snapshot ?? recovered?.suspension?.snapshot ?? resume?.snapshot;
       if ((context.can_spawn && spec.subagents?.length) || hasDelegations(saved)) {
         nestedCoordinator = new SubagentCoordinator({
+          decisionStore: spec.model.decisionStore,
           agents: context.can_spawn ? spec.subagents ?? [] : [],
           parentRunId: childRunId,
           parentAgentId: childId,
@@ -1222,6 +1258,13 @@ export class SubagentCoordinator {
       return await this.settleChildRun(record, outcome, lastChildTurns);
     } catch (err) {
       if (err instanceof RecoveredChild) return this.recover(record, err.child);
+      if (err instanceof DecisionArchiveError) {
+        if (!this.archiveFailure) {
+          this.archiveFailure = err;
+          this.opts.onLeaseLost?.(err);
+        }
+        throw err;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (!admitted && msg.includes("delegation_conflict")) {
         this.dropNotice(record);
@@ -1379,6 +1422,9 @@ export class SubagentCoordinator {
       }
       this.opts.leaseSignal?.throwIfAborted();
       outcome = await this.completeChild(record, outcome, lastTurns);
+      if (this.opts.decisionStore && !outcome.reason?.startsWith("child_settlement_failed:")) {
+        await this.archiveChild(record, outcome);
+      }
     } catch (err) {
       const reason = err instanceof StaleChildClaim ? err.message : `child_settlement_failed: ${childRunId}: ${String(err)}`;
       if (this.durable) this.opts.onLeaseLost?.(new Error(reason));

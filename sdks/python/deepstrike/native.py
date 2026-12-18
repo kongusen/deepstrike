@@ -185,6 +185,8 @@ class AgentStore(Protocol):
         ...
 
     async def load_run_checkpoint(self, tenant_id: str, run_id: str) -> dict[str, Any] | None: ...
+    async def append_decision(self, event: dict[str, Any]) -> None: ...
+    async def load_decision_trace(self, tenant_id: str, agent_id: str, run_id: str) -> dict[str, Any] | None: ...
     async def begin_tool_effect(self, cmd: dict[str, Any]) -> dict[str, Any]: ...
     async def begin_business_effect(self, cmd: dict[str, Any]) -> dict[str, Any]: ...
     async def finish_tool_effect(self, cmd: dict[str, Any]) -> None:
@@ -306,6 +308,15 @@ class SqliteAgentStore:
 
     async def load_run_checkpoint(self, tenant_id: str, run_id: str) -> dict[str, Any] | None:
         r = await asyncio.to_thread(self._raw.load_run_checkpoint, tenant_id, run_id)
+        return json.loads(r) if r else None
+
+    async def append_decision(self, event: dict[str, Any]) -> None:
+        """Append one observed event to a persistent run archive."""
+        await asyncio.to_thread(self._raw.append_decision, json.dumps(event, allow_nan=False))
+
+    async def load_decision_trace(self, tenant_id: str, agent_id: str, run_id: str) -> dict[str, Any] | None:
+        """Read a verified chain. A nonterminal trace is the recorded prefix."""
+        r = await asyncio.to_thread(self._raw.load_decision_trace, tenant_id, agent_id, run_id)
         return json.loads(r) if r else None
 
     async def begin_tool_effect(self, cmd: dict[str, Any]) -> dict[str, Any]:
