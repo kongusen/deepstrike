@@ -1,3 +1,4 @@
+import { hostPlanDelivery, hostPlanSubagent } from "./native.js";
 import type { AgentStore, BlobStore } from "./native.js";
 import type {
   ApprovalDecision,
@@ -170,7 +171,8 @@ export function createAlwaysOnTools(
       sideEffect: "write_reversible",
       execute: async (args) => {
         const now = clock();
-        const delayMs = Number(args.delay_seconds) * 1000;
+        const target = hostPlanDelivery({ op: "followup_time", now_ms: now, delay_seconds: args.delay_seconds });
+        if ("invalid" in target) throw new Error(`invalid input: ${target.invalid}`);
         const rec = await store.upsertTimer({
           tenant_id: opts.tenantId,
           agent_id: opts.agentId,
@@ -178,7 +180,7 @@ export function createAlwaysOnTools(
           name: String(args.name),
           cron_expr: null,
           timezone: "UTC",
-          next_fire_at_ms: now + delayMs,
+          next_fire_at_ms: target.next_fire_at_ms,
           missed_policy: "coalesce",
           payload_json: { reason: String(args.reason) },
           created_by: "model",
@@ -197,7 +199,8 @@ export function createAlwaysOnTools(
       },
       sideEffect: "write_reversible",
       execute: async (args) => {
-        const ok = await store.cancelTimer(opts.tenantId, opts.agentId, String(args.name), clock());
+        if (!store.cancelFollowup) throw new Error("store does not support model follow-up cancellation");
+        const ok = await store.cancelFollowup(opts.tenantId, opts.agentId, String(args.name), clock());
         return JSON.stringify({ cancelled: ok });
       },
     }),
@@ -251,29 +254,15 @@ export function buildApprovalDecisions(
   requests: readonly ApprovalRequestItem[],
   input: ApprovalInput,
 ): ApprovalDecision[] {
-  const pending = new Set(requests.map((r) => r.call_id));
-  const unknown = Object.keys(input.perCall ?? {}).filter((callId) => !pending.has(callId));
-  if (unknown.length > 0) {
-    throw new Error(
-      `perCall names calls not pending in this suspension: ${unknown.join(", ")} ` +
-        `(pending: ${[...pending].join(", ")})`,
-    );
-  }
-  return requests.map((r) => {
-    const override = input.perCall?.[r.call_id];
-    if (override === undefined) {
-      return { call_id: r.call_id, approved: input.approved, responder: input.responder, reason: input.reason };
-    }
-    if (typeof override === "boolean") {
-      return { call_id: r.call_id, approved: override, responder: input.responder, reason: input.reason };
-    }
-    return {
-      call_id: r.call_id,
-      approved: override.approved,
-      responder: input.responder,
-      reason: override.reason ?? input.reason,
-    };
+  const { resolution, error } = hostPlanSubagent({
+    op: "approval", requests: [...requests],
+    decision: {
+      approved: input.approved, responder: input.responder, reason: input.reason,
+      per_call: input.perCall, abort_turn_on_deny: input.abortTurnOnDeny,
+    },
   });
+  if (resolution?.kind !== "approval") throw new Error(error ?? "Invalid approval");
+  return resolution.decisions.map(d => ({ ...d, reason: d.reason ?? undefined }));
 }
 
 /** Build the resolution for an approval suspension, for `resumeAgent`. */

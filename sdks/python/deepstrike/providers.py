@@ -78,6 +78,31 @@ def normalize_provider_turn(turn: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def provider_model_id(provider: LLMProvider) -> str:
+    return getattr(provider, "model_id", None) or getattr(provider, "model", None) or ""
+
+
+class RecordingProvider:
+    """Opt in to sensitive model I/O. Deduplicate repeated records by scope and digest."""
+
+    def __init__(self, provider: LLMProvider, record: Callable[[dict[str, Any]], Any]) -> None:
+        self.model_id = provider_model_id(provider)
+        self.complete = provider.complete
+        self.record_model_decision = record
+
+
+def replay_model_decisions(
+    tenant_id: str, agent_id: str, run_id: str, decisions: list[dict[str, Any]], expected_turns: int,
+) -> list[dict[str, Any]]:
+    """Verify and replay model proposals without running a provider or a tool."""
+    from .native import host_plan_subagent
+
+    return host_plan_subagent({
+        "op": "model_trace", "tenant_id": tenant_id, "agent_id": agent_id, "run_id": run_id,
+        "decisions": decisions, "expected_turns": expected_turns,
+    })
+
+
 class ReplayProvider:
     """Deterministic queue-based provider for tests.
 
@@ -378,7 +403,7 @@ class OpenAIProvider:
         retry: ProviderRetry | Literal[False] | None = None,
     ) -> None:
         self._api_key = api_key
-        self._model = model
+        self.model_id = self._model = model
         self._base_url = base_url.rstrip("/")
         self._max_tokens = max_tokens
         self._max_tokens_param = max_tokens_param or openai_max_tokens_param(self._base_url)
@@ -583,7 +608,7 @@ class AnthropicProvider:
     ) -> None:
         self._prompt_cache = prompt_cache
         self._api_key = api_key
-        self._model = model
+        self.model_id = self._model = model
         self._max_tokens = max_tokens
         self._base_url = base_url.rstrip("/")
         self._extra_body = dict(extra_body or {})
@@ -854,7 +879,7 @@ class OpenAIResponsesProvider:
         retry: ProviderRetry | Literal[False] | None = None,
     ) -> None:
         self._api_key = api_key
-        self._model = model
+        self.model_id = self._model = model
         self._base_url = base_url.rstrip("/")
         self._max_tokens = max_tokens
         self._reasoning = reasoning
@@ -1083,7 +1108,7 @@ class GeminiProvider:
         retry: ProviderRetry | Literal[False] | None = None,
     ) -> None:
         self._api_key = api_key
-        self._model = model
+        self.model_id = self._model = model
         self._base_url = base_url.rstrip("/")
         self._max_tokens = max_tokens
         self._thinking = thinking

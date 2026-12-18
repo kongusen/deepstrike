@@ -4,7 +4,7 @@ import asyncio
 import os
 import uuid
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Callable
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 from .attachments import child_runs_pending, offload_payload_attachments
 from .driver import DriveRunContext, drive_run
@@ -14,10 +14,12 @@ from .native import (
     LocalFsBlobStore,
     SqliteAgentStore,
     host_merge_outbox_policy,
+    host_plan_approval,
+    host_plan_subagent,
     now_ms,
 )
 from .providers import LLMProvider
-from .subagents import SubagentCoordinator, create_subagent_tools
+from .subagents import SubagentCoordinator, create_subagent_tools, has_saved_delegation
 from .tools import (
     ToolDef,
     ToolRegistry,
@@ -207,6 +209,73 @@ def _run_context(
     )
 
 
+def _attach_subagents(
+    agent: AgentSpec, base_ctx: DriveRunContext, snapshot: dict[str, Any] | None = None,
+) -> SubagentCoordinator | None:
+    """Build the same tool registry and control hooks for a start or a resume."""
+    if not agent.subagents and not (base_ctx.store is not None and has_saved_delegation(snapshot)):
+        return None
+    coordinator = SubagentCoordinator(
+        agents=agent.subagents,
+        parent_run_id=base_ctx.run_id,
+        parent_agent_id=agent.id,
+        tenant_id=base_ctx.tenant_id,
+        group_id=(base_ctx.lineage or {}).get("group_id") or f"grp:{base_ctx.run_id}",
+        depth=int((base_ctx.lineage or {}).get("depth", 0)),
+        tainted=base_ctx.tainted,
+        store=base_ctx.store,
+        blob_store=base_ctx.blob_store,
+        on_event=base_ctx.on_event,
+        parent_cancel_event=base_ctx.cancel_event,
+        delegation=agent.delegation,
+        durable_by_default=True,
+        now_fn=base_ctx.now_fn,
+    )
+    base_ctx.durable_child_runs = coordinator.durable
+    base_ctx.prepare_batch = coordinator.prepare_batch
+    base_ctx.delegation_cursor = coordinator.delegation_cursor
+    if agent.subagents:
+        base_ctx.tools = ToolRegistry([*agent.tools, *create_subagent_tools(coordinator)])
+    user_poll = base_ctx.poll_control
+    user_prep = base_ctx.on_prepared_request
+
+    async def _merged_poll(info: dict[str, Any]) -> list[dict[str, Any]]:
+        cmds: list[dict[str, Any]] = []
+        if user_poll is not None:
+            import inspect as _inspect
+            res = user_poll(info)
+            if _inspect.isawaitable(res):
+                res = await res
+            if res:
+                cmds.extend(res)
+        cmds.extend(coordinator.poll_notices())
+        return cmds
+
+    def _merged_prep(req: dict[str, Any]) -> None:
+        coordinator.record_parent_request(req)
+        if user_prep is not None:
+            user_prep(req)
+
+    base_ctx.poll_control = _merged_poll
+    base_ctx.on_prepared_request = _merged_prep
+    return coordinator
+
+
+async def _drive_parent(
+    ctx: DriveRunContext, coordinator: SubagentCoordinator | None, **mode: Any
+) -> dict[str, Any]:
+    outcome = None
+    try:
+        if coordinator is not None:
+            await coordinator.restore_children(mode.get("snapshot"))
+        outcome = await drive_run(ctx, **mode)
+        return outcome
+    finally:
+        if coordinator is not None:
+            suspended = outcome and outcome["status"] == "suspended"
+            await coordinator.cancel_all("parent_suspended" if suspended else "parent_finished")
+
+
 async def run_agent(
     agent: AgentSpec,
     goal: str,
@@ -265,49 +334,7 @@ async def run_agent(
         on_prepared_request=on_prepared_request,
     )
 
-    coordinator: SubagentCoordinator | None = None
-    registry = agent.registry
-    if agent.subagents:
-        coordinator = SubagentCoordinator(
-            agents=agent.subagents,
-            parent_run_id=rid,
-            parent_agent_id=agent.id,
-            tenant_id=tenant_id,
-            group_id=(lineage or {}).get("group_id") or f"grp:{rid}",
-            depth=int((lineage or {}).get("depth", 0)),
-            tainted=base_ctx.tainted,
-            store=store,
-            blob_store=blob_store,
-            on_event=base_ctx.on_event,
-            parent_cancel_event=cancel_event,
-            delegation=agent.delegation,
-            now_fn=base_ctx.now_fn,
-        )
-        registry = ToolRegistry([*agent.tools, *create_subagent_tools(coordinator)])
-        base_ctx.tools = registry
-        user_poll = base_ctx.poll_control
-        user_prep = base_ctx.on_prepared_request
-
-        async def _merged_poll(info: dict[str, Any]) -> list[dict[str, Any]]:
-            cmds: list[dict[str, Any]] = []
-            if user_poll is not None:
-                import inspect as _inspect
-                res = user_poll(info)
-                if _inspect.isawaitable(res):
-                    res = await res
-                if res:
-                    cmds.extend(res)
-            cmds.extend(coordinator.drain_notices())
-            return cmds
-
-        def _merged_prep(req: dict[str, Any]) -> None:
-            coordinator.record_parent_request(req)
-            if user_prep is not None:
-                user_prep(req)
-
-        base_ctx.poll_control = _merged_poll
-        base_ctx.on_prepared_request = _merged_prep
-
+    coordinator = _attach_subagents(agent, base_ctx)
     cfg: dict[str, Any] = {
         "run_id": rid,
         "goal": goal,
@@ -319,17 +346,17 @@ async def run_agent(
         **({"memory_index": memory_index} if memory_index else {}),
         **({"memory_writes_enabled": memory_writes_enabled} if memory_writes_enabled is not None else {}),
         "skills": agent.skills,
-        "tools": registry.schemas(),
+        "tools": base_ctx.tools.schemas(),
     }
     if agent.governance is not None:
         cfg["governance"] = agent.governance
     if agent.max_turns:
         cfg["budget"] = {"max_turns": agent.max_turns}
-    try:
-        return await drive_run(base_ctx, config=cfg)
-    finally:
-        if coordinator is not None:
-            coordinator.cancel_all("parent_finished")
+    if coordinator is not None and coordinator.durable and lineage:
+        cfg["host_metadata"] = {
+            "delegation_lineage": {"group_id": coordinator.group_id, "depth": coordinator.depth},
+        }
+    return await _drive_parent(base_ctx, coordinator, config=cfg)
 
 
 async def stream_agent(
@@ -413,28 +440,33 @@ async def resume_agent(
     trigger_trust: str = "trusted",
     poll_control: Callable[[dict[str, Any]], Any] | None = None,
     on_memory_proposal: Callable[[dict[str, Any]], Any] | None = None,
+    lineage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Continue a run suspended by :func:`run_agent`, from the snapshot its outcome returned.
 
     For approvals, build ``resolution`` with :func:`approval_resolution`.
     """
-    return await drive_run(
-        _run_context(
-            agent,
-            run_id,
-            tenant_id=tenant_id,
-            ts_ms=ts_ms,
-            store=store,
-            blob_store=blob_store,
-            cancel_event=cancel_event,
-            default_tool_timeout_s=default_tool_timeout_s,
-            max_run_wall_s=max_run_wall_s,
-            on_event=on_event,
-            trigger_trust=trigger_trust,
-            poll_control=poll_control,
-            on_memory_proposal=on_memory_proposal,
-        ),
-        snapshot=snapshot,
+    metadata = snapshot["config"].get("host_metadata") or {}
+    ctx = _run_context(
+        agent,
+        run_id,
+        tenant_id=tenant_id,
+        ts_ms=ts_ms,
+        store=store,
+        blob_store=blob_store,
+        cancel_event=cancel_event,
+        default_tool_timeout_s=default_tool_timeout_s,
+        max_run_wall_s=max_run_wall_s,
+        on_event=on_event,
+        trigger_trust=trigger_trust,
+        poll_control=poll_control,
+        on_memory_proposal=on_memory_proposal,
+        lineage=metadata.get("delegation_lineage") or lineage,
+    )
+    ctx.tainted |= bool((snapshot.get("context") or {}).get("tainted"))
+    coordinator = _attach_subagents(agent, ctx, snapshot)
+    return await _drive_parent(
+        ctx, coordinator, snapshot=snapshot,
         resume_input={"type": "suspension_resolved", "suspension_id": suspension_id, "resolution": resolution},
     )
 
@@ -458,6 +490,31 @@ async def list_unresolved_tool_effects(
     )
 
 
+async def reconcile_tool_effect(
+    store: AgentStore,
+    intent: dict[str, Any],
+    lookup: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
+    *,
+    now: int | None = None,
+) -> str | None:
+    """Read an external receipt for an unresolved irreversible call.
+
+    The read-only lookup returns an outcome of pending if inconclusive, or
+    committed / failed with the external idempotency_key, receipt_id and
+    content. Pending leaves the intent unchanged and returns None.
+    Retrying the same receipt after a lost acknowledgement is safe.
+    """
+    original = dict(intent)
+    receipt = await lookup(host_plan_subagent({"op": "effect_lookup", "intent": original}))
+    cmd = host_plan_subagent({
+        "op": "reconcile", "intent": original, "receipt": receipt, "now_ms": now if now is not None else now_ms(),
+    })
+    if cmd is None:
+        return None
+    await store.finish_tool_effect(cmd)
+    return cmd["status"]
+
+
 async def resolve_tool_effect(
     store: AgentStore,
     *,
@@ -471,7 +528,7 @@ async def resolve_tool_effect(
     """Record the outcome (``committed`` or ``failed``) of an irreversible call that
     :func:`list_unresolved_tool_effects` returned. A later retry of the call replays ``content``
     (as an error when the outcome is ``failed``) instead of reporting an unknown outcome.
-    Replaces any outcome already recorded for the call."""
+    A conflicting terminal result is rejected."""
     if outcome not in ("committed", "failed"):
         raise ValueError(f"outcome must be 'committed' or 'failed', got {outcome!r}")
     failed = outcome == "failed"
@@ -564,45 +621,24 @@ class MountedAgentHandle:
         abort_turn_on_deny: bool = False,
     ) -> dict[str, Any]:
         """Resolve an approval suspension in one step."""
-        if not responder or not responder.strip():
+        if not isinstance(responder, str) or not responder.strip():
             raise ValueError("Approval responder must not be empty")
         loaded = await self._store.load_suspension(self.tenant_id, suspension_id)
         if loaded is None:
             raise RuntimeError(f"No suspended run for '{suspension_id}'")
-        if loaded.get("agent_id") != self.agent_id:
-            raise RuntimeError(
-                f"Suspension '{suspension_id}' belongs to agent '{loaded.get('agent_id')}', not '{self.agent_id}'"
-            )
-        kind_obj = loaded["kind"]
-        if kind_obj["kind"] != "approval":
-            raise RuntimeError(f"Suspension '{suspension_id}' is not an approval")
-        decisions = build_approval_decisions(
-            kind_obj["requests"],
-            approved=approved,
-            responder=responder,
-            reason=reason,
-            per_call=per_call,
-        )
-        ts = self._now_fn()
-        res = await self._store.push_inbox(
-            {
-                "tenant_id": self.tenant_id,
-                "agent_id": self.agent_id,
-                "source": "approval",
-                "kind": "suspension_resolved",
-                "trigger_trust": "trusted",
-                "dedupe_key": f"resolve:{suspension_id}",
-                "priority": 90,
-                "payload_json": {
-                    "suspension_id": suspension_id,
-                    "run_id": loaded["run_id"],
-                    "decisions": decisions,
-                    "abort_turn_on_deny": abort_turn_on_deny,
-                },
-                "available_at_ms": ts,
-                "now_ms": ts,
-            }
-        )
+        try:
+            cmd = host_plan_approval({
+                "suspension": loaded,
+                "scope": {"tenant_id": self.tenant_id, "agent_id": self.agent_id, "suspension_id": suspension_id},
+                "approved": approved, "responder": responder, "reason": reason,
+                "per_call": per_call, "abort_turn_on_deny": abort_turn_on_deny,
+                "now_ms": self._now_fn(),
+            })
+        except RuntimeError as exc:
+            if "per_call" in str(exc):
+                raise ValueError(str(exc)) from exc
+            raise
+        res = await self._store.push_inbox(cmd)
         if self._on_wake is not None:
             self._on_wake()
         return res
@@ -676,6 +712,7 @@ class AgentRuntime:
         self._shared_memory_agent_id = shared_memory_agent_id
         self._now_fn = now_fn
         self._mounted: dict[str, MountedAgentHandle] = {}
+        self._dispatchers: dict[str, MountedAgentHandle] = {}
         self._agent_descriptions: dict[str, str] = {}
         self._scheduler_worker_id = f"runtime-{uuid.uuid4().hex[:8]}"
         self._scheduler_running = False
@@ -687,7 +724,7 @@ class AgentRuntime:
         self._wake_event.set()
 
     def mount(self, agent: AgentSpec) -> MountedAgentHandle:
-        if agent.id in self._mounted:
+        if agent.id in self._mounted or agent.id in self._dispatchers:
             raise ValueError(f"Agent '{agent.id}' is already mounted on this runtime")
         self._agent_descriptions[agent.id] = (
             agent.description or agent.system_prompt[:120] or "Persistent peer agent"
@@ -747,6 +784,11 @@ class AgentRuntime:
             on_wake=self.notify_wakeup,
             blob_store=self.blob_store,
         )
+        lane = worker.dispatch_lane
+        if lane is not None:
+            if lane in self._mounted or lane in self._dispatchers:
+                raise ValueError("Child dispatch address already mounted")
+            self._dispatchers[lane] = handle
         self._mounted[agent.id] = handle
         return handle
 
@@ -929,7 +971,7 @@ class AgentRuntime:
             except Exception as err:
                 # execute_claimed_batch nacked the wakeup, so it will be retried.
                 report_background_error(
-                    self._on_error, err, {"phase": "run", "agent_id": batch["primary"]["agent_id"]}
+                    self._on_error, err, {"phase": "run", "agent_id": handle.agent_id}
                 )
 
         async def _scheduler_loop() -> None:
@@ -942,7 +984,7 @@ class AgentRuntime:
                     if due_timers or expired:
                         self._wake_event.set()
 
-                    agent_ids = list(self._mounted.keys())
+                    agent_ids = [*self._mounted, *self._dispatchers]
                     while (
                         self._scheduler_running
                         and agent_ids
@@ -965,7 +1007,14 @@ class AgentRuntime:
                         if batch is None:
                             break
                         aid = batch["primary"]["agent_id"]
-                        handle = self._mounted.get(aid)
+                        dispatch = batch["primary"]["kind"] == "subagent_dispatch"
+                        if (aid in self._dispatchers) != dispatch:
+                            await self.store.ack_wakeup({
+                                "lease": batch["lease"], "release_lease": True, "now_ms": self._now_fn(),
+                                "event_ids": [batch["primary"]["id"], *(e["id"] for e in batch["coalesced_items"])],
+                            })
+                            continue
+                        handle = self._dispatchers.get(aid) if dispatch else self._mounted.get(aid)
                         if handle is None:
                             await self.store.nack_wakeup(
                                 {

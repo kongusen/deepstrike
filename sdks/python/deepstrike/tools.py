@@ -5,7 +5,7 @@ import json
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from .native import AgentStore, BlobStore, now_ms
+from .native import AgentStore, BlobStore, host_plan_delivery, host_plan_subagent, now_ms
 
 
 class ToolError(Exception):
@@ -188,6 +188,11 @@ def create_always_on_tools(
     )
     async def schedule_followup(args: dict[str, Any]) -> str:
         ts = now_fn()
+        target = host_plan_delivery(
+            {"op": "followup_time", "now_ms": ts, "delay_seconds": args.get("delay_seconds")}
+        )
+        if "invalid" in target:
+            raise ValueError(f"invalid input: {target['invalid']}")
         rec = await store.upsert_timer(
             {
                 "tenant_id": tenant_id,
@@ -196,7 +201,7 @@ def create_always_on_tools(
                 "name": str(args["name"]),
                 "cron_expr": None,
                 "timezone": "UTC",
-                "next_fire_at_ms": ts + int(args["delay_seconds"]) * 1000,
+                "next_fire_at_ms": target["next_fire_at_ms"],
                 "missed_policy": "coalesce",
                 "payload_json": {"reason": str(args["reason"])},
                 "created_by": "model",
@@ -212,7 +217,7 @@ def create_always_on_tools(
         side_effect="write_reversible",
     )
     async def cancel_followup(args: dict[str, Any]) -> str:
-        ok = await store.cancel_timer(tenant_id, agent_id, str(args["name"]), now_fn())
+        ok = await store.cancel_followup(tenant_id, agent_id, str(args["name"]), now_fn())
         return json.dumps({"cancelled": ok})
 
     @tool(name="list_followups", description="List active timers.", side_effect="read_only")
@@ -267,25 +272,16 @@ def build_approval_decisions(
     per_call: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """One decision per pending call, so the kernel never denies a call by omission."""
-    per_call = per_call or {}
-    pending = [r["call_id"] for r in requests]
-    unknown = [cid for cid in per_call if cid not in pending]
-    if unknown:
-        raise ValueError(
-            f"per_call names calls not pending in this suspension: {', '.join(unknown)} "
-            f"(pending: {', '.join(pending)})"
-        )
-    decisions = []
-    for cid in pending:
-        override = per_call.get(cid)
-        if override is None:
-            ok, why = approved, reason
-        elif isinstance(override, bool):
-            ok, why = override, reason
-        else:
-            ok, why = bool(override["approved"]), override.get("reason", reason)
-        decisions.append({"call_id": cid, "approved": ok, "responder": responder, "reason": why})
-    return decisions
+    try:
+        plan = host_plan_subagent({
+            "op": "approval", "requests": requests,
+            "decision": {"approved": approved, "responder": responder, "reason": reason, "per_call": per_call},
+        })
+    except RuntimeError as exc:
+        raise ValueError(str(exc)) from exc
+    if plan["error"]:
+        raise ValueError(plan["error"])
+    return plan["resolution"]["decisions"]
 
 
 def approval_resolution(

@@ -43,6 +43,16 @@ pub type DeltaSink = Arc<dyn Fn(ProviderDelta) + Send + Sync>;
 
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
+    /// A host may explicitly opt in to retaining sensitive model I/O.
+    fn decision_recorder(&self) -> Option<&DecisionRecorder> {
+        None
+    }
+
+    /// Stable model identity for durable workflow memoization.
+    fn model_id(&self) -> &str {
+        ""
+    }
+
     async fn complete(&self, request: PreparedRequest) -> Result<ProviderTurnResult, SdkError>;
 
     /// [`complete`](Self::complete), reporting the output through `on_delta` as it arrives.
@@ -56,6 +66,47 @@ pub trait LlmProvider: Send + Sync {
     ) -> Result<ProviderTurnResult, SdkError> {
         let _ = on_delta;
         self.complete(request).await
+    }
+}
+
+pub type DecisionRecorder =
+    dyn Fn(&ds_runtime::model::Decision) -> Result<(), SdkError> + Send + Sync;
+
+/// The driver may deliver the same receipt after a crash. Key the sink by scope and verify its digest.
+pub struct RecordingProvider {
+    provider: Arc<dyn LlmProvider>,
+    record: Box<DecisionRecorder>,
+}
+
+impl RecordingProvider {
+    pub fn new(
+        provider: Arc<dyn LlmProvider>,
+        record: impl Fn(&ds_runtime::model::Decision) -> Result<(), SdkError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            provider,
+            record: Box::new(record),
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for RecordingProvider {
+    fn decision_recorder(&self) -> Option<&DecisionRecorder> {
+        Some(self.record.as_ref())
+    }
+    fn model_id(&self) -> &str {
+        self.provider.model_id()
+    }
+    async fn complete(&self, request: PreparedRequest) -> Result<ProviderTurnResult, SdkError> {
+        self.provider.complete(request).await
+    }
+    async fn complete_streaming(
+        &self,
+        request: PreparedRequest,
+        on_delta: DeltaSink,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        self.provider.complete_streaming(request, on_delta).await
     }
 }
 
@@ -915,6 +966,10 @@ impl OpenAiProvider {
 
 #[async_trait]
 impl LlmProvider for OpenAiProvider {
+    fn model_id(&self) -> &str {
+        &self.http.model
+    }
+
     async fn complete(&self, request: PreparedRequest) -> Result<ProviderTurnResult, SdkError> {
         with_retry(self.http.retry.as_ref(), None, |sink| {
             self.call(request.clone(), sink)
@@ -1305,6 +1360,10 @@ impl AnthropicProvider {
 
 #[async_trait]
 impl LlmProvider for AnthropicProvider {
+    fn model_id(&self) -> &str {
+        &self.http.model
+    }
+
     async fn complete(&self, request: PreparedRequest) -> Result<ProviderTurnResult, SdkError> {
         with_retry(self.http.retry.as_ref(), None, |sink| {
             self.call(request.clone(), sink)
@@ -1670,6 +1729,10 @@ impl OpenAiResponsesProvider {
 
 #[async_trait]
 impl LlmProvider for OpenAiResponsesProvider {
+    fn model_id(&self) -> &str {
+        &self.http.model
+    }
+
     async fn complete(&self, request: PreparedRequest) -> Result<ProviderTurnResult, SdkError> {
         with_retry(self.http.retry.as_ref(), None, |sink| {
             self.call(request.clone(), sink)
@@ -2036,6 +2099,10 @@ impl GeminiProvider {
 
 #[async_trait]
 impl LlmProvider for GeminiProvider {
+    fn model_id(&self) -> &str {
+        &self.http.model
+    }
+
     async fn complete(&self, request: PreparedRequest) -> Result<ProviderTurnResult, SdkError> {
         with_retry(self.http.retry.as_ref(), None, |sink| {
             self.call(request.clone(), sink)

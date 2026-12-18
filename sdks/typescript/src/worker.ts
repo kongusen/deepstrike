@@ -6,12 +6,14 @@ import {
   hostComputeStepDigest,
   hostDeriveWakeupRunId,
   hostMergeOutboxPolicy,
+  hostPlanDelivery,
   hostPlanWakeup,
+  hostPlanSubagent,
   hostResolveInboxTriggerTrust,
   type AgentStore,
   type BlobStore,
 } from "./native.js";
-import { createSubagentTools, SubagentCoordinator } from "./subagents.js";
+import { createSubagentTools, hasDelegations, SubagentCoordinator, waitContracts } from "./subagents.js";
 import { createAlwaysOnTools, ToolRegistry } from "./tools.js";
 import type {
   ControlPoller,
@@ -151,6 +153,7 @@ export class AlwaysOnWorker {
   private readonly workerId: string;
   private readonly outboxPolicy: OutboxPolicy;
   private readonly leaseMs: number;
+  readonly childDispatchLane?: string;
   private running = false;
   private timerHandle: ReturnType<typeof setTimeout> | null = null;
 
@@ -159,6 +162,9 @@ export class AlwaysOnWorker {
     this.workerId = opts.workerId ?? `worker-${randomUUID().slice(0, 8)}`;
     this.outboxPolicy = hostMergeOutboxPolicy(opts.outboxPolicy);
     this.leaseMs = opts.leaseMs ?? 30_000;
+    if (opts.delegation?.durableChildWaits && opts.delegation.durableChildRuns !== false) {
+      this.childDispatchLane = hostPlanSubagent({ op: "wait_lane", tenant_id: this.tenantId, agent_id: opts.agentId });
+    }
   }
 
   /** Execute one complete Always-On poll cycle (timers -> expired suspensions -> 1 wakeup -> outbox). */
@@ -172,7 +178,7 @@ export class AlwaysOnWorker {
     let woke = false;
     let outcome: RunOutcome | undefined;
 
-    const batch = await this.opts.store.claimNextWakeup({
+    const claim = {
       tenant_id: this.tenantId,
       agent_id: this.opts.agentId,
       worker_id: this.workerId,
@@ -181,7 +187,9 @@ export class AlwaysOnWorker {
       ...(this.opts.maxCoalescedEvents !== undefined ? { max_coalesced_events: this.opts.maxCoalescedEvents } : {}),
       ...(this.opts.maxCoalescedBytes !== undefined ? { max_coalesced_bytes: this.opts.maxCoalescedBytes } : {}),
       ...(this.opts.maxCoalescedTokens !== undefined ? { max_coalesced_tokens: this.opts.maxCoalescedTokens } : {}),
-    });
+    };
+    const batch = await this.opts.store.claimNextWakeup(claim) ??
+      (this.childDispatchLane && await this.opts.store.claimNextWakeup({ ...claim, agent_id: this.childDispatchLane }));
 
     if (batch) {
       const execRes = await this.executeClaimedBatch(batch, nowOverride);
@@ -199,8 +207,15 @@ export class AlwaysOnWorker {
     nowOverride?: number,
   ): Promise<{ woke: boolean; outcome?: RunOutcome }> {
     const clock = nowOverride !== undefined ? () => nowOverride : (this.opts.now ?? Date.now);
+    if (!hostPlanSubagent({
+      op: "wait_batch", tenant_id: this.tenantId, agent_id: this.opts.agentId, dispatch_lane: this.childDispatchLane, batch,
+    })) {
+      throw new Error("wakeup_lease_mismatch");
+    }
     const ackedIds = [batch.primary.id, ...batch.coalesced_items.map((e) => e.id)];
-    let lease = batch.lease;
+    // A scheduler may have queued this batch before the last lease expired.
+    let lease = await this.opts.store.renewLease({ lease: batch.lease, extend_ms: this.leaseMs, now_ms: clock() })
+      .catch(err => { throw new LeaseLostError(`lost the lease on agent '${this.opts.agentId}': ${String(err)}`, { cause: err }); });
     const leaseGuard = new AbortController();
     const renewTimer = setInterval(() => {
       this.opts.store
@@ -220,7 +235,13 @@ export class AlwaysOnWorker {
 
     let outcome: RunOutcome | undefined;
     try {
-      const allowWake = this.opts.shouldWake ? await this.opts.shouldWake(batch) : true;
+      if ((batch.primary.agent_id === this.childDispatchLane) !== (batch.primary.kind === "subagent_dispatch")) {
+        await this.opts.store.ackWakeup({ lease, event_ids: ackedIds, release_lease: true, now_ms: clock() });
+        return { woke: true };
+      }
+      const internal = ["subagent_dispatch", "subagent_ready"].includes(batch.primary.kind);
+      if (internal && await this.handleChildWait(batch, clock, leaseGuard)) return { woke: true };
+      const allowWake = internal || !this.opts.shouldWake || await this.opts.shouldWake(batch);
       if (!allowWake) {
         await this.opts.store.ackWakeup({
           lease,
@@ -229,10 +250,13 @@ export class AlwaysOnWorker {
           now_ms: clock(),
         });
       } else {
-        const executed = await this.executeWakeupBatch(batch, ackedIds, clock, leaseGuard.signal);
+        const executed = await this.executeWakeupBatch(batch, ackedIds, clock, leaseGuard);
+        if (!executed) return { woke: true };
         outcome = executed.outcome;
+        // A background child can lose its write acknowledgement during the final drain.
+        if (outcome.status !== "suspended") leaseGuard.signal.throwIfAborted();
         if (outcome.status === "suspended") {
-          if (outcome.suspensionKind?.kind === "child_runs") {
+          if (outcome.suspensionKind?.kind === "child_runs" && !outcome.suspensionKind.metadata?.delegation_wait_v1) {
             await this.opts.onChildRunsSuspended?.({
               runId: outcome.runId,
               suspensionId: outcome.suspensionId ?? "",
@@ -243,59 +267,12 @@ export class AlwaysOnWorker {
           }
         } else {
           const doneTs = clock();
-          const p = (batch.primary.payload_json ?? {}) as Record<string, unknown>;
-          const peerReply = executed.hostMetadata?.peer_reply as Record<string, unknown> | undefined;
-          const replyAgent =
-            typeof peerReply?.agent_id === "string"
-              ? peerReply.agent_id
-              : typeof p.reply_to_agent_id === "string"
-                ? p.reply_to_agent_id
-                : undefined;
-          const replySusp =
-            typeof peerReply?.suspension_id === "string"
-              ? peerReply.suspension_id
-              : typeof p.reply_to_suspension_id === "string"
-                ? p.reply_to_suspension_id
-                : undefined;
-          const replyCall =
-            typeof peerReply?.call_id === "string"
-              ? peerReply.call_id
-              : typeof p.reply_to_call_id === "string"
-                ? p.reply_to_call_id
-                : undefined;
-          const replyRun =
-            typeof peerReply?.run_id === "string"
-              ? peerReply.run_id
-              : typeof p.reply_to_run_id === "string"
-                ? p.reply_to_run_id
-                : undefined;
-          const followUpEvents =
-            replyAgent && replySusp && replyCall
-              ? [
-                  {
-                    tenant_id: this.tenantId,
-                    agent_id: replyAgent,
-                    source: "agent",
-                    kind: "suspension_resolved",
-                    // A tainted peer's output is untrusted content: the requester resumes tainted.
-                    trigger_trust: executed.tainted ? ("untrusted_external" as const) : ("trusted" as const),
-                    dedupe_key: `child_res:${replySusp}`,
-                    priority: 90,
-                    payload_json: {
-                      ...(executed.tainted ? { tainted: true } : {}),
-                      suspension_id: replySusp,
-                      ...(replyRun ? { run_id: replyRun } : {}),
-                      child_runs_result: {
-                        call_id: replyCall,
-                        output: outcome.output ?? outcome.reason ?? "",
-                        is_error: outcome.status !== "completed",
-                      },
-                    },
-                    available_at_ms: doneTs,
-                    now_ms: doneTs,
-                  },
-                ]
-              : undefined;
+          const peerReply = executed.hostMetadata?.peer_reply;
+          const reply = peerReply ? hostPlanSubagent({
+            op: "peer_reply", tenant_id: this.tenantId, peer_reply: peerReply,
+            output: outcome.output || outcome.reason || "", is_error: outcome.status !== "completed",
+            tainted: Boolean(executed.tainted), now_ms: doneTs,
+          }) : null;
           const costUsedUsd =
             this.opts.estimateCostUsd && outcome.usage
               ? Math.max(0, Number(this.opts.estimateCostUsd(outcome.usage) || 0))
@@ -309,7 +286,7 @@ export class AlwaysOnWorker {
             cost_used_usd: costUsedUsd,
             lease,
             acked_inbox_ids: ackedIds,
-            ...(followUpEvents ? { follow_up_inbox_events: followUpEvents } : {}),
+            ...(reply ? { follow_up_inbox_events: [reply] } : {}),
             now_ms: doneTs,
           });
           await this.opts.onWakeupComplete?.({ batch, outcome });
@@ -347,37 +324,93 @@ export class AlwaysOnWorker {
       limit: 20,
     });
     for (const msg of due) {
+      const { id, tenant_id, agent_id, attempts, status, not_before_ms } = msg;
+      const claim = hostPlanDelivery({
+        op: "prepare", tenant_id: this.tenantId, agent_id: this.opts.agentId, now_ms: clock(),
+        message: { id, tenant_id, agent_id, attempts, status, not_before_ms },
+      });
+      if (!claim) continue;
+      const receipt = { tenant_id: this.tenantId, message_id: id, claim };
       try {
         await this.opts.deliver(msg);
-        await this.opts.store.markOutboxDelivered({
-          tenant_id: this.tenantId,
-          message_id: msg.id,
-          now_ms: clock(),
-        });
-        deliveredOutbox += 1;
       } catch (err) {
         reportBackgroundError(this.opts.onError, err, {
           phase: "deliver",
           agentId: this.opts.agentId,
-          messageId: msg.id,
+          messageId: id,
         });
-        await this.opts.store.markOutboxFailed({
-          tenant_id: this.tenantId,
-          message_id: msg.id,
-          retry_after_ms: 60_000,
-          now_ms: clock(),
-        });
+        await this.opts.store.markOutboxFailed({ ...receipt, retry_after_ms: 60_000, now_ms: clock() });
+        continue;
       }
+      // A lost acknowledgement is not a failed delivery. Leave the claim intact.
+      await this.opts.store.markOutboxDelivered({ ...receipt, now_ms: clock() });
+      deliveredOutbox += 1;
     }
     return deliveredOutbox;
+  }
+
+  /** A dispatch owns a fresh lease. It can run child drivers, never the parent model. */
+  private async handleChildWait(batch: WakeupBatch, clock: () => number, guard: AbortController): Promise<boolean> {
+    const loaded = await this.opts.store.loadSuspension(this.tenantId, String(batch.primary.payload_json.suspension_id ?? ""));
+    const agents = this.opts.subagents ?? [];
+    const plan = hostPlanSubagent({ op: "wait_route", batch, loaded, contracts: waitContracts(agents), now_ms: clock() });
+    if (plan.action === "ready") return false;
+    if (!loaded && batch.primary.kind === "subagent_ready") {
+      const checkpoint = await this.opts.store.loadRunCheckpoint(this.tenantId, hostDeriveWakeupRunId(batch));
+      if (checkpoint && hostPlanSubagent({ op: "wait_checkpoint", batch, checkpoint })) return false;
+    }
+    if (plan.action !== "dispatch" || !loaded) {
+      await this.opts.store.ackWakeup({ lease: batch.lease, event_ids: [batch.primary.id], release_lease: true, now_ms: clock() });
+      return true;
+    }
+    if (!this.opts.delegation?.durableChildWaits || this.opts.delegation.durableChildRuns === false) {
+      throw new Error("durable_child_waits_disabled");
+    }
+    const snapshot = loaded.snapshot as {
+      config: {host_metadata?: { delegation_lineage?: {group_id?: string; depth: number} }};
+      turn_settlement: {assistant_turn: {tool_calls: {id: string; name: string}[]}};
+    };
+    const lineage = snapshot.config.host_metadata?.delegation_lineage;
+    const coordinator = new SubagentCoordinator({
+      agents, parentRunId: loaded.run_id, parentAgentId: this.opts.agentId, tenantId: this.tenantId,
+      depth: lineage?.depth, groupId: lineage?.group_id, tainted: loaded.tainted,
+      parentSignal: this.opts.cancelSignal, leaseSignal: guard.signal, parentLease: batch.lease,
+      onLeaseLost: err => guard.abort(new LeaseLostError(String(err), { cause: err })),
+      persistByDefault: true, workerWaitMode: "dispatch", delegation: this.opts.delegation, now: clock,
+      store: this.opts.store, blobStore: this.opts.blobStore, onEvent: this.opts.onEvent,
+    });
+    try {
+      coordinator.restoreParentContext(snapshot);
+      await coordinator.restoreChildren();
+      await coordinator.prepareBatch(snapshot.turn_settlement.assistant_turn.tool_calls);
+      const registry = new ToolRegistry(createSubagentTools(coordinator));
+      const entries = await Promise.all(plan.calls.map(async call => {
+        const output = await registry.get(call.name)!.execute(call.arguments, {
+          runId: loaded.run_id, callId: call.id, tainted: loaded.tainted, signal: guard.signal,
+          markTainted: () => coordinator.markTainted(),
+        });
+        if (typeof output !== "string") throw new Error("invalid_child_result");
+        return [call.id, output] as const;
+      }));
+      guard.signal.throwIfAborted();
+      coordinator.saveNoticeCursor(snapshot);
+      coordinator.handOff();
+      await this.opts.store.commitSuspension(hostPlanSubagent({
+        op: "wait_finish", batch, loaded, outputs: Object.fromEntries(entries), tainted: coordinator.tainted, now_ms: clock(),
+      }));
+      return true;
+    } finally {
+      coordinator.handOff();
+    }
   }
 
   private async executeWakeupBatch(
     batch: WakeupBatch,
     ackedIds: string[],
     nowFn: () => number,
-    signal: AbortSignal,
-  ): Promise<{ outcome: RunOutcome; hostMetadata?: Record<string, unknown>; tainted?: boolean }> {
+    leaseGuard: AbortController,
+  ): Promise<{ outcome: RunOutcome; hostMetadata?: Record<string, unknown>; tainted?: boolean } | undefined> {
+    const { signal } = leaseGuard;
     // Every attempt at this wakeup drives the same run. If an earlier attempt was interrupted
     // after checkpointing, continue from there: its calls keep their ids, so the effect journal
     // recognises the ones that already started.
@@ -385,11 +418,15 @@ export class AlwaysOnWorker {
     const checkpoint = await this.opts.store.loadRunCheckpoint(this.tenantId, derivedRunId);
 
     let loaded: Awaited<ReturnType<AgentStore["loadSuspension"]>> = null;
-    if (batch.primary.kind === "suspension_resolved" && !checkpoint) {
+    if (["suspension_resolved", "subagent_ready"].includes(batch.primary.kind) && !checkpoint) {
       const suspId = String(batch.primary.payload_json.suspension_id ?? "");
       loaded = await this.opts.store.loadSuspension(this.tenantId, suspId);
       if (!loaded) {
-        throw new Error(`Suspended run not found for suspension_id='${suspId}'`);
+        // Another resolution (often the timeout) already consumed this round.
+        await this.opts.store.ackWakeup({
+          lease: batch.lease, event_ids: ackedIds, release_lease: true, now_ms: nowFn(),
+        });
+        return;
       }
     }
 
@@ -418,28 +455,38 @@ export class AlwaysOnWorker {
       batch.primary.payload_json && typeof batch.primary.payload_json === "object"
         ? (batch.primary.payload_json as Record<string, unknown>)
         : {};
-    const groupId = typeof payloadObj.group_id === "string" ? payloadObj.group_id : `grp:${runId}`;
-    const depth = typeof payloadObj.spawn_depth === "number" ? payloadObj.spawn_depth : 0;
+    const saved = (checkpoint?.snapshot ?? loaded?.snapshot) as { config?: { host_metadata?: {
+      delegation_lineage?: { group_id?: string; depth: number };
+    } } } | undefined;
+    const lineage = saved?.config?.host_metadata?.delegation_lineage;
+    const groupId = lineage?.group_id ?? (typeof payloadObj.group_id === "string" ? payloadObj.group_id : `grp:${runId}`);
+    const depth = lineage?.depth ?? (typeof payloadObj.spawn_depth === "number" ? payloadObj.spawn_depth : 0);
 
     let coordinator: SubagentCoordinator | undefined;
     let tools = baseTools;
     let registry = baseRegistry;
-    if (this.opts.subagents?.length) {
+    if (this.opts.subagents?.length || hasDelegations(saved)) {
       const batchUntrusted = [batch.primary, ...batch.coalesced_items].some(
         (ev) => hostResolveInboxTriggerTrust(ev.source, ev.trigger_trust ?? null) === "untrusted_external",
       );
       coordinator = new SubagentCoordinator({
-        agents: this.opts.subagents,
+        agents: this.opts.subagents ?? [],
         parentRunId: runId,
         parentAgentId: this.opts.agentId,
         tenantId: this.tenantId,
         groupId,
         depth,
-        tainted: Boolean(loaded?.tainted ?? payloadObj.tainted ?? batchUntrusted),
+        tainted: Boolean(checkpoint?.tainted || loaded?.tainted || payloadObj.tainted || batchUntrusted),
+        persistByDefault: true,
+        workerWaitMode: this.opts.delegation?.durableChildWaits && this.opts.delegation.durableChildRuns !== false
+          ? "parent" : undefined,
         store: this.opts.store,
         blobStore: this.opts.blobStore,
         onEvent: this.opts.onEvent,
         parentSignal: this.opts.cancelSignal,
+        leaseSignal: signal,
+        onLeaseLost: err => leaseGuard.abort(new LeaseLostError(`lost child authority: ${String(err)}`, { cause: err })),
+        parentLease: batch.lease,
         delegation: this.opts.delegation,
         now: nowFn,
       });
@@ -484,12 +531,27 @@ export class AlwaysOnWorker {
     const mergedPollControl: ControlPoller | undefined = coordinator
       ? async (info) => {
           const userCmds = this.opts.pollControl ? (await this.opts.pollControl(info)) ?? [] : [];
-          return [...userCmds, ...coordinator!.drainNotices()];
+          return [...userCmds, ...coordinator!.drainVisibleNotices()];
         }
       : this.opts.pollControl;
 
+    // Suspension releases this worker's lease inside driveRun. Drain before
+    // that commit and share the same deadline with cleanup on every exit.
+    let drain: Promise<void> | undefined;
+    const finishChildren = (reason: string) => drain ??= coordinator?.cancelAll(reason);
+    if (plan.tainted) coordinator?.markTainted();
     try {
+      if (mode.mode !== "start") coordinator?.restoreParentContext(mode.snapshot);
+      await coordinator?.restoreChildren();
       const runCtx: Parameters<typeof driveRun>[0] = {
+          coordinator,
+          checkpointDelegations: coordinator?.durable,
+          beforeLeaseRelease: coordinator ? async handoff => {
+            if (handoff) {
+              coordinator!.handOff();
+              drain = Promise.resolve();
+            } else await finishChildren("parent_suspended");
+          } : undefined,
           tenantId: this.tenantId,
           agentId: this.opts.agentId,
           runId: plan.run_id,
@@ -511,7 +573,7 @@ export class AlwaysOnWorker {
           inlineLimitBytes: this.opts.inlineLimitBytes,
           pollControl: mergedPollControl,
           onMemoryProposal: this.opts.onMemoryProposal,
-          lineage: payloadObj.group_id
+          lineage: lineage?.group_id || payloadObj.group_id
             ? {
                 groupId,
                 ...(typeof payloadObj.parent_run_id === "string" ? { parentRunId: payloadObj.parent_run_id } : {}),
@@ -528,7 +590,7 @@ export class AlwaysOnWorker {
       // driveRun latches taint on the context; a peer reply must carry it back to the requester.
       return { outcome, hostMetadata, tainted: Boolean(runCtx.tainted) };
     } finally {
-      coordinator?.cancelAll("parent_finished");
+      await finishChildren("parent_finished");
     }
   }
 
@@ -669,7 +731,10 @@ export async function durableFlow<R>(
       system_prompt: params.systemPrompt,
       tools: registry.schemas(),
       governance: params.governance ?? {},
-      model_id: modelId,
+      model_id: modelId, agent_id: params.stepAgentId, directives: params.directives ?? [],
+      max_turns: params.maxTurns, tainted: Boolean(params.tainted),
+      tool_policy: params.tools.map(t => ({ name: t.schema.name, trust_tier: t.trustTier, side_effect: t.sideEffect,
+        sensitive: Boolean(t.sensitive), taint_guard_exempt: Boolean(t.taintGuardExempt) })),
     });
     const runId = `${opts.groupId}:${params.stepKey}:${randomUUID().slice(0, 6)}`;
 
@@ -688,10 +753,17 @@ export async function durableFlow<R>(
       });
 
       if (slot.MemoHit) {
-        const hit = slot.MemoHit.output_json as { output?: string };
-        return { output: hit?.output ?? "", memoHit: true, runId };
+        const hit = slot.MemoHit.output_json as { output?: string; run_id?: string };
+        return { output: hit?.output ?? "", memoHit: true, runId: hit.run_id ?? runId };
       }
 
+      if (!slot.Admitted) throw new Error("step_in_progress");
+      const checkStep = async () => {
+        const group = await opts.store.getRunGroup(tenantId, opts.groupId);
+        if (!group || group.status !== "active") throw new Error("group_cancelled");
+        return Boolean(group.tainted);
+      };
+      let interruptedTokens = 0;
       const lineage: RunLineage = { groupId: opts.groupId, depth: 1, agentId: params.stepAgentId };
       const outcome = await driveRun(
         {
@@ -706,7 +778,9 @@ export async function durableFlow<R>(
           onEvent: params.onEvent,
           onMemoryProposal: params.onMemoryProposal,
           lineage,
-          tainted: Boolean(slot.Admitted?.tainted),
+          checkChildExecution: checkStep,
+          onInterruptedUsage: usage => { interruptedTokens = Number(usage.total_tokens ?? 0); },
+          tainted: Boolean(slot.Admitted.tainted),
           now: nowFn,
         },
         {
@@ -721,7 +795,15 @@ export async function durableFlow<R>(
             budget: params.maxTurns ? { max_turns: params.maxTurns } : undefined,
           },
         },
-      );
+      ).catch(async error => {
+        // Only settle the running attempt. A lost suspension acknowledgement
+        // is fenced in the Store and cannot invalidate the pending approval.
+        await opts.store.completeRun({
+          tenant_id: tenantId, run_id: runId, status: "failed", output_json: { host_error: true },
+          tokens_used: interruptedTokens, cost_used_usd: 0, lease: null, acked_inbox_ids: [], now_ms: nowFn(),
+        }).catch(() => {});
+        throw error;
+      });
 
       const outText = outcome.output ?? "";
       if (outcome.status === "suspended") {
@@ -737,7 +819,7 @@ export async function durableFlow<R>(
         tenant_id: tenantId,
         run_id: runId,
         status: outcome.status === "completed" ? "completed" : outcome.status === "cancelled" ? "cancelled" : "failed",
-        output_json: { output: outText },
+        output_json: { output: outText, run_id: runId },
         tokens_used: Number((outcome.usage as { total_tokens?: number })?.total_tokens ?? 0),
         cost_used_usd: 0,
         lease: null,
@@ -748,6 +830,7 @@ export async function durableFlow<R>(
       if (outcome.status !== "completed") {
         throw new Error(`durableFlow step '${params.stepKey}' failed: ${outcome.reason ?? outcome.status}`);
       }
+      await checkStep();
       return { output: outText, memoHit: false, runId };
     });
   };

@@ -30,6 +30,13 @@ pub enum RunEvent {
         run_id: String,
         ts_ms: u64,
     },
+    ProviderReplayed {
+        run_id: String,
+        turn: u32,
+        effect_id: String,
+        digest: String,
+        ts_ms: u64,
+    },
     ProviderCalled {
         run_id: String,
         turn: u32,

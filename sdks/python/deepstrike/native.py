@@ -91,6 +91,19 @@ def host_plan_wakeup(inp: dict[str, Any]) -> dict[str, Any]:
     return json.loads(_native.host_plan_wakeup(json.dumps(inp)))
 
 
+def host_plan_subagent(inp: dict[str, Any]) -> Any:
+    """Apply the runtime's deterministic subagent rules to a host observation."""
+    return json.loads(_native.host_plan_subagent(json.dumps(inp, allow_nan=False)))
+
+
+def host_plan_delivery(inp: dict[str, Any]) -> Any:
+    return json.loads(_native.host_plan_delivery(json.dumps(inp, allow_nan=False)))
+
+
+def host_plan_memory(inp: dict[str, Any]) -> dict[str, Any]:
+    return json.loads(_native.host_plan_memory(json.dumps(inp, allow_nan=False)))
+
+
 def host_plan_approval(inp: dict[str, Any]) -> dict[str, Any]:
     return json.loads(_native.host_plan_approval(json.dumps(inp)))
 
@@ -147,11 +160,16 @@ class AgentStore(Protocol):
     async def nack_wakeup(self, cmd: dict[str, Any]) -> None: ...
     async def upsert_timer(self, cmd: dict[str, Any]) -> dict[str, Any]: ...
     async def cancel_timer(self, tenant_id: str, agent_id: str, name: str, ts_ms: int) -> bool: ...
+    async def cancel_followup(self, tenant_id: str, agent_id: str, name: str, ts_ms: int) -> bool: ...
     async def list_timers(self, tenant_id: str, agent_id: str) -> list[dict[str, Any]]: ...
     async def poll_due_timers(self, ts_ms: int, tenant_id: str | None = None) -> list[dict[str, Any]]: ...
     async def create_run_group(self, cmd: dict[str, Any]) -> dict[str, Any]: ...
     async def get_run_group(self, tenant_id: str, group_id: str) -> dict[str, Any] | None: ...
     async def acquire_group_slot(self, cmd: dict[str, Any]) -> dict[str, Any]: ...
+    async def list_child_runs(self, cmd: dict[str, Any]) -> list[dict[str, Any]]: ...
+    async def child_run_authority(self, cmd: dict[str, Any]) -> dict[str, Any]:
+        """Check a delegated run, yield or acquire execution, or atomically claim its exact approval."""
+        ...
     async def cancel_run_group(self, tenant_id: str, group_id: str, reason: str, ts_ms: int) -> int: ...
     async def create_run(self, cmd: dict[str, Any]) -> None: ...
     async def commit_suspension(self, cmd: dict[str, Any]) -> None: ...
@@ -208,6 +226,10 @@ class SqliteAgentStore:
     def open_in_memory(cls) -> SqliteAgentStore:
         return cls(_native.NativeRuntimeStore.open_in_memory())
 
+    async def rpc_once(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Execute one keyed store command after the service authenticates the tenant."""
+        return json.loads(await asyncio.to_thread(self._raw.rpc_once, json.dumps(request)))
+
     async def push_inbox(self, cmd: dict[str, Any]) -> dict[str, Any]:
         return json.loads(await asyncio.to_thread(self._raw.push_inbox, json.dumps(cmd)))
 
@@ -234,6 +256,9 @@ class SqliteAgentStore:
     async def cancel_timer(self, tenant_id: str, agent_id: str, name: str, ts_ms: int) -> bool:
         return bool(await asyncio.to_thread(self._raw.cancel_timer, tenant_id, agent_id, name, ts_ms))
 
+    async def cancel_followup(self, tenant_id: str, agent_id: str, name: str, ts_ms: int) -> bool:
+        return bool(await asyncio.to_thread(self._raw.cancel_followup, tenant_id, agent_id, name, ts_ms))
+
     async def list_timers(self, tenant_id: str, agent_id: str) -> list[dict[str, Any]]:
         return json.loads(await asyncio.to_thread(self._raw.list_timers, tenant_id, agent_id))
 
@@ -249,6 +274,12 @@ class SqliteAgentStore:
 
     async def acquire_group_slot(self, cmd: dict[str, Any]) -> dict[str, Any]:
         return json.loads(await asyncio.to_thread(self._raw.acquire_group_slot, json.dumps(cmd)))
+
+    async def list_child_runs(self, cmd: dict[str, Any]) -> list[dict[str, Any]]:
+        return json.loads(await asyncio.to_thread(self._raw.list_child_runs, json.dumps(cmd)))
+
+    async def child_run_authority(self, cmd: dict[str, Any]) -> dict[str, Any]:
+        return json.loads(await asyncio.to_thread(self._raw.child_run_authority, json.dumps(cmd)))
 
     async def cancel_run_group(self, tenant_id: str, group_id: str, reason: str, ts_ms: int) -> int:
         return int(await asyncio.to_thread(self._raw.cancel_run_group, tenant_id, group_id, reason, ts_ms))

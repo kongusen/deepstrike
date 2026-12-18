@@ -1,6 +1,8 @@
+import { hostPlanSubagent } from "./native.js";
 import type {
   Attachment,
   LLMProvider,
+  ModelDecision,
   PreparedRequest,
   ProviderCallOptions,
   ProviderDelta,
@@ -17,6 +19,23 @@ import {
   providerTransportError,
   withProviderRetry,
 } from "./provider_error.js";
+
+export function providerModelId(provider: LLMProvider): string {
+  const p = provider as { modelId?: string; model?: string };
+  return p.modelId ?? p.model ?? "";
+}
+
+/** Opt in to a portable transcript. The sink may receive a turn again after a crash. */
+export function recordingProvider(provider: LLMProvider, record: NonNullable<LLMProvider["recordModelDecision"]>) {
+  return { modelId: providerModelId(provider), complete: provider.complete.bind(provider), recordModelDecision: record };
+}
+
+/** Pure verification and replay of a run's recorded proposals. No tool or model is called. */
+export function replayModelDecisions(tenantId: string, agentId: string, runId: string,
+  decisions: readonly ModelDecision[], expectedTurns: number): ProviderTurnResult[] {
+  return hostPlanSubagent({ op: "model_trace", tenant_id: tenantId, agent_id: agentId, run_id: runId,
+    decisions, expected_turns: expectedTurns });
+}
 
 type ReplayEntry = ProviderTurnResult | ((req: PreparedRequest) => ProviderTurnResult | Promise<ProviderTurnResult>);
 
@@ -340,6 +359,7 @@ export function openAIMaxTokensParam(baseUrl: string): "max_tokens" | "max_compl
 
 /** OpenAI Chat Completions, or any endpoint that speaks it (DeepSeek, Kimi, Qwen, GLM, Ollama, ...). */
 export class OpenAIProvider implements LLMProvider {
+  get modelId() { return this.opts.model; }
   private readonly baseUrl: string;
   private readonly maxTokensParam: "max_tokens" | "max_completion_tokens";
   constructor(
@@ -587,6 +607,7 @@ function anthropicTurn(blocks: Array<Record<string, unknown>>, usage: AnthropicU
 }
 
 export class AnthropicProvider implements LLMProvider {
+  get modelId() { return this.opts.model; }
   private readonly baseUrl: string;
   constructor(
     private readonly opts: HttpProviderOptions & {
@@ -803,6 +824,7 @@ function responsesTurn(data: ResponsesResult): ProviderTurnResult {
  * keeps its chain of thought across tool calls.
  */
 export class OpenAIResponsesProvider implements LLMProvider {
+  get modelId() { return this.opts.model; }
   private readonly baseUrl: string;
   constructor(
     private readonly opts: HttpProviderOptions & {
@@ -1033,6 +1055,7 @@ function geminiTurn(parts: GeminiPart[], data: GeminiResponse, turn: number): Pr
  * sent back verbatim on later turns, as Gemini requires for multi-step tool use.
  */
 export class GeminiProvider implements LLMProvider {
+  get modelId() { return this.opts.model; }
   private readonly baseUrl: string;
   constructor(
     private readonly opts: HttpProviderOptions & {

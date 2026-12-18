@@ -19,7 +19,13 @@ export type StoredContract = GoalContract<unknown, string, Limits & { interrupts
   terms?: Record<string, unknown>;
 };
 /** A run parked on a suspension. While parked, the lease neither expires nor admits results. */
-export interface ParkedRun { runId: string; suspensionId: string; usage?: GoalUsage }
+export interface ParkedRun {
+  runId: string;
+  suspensionId: string;
+  usage?: GoalUsage;
+  /** Optional host binding for the exact requests and execution contract. */
+  resumeDigest?: string;
+}
 export interface GoalLease {
   host: string;
   version: number;
@@ -163,7 +169,8 @@ function fence(h: Head, key: string, lease: GoalLease, now: number, parked = fal
   current(h, lease.version);
   const grant = authorized(h, key);
   if (grant.host !== lease.host || !grant.criteria.includes(lease.criterion) ||
-      !h.lease || !isDeepStrictEqual(h.lease, lease) || (!parked && now >= h.lease.expiresAt))
+      !h.lease || !isDeepStrictEqual(h.lease, lease) ||
+      now >= (parked ? h.contract.limits?.deadline ?? Infinity : h.lease.expiresAt))
     throw new Error("stale_lease");
   if (!h.lease.parked !== !parked) throw new Error(parked ? "not_parked" : "lease_parked");
   return grant;
@@ -384,10 +391,11 @@ export class GoalStore {
    */
   async park(ref: GoalRef, key: string, lease: GoalLease, run: ParkedRun) {
     const parked = copy({ runId: name(run.runId), suspensionId: name(run.suspensionId),
+      ...(run.resumeDigest !== undefined ? { resumeDigest: name(run.resumeDigest) } : {}),
       ...(run.usage ? { usage: run.usage } : {}) });
     return this.change(ref, c => {
       const grant = fence(c.head, key, lease, c.now);
-      c.head.lease = { ...c.head.lease!, parked };
+      c.head.lease = { ...c.head.lease!, generation: randomUUID(), parked };
       Object.assign(c.entry, { kind: "parked", host: grant.host, run: parked });
       return c.head.lease;
     });
@@ -398,7 +406,9 @@ export class GoalStore {
     return this.change(ref, c => {
       const grant = fence(c.head, key, lease, c.now, true);
       const { parked, ...rest } = c.head.lease!;
-      c.head.lease = { ...rest, expiresAt: expiry(c.head, c.now, durationMs) };
+      // Keep the original charge, but fence both the parked token and the
+      // prior worker even when the clock or deadline yields the same expiry.
+      c.head.lease = { ...rest, generation: randomUUID(), expiresAt: expiry(c.head, c.now, durationMs) };
       Object.assign(c.entry, { kind: "unparked", host: grant.host, run: parked });
       return { lease: c.head.lease, run: parked! };
     });

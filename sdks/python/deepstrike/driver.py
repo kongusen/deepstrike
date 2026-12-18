@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import inspect
 import json
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable, Iterable, Literal
 
 from .attachments import (
     hydrate_request_attachments,
@@ -15,8 +16,8 @@ from .attachments import (
     offload_attachments,
     offload_config_attachments,
 )
-from .native import AgentStore, BlobStore, RunKernelHandle, now_ms
-from .providers import LLMProvider, accepts_on_delta
+from .native import AgentStore, BlobStore, RunKernelHandle, host_plan_memory, host_plan_subagent, now_ms
+from .providers import LLMProvider, accepts_on_delta, provider_model_id
 from .tools import ToolDef, ToolRegistry, format_tool_error, format_tool_output_with_blob
 
 
@@ -40,6 +41,9 @@ def _emit(ctx: DriveRunContext, event: dict[str, Any]) -> None:
         ctx.on_event(out)
     except Exception:
         pass
+
+
+ChildExecutionAction = Literal["acquire", "yield", "waiting"]
 
 
 @dataclass
@@ -76,6 +80,39 @@ class DriveRunContext:
     on_memory_proposal: Callable[[dict[str, Any]], Any] | None = None
     lineage: dict[str, Any] | None = None
     on_prepared_request: Callable[[dict[str, Any]], Any] | None = None
+    # A delegated run must still be authorized when work is dispatched. The check
+    # may observe a newly tainted group or cancellation by another coordinator.
+    check_child_authority: Callable[[], Awaitable[None]] | None = None
+    interrupted_usage: dict[str, Any] | None = None
+    # A Worker suspension commits and releases its lease in one transaction.
+    before_commit_suspension: Callable[[], Awaitable[None]] | None = None
+    # The delegated driver proves ownership independently of the parent lease.
+    owner_id: str | None = None
+    durable_child_runs: bool = False
+    # Bind token grants and publication order before concurrent host calls fan out.
+    prepare_batch: Callable[[list[dict[str, str]]], Awaitable[None]] | None = None
+    delegation_cursor: Callable[[], int] | None = None
+    delegation_pending: Callable[[], list[dict[str, Any]]] | None = None
+    before_managed_wait: Callable[[], None] | None = None
+    # A nested drive can release its execution permit while waiting for descendants.
+    coordinate_child_execution: Callable[[ChildExecutionAction], Awaitable[None]] | None = None
+
+
+def _snapshot(kernel: RunKernelHandle, ctx: DriveRunContext, previous: str | None) -> dict[str, Any]:
+    """Persist the delivered notice prefix with the parent state it affected."""
+    saved = kernel.snapshot()
+    if previous:
+        config = saved["config"]
+        config["host_metadata"] = {**(config.get("host_metadata") or {}), "model_cursor": previous}
+    if ctx.durable_child_runs and ctx.delegation_cursor is not None:
+        config = saved["config"]
+        config["host_metadata"] = {
+            **(config.get("host_metadata") or {}),
+            "delegation_cursor": ctx.delegation_cursor(),
+        }
+        if ctx.delegation_pending is not None:
+            config["host_metadata"]["delegation_pending"] = ctx.delegation_pending()
+    return saved
 
 
 def _needs_checkpoint(ctx: DriveRunContext, effects: list[dict[str, Any]]) -> bool:
@@ -86,17 +123,22 @@ def _needs_checkpoint(ctx: DriveRunContext, effects: list[dict[str, Any]]) -> bo
     asking the model again: the tool-effect journal only recognises a call by its id, and a model
     asked again names its calls anew.
     """
-    if ctx.store is None or ctx.lease is None:
+    if ctx.store is None:
         return False
+    calls = []
     for env in effects:
         eff = env["effect"]
         if eff["type"] != "execute_tools":
             continue
         for c in eff["calls"]:
-            tool_def = ctx.tools.get(c["call"]["name"])
-            if tool_def is not None and tool_def.side_effect == "write_irreversible":
-                return True
-    return False
+            name = c["call"]["name"]
+            tool_def = ctx.tools.get(name)
+            calls.append((name, tool_def is not None and tool_def.side_effect == "write_irreversible"))
+    return host_plan_subagent({
+        "op": "checkpoint", "durable_child": ctx.owner_id is not None,
+        "leased": ctx.lease is not None, "durable_delegations": bool(ctx.durable_child_runs),
+        "calls": calls,
+    })["save"]
 
 
 async def drive_run(
@@ -122,6 +164,12 @@ async def drive_run(
     if _is_tainted(ctx):
         ctx.tainted = True
 
+    claim_approval = bool(ctx.lease and resume_input and snapshot
+                          and (snapshot.get("config", {}).get("host_metadata") or {}).get("approval_claim"))
+    previous = ((checkpoint or snapshot or {}).get("config", {}).get("host_metadata") or {}).get("model_cursor")
+    replay = None
+    recorder = getattr(ctx.provider, "record_model_decision", None)
+    durable = ctx.store is not None and (ctx.owner_id is not None or ctx.lease is not None)
     taint_sync = _KernelTaintSync(ctx)
     if config is not None:
         config = await offload_config_attachments(config, ctx.tenant_id, ctx.blob_store)
@@ -133,6 +181,13 @@ async def drive_run(
         taint_sync.sync(kernel)
         step = taint_sync.merge(kernel.step(resume_input, ctx.now_fn()))
     elif checkpoint is not None:
+        metadata = checkpoint["config"].get("host_metadata") or {}
+        if "model_decision" in metadata:
+            metadata = dict(metadata)
+            replay = metadata.pop("model_decision")
+            if not replay:
+                raise RuntimeError("model_decision_mismatch")
+            checkpoint = {**checkpoint, "config": {**checkpoint["config"], "host_metadata": metadata}}
         kernel = RunKernelHandle.restore(checkpoint)
         _latch_snapshot_taint(ctx, checkpoint)
         taint_sync.sync(kernel)
@@ -219,47 +274,37 @@ async def drive_run(
             susp_eff = next((e["effect"] for e in effects if e["effect"]["type"] == "suspend"), None)
             if susp_eff is None:
                 raise RuntimeError("kernel entered suspended phase without Suspend effect")
-            snapshot = kernel.snapshot()
+            snapshot = _snapshot(kernel, ctx, previous)
             if ctx.store is not None:
+                kind_obj = susp_eff["kind"]
+                metadata = kind_obj.get("metadata")
+                managed = (
+                    ctx.before_managed_wait is not None and kind_obj["kind"] == "child_runs"
+                    and isinstance(metadata, dict) and "delegation_wait_v1" in metadata
+                )
+                if managed:
+                    ctx.before_managed_wait()
+                elif ctx.before_commit_suspension is not None:
+                    await ctx.before_commit_suspension()
+                    if ctx.delegation_pending is not None:
+                        # An ordinary suspension cancelled unadmitted work.
+                        snapshot["config"]["host_metadata"].pop("delegation_pending", None)
+                if ctx.ensure_active is not None:
+                    ctx.ensure_active()
                 now = ctx.now_fn()
                 follow_up_events: list[dict[str, Any]] = []
-                kind_obj = susp_eff["kind"]
-                if kind_obj.get("kind") == "child_runs":
-                    meta = kind_obj.get("metadata") or {}
-                    pd = meta.get("peer_dispatch") if isinstance(meta, dict) else None
-                    if isinstance(pd, dict) and isinstance(pd.get("target_agent_id"), str) and isinstance(pd.get("payload"), dict):
-                        payload = {**pd["payload"], "reply_to_suspension_id": susp_eff["suspension_id"]}
-                        effective_tainted = (
-                            bool(ctx.tainted)
-                            or bool(payload.get("tainted"))
-                            or pd.get("trigger_trust") == "untrusted_external"
-                        )
-                        if effective_tainted:
-                            payload["tainted"] = True
-                        trust = (
-                            "untrusted_external"
-                            if effective_tainted
-                            else (pd.get("trigger_trust") or "trusted")
-                        )
-                        ev: dict[str, Any] = {
-                            "tenant_id": ctx.tenant_id,
-                            "agent_id": pd["target_agent_id"],
-                            "source": "agent",
-                            "kind": "peer_request",
-                            "trigger_trust": trust,
-                            "priority": int(pd.get("priority", 70)),
-                            "payload_json": payload,
-                            "available_at_ms": now,
-                            "now_ms": now,
-                        }
-                        if pd.get("dedupe_key"):
-                            ev["dedupe_key"] = pd["dedupe_key"]
-                        follow_up_events.append(ev)
+                if not managed and kind_obj.get("kind") == "child_runs":
+                    follow_up_events = host_plan_subagent({
+                        "op": "peer_dispatch", "tenant_id": ctx.tenant_id,
+                        "suspension_id": susp_eff["suspension_id"], "kind": kind_obj,
+                        "tainted": bool(ctx.tainted), "now_ms": now,
+                    })
                 commit_cmd: dict[str, Any] = {
                     "tenant_id": ctx.tenant_id,
                     "run_id": ctx.run_id,
                     "agent_id": ctx.agent_id,
                     "lease": ctx.lease,
+                    **({"owner_id": ctx.owner_id} if ctx.owner_id is not None else {}),
                     "suspension_id": susp_eff["suspension_id"],
                     "kind": susp_eff["kind"],
                     "expires_at_ms": susp_eff.get("expires_at_ms"),
@@ -269,9 +314,18 @@ async def drive_run(
                     "tainted": bool(ctx.tainted),
                     "now_ms": now,
                 }
+                if managed:
+                    dispatch = host_plan_subagent({"op": "wait_dispatch", "cmd": commit_cmd})
+                    if dispatch is None:
+                        raise RuntimeError("unleased_child_wait")
+                    follow_up_events.append(dispatch)
                 if follow_up_events:
                     commit_cmd["follow_up_inbox_events"] = follow_up_events
-                await ctx.store.commit_suspension(commit_cmd)
+                try:
+                    await ctx.store.commit_suspension(commit_cmd)
+                except (Exception, asyncio.CancelledError):
+                    ctx.interrupted_usage = snapshot["budget_used"]
+                    raise
             _emit(
                 ctx,
                 {
@@ -310,30 +364,68 @@ async def drive_run(
             else:
                 blocking.append(env)
 
-        if _needs_checkpoint(ctx, blocking) and ctx.store is not None:
-            await ctx.store.save_run_checkpoint(
-                {
-                    "tenant_id": ctx.tenant_id,
-                    "run_id": ctx.run_id,
-                    "agent_id": ctx.agent_id,
-                    "tainted": bool(ctx.tainted),
-                    "snapshot": kernel.snapshot(),
-                    "lease": ctx.lease,
-                    "now_ms": ctx.now_fn(),
-                }
+        call = blocking[0] if len(blocking) == 1 and blocking[0]["effect"]["type"] == "call_provider" else None
+        if replay is not None and not call:
+            raise RuntimeError("model_decision_mismatch")
+        capture = None
+        if call and (durable or replay or recorder):
+            capture = copy.deepcopy(call["effect"])
+            capture.pop("type")
+            scope = {"tenant_id": ctx.tenant_id, "agent_id": ctx.agent_id, "run_id": ctx.run_id,
+                     "effect_id": call["effect_id"]}
+        try:
+            if not replay and (claim_approval or _needs_checkpoint(ctx, blocking)) and ctx.store is not None:
+                claim_approval = False
+                await _save_checkpoint(ctx, kernel, previous)
+            cancelled_reason, inputs = await _await_with_interrupts(
+                _replay_provider(ctx, scope, capture, replay, previous) if replay else _dispatch_effects(ctx, blocking),
+                ctx.cancel_event,
+                ctx.cancel_reason,
+                wall_deadline,
+                drain_cancelled=ctx.check_child_authority is not None,
             )
-
-        cancelled_reason, inputs = await _await_with_interrupts(
-            asyncio.gather(*(_dispatch_blocking(env["effect_id"], env["effect"], ctx) for env in blocking)),
-            ctx.cancel_event,
-            ctx.cancel_reason,
-            wall_deadline,
-        )
+        except (Exception, asyncio.CancelledError):
+            # The last provider turn has already been charged to the kernel even
+            # if the Store fences off a subsequent tool before it can run.
+            if ctx.check_child_authority is not None:
+                ctx.interrupted_usage = kernel.snapshot()["budget_used"]
+            raise
         if ctx.ensure_active is not None:
             ctx.ensure_active()
         if cancelled_reason is not None:
             step = kernel.step({"type": "cancel", "reason": cancelled_reason}, ctx.now_fn())
             continue
+
+        if call:
+            turn = inputs[0]["turn"]
+            if capture is not None:
+                receipt = replay or host_plan_subagent({
+                    "op": "model_record", "previous_digest": previous, "scope": scope, "request": capture, "response": turn,
+                    "model_id": provider_model_id(ctx.provider), "recorded_at_ms": ctx.now_fn(),
+                })
+                if durable and not replay:
+                    await _save_checkpoint(ctx, kernel, previous, receipt)
+                if ctx.ensure_active is not None:
+                    ctx.ensure_active()
+                if recorder:
+                    recorded = recorder(copy.deepcopy({"request": capture, "receipt": receipt}))
+                    if inspect.isawaitable(recorded):
+                        await recorded
+                    if ctx.ensure_active is not None:
+                        ctx.ensure_active()
+                previous = receipt["digest"]
+                turn = inputs[0]["turn"] = receipt["response"]
+            event = {"run_id": ctx.run_id, "turn": kernel.turn(), "effect_id": call["effect_id"], "ts_ms": ctx.now_fn()}
+            if replay:
+                _emit(ctx, {**event, "type": "provider_replayed", "digest": replay["digest"]})
+                replay = None
+            else:
+                usage = turn.get("usage") or {}
+                _emit(ctx, {
+                    **event, "type": "provider_result", "tool_call_count": len(turn.get("tool_calls") or []),
+                    "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
+                    "cache_read_tokens": usage.get("cache_read_tokens"), "cache_write_tokens": usage.get("cache_write_tokens"),
+                })
 
         if ctx.poll_control is not None:
             raw_cmds = ctx.poll_control({"run_id": ctx.run_id, "turn": kernel.turn()})
@@ -356,11 +448,86 @@ async def drive_run(
             step = taint_sync.merge(kernel.step(inp, ctx.now_fn()))
 
 
+async def _save_checkpoint(
+    ctx: DriveRunContext, kernel: RunKernelHandle, previous: str | None, receipt: dict[str, Any] | None = None,
+) -> None:
+    assert ctx.store is not None
+    snapshot = _snapshot(kernel, ctx, previous)
+    if receipt is not None:
+        config = snapshot["config"]
+        config["host_metadata"] = {**(config.get("host_metadata") or {}), "model_decision": receipt}
+    await ctx.store.save_run_checkpoint({
+        "tenant_id": ctx.tenant_id, "run_id": ctx.run_id, "agent_id": ctx.agent_id,
+        "tainted": bool(ctx.tainted), "snapshot": snapshot, "lease": ctx.lease,
+        **({"owner_id": ctx.owner_id} if ctx.owner_id is not None else {}), "now_ms": ctx.now_fn(),
+    })
+
+
+async def _replay_provider(
+    ctx: DriveRunContext, scope: dict[str, str], request: dict[str, Any], receipt: dict[str, Any], previous: str | None,
+) -> list[dict[str, Any]]:
+    turn = host_plan_subagent({"op": "model_replay", "previous_digest": previous, "scope": scope, "request": request, "receipt": receipt})
+    if ctx.check_child_authority is not None:
+        await ctx.check_child_authority()
+    if ctx.ensure_active is not None:
+        ctx.ensure_active()
+    if ctx.on_prepared_request is not None:
+        ctx.on_prepared_request(copy.deepcopy(request))
+    return [{"type": "provider_turn", "effect_id": scope["effect_id"], "turn": turn}]
+
+
+async def _dispatch_effects(ctx: DriveRunContext, effects: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A step can carry resource operations alongside one host tool batch."""
+    if ctx.coordinate_child_execution is not None:
+        for index, env in enumerate(effects):
+            effect = env["effect"]
+            if effect["type"] != "execute_tools":
+                continue
+            plan = host_plan_subagent({
+                "op": "execution_batch", "calls": [auth["call"] for auth in effect["calls"]],
+            })
+            if any(plan["yield_for"]):
+                # The permit belongs to the whole run. Drain other effects
+                # before letting the tool batch lend it to a descendant.
+                results = await _dispatch_batch(ctx, (
+                    _dispatch_blocking(item["effect_id"], item["effect"], ctx)
+                    for i, item in enumerate(effects) if i != index
+                ))
+                result = await _dispatch_blocking(env["effect_id"], effect, ctx, plan["yield_for"])
+                results.insert(index, result)
+                return results
+    return await _dispatch_batch(ctx, (
+        _dispatch_blocking(env["effect_id"], env["effect"], ctx) for env in effects
+    ))
+
+
+def _dispatch_batch(
+    ctx: DriveRunContext, operations: Iterable[Awaitable[dict[str, Any]]],
+) -> Awaitable[list[dict[str, Any]]]:
+    if ctx.check_child_authority is None:
+        return asyncio.gather(*operations)
+
+    async def owned_batch() -> list[dict[str, Any]]:
+        # A child cannot settle while a sibling effect is still unwinding.
+        # gather's default behavior propagates only the first failure immediately.
+        results = await asyncio.gather(*operations, return_exceptions=True)
+        completed: list[dict[str, Any]] = []
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+            completed.append(result)
+        return completed
+
+    return owned_batch()
+
+
 async def _await_with_interrupts(
     coro: Any,
     cancel_event: asyncio.Event | None,
     cancel_reason: str,
     wall_deadline: float | None,
+    *,
+    drain_cancelled: bool = False,
 ) -> tuple[str | dict[str, str] | None, list[dict[str, Any]]]:
     if cancel_event is None and wall_deadline is None:
         return None, list(await coro)
@@ -386,6 +553,9 @@ async def _await_with_interrupts(
             return None, list(await work_task)
         for p in pending:
             p.cancel()
+        if drain_cancelled:
+            # The coordinator bounds the drain and retains ownership on timeout.
+            await asyncio.gather(work_task, return_exceptions=True)
         if cancel_task is not None and cancel_task in done:
             return _normalize_cancel_reason(cancel_reason), []
         return "timeout", []
@@ -393,10 +563,14 @@ async def _await_with_interrupts(
         for t in waiters:
             if not t.done():
                 t.cancel()
+        if drain_cancelled and not work_task.done():
+            await asyncio.gather(work_task, return_exceptions=True)
         raise
 
 
-async def _dispatch_blocking(effect_id: str, effect: dict[str, Any], ctx: DriveRunContext) -> dict[str, Any]:
+async def _dispatch_blocking(
+    effect_id: str, effect: dict[str, Any], ctx: DriveRunContext, yield_for: list[bool] | None = None,
+) -> dict[str, Any]:
     etype = effect["type"]
     if etype == "call_provider":
         turn_num = int(effect.get("turn", 0))
@@ -407,6 +581,10 @@ async def _dispatch_blocking(effect_id: str, effect: dict[str, Any], ctx: DriveR
         request = await hydrate_request_attachments(
             {k: v for k, v in effect.items() if k != "type"}, ctx.blob_store
         )
+        if ctx.check_child_authority is not None:
+            await ctx.check_child_authority()
+        if ctx.ensure_active is not None:
+            ctx.ensure_active()
         if ctx.on_prepared_request is not None:
             ctx.on_prepared_request(request)
         if ctx.on_event is not None and accepts_on_delta(ctx.provider):
@@ -427,38 +605,42 @@ async def _dispatch_blocking(effect_id: str, effect: dict[str, Any], ctx: DriveR
             turn = await ctx.provider.complete(request, on_delta=on_delta)
         else:
             turn = await ctx.provider.complete(request)
-        usage = turn.get("usage") or {}
-        _emit(
-            ctx,
-            {
-                "type": "provider_result",
-                "run_id": ctx.run_id,
-                "turn": turn_num,
-                "effect_id": effect_id,
-                "tool_call_count": len(turn.get("tool_calls") or []),
-                "input_tokens": usage.get("input_tokens"),
-                "output_tokens": usage.get("output_tokens"),
-                "cache_read_tokens": usage.get("cache_read_tokens"),
-                "cache_write_tokens": usage.get("cache_write_tokens"),
-                "ts_ms": ctx.now_fn(),
-            },
-        )
         return {"type": "provider_turn", "effect_id": effect_id, "turn": turn}
     if etype == "execute_tools":
         # Taint is judged per batch: a run tainted at batch start taints every call, and an untrusted
         # call taints the calls batched with it, whose results would share a context with its output.
         tainted_at_start = _is_tainted(ctx)
         calls = effect["calls"]
+        if ctx.prepare_batch is not None:
+            await ctx.prepare_batch([
+                {"id": item["call"]["id"], "name": item["call"]["name"]} for item in calls
+            ])
         untrusted = [_is_untrusted_call(c, ctx) for c in calls]
         untrusted_count = sum(untrusted)
-        results = await asyncio.gather(
-            *(
-                _execute_call(c, ctx, tainted_at_start or untrusted_count - int(u) > 0)
-                for c, u in zip(calls, untrusted)
-            )
-        )
-        return {"type": "tool_results", "effect_id": effect_id, "results": list(results)}
+
+        def run(indices: Iterable[int], *, waiting: bool = False) -> Awaitable[list[dict[str, Any]]]:
+            return _dispatch_batch(ctx, (
+                _execute_call(
+                    calls[i], ctx, tainted_at_start or untrusted_count - int(untrusted[i]) > 0, waiting=waiting,
+                )
+                for i in indices
+            ))
+
+        if yield_for is None:
+            results = await run(range(len(calls)))
+        else:
+            assert ctx.coordinate_child_execution is not None
+            ordinary = [i for i, waits in enumerate(yield_for) if not waits]
+            delegated = [i for i, waits in enumerate(yield_for) if waits]
+            completed = dict(zip(ordinary, await run(ordinary)))
+            await ctx.coordinate_child_execution("yield")
+            completed.update(zip(delegated, await run(delegated, waiting=True)))
+            await ctx.coordinate_child_execution("acquire")
+            results = [completed[i] for i in range(len(calls))]
+        return {"type": "tool_results", "effect_id": effect_id, "results": results}
     if etype == "resource_op":
+        if ctx.check_child_authority is not None:
+            await ctx.check_child_authority()
         cid = effect["call_id"]
         kind = effect["op"]
         started_mono = time.monotonic()
@@ -564,7 +746,7 @@ def _is_untrusted_call(auth_call: dict[str, Any], ctx: DriveRunContext) -> bool:
 
 
 async def _execute_call(
-    auth_call: dict[str, Any], ctx: DriveRunContext, tainted_at_start: bool = False
+    auth_call: dict[str, Any], ctx: DriveRunContext, tainted_at_start: bool = False, *, waiting: bool = False,
 ) -> dict[str, Any]:
     call = auth_call["call"]
     cid = call["id"]
@@ -639,6 +821,16 @@ async def _execute_call(
             }
 
     # Checked outside the try below: a stop must abort the run, not become a tool error result.
+    if ctx.check_child_authority is not None:
+        if waiting:
+            assert ctx.coordinate_child_execution is not None
+            await ctx.coordinate_child_execution("waiting")
+        else:
+            await ctx.check_child_authority()
+        if not tainted_at_start and _is_tainted(ctx):
+            guarded = _taint_guard_defer(ctx, tool_def, auth_call, True)
+            if guarded is not None:
+                return guarded
     if ctx.ensure_active is not None:
         ctx.ensure_active()
 
@@ -656,22 +848,31 @@ async def _execute_call(
     )
 
     use_journal = ctx.store is not None and tool_def.side_effect == "write_irreversible"
+    idempotency_key = None
+    if tool_def.side_effect == "write_irreversible":
+        idempotency_key = host_plan_subagent({
+            "op": "effect_key", "tenant_id": ctx.tenant_id, "run_id": ctx.run_id, "call_id": cid,
+        })
     if use_journal and ctx.store is not None:
-        args_sha256 = hashlib.sha256(
-            json.dumps(call.get("arguments") or {}, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
-        outcome = await ctx.store.begin_tool_effect(
-            {
-                "tenant_id": ctx.tenant_id,
-                "run_id": ctx.run_id,
-                "call_id": cid,
-                "tool_name": name,
-                "args_sha256": args_sha256,
-                "side_effect": tool_def.side_effect,
-                "lease": ctx.lease,
-                "now_ms": ctx.now_fn(),
-            }
-        )
+        arguments = call["arguments"]
+        intent = {
+            "tenant_id": ctx.tenant_id,
+            "run_id": ctx.run_id,
+            "call_id": cid,
+            "tool_name": name,
+            "args_sha256": host_plan_subagent({"op": "tool_digest", "arguments": arguments})["digest"],
+            "side_effect": tool_def.side_effect,
+            "lease": ctx.lease,
+            **({"owner_id": ctx.owner_id} if ctx.owner_id is not None else {}),
+            "now_ms": ctx.now_fn(),
+        }
+        if ctx.owner_id is None and arguments:
+            legacy = hashlib.sha256(
+                json.dumps(arguments, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            if legacy != intent["args_sha256"]:
+                intent["legacy_args_sha256"] = legacy
+        outcome = await ctx.store.begin_tool_effect(intent)
         if outcome["status"] == "already_committed":
             if tool_def.trust_tier == "mcp_external":
                 ctx.tainted = True
@@ -716,7 +917,22 @@ async def _execute_call(
                 "error_kind": "recoverable",
             }
 
+    # Cancellation can win while the Store acknowledges an irreversible intent.
+    # Leave the intent in the journal if execution rights have since been revoked.
+    if ctx.check_child_authority is not None:
+        if use_journal:
+            await ctx.check_child_authority()
+            guarded = _taint_guard_defer(ctx, tool_def, auth_call, _is_tainted(ctx))
+            if guarded is not None:
+                return guarded
+        elif ctx.cancel_event is not None and ctx.cancel_event.is_set():
+            raise asyncio.CancelledError
+
+    # A root worker may lose its lease while the store records the intent.
+    if ctx.ensure_active is not None:
+        ctx.ensure_active()
     timeout_s = tool_def.timeout_s if tool_def.timeout_s is not None else ctx.default_tool_timeout_s
+    tool_returned = False
     try:
         def _mark_tainted() -> None:
             ctx.tainted = True
@@ -726,6 +942,7 @@ async def _execute_call(
             {
                 "run_id": ctx.run_id,
                 "call_id": cid,
+                **({"idempotency_key": idempotency_key} if idempotency_key else {}),
                 "tainted": _is_tainted(ctx),
                 # A tool whose result carries untrusted content (a tainted sub-agent's output)
                 # calls this so the taint reaches the calling run (INV-11).
@@ -736,6 +953,7 @@ async def _execute_call(
             raw = await asyncio.wait_for(coro, timeout=timeout_s)
         else:
             raw = await coro
+        tool_returned = True
 
         if ctx.ensure_active is not None:
             ctx.ensure_active()
@@ -794,6 +1012,7 @@ async def _execute_call(
                     "status": "committed",
                     "result_envelope_json": env,
                     "lease": ctx.lease,
+                    **({"owner_id": ctx.owner_id} if ctx.owner_id is not None else {}),
                     "now_ms": ctx.now_fn(),
                 }
             )
@@ -812,6 +1031,8 @@ async def _execute_call(
         )
         return env
     except asyncio.TimeoutError:
+        if use_journal and tool_returned:
+            raise
         _emit(
             ctx,
             {
@@ -839,14 +1060,24 @@ async def _execute_call(
     except asyncio.CancelledError:
         raise
     except Exception as err:
-        failed = {
+        # Encoding or persisting a receipt can fail after the tool succeeded.
+        # Leave the intent for reconciliation, never replace it with a tool error.
+        if use_journal and tool_returned:
+            raise
+        content = format_tool_error(err)
+        code = getattr(err, "code", None)
+        unknown = idempotency_key and host_plan_subagent({
+            "op": "effect_error", "call_id": cid, "tool_name": name, "error": content,
+            "code": code if isinstance(code, str) else None,
+        })
+        failed = unknown or {
             "kind": "inline",
             "call_id": cid,
-            "content": format_tool_error(err),
+            "content": content,
             "is_error": True,
             "error_kind": "recoverable",
         }
-        if use_journal and ctx.store is not None:
+        if use_journal and ctx.store is not None and not unknown:
             # Recorded with the error, so a retry of this call replays the failure instead of
             # running the irreversible tool a second time.
             await ctx.store.finish_tool_effect(
@@ -857,6 +1088,7 @@ async def _execute_call(
                     "status": "failed",
                     "result_envelope_json": failed,
                     "lease": ctx.lease,
+                    **({"owner_id": ctx.owner_id} if ctx.owner_id is not None else {}),
                     "now_ms": ctx.now_fn(),
                 }
             )
@@ -869,7 +1101,7 @@ async def _execute_call(
                 "tool_name": name,
                 "is_error": True,
                 "duration_ms": int((time.monotonic() - started_mono) * 1000),
-                "effect_outcome": "proceed" if use_journal else None,
+                "effect_outcome": ("in_flight_unknown" if unknown else "proceed") if use_journal else None,
                 "ts_ms": ctx.now_fn(),
             },
         )
@@ -916,14 +1148,7 @@ async def _execute_resource_op(op: dict[str, Any], ctx: DriveRunContext) -> dict
             hits = await ctx.store.search_memory(ctx.tenant_id, ctx.agent_id, op.get("query") or "", op["top_k"])
             return {"op": "memory_content", "call_id": cid, "content": json.dumps(hits)}
         if kind == "propose_memory":
-            if ctx.tainted and ctx.on_memory_proposal is None:
-                return {
-                    "op": "memory_proposed",
-                    "call_id": cid,
-                    "record_id": "",
-                    "accepted": False,
-                    "message": "memory writes are blocked for tainted runs",
-                }
+            decision = None
             if ctx.on_memory_proposal is not None:
                 decision = ctx.on_memory_proposal(
                     {
@@ -940,48 +1165,22 @@ async def _execute_resource_op(op: dict[str, Any], ctx: DriveRunContext) -> dict
                 )
                 if inspect.isawaitable(decision):
                     decision = await decision
-                accepted = bool(decision.get("accepted"))
-                record_id = decision.get("record_id")
-                persist = decision.get("persist")
-                should_persist = accepted and ((record_id is None) if persist is None else bool(persist))
-                if not should_persist:
-                    return {
-                        "op": "memory_proposed",
-                        "call_id": cid,
-                        "record_id": str(record_id or ""),
-                        "accepted": accepted,
-                        "message": str(
-                            decision.get("message")
-                            or ("memory proposal accepted" if accepted else "memory proposal rejected")
-                        ),
-                    }
-                if ctx.store is None:
-                    return {"op": "error", "call_id": cid, "message": "AgentStore not configured"}
-                doc = await ctx.store.upsert_memory(
-                    {
-                        "tenant_id": ctx.tenant_id,
-                        "agent_id": ctx.agent_id,
-                        "slot": op["slot"],
-                        "name": op["name"],
-                        "summary": op["summary"],
-                        "body_markdown": op["content"],
-                        "pinned": False,
-                        "source_run_id": ctx.run_id,
-                        "updated_by": "model",
-                        "expected_revision": None,
-                        "lease": ctx.lease,
-                        "now_ms": ctx.now_fn(),
-                    }
-                )
-                return {
-                    "op": "memory_proposed",
-                    "call_id": cid,
-                    "record_id": str(doc.get("id") or record_id or ""),
-                    "accepted": True,
-                    "message": str(decision.get("message") or "memory persisted"),
-                }
+                if decision is None:
+                    raise ValueError("missing memory proposal decision")
+            plan = host_plan_memory({"op": "proposal", "tainted": ctx.tainted, "decision": decision})
+            persist = plan.pop("persist")
+            result = {"op": "memory_proposed", "call_id": cid, **plan}
+            if not persist:
+                return result
             if ctx.store is None:
                 return {"op": "error", "call_id": cid, "message": "AgentStore not configured"}
+            if ctx.ensure_active is not None:
+                ctx.ensure_active()
+            task = asyncio.current_task()
+            if (ctx.cancel_event is not None and ctx.cancel_event.is_set()) or (
+                task and hasattr(task, "cancelling") and task.cancelling()
+            ):
+                return {"op": "error", "call_id": cid, "message": "cancelled"}
             doc = await ctx.store.upsert_memory(
                 {
                     "tenant_id": ctx.tenant_id,
@@ -995,16 +1194,11 @@ async def _execute_resource_op(op: dict[str, Any], ctx: DriveRunContext) -> dict
                     "updated_by": "model",
                     "expected_revision": None,
                     "lease": ctx.lease,
+                    "owner_id": ctx.owner_id,
                     "now_ms": ctx.now_fn(),
                 }
             )
-            return {
-                "op": "memory_proposed",
-                "call_id": cid,
-                "record_id": doc["id"],
-                "accepted": True,
-                "message": "memory persisted",
-            }
+            return {**result, "record_id": doc["id"]}
         return {"op": "error", "call_id": cid, "message": f"unknown resource_op '{kind}'"}
     except Exception as err:
         return {"op": "error", "call_id": cid, "message": str(err)}
