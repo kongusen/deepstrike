@@ -230,13 +230,14 @@ async def test_stale_worker_cannot_publish_a_second_receipt_after_takeover(tmp_p
     with pytest.raises(RuntimeError, match="lease|fencing|authority"):
         await pending
     group = await store.get_run_group("default", "review-group")
-    assert (group["runs_started"], group["runs_active"], group["tokens_used"]) == (1, 0, 3)
+    retry_tokens = child.recorded_requests[0]["estimated_tokens"]
+    assert (group["runs_started"], group["runs_active"], group["tokens_used"]) == (1, 0, 3 + retry_tokens)
     final = (await _worker(cold, parent, child, 2_101).tick_once())["outcome"]
     assert final["run_id"] == first["run_id"] and final["status"] == "completed"
     assert _result(parent.recorded_requests[-1], "s")["output"] == "owned"
     assert not (await _worker(cold, parent, child, 2_102).tick_once())["woke"]
     group = await store.get_run_group("default", "review-group")
-    assert group["tokens_used"] == 3 + final["usage"]["total_tokens"]
+    assert group["tokens_used"] == 3 + retry_tokens + final["usage"]["total_tokens"]
 
 
 async def test_changed_contract_or_disabled_waits_do_not_dispatch_the_saved_call() -> None:

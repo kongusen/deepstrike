@@ -41,6 +41,11 @@ pub enum RunEvent {
         run_id: String,
         turn: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempts: Option<u32>,
+        /// Estimated input charged for all ambiguous earlier sends of this turn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        estimated_retry_tokens: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         effect_id: Option<String>,
         ts_ms: u64,
     },

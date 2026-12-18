@@ -1620,7 +1620,7 @@ const spawnTurn = () => ({
 });
 const childResultIn = request => JSON.parse(request.turns.find(m => m.role === "tool" && m.call_id === "s").content);
 
-async function delegationWorkers(store, execute, onChildApproval, defer = Boolean(onChildApproval)) {
+async function delegationWorkers(store, execute, onChildApproval, defer = Boolean(onChildApproval), maxTotalTokens = 5) {
   let now = 1_000_000;
   await store.pushInbox({
     tenant_id: "default", agent_id: "lead", source: "user", kind: "event",
@@ -1635,7 +1635,7 @@ async function delegationWorkers(store, execute, onChildApproval, defer = Boolea
         id: "child", model, tools: [publish],
         governance: { default_action: defer ? "defer" : "allow" },
       })],
-      delegation: { maxTotalRuns: 1, maxTotalTokens: 5, onChildApproval },
+      delegation: { maxTotalRuns: 1, maxTotalTokens, onChildApproval },
     }).tickOnce();
   };
 }
@@ -1674,7 +1674,7 @@ for (const boundary of ["approval claim", "write intent", "write receipt"]) {
     }, async () => {
       approvals++;
       return { approved: true, responder: "operator" };
-    });
+    }, true, boundary === "write receipt" ? 4096 : 5);
     if (boundary === "approval claim") {
       const authority = store.childRunAuthority.bind(store);
       store.childRunAuthority = async cmd => {
@@ -1714,7 +1714,8 @@ for (const boundary of ["approval claim", "write intent", "write receipt"]) {
     assert.equal(rows[0].resume, null);
     assert.equal(await store.loadRunCheckpoint("default", result.child_run_id), null);
     const group = await store.getRunGroup("default", group_id);
-    assert.deepEqual([group.runs_started, group.runs_active, group.tokens_used], [1, 0, 5]);
+    const retry = boundary === "write receipt" ? first.recordedRequests[1].estimated_tokens : 0;
+    assert.deepEqual([group.runs_started, group.runs_active, group.tokens_used], [1, 0, 5 + retry]);
   });
 }
 

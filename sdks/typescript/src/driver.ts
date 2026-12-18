@@ -21,6 +21,7 @@ import type {
   LLMProvider,
   MemoryProposalHandler,
   MemorySlot,
+  ModelAttempt,
   ModelDecision,
   ProviderTurnResult,
   PreparedRequest,
@@ -266,6 +267,8 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
   let kernel: RunKernelHandle;
   let step: StepOutput;
   let replay: ModelDecision["receipt"] | undefined;
+  let pending: ModelAttempt | undefined;
+  const durable = Boolean(ctx.store && (ctx.lease || ctx.childOwnerId));
   let previous = startOrResume.mode === "start" ? undefined
     : (startOrResume.snapshot as {config: RunConfig}).config.host_metadata?.model_cursor as string | undefined;
   const takeSnapshot = () => {
@@ -275,9 +278,10 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     if (previous) snapshot.config.host_metadata = { ...snapshot.config.host_metadata, model_cursor: previous };
     return snapshot;
   };
-  const saveCheckpoint = async (receipt?: ModelDecision["receipt"]) => {
+  const saveCheckpoint = async (receipt?: ModelDecision["receipt"], attempt?: ModelAttempt) => {
     const snapshot = takeSnapshot();
     if (receipt) snapshot.config.host_metadata = { ...snapshot.config.host_metadata, model_decision: receipt };
+    if (attempt) snapshot.config.host_metadata = { ...snapshot.config.host_metadata, model_attempt: attempt };
     await ctx.store!.saveRunCheckpoint({
       tenant_id: ctx.tenantId, run_id: ctx.runId, agent_id: ctx.agentId, tainted: isTainted(ctx),
       snapshot, lease: ctx.lease ?? null, ...(ctx.childOwnerId && { owner_id: ctx.childOwnerId }), now_ms: nowFn(),
@@ -319,10 +323,11 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     // Never forward a consumed receipt into a later checkpoint or suspension.
     const stored = startOrResume.snapshot as { config: RunConfig };
     let snapshot = stored;
-    if (stored.config.host_metadata && Object.hasOwn(stored.config.host_metadata, "model_decision")) {
-      const { model_decision, ...rest } = stored.config.host_metadata;
-      if (!model_decision) throw new Error("model_decision_mismatch");
-      replay = model_decision as ModelDecision["receipt"];
+    if (stored.config.host_metadata) {
+      hostPlanSubagent({ op: "model_attempt_check", metadata: stored.config.host_metadata });
+      const { model_decision, model_attempt, ...rest } = stored.config.host_metadata;
+      replay = model_decision as typeof replay;
+      pending = model_attempt as typeof pending;
       snapshot = { ...stored, config: { ...stored.config, host_metadata: rest } };
     }
     kernel = RunKernelHandle.restore(snapshot);
@@ -488,23 +493,37 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     }
 
     const call = blocking.length === 1 && blocking[0].effect.type === "call_provider" ? blocking[0] : undefined;
-    if (replay && !call) throw new Error("model_decision_mismatch");
-    if (!replay && (claimApproval || needsCheckpoint(ctx, blocking)) && ctx.store) {
+    if ((replay || pending) && !call) throw new Error("model_decision_mismatch");
+    // Keep the request before hydration and before any provider or user callback can mutate it.
+    const mode = ctx.provider.recoveryMode ?? "resend";
+    const capture = call && (durable || replay || pending || mode !== "resend" || ctx.provider.recordModelDecision)
+      ? structuredClone(call.effect as PreparedRequest & { type?: string }) : undefined;
+    if (capture) delete capture.type;
+    let attempt: ModelAttempt | undefined;
+    if (call && capture && !replay && (durable || pending || mode !== "resend")) {
+      attempt = hostPlanSubagent({
+        op: "model_prepare", scope: modelScope(ctx, call.effect_id), request: capture,
+        model_id: providerModelId(ctx.provider), previous_digest: previous, mode, saved: pending,
+      });
+      if (durable && !pending) await saveCheckpoint(undefined, attempt);
+      pending = undefined;
+      claimApproval = false;
+    } else if (!replay && (claimApproval || needsCheckpoint(ctx, blocking)) && ctx.store) {
       claimApproval = false;
       await saveCheckpoint();
     }
-    // Keep the request before hydration and before any provider or user callback can mutate it.
-    const durable = Boolean(ctx.store && (ctx.lease || ctx.childOwnerId));
-    const capture = call && (durable || replay || ctx.provider.recordModelDecision)
-      ? structuredClone(call.effect as PreparedRequest & { type?: string }) : undefined;
-    if (capture) delete capture.type;
 
     // Let `raceWithInterrupts` settle the race before aborting `providerStop`, so a provider
     // reacting to `signal` never beats the clean `cancelled` / `LeaseLostError` settlement.
     const providerStop = new AbortController();
-    const work = replay && call && capture
+    const work = call && capture && replay
       ? replayProvider(ctx, call.effect_id, capture, replay, providerStop.signal, previous)
-      : dispatchStep(blocking, ctx, nowFn, providerStop.signal);
+      : attempt && capture
+        ? dispatchAttempt(ctx, capture, attempt, providerStop.signal, nowFn, takeSnapshot, async sent => {
+            if (durable) await saveCheckpoint(undefined, sent);
+            attempt = sent;
+          })
+        : dispatchStep(blocking, ctx, nowFn, providerStop.signal);
     const raced = await raceWithInterrupts(
       work,
       ctx.signal,
@@ -527,11 +546,11 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     }
 
     if (call) {
-      const { turn } = raced.inputs[0] as { turn: ProviderTurnResult };
+      let { turn } = raced.inputs[0] as { turn: ProviderTurnResult };
       if (capture) {
         const receipt = replay ?? hostPlanSubagent({
           op: "model_record", scope: modelScope(ctx, call.effect_id), request: capture, response: turn,
-          model_id: providerModelId(ctx.provider), recorded_at_ms: nowFn(), previous_digest: previous,
+          model_id: providerModelId(ctx.provider), recorded_at_ms: nowFn(), previous_digest: previous, attempt,
         });
         if (durable && !replay) await saveCheckpoint(receipt);
         ctx.signal?.throwIfAborted();
@@ -539,7 +558,8 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
         ctx.signal?.throwIfAborted();
         previous = receipt.digest;
         // Apply exactly the committed response even if a callback retained a mutable reference.
-        raced.inputs[0] = { type: "provider_turn", effect_id: call.effect_id, turn: receipt.response };
+        turn = receipt.response;
+        raced.inputs[0] = { type: "provider_turn", effect_id: call.effect_id, turn };
       }
       if (replay) {
         emit(ctx, { type: "provider_replayed", runId: ctx.runId, turn: replay.turn, effectId: call.effect_id,
@@ -650,6 +670,59 @@ async function replayProvider(ctx: DriveRunContext, effect_id: string, request: 
   return [{ type: "provider_turn", effect_id, turn }];
 }
 
+async function dispatchAttempt(
+  ctx: DriveRunContext, request: PreparedRequest, attempt: ModelAttempt, signal: AbortSignal, now: () => number,
+  snapshot: () => { config: RunConfig; budget_used: Record<string, unknown> },
+  markSent: (sent: ModelAttempt) => Promise<void>,
+): Promise<unknown[]> {
+  const budget = attempt.attempts ? snapshot() : undefined;
+  const input = { op: "model_dispatch" as const, attempt, max_tokens: budget?.config.budget?.max_tokens,
+    total_tokens: Number(budget?.budget_used.total_tokens ?? 0) };
+  let plan = hostPlanSubagent(input);
+  if (plan.action === "lookup") {
+    await checkChildExecution(ctx, signal);
+    const recovery = await ctx.provider.lookup?.(structuredClone(attempt), { signal });
+    await checkChildExecution(ctx, signal);
+    plan = hostPlanSubagent({ ...input, recovery: recovery ?? { outcome: "pending" } });
+  }
+  const effect_id = attempt.scope.effect_id;
+  if (plan.action === "recovered") {
+    ctx.onPreparedRequest?.(structuredClone(request));
+    return [{ type: "provider_turn", effect_id, turn: plan.response }];
+  }
+  if (plan.action !== "send") throw new Error("model_request_pending");
+  return [await sendProvider(ctx, effect_id, structuredClone(request), now, signal, plan, markSent)];
+}
+
+async function sendProvider(
+  ctx: DriveRunContext, effectId: string, prepared: PreparedRequest, now: () => number, signal: AbortSignal,
+  plan?: { attempt: ModelAttempt; estimated_retry_tokens: number }, markSent?: (sent: ModelAttempt) => Promise<void>,
+) {
+  const request = await hydrateRequestAttachments(prepared, ctx.blobStore);
+  await checkChildExecution(ctx, signal);
+  ctx.onPreparedRequest?.(structuredClone(request));
+  const attempt = plan?.attempt;
+  const keyed = attempt && (attempt.mode === "lookup" || attempt.mode === "idempotent"
+    || (attempt.mode === "reconcile" && ctx.provider.completeKeyed));
+  if (keyed && !ctx.provider.completeKeyed) throw new Error("model_keyed_dispatch_required");
+  if (attempt) await markSent!(attempt);
+  const frame = { runId: ctx.runId, turn: prepared.turn, effectId };
+  emit(ctx, { type: "provider_called", ...frame, tsMs: now(),
+    ...(attempt && { attempts: attempt.attempts }),
+    ...(plan?.estimated_retry_tokens && { estimatedRetryTokens: plan.estimated_retry_tokens }),
+  });
+  signal.throwIfAborted();
+  ctx.signal?.throwIfAborted();
+  const onDelta = ctx.onEvent
+    ? (delta: ProviderDelta) => emit(ctx, { type: "provider_delta", ...frame, delta, tsMs: now() })
+    : undefined;
+  const options = { signal, ...(onDelta && { onDelta }), ...(attempt?.mode === "reconcile" && { disableRetries: true }) };
+  const turn = keyed
+    ? await ctx.provider.completeKeyed!(request, structuredClone(attempt), options)
+    : await ctx.provider.complete(request, options);
+  return { type: "provider_turn", effect_id: effectId, turn };
+}
+
 async function dispatchStep(
   effects: StepOutput["effects"], ctx: DriveRunContext, now: () => number, signal: AbortSignal,
 ): Promise<unknown[]> {
@@ -680,19 +753,7 @@ async function dispatchBlockingEffect(
 ): Promise<unknown> {
   if (effect.type === "call_provider") {
     const { type: _type, ...prepared } = effect;
-    const request = await hydrateRequestAttachments(prepared, ctx.blobStore);
-    if (ctx.checkChildExecution) await checkChildExecution(ctx, providerSignal);
-    ctx.onPreparedRequest?.(request);
-    emit(ctx, { type: "provider_called", runId: ctx.runId, turn: effect.turn, effectId, tsMs: nowFn() });
-    const onDelta = ctx.onEvent
-      ? (delta: ProviderDelta) =>
-          emit(ctx, { type: "provider_delta", runId: ctx.runId, turn: effect.turn, effectId, delta, tsMs: nowFn() })
-      : undefined;
-    const turn = await ctx.provider.complete(request, {
-      ...(onDelta ? { onDelta } : {}),
-      ...(providerSignal ? { signal: providerSignal } : {}),
-    });
-    return { type: "provider_turn", effect_id: effectId, turn };
+    return sendProvider(ctx, effectId, prepared, nowFn, providerSignal);
   }
 
   if (effect.type === "execute_tools") {

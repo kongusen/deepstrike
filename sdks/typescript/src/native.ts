@@ -15,7 +15,9 @@ import type {
   LeaseToken,
   MemoryIndexEntry,
   MemorySlot,
+  ModelAttempt,
   ModelDecision,
+  ModelRecovery,
   PreparedRequest,
   ProviderTurnResult,
   OutboxMessageRecord,
@@ -334,7 +336,11 @@ type WaitSuspension = NonNullable<Awaited<ReturnType<AgentStore["loadSuspension"
 type WaitCommit = Parameters<AgentStore["commitSuspension"]>[0];
 interface SubagentInputs {
   effect_error: {call_id: string; tool_name: string; error: string; code?: string | null};
-  model_record: {scope: ModelDecision["receipt"]["scope"]; previous_digest?: string; request: PreparedRequest; response: ProviderTurnResult;
+  model_attempt_check: {metadata?: Record<string, unknown> | null};
+  model_prepare: {scope: ModelDecision["receipt"]["scope"]; previous_digest?: string; request: PreparedRequest;
+    model_id: string; mode: ModelAttempt["mode"]; saved?: ModelAttempt};
+  model_dispatch: {attempt: ModelAttempt; max_tokens?: number | null; total_tokens?: number; recovery?: ModelRecovery};
+  model_record: {scope: ModelDecision["receipt"]["scope"]; previous_digest?: string; request: PreparedRequest; response: ProviderTurnResult; attempt?: ModelAttempt;
     model_id: string; recorded_at_ms: number};
   model_replay: {scope: ModelDecision["receipt"]["scope"]; previous_digest?: string; request: PreparedRequest; receipt: ModelDecision["receipt"]};
   model_trace: {tenant_id: string; agent_id: string; run_id: string; decisions: readonly ModelDecision[]; expected_turns: number};
@@ -452,6 +458,10 @@ interface SubagentInputs {
 
 export interface SubagentPlans {
   effect_error: import("./types.js").ToolResultEnvelope | null;
+  model_attempt_check: null;
+  model_prepare: ModelAttempt;
+  model_dispatch: {action:"send"; attempt:ModelAttempt; estimated_retry_tokens:number} | {action:"lookup"}
+    | {action:"recovered"; response:ProviderTurnResult};
   model_record: ModelDecision["receipt"];
   model_replay: ProviderTurnResult;
   model_trace: ProviderTurnResult[];

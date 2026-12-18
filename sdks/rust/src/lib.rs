@@ -29,7 +29,8 @@ pub use ds_runtime::goals::{
     replay_goal,
 };
 pub use ds_runtime::model::{
-    Decision as ModelDecision, Receipt as ModelReceipt, replay_model_decisions,
+    Attempt as ModelAttempt, AttemptState as ModelAttemptState, Decision as ModelDecision,
+    Receipt as ModelReceipt, Recovery as ModelRecovery, RecoveryMode, replay_model_decisions,
 };
 pub use ds_runtime::reconciliation::{EffectLookup, ExternalReceipt};
 #[cfg(feature = "sqlite")]
@@ -49,7 +50,7 @@ pub use provider::{
     OpenAiResponsesProvider, ProviderDelta, ReplayProvider, ReplayTurn, normalize_provider_turn,
     normalize_provider_turn_json, openai_max_tokens_param,
 };
-pub use provider::{DecisionRecorder, RecordingProvider};
+pub use provider::{DecisionRecorder, RecordingProvider, RecoveryProvider};
 pub use provider_error::{ProviderError, ProviderErrorKind, ProviderRetry};
 pub use security::{
     RiskClassification, RiskClassifier, RiskClassifierInput, RuleRiskClassifier, build_isolated_env,

@@ -25,9 +25,24 @@ export function providerModelId(provider: LLMProvider): string {
   return p.modelId ?? p.model ?? "";
 }
 
+/** Preserve class method receivers and optional capabilities across adapters. */
+function providerAdapter(provider: LLMProvider): LLMProvider {
+  return {
+    modelId: providerModelId(provider), recoveryMode: provider.recoveryMode,
+    complete: provider.complete.bind(provider), completeKeyed: provider.completeKeyed?.bind(provider),
+    lookup: provider.lookup?.bind(provider), recordModelDecision: provider.recordModelDecision?.bind(provider),
+  };
+}
+
+/** Explicitly choose how to recover calls made by an ordinary, unkeyed provider. */
+export function recoveryProvider(provider: LLMProvider, mode: "resend" | "reconcile", lookup?: LLMProvider["lookup"]): LLMProvider {
+  const wrapped = providerAdapter(provider);
+  return { ...wrapped, recoveryMode: mode, lookup: lookup ?? wrapped.lookup };
+}
+
 /** Opt in to a portable transcript. The sink may receive a turn again after a crash. */
 export function recordingProvider(provider: LLMProvider, record: NonNullable<LLMProvider["recordModelDecision"]>) {
-  return { modelId: providerModelId(provider), complete: provider.complete.bind(provider), recordModelDecision: record };
+  return { ...providerAdapter(provider), recordModelDecision: record };
 }
 
 /** Pure verification and replay of a run's recorded proposals. No tool or model is called. */

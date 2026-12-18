@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import json
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, AsyncIterator, Callable, Literal, Protocol
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Protocol
 
 from .provider_error import (
     ProviderError,
@@ -29,15 +30,21 @@ class LLMProvider(Protocol):
     to the run's events, and the provider reports each piece of the reply as it arrives
     (``{"type": "text" | "reasoning", "text"}`` or
     ``{"type": "tool_call", "index", "id"?, "name"?, "arguments"?}``).
+
+    Custom providers may declare a stable ``model_id`` and ``recovery_mode``.
+    ``idempotent`` and ``lookup`` require ``complete_keyed(request, attempt, on_delta=...)``
+    to propagate ``attempt["idempotency_key"]`` on every transport submission.
+    ``lookup`` and ``reconcile`` can provide an async ``lookup(attempt)``. A missing
+    callback leaves interrupted requests pending. The default is ``resend``.
     """
 
     async def complete(self, request: dict[str, Any]) -> dict[str, Any]: ...
 
 
-def accepts_on_delta(provider: Any) -> bool:
-    """Whether ``provider.complete`` takes an ``on_delta`` keyword."""
+def accepts_on_delta(complete: Callable[..., Any]) -> bool:
+    """Whether the selected dispatch method takes an ``on_delta`` keyword."""
     try:
-        params = inspect.signature(provider.complete).parameters
+        params = inspect.signature(complete).parameters
     except (TypeError, ValueError):
         return False
     return "on_delta" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -86,9 +93,42 @@ class RecordingProvider:
     """Opt in to sensitive model I/O. Deduplicate repeated records by scope and digest."""
 
     def __init__(self, provider: LLMProvider, record: Callable[[dict[str, Any]], Any]) -> None:
+        self._provider = provider
         self.model_id = provider_model_id(provider)
         self.complete = provider.complete
+        self.recovery_mode = getattr(provider, "recovery_mode", "resend")
+        self.complete_keyed = getattr(provider, "complete_keyed", None)
+        self.lookup = getattr(provider, "lookup", None)
         self.record_model_decision = record
+
+
+class RecoveryProvider:
+    """Configure how a durable driver handles interrupted model requests.
+
+    In reconcile mode the built-in HTTP providers perform one send. A custom
+    adapter is responsible for disabling its own retries. An async ``lookup`` may
+    return ``{"outcome": "pending"}`` or a verified ``completed`` result containing
+    ``idempotency_key`` and ``response``. Only lookup mode permits another send
+    after a confirmed ``missing`` result with the matching key.
+    """
+
+    def __init__(
+        self,
+        provider: LLMProvider,
+        mode: Literal["resend", "reconcile", "lookup", "idempotent"] = "reconcile",
+        lookup: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    ) -> None:
+        self.model_id = provider_model_id(provider)
+        self.recovery_mode = mode
+        self.record_model_decision = getattr(provider, "record_model_decision", None)
+        self.lookup = lookup if lookup is not None else getattr(provider, "lookup", None)
+        self.complete_keyed = getattr(provider, "complete_keyed", None)
+        while isinstance(provider, RecordingProvider):
+            provider = provider._provider
+        if mode == "reconcile" and isinstance(provider, (OpenAIProvider, OpenAIResponsesProvider, AnthropicProvider, GeminiProvider)):
+            provider = copy.copy(provider)
+            provider._retry = False
+        self.complete = provider.complete
 
 
 def replay_model_decisions(

@@ -1303,7 +1303,26 @@ enum Request {
         error: String,
         code: Option<String>,
     },
+    ModelAttemptCheck {
+        metadata: Option<Value>,
+    },
+    ModelPrepare {
+        scope: crate::model::Scope,
+        request: Box<ds_kernel::PreparedRequest>,
+        model_id: String,
+        previous_digest: Option<String>,
+        mode: crate::model::RecoveryMode,
+        saved: Option<Box<crate::model::Attempt>>,
+    },
+    ModelDispatch {
+        attempt: Box<crate::model::Attempt>,
+        max_tokens: Option<u64>,
+        #[serde(default)]
+        total_tokens: u64,
+        recovery: Option<crate::model::Recovery>,
+    },
     ModelRecord {
+        attempt: Option<Box<crate::model::Attempt>>,
         scope: crate::model::Scope,
         previous_digest: Option<String>,
         request: Box<ds_kernel::PreparedRequest>,
@@ -1509,7 +1528,39 @@ pub fn plan_json(input: &str) -> serde_json::Result<String> {
             &error,
             code.as_deref(),
         )),
+        Request::ModelAttemptCheck { metadata } => serde_json::to_string(
+            &crate::model::check_attempt(metadata.as_ref()).map_err(serde::de::Error::custom)?,
+        ),
+        Request::ModelPrepare {
+            scope,
+            request,
+            model_id,
+            previous_digest,
+            mode,
+            saved,
+        } => serde_json::to_string(
+            &crate::model::Attempt::prepare(
+                scope,
+                &request,
+                model_id,
+                previous_digest,
+                mode,
+                saved.as_deref(),
+            )
+            .map_err(serde::de::Error::custom)?,
+        ),
+        Request::ModelDispatch {
+            attempt,
+            max_tokens,
+            total_tokens,
+            recovery,
+        } => serde_json::to_string(
+            &attempt
+                .dispatch(max_tokens, total_tokens, recovery)
+                .map_err(serde::de::Error::custom)?,
+        ),
         Request::ModelRecord {
+            attempt,
             scope,
             previous_digest,
             request,
@@ -1517,13 +1568,14 @@ pub fn plan_json(input: &str) -> serde_json::Result<String> {
             model_id,
             recorded_at_ms,
         } => serde_json::to_string(
-            &crate::model::Receipt::record(
+            &crate::model::Receipt::record_attempt(
                 scope,
                 &request,
                 response,
                 model_id,
                 recorded_at_ms,
                 previous_digest,
+                attempt.as_deref(),
             )
             .map_err(serde::de::Error::custom)?,
         ),

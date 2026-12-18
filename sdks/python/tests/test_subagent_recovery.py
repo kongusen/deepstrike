@@ -254,7 +254,8 @@ async def test_worker_takeover_reuses_decision_and_resumes_child_checkpoint(
         agent = define_agent(id="worker", model=child, tools=[publish], governance={"default_action": "defer"})
         return AlwaysOnWorker(
             agent_id="lead", worker_id=wid, store=db, provider=parent, subagents=[agent],
-            delegation={"max_total_runs": 1, "max_total_tokens": 5, "on_child_approval": approve},
+            delegation={"max_total_runs": 1, "max_total_tokens": 2048 if pause_after == "finish_write" else 5,
+                        "on_child_approval": approve},
             now_fn=lambda: now, lease_ms=30_000,
         )
 
@@ -299,7 +300,8 @@ async def test_worker_takeover_reuses_decision_and_resumes_child_checkpoint(
     assert not rows[0].get("resume")
     assert await cold.load_run_checkpoint("default", result["child_run_id"]) is None
     group = await cold.get_run_group("default", group_id)
-    assert (group["runs_started"], group["runs_active"], group["tokens_used"]) == (1, 0, 5)
+    retry_tokens = child1.recorded_requests[-1]["estimated_tokens"] if pause_after == "finish_write" else 0
+    assert (group["runs_started"], group["runs_active"], group["tokens_used"]) == (1, 0, 5 + retry_tokens)
 
 
 async def test_parent_approval_preserves_parked_child_and_original_group(tmp_path: Path) -> None:
@@ -429,7 +431,8 @@ async def test_nested_takeover_restores_descendant_before_replaying_spawn(
         old_result = await asyncio.gather(pending, return_exceptions=True)
     assert isinstance(old_result[0], Exception)
     group = await cold.get_run_group("default", "grp:" + result["run_id"])
-    assert (group["runs_started"], group["runs_active"], group["tokens_used"]) == (2, 0, 7)
+    retry_tokens = leaf.recorded_requests[0]["estimated_tokens"]
+    assert (group["runs_started"], group["runs_active"], group["tokens_used"]) == (2, 0, 7 + retry_tokens)
     assert group["runs_executing"] == 0
 
 

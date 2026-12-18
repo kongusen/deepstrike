@@ -274,3 +274,49 @@ async fn connection_refused_is_a_retried_transport_error() {
     assert_eq!((e.kind, e.retryable), (ProviderErrorKind::Transport, true));
     assert!(matches!(err, SdkError::ProviderCall(_)));
 }
+
+#[tokio::test]
+async fn reconciliation_disables_built_in_http_retries_before_any_delta() {
+    let (url, calls) = serve(vec![json_reply(
+        503,
+        json!({"error":{"message":"lost reply"}}),
+    )])
+    .await;
+    let plain = OpenAiProvider::new("k", "m")
+        .with_base_url(url)
+        .with_retry(fast());
+    let recording = ds_sdk::RecordingProvider::new(Arc::new(plain), |_| Ok(()));
+    let provider = ds_sdk::RecoveryProvider::reconcile(Arc::new(recording));
+    assert!(provider.complete(request()).await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let attempt = ds_sdk::ModelAttempt::prepare(
+        ds_runtime::model::Scope {
+            tenant_id: "t".into(),
+            agent_id: "a".into(),
+            run_id: "r".into(),
+            effect_id: "e".into(),
+        },
+        &request(),
+        "m".into(),
+        None,
+        provider.recovery_mode(),
+        None,
+    )
+    .unwrap();
+    let ds_runtime::model::Dispatch::Send { attempt, .. } =
+        attempt.dispatch(None, 0, None).unwrap()
+    else {
+        panic!("expected send")
+    };
+    assert!(
+        provider
+            .complete_keyed(
+                request(),
+                &attempt,
+                Some(Arc::new(|_| panic!("unexpected delta")))
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}

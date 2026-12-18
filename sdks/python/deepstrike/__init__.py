@@ -49,6 +49,7 @@ from .providers import (
     OpenAIProvider,
     OpenAIResponsesProvider,
     RecordingProvider,
+    RecoveryProvider,
     ReplayProvider,
     replay_model_decisions,
 )
@@ -107,6 +108,7 @@ __all__ = [
     "ProviderErrorKind",
     "ProviderRetry",
     "RecordingProvider",
+    "RecoveryProvider",
     "ReplayProvider",
     "replay_model_decisions",
     "RunKernelHandle",

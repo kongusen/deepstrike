@@ -168,6 +168,7 @@ async def drive_run(
                           and (snapshot.get("config", {}).get("host_metadata") or {}).get("approval_claim"))
     previous = ((checkpoint or snapshot or {}).get("config", {}).get("host_metadata") or {}).get("model_cursor")
     replay = None
+    pending = None
     recorder = getattr(ctx.provider, "record_model_decision", None)
     durable = ctx.store is not None and (ctx.owner_id is not None or ctx.lease is not None)
     taint_sync = _KernelTaintSync(ctx)
@@ -182,11 +183,11 @@ async def drive_run(
         step = taint_sync.merge(kernel.step(resume_input, ctx.now_fn()))
     elif checkpoint is not None:
         metadata = checkpoint["config"].get("host_metadata") or {}
-        if "model_decision" in metadata:
+        if "model_decision" in metadata or "model_attempt" in metadata:
+            host_plan_subagent({"op": "model_attempt_check", "metadata": metadata})
             metadata = dict(metadata)
-            replay = metadata.pop("model_decision")
-            if not replay:
-                raise RuntimeError("model_decision_mismatch")
+            replay = metadata.pop("model_decision", None)
+            pending = metadata.pop("model_attempt", None)
             checkpoint = {**checkpoint, "config": {**checkpoint["config"], "host_metadata": metadata}}
         kernel = RunKernelHandle.restore(checkpoint)
         _latch_snapshot_taint(ctx, checkpoint)
@@ -365,20 +366,35 @@ async def drive_run(
                 blocking.append(env)
 
         call = blocking[0] if len(blocking) == 1 and blocking[0]["effect"]["type"] == "call_provider" else None
-        if replay is not None and not call:
+        if (replay is not None or pending is not None) and not call:
             raise RuntimeError("model_decision_mismatch")
         capture = None
-        if call and (durable or replay or recorder):
-            capture = copy.deepcopy(call["effect"])
-            capture.pop("type")
-            scope = {"tenant_id": ctx.tenant_id, "agent_id": ctx.agent_id, "run_id": ctx.run_id,
-                     "effect_id": call["effect_id"]}
         try:
-            if not replay and (claim_approval or _needs_checkpoint(ctx, blocking)) and ctx.store is not None:
-                claim_approval = False
-                await _save_checkpoint(ctx, kernel, previous)
+            if call:
+                request = {k: v for k, v in call["effect"].items() if k != "type"}
+                scope = {"tenant_id": ctx.tenant_id, "agent_id": ctx.agent_id, "run_id": ctx.run_id,
+                         "effect_id": call["effect_id"]}
+                if durable or replay is not None or recorder:
+                    capture = copy.deepcopy(request)
+                mode = getattr(ctx.provider, "recovery_mode", "resend")
+                prepared = None
+                if replay is None and (durable or mode != "resend" or pending is not None):
+                    prepared = host_plan_subagent({
+                        "op": "model_prepare", "scope": scope, "request": request, "mode": mode, "saved": pending,
+                        "model_id": provider_model_id(ctx.provider), "previous_digest": previous,
+                    })
+                    if durable and pending is None:
+                        claim_approval = False
+                        await _save_checkpoint(ctx, kernel, previous, attempt=prepared)
+                    pending = None
+                work = _dispatch_provider(ctx, kernel, scope, request, previous, replay, prepared, durable)
+            else:
+                if (claim_approval or _needs_checkpoint(ctx, blocking)) and ctx.store is not None:
+                    claim_approval = False
+                    await _save_checkpoint(ctx, kernel, previous)
+                work = _dispatch_effects(ctx, blocking)
             cancelled_reason, inputs = await _await_with_interrupts(
-                _replay_provider(ctx, scope, capture, replay, previous) if replay else _dispatch_effects(ctx, blocking),
+                work,
                 ctx.cancel_event,
                 ctx.cancel_reason,
                 wall_deadline,
@@ -398,10 +414,11 @@ async def drive_run(
 
         if call:
             turn = inputs[0]["turn"]
+            sent = inputs[0].pop("_sent", None)
             if capture is not None:
-                receipt = replay or host_plan_subagent({
+                receipt = replay if replay is not None else host_plan_subagent({
                     "op": "model_record", "previous_digest": previous, "scope": scope, "request": capture, "response": turn,
-                    "model_id": provider_model_id(ctx.provider), "recorded_at_ms": ctx.now_fn(),
+                    "model_id": provider_model_id(ctx.provider), "recorded_at_ms": ctx.now_fn(), "attempt": sent,
                 })
                 if durable and not replay:
                     await _save_checkpoint(ctx, kernel, previous, receipt)
@@ -450,12 +467,16 @@ async def drive_run(
 
 async def _save_checkpoint(
     ctx: DriveRunContext, kernel: RunKernelHandle, previous: str | None, receipt: dict[str, Any] | None = None,
+    *, attempt: dict[str, Any] | None = None,
 ) -> None:
     assert ctx.store is not None
     snapshot = _snapshot(kernel, ctx, previous)
     if receipt is not None:
         config = snapshot["config"]
         config["host_metadata"] = {**(config.get("host_metadata") or {}), "model_decision": receipt}
+    elif attempt is not None:
+        config = snapshot["config"]
+        config["host_metadata"] = {**(config.get("host_metadata") or {}), "model_attempt": attempt}
     await ctx.store.save_run_checkpoint({
         "tenant_id": ctx.tenant_id, "run_id": ctx.run_id, "agent_id": ctx.agent_id,
         "tainted": bool(ctx.tainted), "snapshot": snapshot, "lease": ctx.lease,
@@ -463,17 +484,85 @@ async def _save_checkpoint(
     })
 
 
-async def _replay_provider(
-    ctx: DriveRunContext, scope: dict[str, str], request: dict[str, Any], receipt: dict[str, Any], previous: str | None,
+async def _dispatch_provider(
+    ctx: DriveRunContext, kernel: RunKernelHandle, scope: dict[str, str], request: dict[str, Any],
+    previous: str | None, receipt: dict[str, Any] | None, attempt: dict[str, Any] | None, durable: bool,
 ) -> list[dict[str, Any]]:
-    turn = host_plan_subagent({"op": "model_replay", "previous_digest": previous, "scope": scope, "request": request, "receipt": receipt})
+    """Ask the runtime whether to send, look up a previous send or use its response."""
+    effect_id = scope["effect_id"]
+    recovered = None
+    sent = None
+    estimated_retry_tokens = 0
+    if receipt is not None:
+        recovered = host_plan_subagent({
+            "op": "model_replay", "previous_digest": previous, "scope": scope, "request": request, "receipt": receipt,
+        })
+    elif attempt is not None:
+        plan = {"op": "model_dispatch", "attempt": attempt}
+        if attempt["attempts"]:
+            saved = kernel.snapshot()
+            plan.update(max_tokens=saved["config"]["budget"].get("max_tokens"),
+                        total_tokens=saved["budget_used"]["total_tokens"])
+        dispatch = host_plan_subagent(plan)
+        if dispatch["action"] == "lookup":
+            if ctx.check_child_authority is not None:
+                await ctx.check_child_authority()
+            if ctx.ensure_active is not None:
+                ctx.ensure_active()
+            lookup = getattr(ctx.provider, "lookup", None)
+            evidence = await lookup(copy.deepcopy(attempt)) if lookup else {"outcome": "pending"}
+            if ctx.ensure_active is not None:
+                ctx.ensure_active()
+            dispatch = host_plan_subagent({**plan, "recovery": evidence})
+        if dispatch["action"] == "recovered":
+            recovered = dispatch["response"]
+            sent = attempt
+        elif dispatch["action"] == "send":
+            sent = dispatch["attempt"]
+            estimated_retry_tokens = dispatch["estimated_retry_tokens"]
+        else:
+            raise RuntimeError("model_request_pending")
+
+    if recovered is None:
+        request = await hydrate_request_attachments(request, ctx.blob_store)
     if ctx.check_child_authority is not None:
         await ctx.check_child_authority()
     if ctx.ensure_active is not None:
         ctx.ensure_active()
     if ctx.on_prepared_request is not None:
         ctx.on_prepared_request(copy.deepcopy(request))
-    return [{"type": "provider_turn", "effect_id": scope["effect_id"], "turn": turn}]
+    if recovered is not None:
+        return [{"type": "provider_turn", "effect_id": effect_id, "turn": recovered, "_sent": sent}]
+
+    complete = ctx.provider.complete
+    args = [request]
+    if sent is not None and sent["mode"] != "resend":
+        keyed = getattr(ctx.provider, "complete_keyed", None)
+        if keyed is not None:
+            complete = keyed
+            args.append(copy.deepcopy(sent))
+        elif sent["mode"] != "reconcile":
+            raise RuntimeError("model_keyed_dispatch_required")
+
+    frame = {"run_id": ctx.run_id, "turn": request["turn"], "effect_id": effect_id}
+
+    def on_delta(delta: dict[str, Any]) -> None:
+        _emit(ctx, {
+            "type": "provider_delta", **frame, "delta": delta, "ts_ms": ctx.now_fn(),
+        })
+
+    kwargs = {"on_delta": on_delta} if ctx.on_event is not None and accepts_on_delta(complete) else {}
+    if durable and sent is not None:
+        await _save_checkpoint(ctx, kernel, previous, attempt=sent)
+    _emit(ctx, {
+        "type": "provider_called", **frame, "ts_ms": ctx.now_fn(),
+        **({"attempts": sent["attempts"]} if sent is not None else {}),
+        **({"estimated_retry_tokens": estimated_retry_tokens} if estimated_retry_tokens else {}),
+    })
+    if ctx.ensure_active is not None:
+        ctx.ensure_active()
+    turn = await complete(*args, **kwargs)
+    return [{"type": "provider_turn", "effect_id": effect_id, "turn": turn, "_sent": sent}]
 
 
 async def _dispatch_effects(ctx: DriveRunContext, effects: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -572,40 +661,6 @@ async def _dispatch_blocking(
     effect_id: str, effect: dict[str, Any], ctx: DriveRunContext, yield_for: list[bool] | None = None,
 ) -> dict[str, Any]:
     etype = effect["type"]
-    if etype == "call_provider":
-        turn_num = int(effect.get("turn", 0))
-        _emit(
-            ctx,
-            {"type": "provider_called", "run_id": ctx.run_id, "turn": turn_num, "effect_id": effect_id, "ts_ms": ctx.now_fn()},
-        )
-        request = await hydrate_request_attachments(
-            {k: v for k, v in effect.items() if k != "type"}, ctx.blob_store
-        )
-        if ctx.check_child_authority is not None:
-            await ctx.check_child_authority()
-        if ctx.ensure_active is not None:
-            ctx.ensure_active()
-        if ctx.on_prepared_request is not None:
-            ctx.on_prepared_request(request)
-        if ctx.on_event is not None and accepts_on_delta(ctx.provider):
-
-            def on_delta(delta: dict[str, Any]) -> None:
-                _emit(
-                    ctx,
-                    {
-                        "type": "provider_delta",
-                        "run_id": ctx.run_id,
-                        "turn": turn_num,
-                        "effect_id": effect_id,
-                        "delta": delta,
-                        "ts_ms": ctx.now_fn(),
-                    },
-                )
-
-            turn = await ctx.provider.complete(request, on_delta=on_delta)
-        else:
-            turn = await ctx.provider.complete(request)
-        return {"type": "provider_turn", "effect_id": effect_id, "turn": turn}
     if etype == "execute_tools":
         # Taint is judged per batch: a run tainted at batch start taints every call, and an untrusted
         # call taints the calls batched with it, whose results would share a context with its output.

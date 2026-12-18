@@ -3178,6 +3178,20 @@ async fn child_memory_authority_is_verified_after_the_async_decision() {
     }
 }
 
+fn interrupted_prompt_cost(store: &Arc<dyn AgentStore>, run_id: &str) -> u64 {
+    let checkpoint = store
+        .load_run_checkpoint("default", run_id)
+        .unwrap()
+        .unwrap();
+    let metadata = checkpoint.snapshot.config.host_metadata.unwrap();
+    let attempt = &metadata["model_attempt"];
+    assert_eq!(attempt["state"], "sent");
+    assert_eq!(attempt["attempts"], 1);
+    let tokens = attempt["estimated_tokens"].as_u64().unwrap();
+    assert!(tokens > 0);
+    tokens
+}
+
 #[tokio::test]
 async fn durable_worker_takes_over_running_and_completed_delegations_after_lease_loss() {
     for running in [true, false] {
@@ -3239,6 +3253,9 @@ async fn durable_worker_takes_over_running_and_completed_delegations_after_lease
             if running { "running" } else { "completed" }
         );
         let child_id = &before[0].run_id;
+        // The group includes both runs. Only the one interrupted in flight
+        // incurs a resend charge.
+        let interrupted = interrupted_prompt_cost(&store, if running { child_id } else { &run_id });
         assert_eq!(
             store
                 .load_run_checkpoint("default", child_id)
@@ -3298,7 +3315,7 @@ async fn durable_worker_takes_over_running_and_completed_delegations_after_lease
             .unwrap();
         assert_eq!(
             (group.runs_started, group.runs_active, group.tokens_used),
-            (1, 0, 10)
+            (1, 0, 10 + interrupted)
         );
         drop((next, store, old_store));
         let _ = std::fs::remove_file(path);
@@ -4836,6 +4853,14 @@ async fn lease_takeover_restores_the_leaf_holding_execution_before_its_waiting_p
         (2, 2, 1)
     );
     let original_branch = store.list_child_runs(query.clone()).unwrap().remove(0);
+    let leaf = store
+        .list_child_runs(ds_runtime::ListChildRunsCmd {
+            parent_run_id: original_branch.run_id.clone(),
+            ..query.clone()
+        })
+        .unwrap()
+        .remove(0);
+    let interrupted = interrupted_prompt_cost(&store, &leaf.run_id);
     let parent = Arc::new(ReplayProvider::from_results([text_turn("parent ok", 1)]));
     let branch = Arc::new(ReplayProvider::from_results([text_turn("branch ok", 1)]));
     let replacement = make(
@@ -4874,7 +4899,7 @@ async fn lease_takeover_restores_the_leaf_holding_execution_before_its_waiting_p
             after.runs_executing,
             after.tokens_used
         ),
-        (2, 0, 0, 7)
+        (2, 0, 0, 7 + interrupted)
     );
     assert_eq!(
         store.list_child_runs(query).unwrap()[0].run_id,
@@ -5069,6 +5094,7 @@ async fn durable_wait_recovers_a_running_and_a_queued_background_child() {
     let before = store.list_child_runs(query.clone()).unwrap();
     assert_eq!(before.len(), 1);
     assert_eq!(before[0].status, "running");
+    let interrupted = interrupted_prompt_cost(&store, &before[0].run_id);
     let replacement = child_wait_worker(
         &store,
         &parent,
@@ -5109,7 +5135,7 @@ async fn durable_wait_recovers_a_running_and_a_queued_background_child() {
         .unwrap();
     assert_eq!(
         (group.runs_started, group.runs_active, group.tokens_used),
-        (2, 0, 7)
+        (2, 0, 7 + interrupted)
     );
 }
 
