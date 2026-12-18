@@ -685,33 +685,22 @@ pub struct Link {
 pub struct Head {
     tail: Link,
     state: State,
-    /// Absent on heads written before compact model entries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The last model request, absent until the first one is archived.
     shape: Option<Shape>,
     checksum: String,
 }
 
 impl Head {
     fn checksum(&self, tenant: &str, agent: &str, run: &str) -> String {
-        match &self.shape {
-            None => digest(json!([
-                "decision-head-v1",
-                tenant,
-                agent,
-                run,
-                self.tail,
-                self.state
-            ])),
-            Some(shape) => digest(json!([
-                "decision-head-v2",
-                tenant,
-                agent,
-                run,
-                self.tail,
-                self.state,
-                shape
-            ])),
-        }
+        digest(json!([
+            "decision-head-v2",
+            tenant,
+            agent,
+            run,
+            self.tail,
+            self.state,
+            self.shape
+        ]))
     }
 }
 
@@ -868,7 +857,7 @@ impl Read {
                 .collect::<Result<_, _>>()?,
         };
         let replayed = trace.verify(&trace.tenant_id, &trace.agent_id, &trace.run_id)?;
-        if replayed.state != head.state || head.shape.is_some_and(|s| Some(s) != replayed.shape) {
+        if replayed.state != head.state || head.shape != replayed.shape {
             return Err(corrupt());
         }
         Ok(Some(trace))

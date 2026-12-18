@@ -12,12 +12,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   request, so a long run's archive grew with the square of its turns. `ds-runtime` now stores
   each model request after the first as the fields and trailing turns that changed since the
   previous one, and replay rebuilds the full requests. In a 40-turn test run, each stored entry
-  stays the same size and the archive is about a fifth of its former size. Archives written by
-  0.3.6 are still read and keep growing; their next model entry is stored whole. All SDKs and
-  both stores get this through the shared plan; no migration is needed. A release before this
-  one cannot read compact entries, so upgrade every reader before a writer. `loadDecisionTrace` (Python `load_decision_trace`)
-  returns rows as stored: a version 2 model row carries `data.base` instead of `data.request`.
-  `replayStoredDecisions` still returns every event whole. See `docs/v0.3/DECISION-REPLAY.md`.
+  stays the same size and the archive is about a fifth of its former size. All SDKs and both
+  stores get this through the shared plan. Breaking: archives written by 0.3.6 are not read.
+  `loadDecisionTrace` (Python `load_decision_trace`) returns rows as stored: a version 2 model
+  row carries `data.base` instead of `data.request`. `replayStoredDecisions` still returns every
+  event whole. See `docs/v0.3/DECISION-REPLAY.md`.
 
 ## [0.3.6] - 2026-12-18
 
