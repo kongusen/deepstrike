@@ -95,6 +95,7 @@ fn sqlite_transient() -> SqliteDestructor {
 
 pub struct SqliteConn {
     raw: *mut sqlite3,
+    outer_transaction: bool,
 }
 
 // SAFETY: Connection is opened with SQLITE_OPEN_FULLMUTEX and guarded by a Rust Mutex.
@@ -135,7 +136,10 @@ impl SqliteConn {
             return Err(RuntimeError::Sqlite(msg));
         }
 
-        let conn = Self { raw };
+        let conn = Self {
+            raw,
+            outer_transaction: false,
+        };
         unsafe { sqlite3_busy_timeout(conn.raw, 2_500) };
         conn.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
@@ -178,8 +182,36 @@ impl SqliteConn {
         Err(RuntimeError::Sqlite("sqlite busy retries exhausted".into()))
     }
 
-    pub fn begin_immediate(&self) -> Result<TxGuard<'_>, RuntimeError> {
+    /// Hold the connection exclusively across an entire RPC, including the
+    /// lookup and receipt write. Store commands use a savepoint inside it.
+    pub(crate) fn atomic<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        struct Outer<'a>(&'a mut SqliteConn);
+        impl Drop for Outer<'_> {
+            fn drop(&mut self) {
+                if self.0.outer_transaction {
+                    self.0.outer_transaction = false;
+                    let _ = self.0.execute_batch("ROLLBACK;");
+                }
+            }
+        }
         self.execute_batch("BEGIN IMMEDIATE;")?;
+        self.outer_transaction = true;
+        let tx = Outer(self);
+        let result = work(tx.0)?;
+        tx.0.execute_batch("COMMIT;")?;
+        tx.0.outer_transaction = false;
+        Ok(result)
+    }
+
+    pub fn begin_immediate(&self) -> Result<TxGuard<'_>, RuntimeError> {
+        self.execute_batch(if self.outer_transaction {
+            "SAVEPOINT ds_command;"
+        } else {
+            "BEGIN IMMEDIATE;"
+        })?;
         Ok(TxGuard {
             conn: self,
             committed: false,
@@ -223,7 +255,11 @@ pub struct TxGuard<'a> {
 
 impl<'a> TxGuard<'a> {
     pub fn commit(mut self) -> Result<(), RuntimeError> {
-        self.conn.execute_batch("COMMIT;")?;
+        self.conn.execute_batch(if self.conn.outer_transaction {
+            "RELEASE ds_command;"
+        } else {
+            "COMMIT;"
+        })?;
         self.committed = true;
         Ok(())
     }
@@ -232,7 +268,11 @@ impl<'a> TxGuard<'a> {
 impl Drop for TxGuard<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            let _ = self.conn.execute_batch("ROLLBACK;");
+            let _ = self.conn.execute_batch(if self.conn.outer_transaction {
+                "ROLLBACK TO ds_command; RELEASE ds_command;"
+            } else {
+                "ROLLBACK;"
+            });
         }
     }
 }

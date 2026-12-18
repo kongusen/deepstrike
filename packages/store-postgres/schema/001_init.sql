@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS inbox_events (
     payload_json     JSONB NOT NULL,
     status           TEXT NOT NULL DEFAULT 'pending',
     claim_generation BIGINT,
+    batch_id         TEXT,
     attempts         INTEGER NOT NULL DEFAULT 0,
     max_attempts     INTEGER NOT NULL DEFAULT 5,
     available_at     BIGINT NOT NULL,
@@ -32,6 +33,9 @@ CREATE TABLE IF NOT EXISTS inbox_events (
     seq              BIGSERIAL,
     UNIQUE (tenant_id, agent_id, dedupe_key)
 );
+ALTER TABLE inbox_events ADD COLUMN IF NOT EXISTS batch_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_inbox_batch
+    ON inbox_events(tenant_id, agent_id, batch_id) WHERE status = 'pending' AND batch_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_inbox_ready
     ON inbox_events(tenant_id, agent_id, status, available_at, priority DESC, created_at ASC);
 
@@ -179,14 +183,19 @@ CREATE TABLE IF NOT EXISTS tool_effect_journal (
     call_id              TEXT NOT NULL,
     tool_name            TEXT NOT NULL,
     args_sha256          TEXT NOT NULL,
+    args_version         INTEGER NOT NULL DEFAULT 0,
     side_effect          TEXT NOT NULL,
     status               TEXT NOT NULL,
     result_envelope_json JSONB,
     claim_generation     BIGINT,
+    claim_id             TEXT,
     created_at           BIGINT NOT NULL,
     updated_at           BIGINT NOT NULL,
     PRIMARY KEY (tenant_id, run_id, call_id)
 );
+
+ALTER TABLE tool_effect_journal ADD COLUMN IF NOT EXISTS claim_id TEXT;
+ALTER TABLE tool_effect_journal ADD COLUMN IF NOT EXISTS args_version INTEGER NOT NULL DEFAULT 0;
 
 -- `seq` keeps insertion order, so rows created in the same millisecond are claimed first-in,
 -- first-out, as the SQLite store's rowid order does. Added here for schemas created before 0.3.1.
@@ -204,7 +213,74 @@ BEGIN
                    WHERE table_schema = current_schema() AND table_name = 'inbox_events' AND column_name = 'trigger_trust') THEN
         ALTER TABLE inbox_events ADD COLUMN trigger_trust TEXT;
     END IF;
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = current_schema() AND table_name = 'runs_and_suspensions' AND column_name = 'suspension_timed_out') THEN
+        ALTER TABLE runs_and_suspensions ADD COLUMN suspension_timed_out BOOLEAN NOT NULL DEFAULT FALSE;
+        -- Earlier versions cleared deadlines on polling. Retain timeout decisions
+        -- that are already represented in the inbox.
+        UPDATE runs_and_suspensions AS r SET suspension_timed_out = TRUE
+        WHERE r.status = 'suspended' AND r.suspension_expires_at IS NULL
+          AND EXISTS (SELECT 1 FROM inbox_events e
+                      WHERE e.tenant_id = r.tenant_id AND e.agent_id = r.agent_id
+                        AND e.dedupe_key = 'suspension_timeout:' || r.suspension_id);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = current_schema() AND table_name = 'runs_and_suspensions' AND column_name = 'cancel_usage_pending') THEN
+        -- Never allow a second charge for runs settled before migration.
+        ALTER TABLE runs_and_suspensions ADD COLUMN cancel_usage_pending BOOLEAN NOT NULL DEFAULT FALSE;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = current_schema() AND table_name = 'runs_and_suspensions' AND column_name = 'parent_lease_json') THEN
+        ALTER TABLE runs_and_suspensions ADD COLUMN parent_lease_json JSONB;
+    END IF;
 END $$;
+
+-- Existing runs keep their original execution semantics. Delegated inputs,
+-- accepted approvals and conversation history use the snapshot codec.
+ALTER TABLE runs_and_suspensions
+    ADD COLUMN IF NOT EXISTS child_owner_id TEXT,
+    ADD COLUMN IF NOT EXISTS delegation_blob BYTEA,
+    ADD COLUMN IF NOT EXISTS delegation_resume_blob BYTEA,
+    ADD COLUMN IF NOT EXISTS child_history_blob BYTEA,
+    ADD COLUMN IF NOT EXISTS execution_yielded BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS token_grant BIGINT CHECK (token_grant > 0);
+ALTER TABLE run_groups
+    ADD COLUMN IF NOT EXISTS max_unfinished BIGINT CHECK (max_unfinished >= 0);
+-- An inbox run can carry a group label without ever acquiring a slot.
+-- Backfill legacy slots from the old unfinished count, giving priority
+-- to explicit step and delegation evidence over ambiguous lineage.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = current_schema() AND table_name = 'runs_and_suspensions' AND column_name = 'group_admitted') THEN
+        ALTER TABLE runs_and_suspensions ADD COLUMN group_admitted BOOLEAN NOT NULL DEFAULT FALSE;
+        WITH ranked AS (
+            SELECT r.tenant_id, r.run_id, g.runs_active,
+                   ROW_NUMBER() OVER (PARTITION BY r.tenant_id, r.group_id
+                     ORDER BY CASE
+                       WHEN r.delegation_blob IS NOT NULL OR r.token_grant IS NOT NULL
+                         OR r.step_memo_key IS NOT NULL OR r.parent_lease_json IS NOT NULL THEN 0
+                       WHEN r.run_id LIKE 'run:inbox:%' THEN 3
+                       WHEN r.parent_run_id IS NOT NULL OR r.spawn_depth > 0 THEN 1
+                       ELSE 2 END, r.created_at, r.run_id COLLATE "C") AS pos
+            FROM runs_and_suspensions r JOIN run_groups g
+              ON r.tenant_id = g.tenant_id AND r.group_id = g.group_id
+            WHERE r.status IN ('running', 'suspended') AND g.runs_active > 0
+        )
+        UPDATE runs_and_suspensions SET group_admitted = TRUE
+        WHERE (tenant_id, run_id) IN (SELECT tenant_id, run_id FROM ranked WHERE pos <= runs_active);
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_executing_runs
+    ON runs_and_suspensions(tenant_id, group_id)
+    WHERE group_admitted AND NOT execution_yielded
+      AND (status = 'running' OR (status = 'suspended' AND parent_run_id IS NULL));
+CREATE INDEX IF NOT EXISTS idx_delegated_children
+    ON runs_and_suspensions(tenant_id, group_id, parent_run_id, created_at, run_id COLLATE "C")
+    WHERE delegation_blob IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_active_token_grants
+    ON runs_and_suspensions(tenant_id, group_id, token_grant)
+    WHERE token_grant IS NOT NULL AND status IN ('running', 'suspended');
 
 -- Kernel snapshot of a running run, saved before it dispatches irreversible effects.
 -- Deleted when the run completes or suspends.
@@ -219,3 +295,13 @@ CREATE TABLE IF NOT EXISTS run_checkpoints (
     updated_at          BIGINT NOT NULL,
     PRIMARY KEY (tenant_id, run_id)
 );
+
+-- One successful store mutation per tenant, method and idempotency key.
+-- Responses use the configured codec. The key and body are only retained as hashes.
+CREATE TABLE IF NOT EXISTS rpc_receipts (
+    key_hash      TEXT PRIMARY KEY,
+    request_hash  TEXT NOT NULL,
+    response_blob BYTEA NOT NULL,
+    created_at_ms BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rpc_receipts_created ON rpc_receipts(created_at_ms);

@@ -124,6 +124,58 @@ test("same host commands and normalized ledger on both SQL engines", async t => 
 });
 
 for (const kind of kinds) {
+  test(kind + " / parked leases fence every earlier generation without charging a new attempt", async t => {
+    let now = begin;
+    const { store, open } = await database(t, kind, () => now);
+    const peer = open();
+    t.after(() => peer.close?.());
+    const owner = goalKey();
+    const deadline = begin + 100;
+    await store.create(ref.tenantId, { ...spec, limits: { budget: 2, deadline } }, owner);
+    const worker = await store.grant(ref, owner, 1, "host", spec.criteria);
+    const run = { runId: "r", suspensionId: "s" };
+    const first = await store.claim(ref, worker, 1, "structure", 100);
+    const parked = await store.park(ref, worker, first, run);
+    assert.notEqual(parked.generation, first.generation);
+    assert.equal(await peer.claim(ref, worker, 1, "coverage", 100), null);
+    await assert.rejects(peer.unpark(ref, worker, { ...first, parked: run }, 100), /stale_lease/);
+    const attempts = await Promise.allSettled([store, peer].map(s => s.unpark(ref, worker, parked, 100)));
+    assert.equal(attempts.filter(a => a.status === "fulfilled").length, 1);
+    assert.match(attempts.find(a => a.status === "rejected").reason.message, /stale_lease/);
+    const { lease: resumed, run: saved } = attempts.find(a => a.status === "fulfilled").value;
+    assert.deepEqual(saved, run);
+    assert.equal(resumed.charge, first.charge);
+    assert.equal(resumed.expiresAt, first.expiresAt);
+    assert.notEqual(resumed.generation, first.generation);
+    assert.notEqual(resumed.generation, parked.generation);
+    await assert.rejects(store.complete(ref, worker, first, "pass", proof), /stale_lease/);
+    await assert.rejects(store.renew(ref, worker, first, 100), /stale_lease/);
+    await assert.rejects(peer.park(ref, worker, first, run), /stale_lease/);
+
+    // Same suspension metadata and same expiry after deadline clamping.
+    now += 5;
+    const again = await peer.park(ref, worker, resumed, run);
+    await assert.rejects(store.unpark(ref, worker, parked, 100), /stale_lease/);
+    const { lease } = await store.unpark(ref, worker, again, 100);
+    assert.equal(lease.expiresAt, resumed.expiresAt);
+    await assert.rejects(peer.check(ref, worker, resumed), /stale_lease/);
+    await assert.rejects(peer.complete(ref, worker, resumed, "pass", proof), /stale_lease/);
+    assert.equal(await peer.complete(ref, worker, lease, "pass", proof), true);
+    assert.equal(await store.complete(ref, worker, lease, "pass", proof), false);
+    assert.equal((await store.read(ref, owner)).projection.used, 1);
+
+    const next = await store.claim(ref, worker, 1, "coverage", 1);
+    const pending = await peer.park(ref, worker, next, run);
+    now += 2;
+    assert.equal(await store.claim(ref, worker, 1, "coverage", 100), null);
+    now = deadline;
+    await assert.rejects(store.unpark(ref, worker, pending, 100), /stale_lease/);
+    assert.equal((await peer.read(ref, owner)).projection.status, "expired");
+    const { ledger, entries } = await store.audit(ref, owner);
+    assert.equal(entries.filter(e => e.kind === "unparked").length, 2);
+    assert.deepEqual(replayGoal(ledger), (await store.read(ref, owner)).projection);
+  });
+
   test(kind + " / eight processes race on one goal; a dead worker can only lose its lease", { timeout: 30000 }, async t => {
     const { store, location } = await database(t, kind);
     const key = goalKey();
@@ -135,16 +187,19 @@ for (const kind of kinds) {
       return { child, ready: once(child, "message"), exit: once(child, "exit") };
     });
     await Promise.all(workers.map(w => w.ready));
+    const duration = 2000;
     const results = await Promise.all(workers.map(async ({ child }) => {
       const response = once(child, "message");
-      child.send({ ref, key: credential, duration: 2000 });
+      child.send({ ref, key: credential, duration });
       return (await response)[0].lease;
     }));
     assert.equal(results.filter(Boolean).length, 1);
     for (const worker of workers) assert.equal((await worker.exit)[0], 0);
     const loser = results.find(Boolean);
     assert.equal((await store.read(ref, key)).projection.used, 1);
-    await new Promise(resolve => setTimeout(resolve, Math.max(0, loser.expiresAt - Date.now()) + 80));
+    // PostgreSQL uses its own wall clock. Wait a whole lease interval after
+    // the winner exits, regardless of the offset between database and host.
+    await new Promise(resolve => setTimeout(resolve, duration + 80));
     const replacement = await store.claim(ref, credential, 1, "structure", 10000);
     assert.equal(replacement.charge, 2);
     assert.notEqual(replacement.generation, loser.generation);
