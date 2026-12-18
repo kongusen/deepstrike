@@ -362,6 +362,55 @@ for (const kind of kinds) {
   });
 }
 
+for (const kind of kinds) {
+  test(kind + " / metered usage settles apart from the verdict, once per stretch, and outlives the lease", async t => {
+    const { store: s } = await database(t, kind, () => begin);
+    const key = goalKey();
+    const goal = { ...ref, goalId: "meter/" + randomUUID() };
+    await s.create(ref.tenantId, { ...spec, goalId: goal.goalId, limits: { budget: 3 } }, key);
+    const a = await s.grant(goal, key, 1, "A", spec.criteria);
+    const b = await s.grant(goal, key, 1, "B", spec.criteria);
+    const spent = { tokens: 240, toolCalls: 1, durationMs: 7, costMicros: 3_000_000 };
+    const times = n => ({ tokens: 240 * n, toolCalls: n, durationMs: 7 * n, costMicros: 3_000_000 * n });
+    const usage = async () => (await s.read(goal, key)).projection.usage;
+
+    const lease = await s.claim(goal, a, 1, "structure", 100);
+    assert.equal(await s.meter(goal, a, lease, spent), true);
+    // A retry after a lost acknowledgement settles nothing twice; another amount is a conflict.
+    assert.equal(await s.meter(goal, a, lease, spent), false);
+    await assert.rejects(s.meter(goal, a, lease, { ...spent, tokens: 1 }), /usage_conflict/);
+    await assert.rejects(s.meter(goal, b, lease, spent), /unauthorized/);
+    await assert.rejects(s.meter(goal, a, { ...lease, charge: 2, generation: "ahead" }, spent), /invalid_meter/);
+    await assert.rejects(s.meter(goal, a, { ...lease, generation: "neg" }, { ...spent, tokens: -1 }), /invalid_usage/);
+    await assert.rejects(s.meter(goal, a, { ...lease, generation: "extra" }, { ...spent, extra: 1 }), /invalid_usage/);
+    // A failed verdict keeps what was consumed; the verdict itself adds nothing.
+    await s.complete(goal, a, lease, "fail", proof);
+    assert.deepEqual(await usage(), spent);
+
+    // The owner revokes the host while its run is still going: its last stretch still settles, once.
+    const running = await s.claim(goal, b, 1, "coverage", 100);
+    const seq = (await s.read(goal, key)).grants.find(g => g.host === "B").grantSeq;
+    await s.revoke(goal, key, 1, "B", seq);
+    await assert.rejects(s.complete(goal, b, running, "pass", proof), /unauthorized/);
+    await assert.rejects(s.meter(goal, a, running, spent), /unauthorized/);
+    assert.equal(await s.meter(goal, b, running, spent), true);
+    await assert.rejects(s.meter(goal, b, { ...running, generation: "again" }, spent), /unauthorized/);
+    assert.deepEqual(await usage(), times(2));
+
+    // A revision while the run is going: recorded under the version it was earned in.
+    const late = await s.claim(goal, a, 1, "structure", 100);
+    await s.revise(goal, key, 1, { draft: "v2" });
+    assert.equal(await s.meter(goal, a, late, spent), true);
+    const after = await s.read(goal, key);
+    assert.deepEqual(after.projection.usage, times(3));
+    assert.equal(after.projection.status, "budget_exhausted");
+    // Full replay of the ledger agrees with the incremental checkpoint.
+    const { ledger } = await s.audit(goal, key);
+    assert.deepEqual(ledger.events.filter(e => e.action.type === "metered").map(e => e.version), [1, 1, 1]);
+    assert.deepEqual(replayGoal(ledger).usage, times(3));
+  });
+}
+
 test("long ledger: paged transfer, duplicate delivery, history extension and verified return", { timeout: 120000 }, async t => {
   const a = (await database(t, "sqlite")).store;
   const b = (await database(t, url ? "pg" : "sqlite")).store;

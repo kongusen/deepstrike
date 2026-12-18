@@ -121,6 +121,8 @@ export async function collectDecisions(input: {
   settleMs: number;
   now?: number;
   levels?: DecisionSources["levels"];
+  /** A goal snapshot the caller already read, so everything derived here belongs to that one version. */
+  head?: Awaited<ReturnType<GoalStore["read"]>>;
 }) {
   const { goal, agentStore } = input;
   const tenantId = input.tenantId ?? goal?.ref.tenantId;
@@ -130,7 +132,7 @@ export async function collectDecisions(input: {
   const suspensionIds = new Set(input.suspensionIds ?? []);
   let head: Awaited<ReturnType<GoalStore["read"]>> | undefined;
   if (goal) {
-    head = await goal.store.read(goal.ref, goal.ownerKey);
+    head = input.head ?? await goal.store.read(goal.ref, goal.ownerKey);
     const parked = head.lease?.parked;
     if (parked) {
       suspensionIds.add(parked.suspensionId);
