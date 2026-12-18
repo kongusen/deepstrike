@@ -31,7 +31,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `ProviderCalled` needs `attempts` and `estimated_retry_tokens`.
 - **Irreversible tools can share a business key across runs.** A tenant's
   original journal entry owns execution and reconciliation. Other calls
-  reuse its receipt or report an unknown outcome. A different tool or
+  reuse its receipt or report an unknown outcome. A definitive failure is
+  replayed too, so use a new business key to try the operation again. Only
+  `write_irreversible` tools accept a business key; other tools are rejected
+  when they are defined. A different tool or
   argument digest conflicts. Upgrade the native bindings, database service
   and SDKs together. Run PostgreSQL `migrate()` to add `tool_business_calls`.
   SQLite upgrades on open. Custom stores need `beginBusinessEffect` or

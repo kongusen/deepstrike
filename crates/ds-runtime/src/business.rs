@@ -55,8 +55,12 @@ impl Check {
     pub fn plan(self) -> Result<Plan, RuntimeError> {
         let cmd = self.cmd;
         let hash = &self.business_key_hash;
-        if cmd.side_effect != "write_irreversible"
-            || hash.len() != 64
+        if cmd.side_effect != "write_irreversible" {
+            return Err(RuntimeError::InvalidInput(
+                "business_key_requires_write_irreversible".into(),
+            ));
+        }
+        if hash.len() != 64
             || !hash
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))

@@ -48,3 +48,32 @@ async def test_cross_run_idempotency_and_unknown_resolution(tmp_path):
     assert sent == [F["receipt"]["idempotency_key"]]
     await refund(store, "first", sent, tenant="beta")
     assert len(sent) == 2 and sent[0] != sent[1]
+
+
+async def test_failed_original_replays_its_failure_for_the_same_business_key():
+    store, calls = SqliteAgentStore.open_in_memory(), []
+
+    async def failing(run_id):
+        @tool("refund", "Refund", side_effect="write_irreversible", business_key=lambda a: "refund:" + a["order"])
+        async def issue(_args):
+            calls.append(run_id)
+            raise ToolError("card declined", code="card_declined")
+
+        model = ReplayProvider([
+            {"content": "", "tool_calls": [{"id": run_id, "name": "refund", "arguments": F["arguments"]}]},
+            {"content": "done", "tool_calls": []},
+        ])
+        await run_agent(define_agent(model=model, tools=[issue]), "refund", run_id=run_id,
+                        tenant_id=F["tenant_id"], store=store)
+        return next(m for m in model.recorded_requests[1]["turns"] if m["role"] == "tool")
+
+    first, second = await failing("a"), await failing("b")
+    assert calls == ["a"]
+    assert first["is_error"] and second["is_error"]
+    assert second["content"] == first["content"] and "card_declined" in first["content"]
+
+
+@pytest.mark.parametrize("side_effect", ["read_only", "write_reversible"])
+def test_business_key_requires_an_irreversible_tool(side_effect):
+    with pytest.raises(ValueError, match="business_key_requires_write_irreversible: refund"):
+        tool("refund", "Refund", side_effect=side_effect, business_key=lambda a: "x")
