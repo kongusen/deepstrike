@@ -448,13 +448,10 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
         reason: term.reason,
         tsMs: nowFn(),
       });
-      return {
-        status,
-        runId: ctx.runId,
-        output: term.output,
-        reason: term.reason,
-        usage: term.usage,
-      };
+      const result = { runId: ctx.runId, output: term.output, reason: term.reason, usage: term.usage };
+      return status === "completed"
+        ? { ...result, status, messages: kernel.conversationMessages(), tainted: isTainted(ctx) }
+        : { ...result, status };
     }
 
     if (step.phase === "suspended") {

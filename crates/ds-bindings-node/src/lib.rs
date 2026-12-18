@@ -178,6 +178,11 @@ impl NativeRunKernel {
     }
 
     #[napi]
+    pub fn conversation_messages_json(&self) -> Result<String> {
+        serde_json::to_string(&self.inner.conversation_messages()).map_err(to_napi_err)
+    }
+
+    #[napi]
     pub fn snapshot_json(&self) -> Result<String> {
         serde_json::to_string(&self.inner.snapshot()).map_err(to_napi_err)
     }

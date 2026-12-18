@@ -477,6 +477,7 @@ impl AlwaysOnWorker {
                                 run_id,
                                 output,
                                 usage,
+                                ..
                             } => {
                                 let cost_used_usd = self
                                     .opts

@@ -8,6 +8,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Follow-up conversations.** Pass a completed result to `continueFrom` in TypeScript,
+  `continue_from` in Python or `RunAgentOptions::continue_from(&result)?` in Rust. A new run
+  retains visible `messages`, user attachments and the `tainted` flag. Compaction can drop older
+  turns. Use the archive to inspect tool exchanges.
 - **Bound mandate operations.** `openMandate` binds the owner and stores. A dispatch can
   ask a host `review` callback to resolve each approval round. A complete `perCall` map
   no longer requires a default decision. Both SQLite stores and `openLocalStorage`
@@ -31,6 +35,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Rust outcome matching (breaking).** Match `RunOutcome::Completed { output, .. }` or include
+  the new `messages` and `tainted` fields. Use `..Default::default()` for new run options.
 - **Model recovery (breaking).** Replace `recoveryProvider` / `RecoveryProvider` with the
   agent or worker's `recovery` option (`RecoveryPolicy` in Rust). Choose `reconcile` to
   wait for a verified response. Only a keyed provider can opt into `lookup` or `idempotent`.

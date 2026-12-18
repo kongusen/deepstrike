@@ -344,6 +344,8 @@ async def drive_run(
                 "output": done.get("output", ""),
                 "reason": reason,
                 "usage": done.get("usage"),
+                **({"messages": kernel.conversation_messages(), "tainted": _is_tainted(ctx)}
+                   if status == "completed" else {}),
             }
 
         if phase == "suspended":

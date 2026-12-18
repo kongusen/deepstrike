@@ -38,6 +38,7 @@ from .security import (
 from .tools import ToolDef, ToolError, tool
 from .types import (
     ArchivedEvent,
+    CompletedOutcome,
     GovernancePolicy,
     RunArchive,
     RunBudget,
@@ -54,6 +55,7 @@ __all__ = [
     "AnthropicProvider",
     "ArchivedEvent",
     "BlobStore",
+    "CompletedOutcome",
     "DeepStrikeError",
     "GeminiProvider",
     "GovernancePolicy",

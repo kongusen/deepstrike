@@ -83,6 +83,14 @@ impl NativeRunKernel {
         serde_json::to_string(&out).map_err(to_py_err)
     }
 
+    fn conversation_messages_json(&self) -> PyResult<String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("kernel mutex poisoned"))?;
+        serde_json::to_string(&guard.0.conversation_messages()).map_err(to_py_err)
+    }
+
     fn snapshot_json(&self) -> PyResult<String> {
         let guard = self
             .inner

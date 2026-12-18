@@ -71,6 +71,7 @@ interface NativeBinding {
 interface NativeRunKernelRaw {
   takeInitialStepJson(): string | null;
   step(inputJson: string, nowMs: number): string;
+  conversationMessagesJson(): string;
   snapshotJson(): string;
   outstandingEffectsJson(): string;
   phase(): string;
@@ -210,6 +211,10 @@ export class RunKernelHandle {
 
   step(input: unknown, nowMs = Date.now()): StepOutput {
     return JSON.parse(this.raw.step(JSON.stringify(input), nowMs)) as StepOutput;
+  }
+
+  conversationMessages(): import("./types.js").TurnMessage[] {
+    return JSON.parse(this.raw.conversationMessagesJson());
   }
 
   snapshot(): unknown {

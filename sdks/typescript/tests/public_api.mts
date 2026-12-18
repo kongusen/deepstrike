@@ -25,12 +25,17 @@ runtime.listArchives(agent.id, { tenantId: "other" });
 const stream: RunStream = runtime.stream(agent, "test", { budget: { max_turns: 2 }, history: [] });
 const outcome: RunOutcome = await stream.outcome();
 if (outcome.status === "suspended") {
+  // @ts-expect-error Finish the suspended run before starting a follow-up.
+  await agent.run("More", { continueFrom: outcome });
   const id: string = outcome.suspensionId;
   const tainted: boolean = outcome.snapshot.context.tainted;
   const decision = { approved: false, responder: "admin" };
   await runtime.resume(agent, outcome, decision);
   await resumeAgent(agent, outcome, decision, { store });
 } else if (outcome.status === "completed") {
+  const prior: import("@deepstrike/sdk").CompletedOutcome = outcome;
+  const messages: import("@deepstrike/sdk").TurnMessage[] = prior.messages;
+  await runtime.stream(agent, "More", { continueFrom: prior }).outcome();
   const output: string = outcome.output;
   const tokens: number = outcome.usage.total_tokens;
   // @ts-expect-error Only a suspended outcome can resume.

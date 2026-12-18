@@ -278,6 +278,8 @@ pub struct RunAgentOptions {
     /// Earlier conversation the run continues from: user, assistant and tool messages, oldest
     /// first. Each tool message must answer a tool call of the assistant message before it.
     pub history: Vec<TurnMessage>,
+    /// A previous run read untrusted input. Preserve it independently of the new goal source.
+    pub history_tainted: bool,
     /// Images or documents that go with the goal (see [`crate::attachment`]). With a
     /// `blob_store`, their bytes are stored there and runs keep only references.
     pub attachments: Vec<Attachment>,
@@ -286,6 +288,23 @@ pub struct RunAgentOptions {
     /// the risk classifier gets `trigger_trust` and `tainted`, and checkpoints record the taint.
     /// Suspensions retain an untrusted trigger across resumes.
     pub trigger_trust: String,
+}
+
+impl RunAgentOptions {
+    /// Start a fresh run with the visible history and taint of a completed conversation.
+    pub fn continue_from(previous: &RunOutcome) -> Result<Self, SdkError> {
+        let RunOutcome::Completed {
+            messages, tainted, ..
+        } = previous
+        else {
+            return Err(SdkError::InvalidConversation);
+        };
+        Ok(Self {
+            history: messages.clone(),
+            history_tainted: *tainted,
+            ..Self::default()
+        })
+    }
 }
 
 impl Default for RunAgentOptions {
@@ -309,6 +328,7 @@ impl Default for RunAgentOptions {
             memory_writes_enabled: None,
             on_prepared_request: None,
             history: Vec::new(),
+            history_tainted: false,
             attachments: Vec::new(),
             trigger_trust: "trusted".into(),
         }
@@ -528,7 +548,7 @@ fn run_context(
             .or_else(|| spec.on_memory_proposal.clone()),
         lineage: opts.lineage,
         on_prepared_request: opts.on_prepared_request,
-        tainted: opts.trigger_trust == "untrusted_external",
+        tainted: opts.history_tainted || opts.trigger_trust == "untrusted_external",
         trigger_trust: opts.trigger_trust,
         lease: None,
         acked_inbox_ids: Vec::new(),

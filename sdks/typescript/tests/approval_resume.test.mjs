@@ -204,6 +204,7 @@ test("runtime stream keeps the suspended outcome, scope and history through appr
   const parked = await stream.outcome();
   assert.equal(await stream.text(), undefined);
   assert.equal(parked.status, "suspended");
+  await assert.rejects(runtime.run(agent, "New", { continueFrom: parked }), { code: "invalid_conversation" });
   assert.equal(parked.snapshot.config.budget.max_turns, 3);
   assert.equal(parked.snapshot.config.host_metadata.trigger_trust, "untrusted_external");
   assert.equal(model.recordedRequests[0].turns[0].content, "Release 42");
@@ -214,6 +215,8 @@ test("runtime stream keeps the suspended outcome, scope and history through appr
   assert.equal(await createRuntime({ store }).readArchive(agent.id, parked.runId), null);
   const result = await runtime.resume(agent, structuredClone(parked), { approved: true, responder: "ops" });
   assert.equal(result.output, "Deployed.");
+  assert.deepEqual(result.messages.map(m => m.content), ["Release 42", "Deploy", "Deployed."]);
+  assert.equal(result.tainted, true);
   const archive = await runtime.readArchive(agent.id, parked.runId);
   assert.equal(archive.complete, true);
   assert.equal(archive.tenant_id, "ops");

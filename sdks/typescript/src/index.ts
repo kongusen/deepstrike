@@ -21,7 +21,7 @@ export {
   type RuleRiskClassifierOptions,
 } from "./security.js";
 export type {
-  ApprovalDecision, ApprovalInput, ApprovalRequestItem, Attachment, BudgetUsage, ChildApprovalHandler,
+  ApprovalDecision, ApprovalInput, ApprovalRequestItem, Attachment, BudgetUsage, CompletedOutcome, ChildApprovalHandler,
   ChildApprovalRequest, ControlPoller, DelegationPolicy, GovernancePolicy, HostControlCommand,
   InitialKnowledgeItem, LLMProvider, MemoryIndexEntry, MemoryProposal, MemoryProposalDecision,
   MemoryProposalHandler, OutboxMessageRecord, OutboxPolicy, PermissionAction, PreparedRequest,

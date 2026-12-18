@@ -57,20 +57,29 @@ const lookup = tool({
 });
 ```
 
-## Conversations, Images and Streaming (since 0.3.1)
+## Conversations, Images and Streaming
+
+Pass a completed result to `continueFrom` to start a fresh run with the previous
+conversation and its untrusted-input flag. Resume a suspended run before continuing.
+For host-managed turns, supply `history` instead.
+
+The completed result’s `messages` include the user and assistant messages still in context,
+including the latest goal, attachments and final answer. Tool exchanges and private reasoning
+are excluded. Context compaction can remove older turns. Keep results within the same tenant
+and reuse the same blob store for referenced attachments.
 
 ```ts
 import { readFileSync } from "node:fs";
 import { attachment, runAgent, streamAgent, tool, toolResult } from "@deepstrike/sdk";
 
-// Continue an earlier conversation, and send an image with the goal.
-const outcome = await runAgent(editor, "Does this screenshot match the release note?", {
-  history: [
-    { role: "user", content: "What shipped in R17?" },
-    { role: "assistant", content: "Offline search, on May 8." },
-  ],
-  attachments: [attachment("image/png", readFileSync("screen.png"))],
-});
+const first = await runAgent(editor, "What shipped in R17?");
+if (first.status === "completed") {
+  const next = await editor.run("Does this screenshot match the release note?", {
+    continueFrom: first,
+    attachments: [attachment("image/png", readFileSync("screen.png"))],
+  });
+  if (next.status === "completed") console.log(next.output);
+}
 
 // A tool can return images (or PDFs) next to its text.
 const screenshot = tool({

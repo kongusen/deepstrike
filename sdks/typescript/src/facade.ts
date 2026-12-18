@@ -14,6 +14,7 @@ import { approvalResolution, buildApprovalDecisions, childRunsResolution, tool, 
 import type {
   ApprovalInput,
   Attachment,
+  CompletedOutcome,
   ControlPoller,
   DelegationPolicy,
   GovernancePolicy,
@@ -99,11 +100,10 @@ export interface AgentSpec {
 
 export interface RunAgentOptions {
   runId?: string;
-  /**
-   * The conversation so far, oldest first; the run continues from it. Keep the turns of earlier
-   * runs (for example the user's messages and the `output` of each outcome) and pass them here.
-   */
+  /** Supply explicit turns, oldest first. Use continueFrom instead for a previous result. */
   history?: TurnMessage[];
+  /** Start a fresh run with the prior visible conversation and its trust boundary. */
+  continueFrom?: CompletedOutcome;
   /** Attachments of the goal, such as images the user sent with it (see `attachment()`). */
   attachments?: Attachment[];
   /**
@@ -203,7 +203,7 @@ function runContext(
     maxRunWallMs: opts?.maxRunWallMs ?? spec.maxRunWallMs,
     onEvent,
     triggerTrust: opts?.triggerTrust ?? "trusted",
-    tainted: opts?.triggerTrust === "untrusted_external",
+    tainted: opts?.triggerTrust === "untrusted_external" || opts?.continueFrom?.tainted === true,
     cancelSignal: opts?.signal,
     inlineLimitBytes: spec.inlineLimitBytes,
     pollControl: opts?.pollControl ?? spec.pollControl,
@@ -240,6 +240,12 @@ export async function runAgent(
   opts?: RunAgentOptions,
 ): Promise<RunOutcome> {
   const { id, spec } = unwrapSpec(agent);
+  const prior = opts?.continueFrom;
+  if (prior !== undefined && (opts?.history !== undefined || prior?.status !== "completed"
+    || !Array.isArray(prior.messages) || typeof prior.tainted !== "boolean")) {
+    throw new DeepStrikeError("invalid_conversation", "Pass a completed result as continueFrom or supply history separately.");
+  }
+  const history = prior?.messages ?? opts?.history;
   const runId = opts?.runId ?? `run-${randomUUID()}`;
   const { ctx, coordinator } = coordinatedContext(id, spec, runId, opts);
   const config: RunConfig = {
@@ -249,7 +255,7 @@ export async function runAgent(
       delegation_lineage: { group_id: opts.lineage.groupId, depth: opts.lineage.depth },
     } }),
     ...(opts?.attachments?.length ? { goal_attachments: opts.attachments } : {}),
-    ...(opts?.history?.length ? { history: opts.history } : {}),
+    ...(history?.length ? { history } : {}),
     system_prompt: spec.systemPrompt ?? "You are a helpful assistant.",
     directives: spec.directives ?? [],
     ...(opts?.initialKnowledge?.length ? { initial_knowledge: opts.initialKnowledge } : {}),
@@ -406,7 +412,7 @@ function isResumeInput<T>(args: ResumeArgs<T>): args is [ResumeAgentInput, T?] {
 /** Resume from a saved input or pass a suspended outcome and a decision directly. */
 export async function resumeAgent(
   agent: AgentDefinition | AgentSpec,
-  ...args: ResumeArgs<Omit<RunAgentOptions, "runId">>
+  ...args: ResumeArgs<Omit<RunAgentOptions, "runId" | "continueFrom" | "history">>
 ): Promise<RunOutcome> {
   const { id, spec } = unwrapSpec(agent);
   const [input] = args;
@@ -932,7 +938,7 @@ export class AgentRuntime {
 
   resume(
     agent: AgentDefinition | AgentSpec,
-    ...args: ResumeArgs<Omit<RuntimeRunOptions, "runId">>
+    ...args: ResumeArgs<Omit<RuntimeRunOptions, "runId" | "continueFrom" | "history">>
   ): Promise<RunOutcome> {
     if (isResumeInput(args)) {
       return resumeAgent(agent, args[0], this.bind(args[1]));

@@ -192,6 +192,9 @@ async def test_runtime_stream_keeps_suspension_and_archive_scope():
     parked = await stream.outcome()
     assert parked["status"] == "suspended"
     assert await stream.text() is None
+    with pytest.raises(DeepStrikeError) as invalid:
+        await runtime.run(agent, "New", continue_from=parked)
+    assert invalid.value.code == "invalid_conversation"
     assert parked["snapshot"]["config"]["budget"]["max_turns"] == 3
     assert parked["snapshot"]["config"]["host_metadata"]["trigger_trust"] == "untrusted_external"
     assert model.recorded_requests[0]["turns"][0]["content"] == "Release 42"
@@ -211,6 +214,8 @@ async def test_runtime_stream_keeps_suspension_and_archive_scope():
     assert conflicting.value.code == "invalid_suspension"
     done = await runtime.resume(agent, json.loads(json.dumps(parked)), resolution)
     assert done["output"] == "Deployed."
+    assert [m["content"] for m in done["messages"]] == ["Release 42", "Deploy", "Deployed."]
+    assert done["tainted"] is True
     archive = await runtime.read_archive(agent.id, "deployment")
     assert archive["complete"] and archive["tenant_id"] == "ops"
     assert [e["kind"] for e in archive["events"]] == ["model", "approval", "tool_results", "model", "terminal"]
