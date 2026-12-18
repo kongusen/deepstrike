@@ -61,12 +61,14 @@ try {
 | 契约的 `terms` | 管理方 | 应用定义的 JSON 对象，随 `created` 和 `revised` 条目入账 |
 | `limits.interrupts` | 管理方 | 整个目标最多投递几次打断 |
 | `revise(..., target, { terms, limits, requireApproval })` | 管理方 | 改版时可同时替换条款、额度和签收方式，`revised` 事件携带新的 policy，累计开销保留 |
-| `contractFor(ref, key)` | 执行方 | 读取当前契约、进度和累计用量，不含授权列表、注意力计数和证据 |
+| `contractFor(ref, key, { expire })` | 执行方 | 读取契约、进度、累计用量和序号。默认只读。派发前传入 `{ expire: true }` 会像 `read` 一样落库已观察到的过期，返回待清理的 `abandoned` 派发。清理后把序号作为 `claim` 的第六个参数传回，期间有新提交则返回 `null` |
 | `check(ref, key, lease)` | 执行方 | 只校验租约是否仍有效且未停表，不写入 |
-| `meter(ref, key, lease, usage)` | 执行方 | 写入一条 `metered`，结算这段租约代次的消耗，与结论分开。按租约代次幂等，同一代次换了金额报 `usage_conflict`。租约过期、目标停止或改版后仍可提交；执行方在运行中被撤销授权或遇到改版时，仍可为当时那笔额度结算一次 |
+| `meter(ref, key, lease, usage)` | 执行方 | 结算一次实际签发的运行代次。原执行凭据重交相同用量返回 `false`，更改用量报 `usage_conflict`，撤权或改版后仍然如此。已经通过 `meter` 结算的这一段，调用 `complete` 时省略 `usage` |
 | `park(ref, key, lease, run)` / `unpark(ref, key, lease, ms)` | 执行方 | Run 挂起时停表，恢复时重新计时。停表的租约不过期，也不接受结果或不可逆操作。`run.metered` 表示 `run.usage` 已经结算，只作 Run 总量展示；不带该标记的旧停表租约被撤销、停止、改版或截止丢弃时，库先把它的用量记为 `metered` |
 | `attend(ref, key, decisionId, level)` | 管理方 | 记录一次决定投递，按决定 ID 幂等，超出 `limits.interrupts` 的打断记为摘要 |
-| `stop(...)` | 管理方 | 返回 `{ dropped, run }`：被丢弃的租约，以及停在其上的 Run。重复停止返回第一次丢弃的 `run`，调用方可以重试关闭 |
+| `stop(...)` | 管理方 | 返回被丢弃的租约 `dropped`、停表的 `run` 和被放弃的派发 `abandoned`。即使停表未完成，重复停止也能重试关闭 |
+
+计量回执绑定原始授权、执行方、契约版本、验收项、派发编号和租约代次。续租只改变到期时间。停表代次不能计费，恢复后可以为新的运行代次结算。检查点最多保留最近 16 个尚未结算的已结束运行代次，供过期、撤权、停止或改版后的首次补报使用。已提交回执的重试不受这个窗口限制。早期开发版的撤权记录缺少代次，不能用于首次补报。旧回执缺少授权绑定时，需要另有可验证的租约记录。
 
 `read` 和 `view` 新增 `attention` 计数，租约可能带 `parked`。分页回放从每页开始时生效的契约继续，而不是总用第一份契约，所以改版调整预算后，迁移和回放的校验仍然一致。
 

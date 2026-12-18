@@ -190,6 +190,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Mandate retries settle only issued execution leases.** A grant can retry its own
+  receipt after revocation. The goal checkpoint retains up to 16 ended stretches for
+  late first reports. Dispatch and resume settle usage before saving a suspension.
+  If the host exits before parking, the next dispatch or termination closes the
+  abandoned run through the same AgentStore. No SQL migration is needed.
 - **Mandate usage is settled apart from the verdict.** The goal ledger gains a
   `metered` event and `GoalStore.meter`. `Mandate.dispatch` and `resume` settle a run's
   usage before parking, before the host's `verify`, and before reporting a failed run or

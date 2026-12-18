@@ -356,7 +356,7 @@ export interface DispatchInput {
    */
   price?(tool: string, args: Record<string, unknown>): number;
   leaseMs?: number;
-  options?: Omit<RunAgentOptions, "runId" | "store" | "tenantId" | "budget">;
+  options?: Omit<RunAgentOptions, "runId" | "store" | "tenantId" | "budget" | "beforeSuspend">;
 }
 export type DispatchResult =
   | { status: "parked"; outcome: RunOutcome; lease: GoalLease; usage: GoalUsage }
@@ -488,6 +488,35 @@ async function execute(x: DispatchInput, terms: MandateTerms, plan: ReturnType<t
       .catch(() => abort.abort(new Error("lease_lost"))).finally(() => { renewing = undefined; });
   }, Math.max(1, Math.floor(leaseMs / 3)));
   const remainingTokens = terms.budget.tokens === undefined ? undefined : terms.budget.tokens - before.tokens;
+  // Freeze the amount on the first attempt. A lost reply must retry the same duration too.
+  let report: GoalUsage | undefined;
+  let settled = false;
+  const settle = async () => {
+    if (settled) return;
+    if (!report) {
+      usage.durationMs = Date.now() - began;
+      report = add(unsettled, usage);
+    }
+    const amount = report;
+    if (usageFields.some(k => amount[k] > 0)) await store.meter(ref, workerKey, lease, amount);
+    settled = true;
+  };
+  const beforeSuspend = async () => {
+    await settle();
+    // Give a concurrent stop a row to close before checking the fence. Terminal rows reject
+    // a late suspension, even when the stop races the interval between check and commit.
+    try {
+      await agentStore.createRun({ tenant_id: ref.tenantId, run_id: runId, agent_id: id,
+        spawn_depth: 0, tainted: x.options?.triggerTrust === "untrusted_external", now_ms: Date.now() });
+      await renewing;
+      await store.check(ref, workerKey, lease);
+    } catch (error) {
+      // A stop may have finished before the insert. No suspension has been published yet.
+      // Preserve the original error if cleanup also fails. Dispatch and terminate can retry.
+      await closeAttempt(agentStore, ref, { runId, usage: add(spent, usage) }, "abandoned").catch(() => undefined);
+      throw error;
+    }
+  };
   let outcome: RunOutcome | undefined;
   let failure: { error: unknown } | undefined;
   try {
@@ -499,7 +528,7 @@ async function execute(x: DispatchInput, terms: MandateTerms, plan: ReturnType<t
       });
     }
     outcome = await run({ ...spec, id, tools: fenced, governance: runGovernance, riskClassifier }, {
-      ...x.options, runId, tenantId: ref.tenantId, store: agentStore, onEvent, signal,
+      ...x.options, runId, tenantId: ref.tenantId, store: agentStore, onEvent, signal, beforeSuspend,
       ...(remainingTokens !== undefined ? { budget: { max_tokens: Math.max(1, remainingTokens) } } : {}),
     });
   } catch (error) {
@@ -508,16 +537,10 @@ async function execute(x: DispatchInput, terms: MandateTerms, plan: ReturnType<t
     clearInterval(timer);
     await renewing;
   }
-  usage.durationMs = Date.now() - began;
+  // On a failed run or lost lease the original error wins.
+  if (failure || abort.signal.aborted) await settle().catch(() => undefined);
+  else await settle();
   const total = add(spent, usage);
-  // Settle what was consumed before anything that can fail or wait: parking, the host's check,
-  // a lost lease or a failed run must not erase it. On a failure path the original error wins.
-  const settle = add(unsettled, usage);
-  if (usageFields.some(k => settle[k] > 0)) {
-    const meter = store.meter(ref, workerKey, lease, settle);
-    if (failure || abort.signal.aborted) await meter.catch(() => undefined);
-    else await meter;
-  }
   if (failure) throw failure.error;
   if (abort.signal.aborted || !outcome) fail("lease_lost");
   if (outcome.status === "suspended") {
@@ -535,18 +558,29 @@ async function execute(x: DispatchInput, terms: MandateTerms, plan: ReturnType<t
   return { status: "settled", outcome, verdict, usage: total };
 }
 
+async function closeAttempt(agents: Pick<AgentStore, "completeRun">, ref: GoalRef,
+  attempt: { runId: string; usage?: GoalUsage } | { charge: number; usage?: GoalUsage }, reason: string) {
+  const runId = "runId" in attempt ? attempt.runId : runIdFor(ref, attempt.charge);
+  await agents.completeRun({ tenant_id: ref.tenantId, run_id: runId, status: "cancelled",
+    output_json: { reason: "mandate_" + reason }, tokens_used: attempt.usage?.tokens ?? 0,
+    cost_used_usd: (attempt.usage?.costMicros ?? 0) / 1e6, lease: null, acked_inbox_ids: [], now_ms: Date.now() });
+  return runId;
+}
+
 /**
  * Claim `criterion` and run the agent under the mandate. Returns null when there is
  * nothing to claim (busy, accepted, or out of attempts). A suspended run parks the lease.
  */
 export async function dispatch(x: DispatchInput & { criterion: string; goal: string }) {
-  const { contract, projection } = await x.store.contractFor(x.ref, x.workerKey);
+  const { contract, projection, lease: active, seq, abandoned } = await x.store.contractFor(x.ref, x.workerKey, { expire: true });
   const terms = termsOf(contract);
+  if (abandoned) await closeAttempt(x.agentStore, x.ref, abandoned, "abandoned");
   const caps = exhaustedCaps(terms, projection.usage);
   if (caps.length) fail("budget_exhausted:" + caps.join(","));
   // Reject before claiming, so a refused configuration spends no attempt.
   const plan = planDispatch(x, terms);
-  const lease = await x.store.claim(x.ref, x.workerKey, contract.version, x.criterion, x.leaseMs ?? 60_000);
+  if (active) return null;
+  const lease = await x.store.claim(x.ref, x.workerKey, contract.version, x.criterion, x.leaseMs ?? 60_000, seq);
   if (!lease) return null;
   return execute(x, terms, plan, lease, projection.usage, undefined, true, (spec, opts) => runAgent(spec, x.goal, opts),
     runIdFor(x.ref, lease.charge));
@@ -701,8 +735,8 @@ export async function deliver(store: GoalStore, input: {
 
 /**
  * Stop the mandate (an accepted round is first reopened by an unchanged revision). The ledger
- * commits first; then the run parked under the dropped lease
- * is closed, and effects with no recorded outcome are listed for reconciliation.
+ * commits first; then close the abandoned run even if it never finished parking.
+ * Effects with no recorded outcome are listed for reconciliation.
  */
 export async function terminate(store: GoalStore, input: {
   ref: GoalRef; ownerKey: string; reason: "cancelled" | "blocked";
@@ -712,7 +746,7 @@ export async function terminate(store: GoalStore, input: {
   let head = await store.read(ref, ownerKey);
   const status = head.projection.status;
   // A repeated cancellation goes on: closing the dropped run may not have finished the first time.
-  if (status === "expired" || (status === "cancelled" && input.reason !== "cancelled"))
+  if (status === "cancelled" && input.reason !== "cancelled")
     return { closedRuns: [], unresolvedEffects: [] };
   // An accepted round is final for that round, not for a continuous mandate. Reopen it
   // with an unchanged revision so the stop itself is recorded in the ledger.
@@ -720,15 +754,11 @@ export async function terminate(store: GoalStore, input: {
     await store.revise(ref, ownerKey, head.contract.version, head.contract.target);
     head = await store.read(ref, ownerKey);
   }
-  const { run } = await store.stop(ref, ownerKey, head.contract.version, input.reason);
+  const { run, abandoned } = status === "expired" ? { run: undefined, abandoned: head.abandoned } :
+    await store.stop(ref, ownerKey, head.contract.version, input.reason);
   const closed: string[] = [];
-  if (run && agentStore) {
-    // The run row keeps what it really used; closing an already closed run changes nothing.
-    await agentStore.completeRun({ tenant_id: ref.tenantId, run_id: run.runId, status: "cancelled",
-      output_json: { reason: "mandate_" + input.reason }, tokens_used: run.usage?.tokens ?? 0,
-      cost_used_usd: (run.usage?.costMicros ?? 0) / 1e6, lease: null, acked_inbox_ids: [], now_ms: Date.now() });
-    closed.push(run.runId);
-  }
+  const attempt = run ?? abandoned;
+  if (attempt && agentStore) closed.push(await closeAttempt(agentStore, ref, attempt, input.reason));
   let unresolved: ToolEffectRecord[] = [];
   if (agentStore?.listToolEffects) {
     const ids = new Set(runIds(ref, head.contract, head.projection.used));
