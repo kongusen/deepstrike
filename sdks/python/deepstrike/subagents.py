@@ -19,6 +19,7 @@ from .driver import (
 )
 from .native import AgentStore, BlobStore, host_plan_subagent, now_ms
 from .tools import ToolDef, ToolRegistry, tool
+from .types import RunEvent, ToolContext
 
 if TYPE_CHECKING:
     from .facade import AgentSpec
@@ -225,7 +226,7 @@ class SubagentCoordinator:
         store: AgentStore | None = None,
         archive: bool = False,
         blob_store: BlobStore | None = None,
-        on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_event: Callable[[RunEvent], None] | None = None,
         parent_cancel_event: asyncio.Event | None = None,
         parent_lease: dict[str, Any] | None = None,
         ensure_active: Callable[[], None] | None = None,
@@ -1161,8 +1162,8 @@ class SubagentCoordinator:
                 }
                 last_child_turns = list(start_history)
 
-                def _forwarded_on_event(ev: dict[str, Any]) -> None:
-                    out_ev = {**ev, "lineage": lineage} if "lineage" not in ev else ev
+                def _forwarded_on_event(ev: RunEvent) -> None:
+                    out_ev: RunEvent = {**ev, "lineage": lineage} if "lineage" not in ev else ev
                     if spec.on_event is not None:
                         spec.on_event(out_ev)
                     if self._on_event is not None and self._on_event is not spec.on_event:
@@ -1790,7 +1791,7 @@ def create_subagent_tools(coordinator: SubagentCoordinator, *, defer_waits: bool
     """Builds the 4 Claude-Code-style sub-agent coordination tools backed by ``SubagentCoordinator``."""
     catalog = "\n".join(f"- {a['id']}: {a['description']}" for a in coordinator.list_available_agents())
 
-    def _taint_reader(ctx: dict[str, Any], run_ids: list[Any]) -> None:
+    def _taint_reader(ctx: ToolContext, run_ids: list[Any]) -> None:
         # A tainted child's output taints the run that reads it (no laundering via delegation).
         if coordinator.children_tainted(r for r in run_ids if r):
             mark = ctx.get("mark_tainted")
@@ -1816,7 +1817,7 @@ def create_subagent_tools(coordinator: SubagentCoordinator, *, defer_waits: bool
         },
         side_effect="read_only",
     )
-    async def spawn_agent(args: dict[str, Any], ctx: dict[str, Any]) -> str | dict[str, Any]:
+    async def spawn_agent(args: dict[str, Any], ctx: ToolContext) -> str | dict[str, Any]:
         if ctx.get("tainted"):
             coordinator.mark_tainted()
         if defer_waits and (pending := coordinator.pending_wait("spawn_agent", args, ctx["call_id"])):
@@ -1846,7 +1847,7 @@ def create_subagent_tools(coordinator: SubagentCoordinator, *, defer_waits: bool
         },
         side_effect="read_only",
     )
-    async def send_to_agent(args: dict[str, Any], ctx: dict[str, Any]) -> str | dict[str, Any]:
+    async def send_to_agent(args: dict[str, Any], ctx: ToolContext) -> str | dict[str, Any]:
         if ctx.get("tainted"):
             coordinator.mark_tainted()
         if defer_waits and (pending := coordinator.pending_wait("send_to_agent", args, ctx["call_id"])):
@@ -1873,7 +1874,7 @@ def create_subagent_tools(coordinator: SubagentCoordinator, *, defer_waits: bool
         },
         side_effect="read_only",
     )
-    async def wait_agents(args: dict[str, Any], ctx: dict[str, Any]) -> str | dict[str, Any]:
+    async def wait_agents(args: dict[str, Any], ctx: ToolContext) -> str | dict[str, Any]:
         if defer_waits and (pending := coordinator.pending_wait("wait_agents", args, ctx["call_id"])):
             return pending
         ids = [str(x) for x in (args.get("run_ids") or [])]

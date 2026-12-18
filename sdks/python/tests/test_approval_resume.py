@@ -206,6 +206,9 @@ async def test_runtime_stream_keeps_suspension_and_archive_scope():
     assert not (await mounted.read_archive("deployment"))["complete"]
     assert await create_runtime(store=store).read_archive(agent.id, "deployment") is None
     resolution = approval_resolution(parked["suspension_kind"], approved=True, responder="ops")
+    with pytest.raises(DeepStrikeError) as conflicting:
+        await resume_agent(agent, parked, resolution, run_id="another")
+    assert conflicting.value.code == "invalid_suspension"
     done = await runtime.resume(agent, json.loads(json.dumps(parked)), resolution)
     assert done["output"] == "Deployed."
     archive = await runtime.read_archive(agent.id, "deployment")

@@ -14,7 +14,7 @@ elif TYPE_CHECKING:
 
 from .archive import list_archives, read_archive
 from .errors import DeepStrikeError, InvalidInput
-from .types import GovernancePolicy, RunArchive, RunBudget, RunEvent, RunOutcome, SuspendedOutcome
+from .types import GovernancePolicy, RunArchive, RunBudget, RunEvent, RunOutcome, SuspendedOutcome, ToolContext
 
 from .attachments import child_runs_pending, offload_payload_attachments
 from .driver import DriveRunContext, archive_store, check_archive, drive_run
@@ -173,8 +173,12 @@ class AgentSpec:
         return await run_agent(self, goal, **options)
 
 
-def define_agent(**kwargs: Any) -> AgentSpec:
-    return AgentSpec(**kwargs)
+# Reuse the constructor signature for editor completion without duplicating its options.
+if TYPE_CHECKING:
+    define_agent = AgentSpec
+else:
+    def define_agent(**kwargs: Any) -> AgentSpec:
+        return AgentSpec(**kwargs)
 
 
 def _run_context(
@@ -423,7 +427,7 @@ class RunStream:
     def _start(self) -> asyncio.Task[RunOutcome]:
         if self._task is None:
             if self._closed:
-                raise RuntimeError("stream is closed")
+                raise DeepStrikeError("stream is closed", code="stream_closed")
             options = self._options.copy()
             options["on_event"] = self._push
             self._task = asyncio.create_task(run_agent(self._agent, self._goal, **options))
@@ -502,7 +506,7 @@ async def resume_agent(
     """
     if suspended is not None:
         if suspended.get("status") != "suspended" or any(v is not None for v in (run_id, snapshot, suspension_id)):
-            raise ValueError("provide a suspended outcome or individual snapshot fields")
+            raise InvalidInput("provide a suspended outcome or individual snapshot fields", code="invalid_suspension")
         run_id = suspended["run_id"]
         snapshot = suspended["snapshot"]
         suspension_id = suspended["suspension_id"]
@@ -597,7 +601,7 @@ async def resolve_tool_effect(
     (as an error when the outcome is ``failed``) instead of reporting an unknown outcome.
     A conflicting terminal result is rejected."""
     if outcome not in ("committed", "failed"):
-        raise ValueError(f"outcome must be 'committed' or 'failed', got {outcome!r}")
+        raise InvalidInput(f"outcome must be 'committed' or 'failed', got {outcome!r}", code="invalid_effect_outcome")
     failed = outcome == "failed"
     envelope: dict[str, Any] = {
         "kind": "inline",
@@ -703,7 +707,7 @@ class MountedAgentHandle:
             })
         except RuntimeError as exc:
             if "per_call" in str(exc):
-                raise ValueError(str(exc)) from exc
+                raise InvalidInput(str(exc), code="invalid_approval") from exc
             raise
         res = await self._store.push_inbox(cmd)
         if self._on_wake is not None:
@@ -861,7 +865,7 @@ class AgentRuntime:
         lane = worker.dispatch_lane
         if lane is not None:
             if lane in self._mounted or lane in self._dispatchers:
-                raise ValueError("Child dispatch address already mounted")
+                raise InvalidInput("Child dispatch address already mounted", code="already_mounted")
             self._dispatchers[lane] = handle
         self._mounted[agent.id] = handle
         return handle
@@ -934,7 +938,7 @@ class AgentRuntime:
             side_effect="write_irreversible",
             taint_guard_exempt=True,
         )
-        async def send_to_peer(args: dict[str, Any], ctx: dict[str, Any]) -> str:
+        async def send_to_peer(args: dict[str, Any], ctx: ToolContext) -> str:
             target_id = str(args["agent_id"])
             effective_tainted = bool(tainted) or bool(ctx.get("tainted"))
             ts = self._now_fn()
@@ -971,7 +975,7 @@ class AgentRuntime:
             },
             side_effect="read_only",
         )
-        async def ask_peer(args: dict[str, Any], ctx: dict[str, str]) -> dict[str, Any]:
+        async def ask_peer(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             target_id = str(args["agent_id"])
             dispatch: dict[str, Any] = {
                 "target_agent_id": target_id,
@@ -1139,5 +1143,8 @@ class AgentRuntime:
             handle.stop()
 
 
-def create_runtime(**kwargs: Any) -> AgentRuntime:
-    return AgentRuntime(**kwargs)
+if TYPE_CHECKING:
+    create_runtime = AgentRuntime
+else:
+    def create_runtime(**kwargs: Any) -> AgentRuntime:
+        return AgentRuntime(**kwargs)
