@@ -18,6 +18,90 @@ use crate::types::{
 /// when planning a wakeup. Pinned memories beyond this budget fall back to index entries.
 pub const PINNED_MEMORY_INLINE_BUDGET_BYTES: usize = 16_384;
 
+/// Only prompt-visible fields are needed, including with a custom host store.
+#[derive(Debug, Deserialize)]
+pub struct PromptMemory {
+    pub id: String,
+    pub slot: String,
+    pub name: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub body_markdown: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+impl From<MemoryDocument> for PromptMemory {
+    fn from(doc: MemoryDocument) -> Self {
+        Self {
+            id: doc.id,
+            slot: doc.slot.as_str().into(),
+            name: doc.name,
+            summary: doc.summary,
+            body_markdown: doc.body_markdown,
+            pinned: doc.pinned,
+        }
+    }
+}
+
+/// Preserve store order and share one UTF-8 byte allowance across both namespaces.
+pub(crate) fn append_memory(
+    own: impl IntoIterator<Item = PromptMemory>,
+    shared: impl IntoIterator<Item = PromptMemory>,
+    index_remaining: bool,
+    knowledge: &mut Vec<InitialKnowledgeItem>,
+    index: &mut Vec<MemoryIndexEntry>,
+) {
+    let mut remaining = PINNED_MEMORY_INLINE_BUDGET_BYTES;
+    let mut inline = |doc: &PromptMemory| {
+        let fits = doc.pinned && doc.body_markdown.len() <= remaining;
+        if fits {
+            remaining -= doc.body_markdown.len();
+        }
+        fits
+    };
+    for doc in own {
+        if inline(&doc) {
+            knowledge.push(InitialKnowledgeItem {
+                key: format!("memory:{}:{}", doc.slot, doc.name),
+                content: format!(
+                    "[MEMORY id={} name={} kind={}]\n{}",
+                    doc.id, doc.name, doc.slot, doc.body_markdown
+                ),
+                pinned: true,
+            });
+        } else if index_remaining {
+            index.push(MemoryIndexEntry {
+                id: doc.id,
+                name: doc.name,
+                kind: doc.slot,
+                summary: doc.summary,
+            });
+        }
+    }
+    // memory_read resolves IDs only in this agent's namespace. Shared IDs
+    // often equal local IDs, so expose shared content as context only.
+    for doc in shared {
+        let pinned = inline(&doc);
+        let (view, content) = if pinned {
+            ("body", doc.body_markdown)
+        } else if index_remaining {
+            ("summary", doc.summary)
+        } else {
+            continue;
+        };
+        knowledge.push(InitialKnowledgeItem {
+            key: format!("shared_memory:{}:{}", doc.slot, doc.name),
+            content: format!(
+                "[SHARED_MEMORY name={} kind={} view={view}]\n{content}",
+                doc.name, doc.slot
+            ),
+            pinned,
+        });
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct PartialOutboxPolicy {
     #[serde(default)]
@@ -51,7 +135,10 @@ pub fn merge_outbox_policy(partial: Option<PartialOutboxPolicy>) -> OutboxPolicy
 /// Derive a deterministic `run_id` anchored to the primary inbox event ID, so a retry after
 /// a crash or lease expiry finds the interrupted run's checkpoint (see `RunCheckpoint`).
 pub fn derive_wakeup_run_id(batch: &WakeupBatch) -> String {
-    if batch.primary.kind == "suspension_resolved" {
+    if matches!(
+        batch.primary.kind.as_str(),
+        "suspension_resolved" | crate::child_wait::READY
+    ) {
         if let Some(rid) = batch
             .primary
             .payload_json
@@ -67,22 +154,16 @@ pub fn derive_wakeup_run_id(batch: &WakeupBatch) -> String {
 }
 
 pub fn format_wakeup_goal(batch: &WakeupBatch) -> String {
-    if let Some(goal) = batch
-        .primary
-        .payload_json
-        .get("goal")
-        .and_then(|v| v.as_str())
-    {
-        return goal.to_string();
-    }
-    let timer_goal = batch
-        .primary
-        .payload_json
-        .get("payload")
-        .and_then(|p| p.get("goal"))
-        .and_then(|v| v.as_str());
-    if let Some(g) = timer_goal {
-        return format!("Scheduled wakeup ({}): {g}", batch.primary.kind);
+    // Shortcuts apply only to singleton batches. Every acknowledged event
+    // in a merged wakeup must be visible to the model.
+    if batch.coalesced_items.is_empty() {
+        let payload = &batch.primary.payload_json;
+        if let Some(goal) = payload["goal"].as_str() {
+            return goal.to_string();
+        }
+        if let Some(g) = payload["payload"]["goal"].as_str() {
+            return format!("Scheduled wakeup ({}): {g}", batch.primary.kind);
+        }
     }
     let items_json = serde_json::to_string(
         &batch
@@ -392,9 +473,34 @@ pub fn build_peer_reply_follow_up_event(
     })
 }
 
+/// Reply addresses are control data. A normal inbox payload cannot turn a
+/// model response into a resolution sent to another agent.
+fn peer_request_route(event: &crate::InboxEventRecord) -> Option<serde_json::Value> {
+    if event.kind != "peer_request" || event.source != "agent" {
+        return None;
+    }
+    let field = |key: &str| event.payload_json[key].as_str().filter(|id| !id.is_empty());
+    let mut route = serde_json::json!({
+        "agent_id": field("reply_to_agent_id")?,
+        "suspension_id": field("reply_to_suspension_id")?,
+        "call_id": field("reply_to_call_id")?,
+    });
+    if let Some(id) = field("reply_to_run_id") {
+        route["run_id"] = id.into();
+    }
+    Some(route)
+}
+
 pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
     let trigger_trust = resolve_batch_trigger_trust(&input.batch)?.to_string();
     let untrusted = trigger_trust == "untrusted_external";
+    let event = &input.batch.primary;
+    if !crate::inbox::valid_batch(&input.batch, &input.tenant_id, &input.agent_id, None) {
+        return Err(RuntimeError::InvalidInput("wakeup scope mismatch".into()));
+    }
+    if event.kind == "suspension_resolved" {
+        crate::resolution::validate_event(&input.batch, !untrusted)?;
+    }
     let batch_payload_tainted = std::iter::once(&input.batch.primary)
         .chain(input.batch.coalesced_items.iter())
         .any(|ev| {
@@ -405,13 +511,47 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
         });
     let batch_tainted = untrusted || batch_payload_tainted;
 
-    if let Some(cp) = input.checkpoint {
+    if let Some(mut cp) = input.checkpoint {
+        if (input.batch.primary.kind == crate::child_wait::READY
+            || cp
+                .snapshot
+                .config
+                .host_metadata
+                .as_ref()
+                .is_some_and(|m| m.get("delegation_ready_event").is_some()))
+            && !crate::child_wait::checkpoint_ready(&input.batch, &cp)
+        {
+            return Err(RuntimeError::InvalidInput(
+                "invalid_child_wait_checkpoint".into(),
+            ));
+        }
         let expected = derive_wakeup_run_id(&input.batch);
         if cp.run_id != expected {
             return Err(RuntimeError::InvalidInput(format!(
                 "checkpoint belongs to run '{}', but this wakeup drives run '{expected}'",
                 cp.run_id
             )));
+        }
+        crate::resolution::validate_checkpoint(&input.batch, &cp)?;
+        crate::model::check_worker_contract(&cp.snapshot.config, &input.governance, &input.tools)?;
+        // Legacy peer requests can lack a stored route. Reconstruct it only
+        // from the original peer event, never from a later approval payload.
+        if event.kind != "suspension_resolved" && event.kind != crate::child_wait::READY {
+            if let Some(m) = cp
+                .snapshot
+                .config
+                .host_metadata
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                m.remove("peer_reply");
+            }
+            if let Some(route) = peer_request_route(event) {
+                cp.snapshot
+                    .config
+                    .host_metadata
+                    .get_or_insert_with(|| serde_json::json!({}))["peer_reply"] = route;
+            }
         }
         // A suspension_resolved wakeup with a checkpoint already applied its resolution
         // before the interruption: resuming from the checkpoint must not apply it again.
@@ -423,7 +563,10 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
         });
     }
 
-    if input.batch.primary.kind == "suspension_resolved" {
+    if matches!(
+        input.batch.primary.kind.as_str(),
+        "suspension_resolved" | crate::child_wait::READY
+    ) {
         let susp_id = input
             .batch
             .primary
@@ -434,7 +577,7 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
                 RuntimeError::InvalidInput("suspension_resolved missing suspension_id".into())
             })?
             .to_string();
-        let loaded = input.suspension.ok_or_else(|| {
+        let mut loaded = input.suspension.ok_or_else(|| {
             RuntimeError::NotFound(format!(
                 "suspended run not found for suspension_id='{susp_id}'"
             ))
@@ -445,21 +588,62 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
                 susp_id, loaded.agent_id, input.agent_id
             )));
         }
-        let p = &input.batch.primary.payload_json;
-        let resolution = if p
-            .get("timed_out")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
+        if loaded.tenant_id != input.tenant_id
+            || loaded.suspension_id != susp_id
+            || event
+                .payload_json
+                .get("run_id")
+                .is_some_and(|rid| *rid != loaded.run_id)
         {
+            return Err(RuntimeError::InvalidInput(
+                "suspension identity mismatch".into(),
+            ));
+        }
+        crate::resolution::validate_snapshot(&loaded)?;
+        if let Some(m) = loaded
+            .snapshot
+            .config
+            .host_metadata
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            m.remove("delegation_ready_event");
+            m.remove("wakeup_event");
+            m.remove("approval_claim");
+        }
+        let p = &input.batch.primary.payload_json;
+        let resolution = if crate::child_wait::managed(&loaded.kind)
+            || input.batch.primary.kind == crate::child_wait::READY
+        {
+            crate::child_wait::resolve(&input.batch, &mut loaded)?
+        } else if loaded.expires_at_ms.is_some_and(|end| input.now_ms >= end) {
+            // Polling latches expiry. Even a higher priority approval queued
+            // before the deadline may no longer authorize a dispatch.
             SuspensionResolution::TimedOut {
                 reason: "suspension expired".into(),
             }
+        } else if p["timed_out"] == true {
+            return Err(RuntimeError::InvalidInput(
+                "premature suspension timeout".into(),
+            ));
         } else if let Some(decs_val) = p.get("decisions") {
+            // Legacy approval events lack a digest. New ones also bind the
+            // ordered request bodies seen by the responder.
+            if p.get("approval_digest")
+                .is_some_and(|d| *d != crate::resolution::approval_digest(&loaded))
+            {
+                return Err(RuntimeError::InvalidInput("stale approval requests".into()));
+            }
             let decisions: Vec<ApprovalDecision> = serde_json::from_value(decs_val.clone())
                 .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
             let abort_turn_on_deny = p
                 .get("abort_turn_on_deny")
-                .and_then(|v| v.as_bool())
+                .map(|v| {
+                    v.as_bool().ok_or_else(|| {
+                        RuntimeError::InvalidInput("invalid abort_turn_on_deny".into())
+                    })
+                })
+                .transpose()?
                 .unwrap_or(false);
             SuspensionResolution::Approval {
                 decisions,
@@ -497,6 +681,25 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
             )));
         };
 
+        if event.kind == "suspension_resolved" {
+            crate::resolution::validate_result(&loaded, &resolution, input.now_ms, false)?;
+            let claim = matches!(resolution, SuspensionResolution::Approval { .. })
+                .then(|| crate::resolution::approval_digest(&loaded));
+            let metadata = loaded
+                .snapshot
+                .config
+                .host_metadata
+                .get_or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .ok_or_else(|| RuntimeError::InvalidInput("invalid host_metadata".into()))?;
+            if let Some(claim) = claim {
+                metadata.insert("approval_claim".into(), claim.into());
+            }
+            metadata.insert(
+                "wakeup_event".into(),
+                crate::resolution::event_marker(&input.batch),
+            );
+        }
         return Ok(WakeupPlan::Resume {
             run_id: loaded.run_id,
             suspension_id: susp_id.clone(),
@@ -527,46 +730,16 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as u32;
     let effective_tainted = batch_tainted;
-    let host_metadata = match (
-        payload.get("reply_to_agent_id").and_then(|v| v.as_str()),
-        payload
-            .get("reply_to_suspension_id")
-            .and_then(|v| v.as_str()),
-        payload.get("reply_to_call_id").and_then(|v| v.as_str()),
-    ) {
-        (Some(agent_id), Some(suspension_id), Some(call_id))
-            if !agent_id.is_empty() && !suspension_id.is_empty() && !call_id.is_empty() =>
-        {
-            let mut peer_reply = serde_json::Map::new();
-            peer_reply.insert(
-                "agent_id".into(),
-                serde_json::Value::String(agent_id.to_string()),
-            );
-            peer_reply.insert(
-                "suspension_id".into(),
-                serde_json::Value::String(suspension_id.to_string()),
-            );
-            peer_reply.insert(
-                "call_id".into(),
-                serde_json::Value::String(call_id.to_string()),
-            );
-            if let Some(reply_run_id) = payload
-                .get("reply_to_run_id")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                peer_reply.insert(
-                    "run_id".into(),
-                    serde_json::Value::String(reply_run_id.to_string()),
-                );
-            }
-            let mut root = serde_json::Map::new();
-            root.insert("peer_reply".into(), serde_json::Value::Object(peer_reply));
-            Some(serde_json::Value::Object(root))
-        }
-        _ => None,
-    };
-
+    let mut host_metadata =
+        serde_json::json!({"wakeup_event":crate::resolution::event_marker(&input.batch)});
+    if let Some(route) = peer_request_route(event) {
+        host_metadata["peer_reply"] = route;
+    }
+    // A resolution event may contain only the suspension and run ids.
+    if group_id.is_some() || spawn_depth > 0 {
+        host_metadata["delegation_lineage"] =
+            serde_json::json!({"group_id": group_id, "depth": spawn_depth});
+    }
     let create_run_cmd = CreateRunCmd {
         tenant_id: input.tenant_id,
         run_id: run_id.clone(),
@@ -582,31 +755,16 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
     };
     let mut initial_knowledge = input.initial_knowledge;
     let mut memory_index = input.memory_index;
-    let mut inline_bytes: usize = 0;
-    for (prefix, docs) in [
-        ("memory", &input.memory_documents),
-        ("shared_memory", &input.shared_memory_documents),
-    ] {
-        for doc in docs {
-            let len = doc.body_markdown.len();
-            if doc.pinned && inline_bytes.saturating_add(len) <= PINNED_MEMORY_INLINE_BUDGET_BYTES {
-                inline_bytes = inline_bytes.saturating_add(len);
-                initial_knowledge.push(InitialKnowledgeItem {
-                    key: format!("{prefix}:{}:{}", doc.slot.as_str(), doc.name),
-                    content: format!(
-                        "[MEMORY id={} name={} kind={}]\n{}",
-                        doc.id,
-                        doc.name,
-                        doc.slot.as_str(),
-                        doc.body_markdown
-                    ),
-                    pinned: true,
-                });
-            } else {
-                memory_index.push(doc.to_index_entry());
-            }
-        }
-    }
+    append_memory(
+        input.memory_documents.into_iter().map(PromptMemory::from),
+        input
+            .shared_memory_documents
+            .into_iter()
+            .map(PromptMemory::from),
+        true,
+        &mut initial_knowledge,
+        &mut memory_index,
+    );
     let mut budget = BudgetConfig::default();
     if let Some(max_turns) = input.max_turns {
         budget.max_turns = max_turns;
@@ -629,7 +787,7 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
         budget,
         context: ContextConfig::default(),
         prompt_budget: PromptBudgetConfig::default(),
-        host_metadata,
+        host_metadata: Some(host_metadata),
     };
     Ok(WakeupPlan::Start {
         run_id,
@@ -655,48 +813,12 @@ pub struct PlanApprovalInput {
 }
 
 pub fn plan_approval_resolution(input: PlanApprovalInput) -> Result<PushInboxCmd, RuntimeError> {
-    let requests = match input.suspension.kind {
-        SuspensionKind::Approval { requests } => requests,
-        _ => {
-            return Err(RuntimeError::InvalidInput(format!(
-                "suspension '{}' is not an approval",
-                input.suspension.suspension_id
-            )));
-        }
-    };
-    let decisions: Vec<ApprovalDecision> = requests
-        .into_iter()
-        .filter(|r| match &input.call_id {
-            Some(cid) => &r.call_id == cid,
-            None => true,
-        })
-        .map(|r| ApprovalDecision {
-            call_id: r.call_id,
-            approved: input.approved,
-            responder: input.responder.clone(),
-            reason: input.reason.clone(),
-        })
-        .collect();
-
-    Ok(PushInboxCmd {
-        tenant_id: input.suspension.tenant_id,
-        agent_id: input.suspension.agent_id,
-        source: "approval".into(),
-        kind: "suspension_resolved".into(),
-        trigger_trust: Some("trusted".into()),
-        dedupe_key: Some(format!("resolve:{}", input.suspension.suspension_id)),
-        coalesce_key: None,
-        priority: 90,
-        payload_json: serde_json::json!({
-            "suspension_id": input.suspension.suspension_id,
-            "run_id": input.suspension.run_id,
-            "decisions": decisions,
-            "abort_turn_on_deny": input.abort_turn_on_deny,
-        }),
-        max_attempts: 5,
-        available_at_ms: input.now_ms,
-        now_ms: input.now_ms,
-    })
+    crate::resolution::ApprovalCommand {
+        input,
+        per_call: None,
+        scope: None,
+    }
+    .plan()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -711,6 +833,51 @@ pub struct StepDigestInput {
     pub governance: GovernancePolicy,
     #[serde(default)]
     pub model_id: String,
+}
+
+/// Execution identity and privileges are part of a durable step's inputs.
+/// Keep the original public Rust digest API usable for callers with no scope.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct StepScope {
+    pub agent_id: String,
+    pub directives: Vec<String>,
+    pub tainted: bool,
+    pub max_turns: Option<u32>,
+    pub tool_policy: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+pub struct ScopedStep {
+    #[serde(flatten)]
+    pub step: StepDigestInput,
+    #[serde(flatten)]
+    pub scope: StepScope,
+}
+
+pub fn scoped_step_digest(input: ScopedStep) -> String {
+    let mut scope = input.scope;
+    let base = compute_step_digest(input.step);
+    if scope.agent_id.is_empty()
+        && scope.directives.is_empty()
+        && !scope.tainted
+        && scope.max_turns.is_none()
+        && scope.tool_policy.is_empty()
+    {
+        return base;
+    }
+    scope
+        .tool_policy
+        .sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    crate::subagent::digest(serde_json::json!([
+        "step-v2",
+        base,
+        scope.agent_id,
+        scope.directives,
+        scope.tainted,
+        scope.max_turns,
+        scope.tool_policy
+    ]))
 }
 
 /// Compute a deterministic SHA-256 cache digest incorporating tools, governance, and model.
@@ -874,6 +1041,7 @@ mod tests {
             panic!("expected a start plan");
         };
         config.run_id = run_id.into();
+        config.host_metadata = None; // legacy checkpoint without the event marker
         let (kernel, _) = ds_kernel::RunKernel::start(config, 1_000).unwrap();
         RunCheckpoint {
             tenant_id: "default".into(),
@@ -883,6 +1051,38 @@ mod tests {
             snapshot: kernel.snapshot(),
             saved_at_ms: 1_000,
         }
+    }
+
+    #[test]
+    fn replaying_a_tool_proposal_checks_the_replacement_workers_contract() {
+        let trace: Vec<crate::model::Decision> =
+            serde_json::from_str(include_str!("../../../fixtures/model_decisions.json")).unwrap();
+        let mut cp = checkpoint_for("run:inbox:evt-1", false);
+        let cfg = &mut cp.snapshot.config;
+        cfg.tools = trace[0].request.tools.clone();
+        cfg.host_metadata = Some(serde_json::json!({"model_decision": trace[0].receipt}));
+        let mut input = plan_input(
+            batch("evt-1", "user", "event", serde_json::json!({})),
+            Some(cp),
+        );
+        input.tools = trace[0].request.tools.clone();
+        input.tools.reverse();
+        assert!(plan_wakeup(input.clone()).is_ok());
+        input.governance.default_action = ds_kernel::PermissionAction::Deny;
+        assert!(
+            plan_wakeup(input.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("model_contract_changed")
+        );
+        input.governance = GovernancePolicy::default();
+        input.tools.retain(|tool| tool.name != "lookup");
+        assert!(
+            plan_wakeup(input)
+                .unwrap_err()
+                .to_string()
+                .contains("model_contract_changed")
+        );
     }
 
     #[test]
@@ -958,6 +1158,59 @@ mod tests {
             matches!(err, Err(RuntimeError::InvalidInput(ref m)) if m.contains("history")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn only_the_original_resolution_event_can_reissue_an_approved_checkpoint() {
+        let event = batch(
+            "evt-2",
+            "approval",
+            "suspension_resolved",
+            serde_json::json!({"run_id":"run:inbox:evt-1","suspension_id":"s-1","decisions":[]}),
+        );
+        let mut cp = checkpoint_for("run:inbox:evt-1", false);
+        cp.snapshot.config.host_metadata = Some(serde_json::json!({
+            "wakeup_event": crate::resolution::event_marker(&event)
+        }));
+        let retry = plan_input(event, Some(cp));
+        assert!(matches!(
+            plan_wakeup(retry.clone()).unwrap(),
+            WakeupPlan::Checkpoint { .. }
+        ));
+        let mut other = retry.clone();
+        other.batch.primary.id = "duplicate".into();
+        assert!(plan_wakeup(other).is_err());
+        let mut other = retry.clone();
+        other.batch.primary.payload_json["suspension_id"] = "s-2".into();
+        assert!(plan_wakeup(other).is_err());
+        let mut other = retry.clone();
+        other.checkpoint.as_mut().unwrap().agent_id = "another".into();
+        assert!(plan_wakeup(other).is_err());
+        let mut other = retry;
+        other.checkpoint.as_mut().unwrap().tenant_id = "another".into();
+        assert!(plan_wakeup(other).is_err());
+    }
+
+    #[test]
+    fn reply_addresses_in_normal_messages_do_not_create_a_peer_route() {
+        for (source, kind) in [
+            ("user", "event"),
+            ("webhook", "peer_request"),
+            ("agent", "event"),
+        ] {
+            let b = batch(
+                "evt",
+                source,
+                kind,
+                serde_json::json!({
+                    "reply_to_agent_id":"victim","reply_to_suspension_id":"round","reply_to_call_id":"id"
+                }),
+            );
+            let WakeupPlan::Start { config, .. } = plan_wakeup(plan_input(b, None)).unwrap() else {
+                panic!()
+            };
+            assert!(config.host_metadata.unwrap().get("peer_reply").is_none());
+        }
     }
 
     #[test]
@@ -1115,20 +1368,29 @@ mod tests {
         assert_eq!(create_run_cmd.group_id.as_deref(), Some("grp-9"));
         assert_eq!(create_run_cmd.parent_run_id.as_deref(), Some("run-parent"));
         assert_eq!(create_run_cmd.spawn_depth, 2);
-        assert_eq!(config.initial_knowledge.len(), 1);
+        assert_eq!(config.initial_knowledge.len(), 2);
         assert_eq!(
             config.initial_knowledge[0].key,
             "shared_memory:instructions:style"
         );
-        assert_eq!(config.memory_index.len(), 1);
-        assert_eq!(config.memory_index[0].name, "history");
+        assert!(config.initial_knowledge[0].pinned);
+        assert_eq!(
+            config.initial_knowledge[0].content,
+            "[SHARED_MEMORY name=style kind=instructions view=body]\nUse concise TypeScript."
+        );
+        assert!(!config.initial_knowledge[1].pinned);
+        assert_eq!(
+            config.initial_knowledge[1].content,
+            "[SHARED_MEMORY name=history kind=instructions view=summary]\nshared history"
+        );
+        assert!(config.memory_index.is_empty());
 
         // 2) child_runs_result suspension_resolved resume
         let (k, _) = RunKernel::start(config, 1).unwrap();
         let snap = k.snapshot();
-        let susp = LoadedSuspension {
+        let mut susp = LoadedSuspension {
             tenant_id: "default".into(),
-            run_id: "run-parent".into(),
+            run_id: snap.run_id.clone(),
             agent_id: "ops".into(),
             suspension_id: "susp-cr-1".into(),
             kind: SuspensionKind::ChildRuns {
@@ -1141,6 +1403,12 @@ mod tests {
             snapshot: snap,
             tainted: false,
         };
+        susp.snapshot.phase = ds_kernel::RunPhase::Suspended;
+        susp.snapshot.turn_settlement = Some(serde_json::from_value(serde_json::json!({
+            "assistant_turn":{"content":"","tool_calls":[]}, "ordered_call_ids":[], "call_names":{},
+            "settled":{}, "pending_effects":{}, "parked_calls":[], "parked_approvals":[],
+            "active_suspension":{"suspension_id":susp.suspension_id, "kind":susp.kind}
+        })).unwrap());
         let mut r_inp = plan_input(
             batch(
                 "evt-cr-res",

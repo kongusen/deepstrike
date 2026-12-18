@@ -1,0 +1,67 @@
+{
+  "parent_request": {
+    "turn": 1, "system_stable": "", "system_knowledge": "", "state_turn": "PARENT_SUMMARY",
+    "turns": [{"role": "user", "content": "PARENT_PREFIX"}],
+    "tools": [], "estimated_tokens": 0, "kernel_text_tokens": 0, "allow_tools": true,
+    "fingerprint": {"system_stable_hash": "", "system_knowledge_hash": "", "turn_unit_hashes": []}
+  },
+  "replies": [
+    {"content": "first", "tool_calls": [], "usage": {"input_tokens": 2, "output_tokens": 2}},
+    {"content": "second", "tool_calls": [], "usage": {"input_tokens": 3, "output_tokens": 3}}
+  ],
+  "scenarios": [
+    {
+      "name": "A denied background follow-up leaves room for a foreground answer at the exact limits",
+      "context_mode": "inherit_summary", "tainted": false, "allow_memory_writes": true,
+      "limits": {"max_total_runs": 2, "max_total_tokens": 10, "max_total_cost_usd": 1.25},
+      "expected": {
+        "steps": [
+          ["completed", "first"],
+          ["error", "background subagents are disabled by host policy"],
+          ["completed", "second"],
+          ["error", "max_total_runs (2) exceeded"]
+        ],
+        "requests": [
+          {"summary": true, "artifact": true, "history": [], "writes": true},
+          {"summary": false, "artifact": false, "history": ["start", "first"], "writes": true}
+        ],
+        "group": {"runs_started": 2, "runs_active": 0, "tokens_used": 10, "cost_used_usd": 1.25}
+      }
+    },
+    {
+      "name": "A tainted fork keeps its prefix on follow-up and token exhaustion precedes cost exhaustion",
+      "context_mode": "fork_prefix", "tainted": true, "allow_memory_writes": true,
+      "limits": {"max_total_runs": 5, "max_total_tokens": 9, "max_total_cost_usd": 1.25},
+      "expected": {
+        "steps": [
+          ["completed", "first"],
+          ["error", "background subagents are disabled by host policy"],
+          ["failed", "max_total_tokens_exceeded"],
+          ["error", "max_total_tokens_exceeded"]
+        ],
+        "requests": [
+          {"summary": false, "artifact": true, "history": ["PARENT_PREFIX"], "writes": false},
+          {"summary": false, "artifact": false, "history": ["PARENT_PREFIX", "start", "first"], "writes": false}
+        ],
+        "group": {"runs_started": 2, "runs_active": 0, "tokens_used": 10, "cost_used_usd": 1.25}
+      }
+    },
+    {
+      "name": "An isolated task sees only the handoff and exhausts the cost limit before its follow-up",
+      "context_mode": "isolated", "tainted": false, "allow_memory_writes": false,
+      "limits": {"max_total_runs": 5, "max_total_tokens": 10, "max_total_cost_usd": 0.5},
+      "expected": {
+        "steps": [
+          ["completed", "first"],
+          ["error", "background subagents are disabled by host policy"],
+          ["error", "max_total_cost_usd_exceeded"],
+          ["error", "max_total_cost_usd_exceeded"]
+        ],
+        "requests": [
+          {"summary": false, "artifact": true, "history": [], "writes": false}
+        ],
+        "group": {"runs_started": 1, "runs_active": 0, "tokens_used": 4, "cost_used_usd": 0.5}
+      }
+    }
+  ]
+}

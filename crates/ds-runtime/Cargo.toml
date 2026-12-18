@@ -12,7 +12,8 @@ name = "ds_runtime"
 [dependencies]
 ds-kernel = { package = "deepstrike-kernel", path = "../ds-kernel", version = "0.3.5" }
 serde.workspace = true
-serde_json.workspace = true
+# Admission and settlement can round trip fractional USD counters through native hosts.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
 sha2.workspace = true
 uuid.workspace = true
