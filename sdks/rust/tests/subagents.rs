@@ -2958,23 +2958,12 @@ async fn cross_sdk_replay() {
     // Node created two pending calls. Python approved only the second.
     let edits = Arc::new(Mutex::new(Vec::new()));
     let captured = edits.clone();
-    let first: ds_sdk::ModelDecision = serde_json::from_slice(
-        &std::fs::read(std::env::var("DS_APPROVAL_TRACE").unwrap()).unwrap(),
-    )
-    .unwrap();
-    let trace = Arc::new(Mutex::new(vec![first]));
-    let recorded = trace.clone();
     let mut review = ds_sdk::AlwaysOnWorkerOptions::new(
         "review",
         store.clone(),
-        Arc::new(ds_sdk::RecordingProvider::new(
-            Arc::new(ReplayProvider::from_results([text_turn("edited", 1)])),
-            move |decision| {
-                recorded.lock().unwrap().push(decision.clone());
-                Ok(())
-            },
-        )),
+        Arc::new(ReplayProvider::from_results([text_turn("edited", 1)])),
     );
+    review.archive = true;
     review.tools = vec![fn_tool(
         "edit",
         "Edit",
@@ -2991,11 +2980,23 @@ async fn cross_sdk_replay() {
     let Some(RunOutcome::Completed { run_id, .. }) = reviewed.outcome else {
         panic!("expected completed review");
     };
-    let turns =
-        ds_sdk::replay_model_decisions("default", "review", &run_id, &trace.lock().unwrap(), 2)
-            .unwrap();
-    assert_eq!(turns[0].tool_calls.len(), 2);
-    assert_eq!(turns[1].content, "edited");
+    let archive = ds_sdk::read_archive(store.as_ref(), "default", "review", &run_id)
+        .unwrap()
+        .unwrap();
+    assert!(archive.complete);
+    let kinds: Vec<&str> = archive.events.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        ["model", "approval", "tool_results", "model", "terminal"]
+    );
+    let turns: Vec<&Value> = archive
+        .events
+        .iter()
+        .filter(|e| e.kind == "model")
+        .map(|e| &e.data["receipt"]["response"])
+        .collect();
+    assert_eq!(turns[0]["tool_calls"].as_array().unwrap().len(), 2);
+    assert_eq!(turns[1]["content"], "edited");
     assert_eq!(
         *edits.lock().unwrap(),
         vec![json!({"id":"b","label":"报告","weight":0.125})]

@@ -1764,7 +1764,7 @@ impl SubagentCoordinator {
                 row.request["contract_digest"] == sa::contract_digest(&child_contract(spec))
             })
             .ok_or_else(|| SdkError::Other("child_contract_changed".into()))?;
-        if spec.provider.decision_store().is_none() {
+        if !spec.archive {
             if let Some(loaded) = &row.suspension {
                 crate::archive::check_archive(
                     loaded.snapshot.config.host_metadata.as_ref(),
@@ -2157,7 +2157,17 @@ impl SubagentCoordinator {
                         Some(RunOutcome::Suspended { snapshot, .. }) => Some(snapshot.as_ref()),
                         _ => None,
                     });
-                let child_archive = Archive::new(spec.provider.as_ref(), &self.tenant_id, &spec.id, &child_run_id);
+                let child_archive = Archive::new(
+                    spec.archive.then(|| self.store.clone()).flatten(),
+                    &self.tenant_id,
+                    &spec.id,
+                    &child_run_id,
+                );
+                let child_archive = if spec.archive && child_archive.is_none() {
+                    return Err(crate::archive::missing_store(&spec.id));
+                } else {
+                    child_archive
+                };
                 crate::archive::check_archive(
                     parent_snapshot.and_then(|s| s.config.host_metadata.as_ref()),
                     child_archive.is_some(),
@@ -2286,6 +2296,7 @@ impl SubagentCoordinator {
                     agent_id: spec.id.clone(),
                     run_id: child_run_id.clone(),
                     provider: spec.provider.clone(),
+                    archive: spec.archive,
                     tools: registry,
                     store: self.store.clone(),
                     blob_store: self.blob_store.clone(),

@@ -285,8 +285,7 @@ async fn reconciliation_disables_built_in_http_retries_before_any_delta() {
     let plain = OpenAiProvider::new("k", "m")
         .with_base_url(url)
         .with_retry(fast());
-    let recording = ds_sdk::RecordingProvider::new(Arc::new(plain), |_| Ok(()));
-    let provider = ds_sdk::RecoveryProvider::reconcile(Arc::new(recording));
+    let provider = ds_sdk::RecoveryProvider::reconcile(Arc::new(plain));
     assert!(provider.complete(request()).await.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let attempt = ds_sdk::ModelAttempt::prepare(

@@ -78,6 +78,15 @@ export interface TokenUsage {
   cache_write_tokens?: number;
 }
 
+/** Kernel counts returned at the end of a run. */
+export interface BudgetUsage extends Required<TokenUsage>, Record<string, unknown> {
+  turns_used: number;
+  total_tokens: number;
+  kernel_text_tokens: number;
+  started_at_ms: number;
+  elapsed_ms: number;
+}
+
 export interface ProviderTurnResult {
   content: string;
   tool_calls?: ToolCall[];
@@ -328,16 +337,12 @@ export type ModelRecovery =
   | { outcome: "completed"; idempotency_key: string; response: ProviderTurnResult };
 
 export interface LLMProvider {
-  /** Opt-in store for the full decision chain. May contain private model and tool I/O. */
-  readonly decisionStore?: import("./native.js").AgentStore;
   readonly modelId?: string;
   readonly recoveryMode?: RecoveryMode;
   /** Use attempt.idempotency_key for every transmission to a keyed provider. */
   completeKeyed?(request: PreparedRequest, attempt: ModelAttempt, options?: ProviderCallOptions): Promise<ProviderTurnResult>;
   /** Read-only. Missing means the provider definitively never accepted this key. */
   lookup?(attempt: ModelAttempt, options?: ProviderCallOptions): Promise<ModelRecovery>;
-  /** May run again after a crash. Deduplicate by receipt.scope and verify receipt.digest. */
-  recordModelDecision?(decision: ModelDecision): void | Promise<void>;
   complete(request: PreparedRequest, options?: ProviderCallOptions): Promise<ProviderTurnResult>;
 }
 

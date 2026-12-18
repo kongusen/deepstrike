@@ -1,4 +1,5 @@
 import { providerModelId } from "./providers.js";
+import { archiveStore, DecisionArchiveError } from "./archive.js";
 import { createHash } from "node:crypto";
 import {
   hydrateRequestAttachments,
@@ -37,18 +38,15 @@ import type {
   ToolResultEnvelope,
 } from "./types.js";
 
-/** A failed archive write must also interrupt any parent awaiting this run. */
-export class DecisionArchiveError extends Error {
-  constructor(cause: unknown) {
-    super(cause instanceof Error ? cause.message : String(cause), { cause });
-  }
-}
+export { DecisionArchiveError } from "./archive.js";
 
 export interface DriveRunContext {
   tenantId: string;
   agentId: string;
   runId: string;
   provider: LLMProvider;
+  /** Keep this run's decision history in `store`; see `AgentSpec.archive`. */
+  archive?: boolean;
   tools: ToolRegistry;
   store?: AgentStore;
   blobStore?: BlobStore;
@@ -276,8 +274,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
   let replay: ModelDecision["receipt"] | undefined;
   let pending: ModelAttempt | undefined;
   const durable = Boolean(ctx.store && (ctx.lease || ctx.childOwnerId));
-  const archive = ctx.provider.decisionStore;
-  if (archive && !archive.appendDecision) throw new Error("decision_store_required");
+  const archive = ctx.archive ? archiveStore(ctx.store, ctx.agentId) : undefined;
   const append = async (kind: string, data: unknown) => {
     ctx.signal?.throwIfAborted();
     try {
@@ -535,7 +532,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     if ((replay || pending) && !call) throw new Error("model_decision_mismatch");
     // Keep the request before hydration and before any provider or user callback can mutate it.
     const mode = ctx.provider.recoveryMode ?? "resend";
-    const capture = call && (durable || archive || replay || pending || mode !== "resend" || ctx.provider.recordModelDecision)
+    const capture = call && (durable || archive || replay || pending || mode !== "resend")
       ? structuredClone(call.effect as PreparedRequest & { type?: string }) : undefined;
     if (capture) delete capture.type;
     let attempt: ModelAttempt | undefined;
@@ -596,8 +593,6 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
         if (durable && !replay) await saveCheckpoint(receipt);
         ctx.signal?.throwIfAborted();
         if (archive) await append("model", structuredClone({ request: capture, receipt }));
-        ctx.signal?.throwIfAborted();
-        if (ctx.provider.recordModelDecision) await ctx.provider.recordModelDecision(structuredClone({ request: capture, receipt }));
         ctx.signal?.throwIfAborted();
         previous = receipt.digest;
         // Apply exactly the committed response even if a callback retained a mutable reference.

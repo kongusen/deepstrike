@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  AlwaysOnWorker, hostPlanSubagent, OpenAIProvider, recordingProvider, recoveryProvider, SqliteAgentStore,
+  AlwaysOnWorker, hostPlanSubagent, OpenAIProvider, readArchive, recoveryProvider, SqliteAgentStore,
 } from "../dist/index.js";
 
 const fixture = name => JSON.parse(readFileSync(new URL("../../../fixtures/" + name + ".json", import.meta.url)));
@@ -41,21 +41,23 @@ test("model dispatch follows the shared plans including missing, ambiguous and o
 
 async function scenario() {
   const store = SqliteAgentStore.openInMemory();
-  await store.pushInbox({...scope,kind:"event",source:"user",payload_json:{goal:"Read"},now_ms:1,available_at_ms:1});
+  const {event_id} = await store.pushInbox({...scope,kind:"event",source:"user",payload_json:{goal:"Read"},now_ms:1,available_at_ms:1});
   let now = 1000;
-  const events = [], trace = [];
+  const events = [];
+  const models = async () => (await readArchive(store, {agentId:"review", runId:`run:inbox:${event_id}`}))
+    .events.filter(e => e.kind === "model").map(e => e.data);
   const tick = provider => {
     const ts = now;
     now += 300000;
     return new AlwaysOnWorker({store,agentId:"review",now:()=>ts,onEvent:e=>events.push(e),
-      provider:recordingProvider(provider, d=>{ trace.push(d); })}).tickOnce();
+      provider,archive:true}).tickOnce();
   };
-  return {store,tick,events,trace};
+  return {store,tick,events,models};
 }
 
 for (const recoveryMode of ["resend","idempotent","lookup","reconcile"]) {
   test("interrupted model call with " + recoveryMode + " preserves its request identity", async () => {
-    const {tick,events,trace,store} = await scenario();
+    const {tick,events,models,store} = await scenario();
     const sent = [];
     let pending = true;
     const provider = {
@@ -90,6 +92,7 @@ for (const recoveryMode of ["resend","idempotent","lookup","reconcile"]) {
     }
     const retry = recoveryMode === "resend" ? sent[0].req.estimated_tokens : 0;
     assert.equal(outcome.usage.total_tokens, 7 + retry);
+    const trace = await models();
     assert.equal(trace[0].receipt.response.usage.input_tokens, response.usage.input_tokens + retry);
     assert.equal(trace[0].receipt.attempt.attempts, sent.length);
     assert.equal(trace[0].receipt.attempt.mode, recoveryMode);

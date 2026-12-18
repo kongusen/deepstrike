@@ -333,6 +333,8 @@ pub struct DriveRunContext {
     pub agent_id: String,
     pub run_id: String,
     pub provider: Arc<dyn LlmProvider>,
+    /// Keep this run's decision history in `store`; see [`crate::AgentSpec::archive`].
+    pub archive: bool,
     pub tools: ToolRegistry,
     pub store: Option<Arc<dyn AgentStore>>,
     pub blob_store: Option<Arc<dyn BlobStore>>,
@@ -374,6 +376,7 @@ impl DriveRunContext {
             agent_id: "default-agent".to_string(),
             run_id: run_id.into(),
             provider,
+            archive: false,
             tools,
             store: None,
             blob_store: None,
@@ -577,7 +580,7 @@ pub(crate) async fn drive_run_with_cleanup(
     cleanup: &mut Option<RunCleanup<'_>>,
     scope: DriveScope<'_>,
 ) -> Result<RunOutcome, SdkError> {
-    let archive = crate::archive::Archive::for_context(ctx);
+    let archive = crate::archive::Archive::for_context(ctx)?;
     let metadata = match &mut mode {
         DriveMode::Start(config) => &mut config.host_metadata,
         DriveMode::Checkpoint(snapshot) | DriveMode::Resume { snapshot, .. } => {
@@ -619,7 +622,6 @@ pub(crate) async fn drive_run_with_cleanup(
     let mut replay: Option<Receipt> = None;
     let mut pending: Option<Attempt> = None;
     let durable_model = ctx.store.is_some() && (ctx.lease.is_some() || scope.child_owner.is_some());
-    let recorder = ctx.provider.decision_recorder();
     let mut claim_approval = ctx.lease.is_some()
         && matches!(&mode, DriveMode::Resume {snapshot, ..}
         if snapshot.config.host_metadata.as_ref().is_some_and(|m| m.get("approval_claim").is_some()));
@@ -955,11 +957,7 @@ pub(crate) async fn drive_run_with_cleanup(
                     } else {
                         None
                     };
-                    if attempt.is_some()
-                        || recorder.is_some()
-                        || archive.is_some()
-                        || replayed.is_some()
-                    {
+                    if attempt.is_some() || archive.is_some() || replayed.is_some() {
                         captured = Some((binding, req.clone()));
                     }
                     let blob_store = ctx.blob_store.clone();
@@ -1327,16 +1325,10 @@ pub(crate) async fn drive_run_with_cleanup(
                 *turn = receipt.response.clone();
                 let digest = receipt.digest.clone();
                 previous = Some(digest.clone());
-                if recorder.is_some() || archive.is_some() {
+                if let Some(log) = &archive {
                     let decision = model::Decision { request, receipt };
-                    if let Some(log) = &archive {
-                        log.append("model", serde_json::to_value(&decision)?)?;
-                        ensure_lease_held(ctx)?;
-                    }
-                    if let Some(record) = recorder {
-                        record(&decision)?;
-                        ensure_lease_held(ctx)?;
-                    }
+                    log.append("model", serde_json::to_value(&decision)?)?;
+                    ensure_lease_held(ctx)?;
                 }
                 if was_replayed {
                     emit_event(

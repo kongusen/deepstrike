@@ -8,15 +8,26 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Decision archives are turned on per agent and read in one call (breaking).** Set
+  `archive: true` on an agent (`defineAgent`, Python `define_agent(archive=True)`, Rust
+  `AgentSpec::with_archive`) or on `AlwaysOnWorker`; the run writes its history to the store it
+  already uses, so the archive and the run can no longer name different stores. Child agents and
+  `Mandate.dispatch` follow their own spec's `archive`. Read a run with `readArchive(store,
+  {tenantId, agentId, runId})` (Python `read_archive`, Rust `read_archive`): one verified snapshot
+  `{complete, digest, events: [{seq, kind, data}]}` with every model request whole, or `null`
+  when nothing was archived. Removed: `persistentProvider` and Python/Rust
+  `RecordingProvider.persistent`; the callback recorder `recordingProvider`, Python/Rust
+  `RecordingProvider`, `LLMProvider.recordModelDecision` and Rust `DecisionRecorder`;
+  `replayModelDecisions` and `replayStoredDecisions` (and their Python and Rust forms); the
+  provider's `decisionStore`. `loadDecisionTrace` and `appendDecision` remain as the interface
+  for custom stores. See `docs/v0.3/DECISION-REPLAY.md`.
 - **A decision archive grows with what each turn adds.** A model entry used to store the whole
   request, so a long run's archive grew with the square of its turns. `ds-runtime` now stores
   each model request after the first as the fields and trailing turns that changed since the
   previous one, and replay rebuilds the full requests. In a 40-turn test run, each stored entry
   stays the same size and the archive is about a fifth of its former size. All SDKs and both
   stores get this through the shared plan. Breaking: archives written by 0.3.6 are not read.
-  `loadDecisionTrace` (Python `load_decision_trace`) returns rows as stored: a version 2 model
-  row carries `data.base` instead of `data.request`. `replayStoredDecisions` still returns every
-  event whole. See `docs/v0.3/DECISION-REPLAY.md`.
+  Only a custom store sees the compact rows.
 
 ## [0.3.6] - 2026-12-18
 

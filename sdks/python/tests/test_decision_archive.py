@@ -6,19 +6,35 @@ from pathlib import Path
 import pytest
 
 from deepstrike import (
-    AlwaysOnWorker, RecordingProvider, RecoveryProvider, ReplayProvider, SqliteAgentStore,
-    SubagentCoordinator, approval_resolution, define_agent, replay_stored_decisions, resume_agent, run_agent, tool,
+    AlwaysOnWorker, RecoveryProvider, ReplayProvider, SqliteAgentStore,
+    SubagentCoordinator, approval_resolution, define_agent, read_archive, resume_agent, run_agent, tool,
 )
 
 FRAMES = json.loads((Path(__file__).resolve().parents[3] / "fixtures/model_decisions.json").read_text())
 TURNS = [d["receipt"]["response"] for d in FRAMES]
 
 
+async def history(store, agent_id, run_id, tenant_id="default"):
+    archive = await read_archive(store, tenant_id=tenant_id, agent_id=agent_id, run_id=run_id)
+    assert archive is not None, (agent_id, run_id)
+    assert [e["seq"] for e in archive["events"]] == list(range(1, len(archive["events"]) + 1))
+    return archive["events"]
+
+
+def stored(scope, event):
+    """An archived event as a store append."""
+    tenant_id, agent_id, run_id = scope
+    return {"tenant_id": tenant_id, "agent_id": agent_id, "run_id": run_id,
+            "kind": event["kind"], "data": event["data"]}
+
+
 async def test_archive_requires_readable_writable_store():
-    with pytest.raises(ValueError, match="decision_store_required"):
-        RecordingProvider.persistent(ReplayProvider([]), object())
-    with pytest.raises(ValueError, match="decision_store_required"):
-        await replay_stored_decisions(object(), "default", "review", "unknown")
+    agent = define_agent(id="review", model=ReplayProvider(TURNS), archive=True)
+    with pytest.raises(RuntimeError, match="decision_store_required.*review.*create_runtime"):
+        await run_agent(agent, "Read")
+    with pytest.raises(RuntimeError, match="decision_store_required.*review.*create_runtime"):
+        await read_archive(object(), agent_id="review", run_id="unknown")
+    assert await read_archive(SqliteAgentStore.open_in_memory(), agent_id="review", run_id="unknown") is None
 
 
 async def test_parked_child_rejects_missing_archive_before_approval():
@@ -29,18 +45,19 @@ async def test_parked_child_rejects_missing_archive_before_approval():
     async def lookup(_args):
         pytest.fail("no approval was given")
 
-    def coordinator(model):
-        spec = define_agent(id="worker", model=model, tools=[lookup], governance={"default_action": "defer"})
+    def coordinator(archive):
+        spec = define_agent(id="worker", model=child, archive=archive, tools=[lookup],
+                            governance={"default_action": "defer"})
         return SubagentCoordinator(
             agents=[spec], parent_run_id="parent", parent_agent_id="review", store=store,
             delegation={"durable_child_runs": True},
         )
 
-    first = coordinator(RecordingProvider.persistent(child, store))
+    first = coordinator(True)
     result = await first.spawn(agent_id="worker", prompt="inspect", parent_call_id="s")
     assert result["status"] == "suspended"
     with pytest.raises(RuntimeError, match="decision_archive_required"):
-        await coordinator(child).restore_children()
+        await coordinator(False).restore_children()
     assert await store.load_suspension("default", result["suspension_id"]) is not None
     await first.cancel_all()
 
@@ -60,9 +77,10 @@ async def test_cold_worker_recovers_after_archive_ack_loss(tmp_path, interrupt_a
         calls.append(args)
         return "found"
 
-    def worker(provider, now):
+    def worker(now, archive=True):
         return AlwaysOnWorker(
-            store=store, agent_id="review", provider=provider, tools=[lookup], now_fn=lambda: now,
+            store=store, agent_id="review", provider=provider, archive=archive, tools=[lookup],
+            now_fn=lambda: now,
         )
 
     append = store.append_decision
@@ -76,36 +94,38 @@ async def test_cold_worker_recovers_after_archive_ack_loss(tmp_path, interrupt_a
     store.append_decision = interrupted
     provider = ReplayProvider(TURNS)
     with pytest.raises(RuntimeError, match="lost decision ack"):
-        await worker(RecordingProvider.persistent(provider, store), 1000).tick_once()
+        await worker(1000).tick_once()
     run_id = writes[0]["run_id"]
     store = SqliteAgentStore.open(path)
     scope = "default", "review", run_id
-    prefix = await replay_stored_decisions(store, *scope)
+    prefix = await history(store, "review", run_id)
     assert len(prefix) == len(writes) and prefix[-1]["kind"] == interrupt_at
     if interrupt_at == "model":
         assert not calls
     with pytest.raises(RuntimeError, match="decision_archive_required"):
-        await worker(provider, 301000).tick_once()
-    result = await worker(RecordingProvider.persistent(provider, store), 601000).tick_once()
+        await worker(301000, archive=False).tick_once()
+    result = await worker(601000).tick_once()
     assert result["outcome"]["output"] == "done"
     assert await store.load_run_checkpoint("default", run_id) is None
-    replay = await replay_stored_decisions(store, *scope)
+    archive = await read_archive(store, agent_id="review", run_id=run_id)
+    assert archive["complete"]
+    replay = archive["events"]
     assert [event["kind"] for event in replay] == ["model", "tool_results", "model", "terminal"]
+    assert len(replay[2]["data"]["request"]["turns"]) == 2
     assert replay[-1]["data"]["usage"]["total_tokens"] == 11
     assert replay[1]["data"]["results"][0]["content"] == "found"
-    await store.append_decision(replay[-1])
-    changed = copy.deepcopy(replay[-1])
+    await store.append_decision(stored(scope, replay[-1]))
+    changed = stored(scope, copy.deepcopy(replay[-1]))
     changed["data"]["output"] = "changed"
     with pytest.raises(RuntimeError, match="decision_event_conflict"):
         await store.append_decision(changed)
-    with pytest.raises(ValueError, match="decision_trace_not_found"):
-        await replay_stored_decisions(store, "other", "review", run_id)
+    assert await read_archive(store, tenant_id="other", agent_id="review", run_id=run_id) is None
     assert len(calls) == 1 and len(provider.recorded_requests) == 2
 
 
-async def test_approval_resume_requires_archive_and_preserves_wrappers():
+async def test_approval_resume_requires_archive_and_keeps_provider_wrappers():
     store = SqliteAgentStore.open_in_memory()
-    calls, receipts = [], []
+    calls = []
 
     @tool("lookup", "Read")
     async def lookup(args):
@@ -114,23 +134,24 @@ async def test_approval_resume_requires_archive_and_preserves_wrappers():
 
     plain = ReplayProvider(TURNS)
     plain.model_id = "test/review"
-    model = RecoveryProvider(RecordingProvider.persistent(RecordingProvider(plain, receipts.append), store))
-    agent = define_agent(id="review", model=model, tools=[lookup], governance={"default_action": "defer"})
-    paused = await run_agent(agent, "Read", run_id="approval")
+    model = RecoveryProvider(plain)
+    agent = define_agent(id="review", model=model, archive=True, tools=[lookup],
+                         governance={"default_action": "defer"})
+    paused = await run_agent(agent, "Read", run_id="approval", store=store)
     assert paused["snapshot"]["config"]["host_metadata"]["decision_archive"] is True
     params = dict(
         run_id="approval", snapshot=paused["snapshot"], suspension_id=paused["suspension_id"],
         resolution=approval_resolution(paused["suspension_kind"], approved=True, responder="reviewer"),
     )
     with pytest.raises(RuntimeError, match="decision_archive_required"):
-        await resume_agent(define_agent(id="review", model=plain, tools=[lookup]), **params)
+        await resume_agent(define_agent(id="review", model=plain, tools=[lookup]), store=store, **params)
     assert not calls
-    assert (await resume_agent(agent, **params))["output"] == "done"
-    trace = await replay_stored_decisions(store, "default", "review", "approval")
+    assert (await resume_agent(agent, store=store, **params))["output"] == "done"
+    trace = await history(store, "review", "approval")
     assert [event["kind"] for event in trace] == ["model", "approval", "tool_results", "model", "terminal"]
     assert trace[1]["data"]["suspension_id"] == paused["suspension_id"]
     assert trace[1]["data"]["resolution"]["decisions"][0]["approved"]
-    assert len(receipts) == 2 and len(calls) == 1
+    assert trace[3]["data"]["receipt"]["model_id"] == "test/review" and len(calls) == 1
 
 
 @pytest.mark.parametrize("record_child", [False, True])
@@ -143,11 +164,11 @@ async def test_parent_records_child_lifecycle_and_child_opts_in_separately(recor
         ]},
         {"content": "reviewed"},
     ])
-    spec = define_agent(id="worker", model=RecordingProvider.persistent(child, store) if record_child else child)
-    agent = define_agent(id="review", model=RecordingProvider.persistent(parent, store), subagents=[spec])
+    spec = define_agent(id="worker", model=child, archive=record_child)
+    agent = define_agent(id="review", model=parent, archive=True, subagents=[spec])
     result = await run_agent(agent, "Read", store=store, run_id="delegated")
     assert result["output"] == "reviewed"
-    trace = await replay_stored_decisions(store, "default", "review", "delegated")
+    trace = await history(store, "review", "delegated")
     assert [event["kind"] for event in trace] == [
         "model", "child_admitted", "child_settled", "tool_results", "model", "terminal",
     ]
@@ -157,10 +178,10 @@ async def test_parent_records_child_lifecycle_and_child_opts_in_separately(recor
         "tokens_used": TURNS[-1]["usage"]["input_tokens"] + TURNS[-1]["usage"]["output_tokens"],
     }
     if record_child:
-        events = await replay_stored_decisions(store, "default", "worker", child_id)
+        events = await history(store, "worker", child_id)
         assert [e["kind"] for e in events] == ["model", "terminal"]
     else:
-        assert await store.load_decision_trace("default", "worker", child_id) is None
+        assert await read_archive(store, agent_id="worker", run_id=child_id) is None
     assert len(parent.recorded_requests) == 2 and len(child.recorded_requests) == 1
 
 
@@ -180,16 +201,15 @@ async def test_durable_child_wait_archives_resolution_across_worker_restarts(tmp
     ])
 
     def worker(now):
-        spec = define_agent(id="worker", model=RecordingProvider.persistent(child, store))
+        spec = define_agent(id="worker", model=child, archive=True)
         return AlwaysOnWorker(
-            store=store, agent_id="review", provider=RecordingProvider.persistent(parent, store),
+            store=store, agent_id="review", provider=parent, archive=True,
             subagents=[spec], delegation={"durable_child_waits": True}, now_fn=lambda: now,
         )
 
     paused = (await worker(1000).tick_once())["outcome"]
     assert paused["status"] == "suspended" and paused["suspension_kind"]["kind"] == "child_runs"
-    scope = "default", "review", paused["run_id"]
-    prefix = await replay_stored_decisions(store, *scope)
+    prefix = await history(store, "review", paused["run_id"])
     assert [e["kind"] for e in prefix] == ["model", "tool_results"]
     pending, = prefix[1]["data"]["results"]
     assert pending["kind"] == "child_runs_pending" and pending["call_id"] == "s"
@@ -201,7 +221,7 @@ async def test_durable_child_wait_archives_resolution_across_worker_restarts(tmp
     store = SqliteAgentStore.open(path)
     result = (await worker(1002).tick_once())["outcome"]
     assert result["run_id"] == paused["run_id"] and result["output"] == "reviewed"
-    trace = await replay_stored_decisions(store, *scope)
+    trace = await history(store, "review", paused["run_id"])
     assert [e["kind"] for e in trace] == [
         "model", "tool_results", "child_admitted", "child_settled", "tool_resolution", "model", "terminal",
     ]
@@ -214,7 +234,7 @@ async def test_durable_child_wait_archives_resolution_across_worker_restarts(tmp
     assert answer["kind"] == "child_runs_result" and answer["call_id"] == pending["call_id"]
     output = json.loads(answer["output"])
     assert output["child_run_id"] == child_id and output["output"] == trace[3]["data"]["output"] == "done"
-    child_trace = await replay_stored_decisions(store, "default", "worker", child_id)
+    child_trace = await history(store, "worker", child_id)
     assert [e["kind"] for e in child_trace] == ["model", "terminal"]
     assert len(parent.recorded_requests) == 2 and len(child.recorded_requests) == 1
 
@@ -236,10 +256,9 @@ async def test_archive_failure_fences_delegation_until_worker_takeover(tmp_path,
     ])
 
     def worker(now, record_child=True):
-        model = RecordingProvider.persistent(child, store) if record_child else child
         return AlwaysOnWorker(
-            store=store, agent_id="review", provider=RecordingProvider.persistent(parent, store),
-            subagents=[define_agent(id="worker", model=model)], now_fn=lambda: now,
+            store=store, agent_id="review", provider=parent, archive=True,
+            subagents=[define_agent(id="worker", model=child, archive=record_child)], now_fn=lambda: now,
         )
 
     append = store.append_decision
@@ -259,7 +278,7 @@ async def test_archive_failure_fences_delegation_until_worker_takeover(tmp_path,
             await worker(301000, record_child=False).tick_once()
     result = (await worker(601000).tick_once())["outcome"]
     assert result["output"] == "reviewed"
-    trace = await replay_stored_decisions(store, "default", "review", result["run_id"])
+    trace = await history(store, "review", result["run_id"])
     assert [event["kind"] for event in trace] == [
         "model", "child_admitted", "child_settled", "tool_results", "model", "terminal",
     ]

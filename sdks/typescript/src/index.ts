@@ -2,6 +2,7 @@ export * from "./types.js";
 export * from "./events.js";
 export * from "./native.js";
 export * from "./providers.js";
+export { readArchive } from "./archive.js";
 export * from "./provider_error.js";
 export * from "./tools.js";
 export * from "./attachments.js";

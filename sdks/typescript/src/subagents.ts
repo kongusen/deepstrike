@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { archiveStore } from "./archive.js";
 import { childRunsPending } from "./attachments.js";
 import { DecisionArchiveError, driveRun } from "./driver.js";
 import type { RunEvent } from "./events.js";
@@ -40,8 +41,8 @@ export function hasDelegations(snapshot: unknown): boolean {
 }
 
 export interface SubagentCoordinatorOptions {
-  /** The parent run's opt-in decision log, independent of the child's provider. */
-  decisionStore?: AgentStore;
+  /** Archive the parent's child admissions and settlements in `store`; see `AgentSpec.archive`. */
+  archive?: boolean;
   agents: Array<AgentDefinition | AgentSpec>;
   parentRunId: string;
   parentAgentId: string;
@@ -286,8 +287,8 @@ export class SubagentCoordinator {
   private archiveFailure?: Error;
 
   private async archiveChild(record: ChildRunRecord, terminal?: {status: string; output?: string}) {
-    const store = this.opts.decisionStore;
-    if (!store) return;
+    if (!this.opts.archive) return;
+    const store = archiveStore(this.opts.store, this.parentAgentId);
     if (this.archiveFailure) throw this.archiveFailure;
     try {
       await store.appendDecision!({
@@ -398,7 +399,7 @@ export class SubagentCoordinator {
   /** No child row exists yet if the parent crashed just after checkpointing. */
   restoreParentContext(snapshot: unknown): void {
     const saved = snapshot as { config: RunConfig; turn: number; context: { turns: unknown[] }; settlement_state_turn?: string };
-    hostPlanSubagent({ op: "archive_check", metadata: saved?.config?.host_metadata, enabled: Boolean(this.opts.decisionStore) });
+    hostPlanSubagent({ op: "archive_check", metadata: saved?.config?.host_metadata, enabled: Boolean(this.opts.archive) });
     const pending = saved?.config?.host_metadata?.delegation_pending;
     if (Array.isArray(pending) && pending.length) {
       if (!this.opts.workerWaitMode) throw new Error("durable_child_waits_disabled");
@@ -720,10 +721,10 @@ export class SubagentCoordinator {
         throw new Error("child_contract_changed");
       }
       seen.add(child.run_id);
-      const saved = child.suspension?.snapshot ?? (!spec.model.decisionStore
+      const saved = child.suspension?.snapshot ?? (!spec.archive
         ? (await this.opts.store!.loadRunCheckpoint(this.tenantId, child.run_id))?.snapshot : undefined);
       if (saved) hostPlanSubagent({ op: "archive_check", metadata: (saved as ChildSnapshot).config?.host_metadata,
-        enabled: Boolean(spec.model.decisionStore) });
+        enabled: Boolean(spec.archive) });
       const descendants = await this.opts.store!.listChildRuns({
         tenant_id: this.tenantId, group_id: this.groupId, parent_run_id: child.run_id,
       });
@@ -845,7 +846,7 @@ export class SubagentCoordinator {
   private async recover(record: ChildRunRecord, child: StoredChild, replay = false): Promise<Record<string, unknown>> {
     const { request, suspension, resume } = child;
     record.tokenGrant = child.token_grant;
-    if (this.opts.decisionStore) await this.archiveChild(record);
+    if (this.opts.archive) await this.archiveChild(record);
     if (record.background && (replay || child.status === "running" || (suspension && this.delegation.onChildApproval))) {
       if (!this.noticeSlots.has(record)) this.reserveNotice(record, Number(request.batch ?? ++this.batch), Number(request.index ?? 0));
     }
@@ -860,7 +861,7 @@ export class SubagentCoordinator {
     if (child.status === "completed" || child.status === "failed" || child.status === "cancelled") {
       record.status = child.status;
       record.usage = output?.usage;
-      if (this.opts.decisionStore) await this.archiveChild(record, {status: child.status, output: output?.output});
+      if (this.opts.archive) await this.archiveChild(record, {status: child.status, output: output?.output});
       if (child.status === "completed") {
         record.output = output?.output ?? "";
         record.history = output?.history ?? [];
@@ -1069,7 +1070,7 @@ export class SubagentCoordinator {
           record.tokenGrant = slot.Admitted.token_grant ?? record.tokenGrant;
           remainingTokens = record.tokenGrant ?? remainingTokens;
         }
-        if (!recovered && this.opts.decisionStore) await this.archiveChild(record);
+        if (!recovered && this.opts.archive) await this.archiveChild(record);
         admitted = true;
       }
 
@@ -1108,7 +1109,7 @@ export class SubagentCoordinator {
       const saved = checkpoint?.snapshot ?? recovered?.suspension?.snapshot ?? resume?.snapshot;
       if ((context.can_spawn && spec.subagents?.length) || hasDelegations(saved)) {
         nestedCoordinator = new SubagentCoordinator({
-          decisionStore: spec.model.decisionStore,
+          archive: spec.archive,
           agents: context.can_spawn ? spec.subagents ?? [] : [],
           parentRunId: childRunId,
           parentAgentId: childId,
@@ -1170,6 +1171,7 @@ export class SubagentCoordinator {
         agentId: childId,
         runId: childRunId,
         provider: spec.model,
+        archive: spec.archive,
         tools: registry,
         store: this.opts.store,
         blobStore: this.opts.blobStore,
@@ -1429,7 +1431,7 @@ export class SubagentCoordinator {
       }
       this.opts.leaseSignal?.throwIfAborted();
       outcome = await this.completeChild(record, outcome, lastTurns);
-      if (this.opts.decisionStore && !outcome.reason?.startsWith("child_settlement_failed:")) {
+      if (this.opts.archive && !outcome.reason?.startsWith("child_settlement_failed:")) {
         await this.archiveChild(record, outcome);
       }
     } catch (err) {

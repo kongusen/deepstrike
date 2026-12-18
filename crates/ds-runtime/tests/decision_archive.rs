@@ -96,10 +96,17 @@ fn native_archive_checks_the_head_and_links_before_replay() {
     assert_eq!(trace["terminal"], true);
     read["head"]["state"]["terminal"] = json!(false);
     assert!(plan_json(&read.to_string()).is_err());
-    let mut replay = json!({"op":"decision_replay","tenant_id":"default","agent_id":"review","run_id":"trace","trace":trace});
-    let verified = plan(replay.clone());
-    assert_eq!(verified[0], events[0]);
-    assert_eq!(verified[2], events[2]);
+    let mut replay = json!({"op":"archive_read","tenant_id":"default","agent_id":"review","run_id":"trace","trace":trace});
+    let archive = plan(replay.clone());
+    assert_eq!(archive["complete"], true);
+    assert_eq!(archive["digest"], trace["digest"]);
+    let verified = archive["events"].as_array().unwrap();
+    for (i, e) in events.iter().enumerate() {
+        assert_eq!(verified[i]["seq"], i + 1);
+        assert_eq!(verified[i]["kind"], e["kind"]);
+    }
+    assert_eq!(verified[0]["data"], events[0]["data"]);
+    assert_eq!(verified[2]["data"], events[2]["data"]);
     assert_eq!(verified[3]["data"]["usage"]["elapsed_ms"], 0);
     replay["trace"]["events"][1]["event"]["data"]["results"][0]["content"] = json!("changed");
     assert!(plan_json(&replay.to_string()).is_err());
@@ -199,10 +206,12 @@ impl LongRun {
         let trace = plan(
             json!({"op":"decision_read","tenant_id":"default","agent_id":"review","run_id":"trace","head":self.head,"rows":self.rows}),
         );
-        plan(json!({"op":"decision_replay","tenant_id":"default","agent_id":"review","run_id":"trace","trace":trace}))
+        plan(json!({"op":"archive_read","tenant_id":"default","agent_id":"review","run_id":"trace","trace":trace}))["events"]
             .as_array()
             .unwrap()
-            .clone()
+            .iter()
+            .map(|e| event(e["kind"].as_str().unwrap(), e["data"].clone()))
+            .collect()
     }
 }
 

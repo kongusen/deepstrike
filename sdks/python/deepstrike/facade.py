@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable
 
 from .attachments import child_runs_pending, offload_payload_attachments
-from .driver import DriveRunContext, check_archive, drive_run
+from .driver import DriveRunContext, archive_store, check_archive, drive_run
 from .native import (
     AgentStore,
     BlobStore,
@@ -57,6 +57,7 @@ class AgentSpec:
         id: str | None = None,
         description: str | None = None,
         model: LLMProvider,
+        archive: bool = False,
         system_prompt: str = "You are a helpful assistant.",
         directives: list[str] | None = None,
         tools: list[ToolDef] | None = None,
@@ -84,6 +85,11 @@ class AgentSpec:
         self.id = id or "default-agent"
         self.description = description
         self.model = model
+        #: Keep every run's decision history (model requests and replies, approvals, tool
+        #: results, children, terminal state) in the run's store. It can hold private prompts
+        #: and outputs. Read it with ``read_archive``. A sub-agent is archived only if its own
+        #: spec says so.
+        self.archive = archive
         self.system_prompt = system_prompt
         self.directives = list(directives or [])
         self.tools = list(tools or [])
@@ -184,6 +190,7 @@ def _run_context(
         agent_id=agent.id,
         run_id=run_id,
         provider=agent.model,
+        archive=agent.archive,
         tools=registry if registry is not None else agent.registry,
         store=store,
         blob_store=blob_store,
@@ -224,7 +231,7 @@ def _attach_subagents(
         depth=int((base_ctx.lineage or {}).get("depth", 0)),
         tainted=base_ctx.tainted,
         store=base_ctx.store,
-        decision_store=getattr(base_ctx.provider, "decision_store", None),
+        archive=base_ctx.archive,
         blob_store=base_ctx.blob_store,
         on_event=base_ctx.on_event,
         parent_cancel_event=base_ctx.cancel_event,
@@ -270,7 +277,7 @@ async def _drive_parent(
     outcome = None
     try:
         if coordinator is not None:
-            check_archive(ctx.provider, mode.get("snapshot"))
+            check_archive(archive_store(ctx.archive, ctx.store, ctx.agent_id), mode.get("snapshot"))
             await coordinator.restore_children(mode.get("snapshot"))
         outcome = await drive_run(ctx, **mode)
         return outcome

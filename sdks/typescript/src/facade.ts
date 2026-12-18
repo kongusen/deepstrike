@@ -54,6 +54,12 @@ export interface AgentSpec {
   /** Concise description shown to parent agents when used as a delegated sub-agent or peer. */
   description?: string;
   model: LLMProvider;
+  /**
+   * Keep every run's decision history (model requests and replies, approvals, tool results,
+   * children, terminal state) in the run's store. It can hold private prompts and outputs.
+   * Read it with `readArchive`. A sub-agent is archived only if its own spec says so.
+   */
+  archive?: boolean;
   systemPrompt?: string;
   directives?: string[];
   tools?: ToolDef[];
@@ -172,6 +178,7 @@ function runContext(
     agentId: id,
     runId,
     provider: spec.model,
+    archive: spec.archive,
     tools: registry,
     store: opts?.store,
     blobStore: opts?.blobStore,
@@ -253,7 +260,7 @@ function coordinatedContext(
 
   if (spec.subagents?.length || hasDelegations(snapshot)) {
     coordinator = new SubagentCoordinator({
-      decisionStore: spec.model.decisionStore,
+      archive: spec.archive,
       agents: spec.subagents ?? [],
       persistByDefault: true,
       parentRunId: runId,
@@ -606,6 +613,7 @@ export class AgentRuntime {
       store: this.store,
       blobStore: this.blobStore,
       provider: spec.model,
+      archive: spec.archive,
       systemPrompt: spec.systemPrompt,
       directives: spec.directives,
       tools: spec.tools,
