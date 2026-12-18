@@ -340,8 +340,8 @@ pub struct DriveRunContext {
     pub blob_store: Option<Arc<dyn BlobStore>>,
     pub risk_classifier: Option<Arc<dyn RiskClassifier>>,
     pub risk_classifier_timeout: Duration,
-    pub default_tool_timeout_ms: Option<u64>,
-    pub max_run_wall_ms: Option<u64>,
+    pub default_tool_timeout: Option<Duration>,
+    pub max_run_wall: Option<Duration>,
     pub on_event: Option<EventCallback>,
     pub poll_control: Option<ControlPoller>,
     pub on_memory_proposal: Option<MemoryProposalFn>,
@@ -382,8 +382,8 @@ impl DriveRunContext {
             blob_store: None,
             risk_classifier: None,
             risk_classifier_timeout: Duration::from_secs(5),
-            default_tool_timeout_ms: None,
-            max_run_wall_ms: None,
+            default_tool_timeout: None,
+            max_run_wall: None,
             on_event: None,
             poll_control: None,
             on_memory_proposal: None,
@@ -610,8 +610,15 @@ pub(crate) async fn drive_run_with_cleanup(
         live_tainted.store(true, Ordering::SeqCst);
     }
     let wall_deadline = ctx
-        .max_run_wall_ms
-        .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms.max(1)));
+        .max_run_wall
+        .map(|timeout| {
+            tokio::time::Instant::now()
+                .checked_add(timeout.max(Duration::from_millis(1)))
+                .ok_or_else(|| {
+                    SdkError::Other("max_run_wall exceeds the supported clock range".into())
+                })
+        })
+        .transpose()?;
 
     let mut taint_sync = KernelTaintSync {
         sent: false,
@@ -1747,13 +1754,15 @@ async fn execute_authorized_call(
         tainted: live_tainted.load(Ordering::SeqCst),
         taint: Some(live_tainted.clone()),
     };
-    let timeout_ms = def.timeout_ms.or(ctx.default_tool_timeout_ms);
+    let timeout = def.timeout.or(ctx.default_tool_timeout);
     let exec_fut = (def.exec)(call.arguments, exec_ctx);
-    let timed_res = match timeout_ms {
-        Some(ms) => match tokio::time::timeout(Duration::from_millis(ms.max(1)), exec_fut).await {
-            Ok(inner) => Ok(inner),
-            Err(_) => Err(ms),
-        },
+    let timed_res = match timeout {
+        Some(limit) => {
+            let limit = limit.max(Duration::from_millis(1));
+            tokio::time::timeout(limit, exec_fut)
+                .await
+                .map_err(|_| limit.as_millis())
+        }
         None => Ok(exec_fut.await),
     };
 

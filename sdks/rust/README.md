@@ -41,6 +41,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Time limits
+
+Use `std::time::Duration` for host timeouts, worker leases and child waits. For example,
+`spec.with_default_tool_timeout(Duration::from_secs(5)).with_max_run_wall(Duration::from_secs(30))`
+sets the per-tool default and the wall-clock limit for one run. Individual tools can override
+the default with `tool.with_timeout(duration)`. Wire timestamps, kernel budgets and tool JSON
+fields ending in `_ms` still use milliseconds.
+
 ## Streaming a run
 
 ```rust

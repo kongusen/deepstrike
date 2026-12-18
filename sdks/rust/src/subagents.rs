@@ -70,7 +70,7 @@ pub struct DelegationPolicy {
     pub shared_memory_agent_id: Option<String>,
     pub on_child_approval: Option<ChildApprovalFn>,
     /// Upper bound per automatic approval. Defaults to the runtime policy.
-    pub approval_timeout_ms: Option<u64>,
+    pub approval_timeout: Option<Duration>,
     /// Persist delegations for retry and recovery. Defaults on for Store-backed
     /// agent hosts. Standalone coordinators opt in and call `restore_children`.
     pub durable_child_runs: Option<bool>,
@@ -93,7 +93,7 @@ impl Default for DelegationPolicy {
             allow_background: true,
             shared_memory_agent_id: None,
             on_child_approval: None,
-            approval_timeout_ms: None,
+            approval_timeout: None,
             durable_child_runs: None,
             durable_child_waits: false,
         }
@@ -2303,8 +2303,8 @@ impl SubagentCoordinator {
                     risk_classifier: spec.risk_classifier.clone(),
                     risk_classifier_timeout: spec.risk_classifier_timeout,
                     taint_guard: spec.taint_guard,
-                    default_tool_timeout_ms: spec.default_tool_timeout_ms,
-                    max_run_wall_ms: spec.max_run_wall_ms,
+                    default_tool_timeout: spec.default_tool_timeout,
+                    max_run_wall: spec.max_run_wall,
                     on_event,
                     poll_control,
                     on_memory_proposal,
@@ -2381,9 +2381,8 @@ impl SubagentCoordinator {
                             suspension_id: spec.suspension_id.0.clone(),
                             requests: requests.clone(),
                         };
-                        let timeout = Duration::from_millis(
-                            self.delegation.approval_timeout_ms.unwrap_or(sa::DEFAULT_APPROVAL_TIMEOUT_MS)
-                        );
+                        let timeout = self.delegation.approval_timeout
+                            .unwrap_or(Duration::from_millis(sa::DEFAULT_APPROVAL_TIMEOUT_MS));
                         if timeout.is_zero() {
                             return Err(SdkError::Other("child_approval_timeout".into()));
                         }
@@ -2936,9 +2935,9 @@ impl SubagentCoordinator {
             .map_err(|err| SdkError::Other(err.to_string()))
     }
 
-    pub async fn wait_children(&self, run_ids: &[String], timeout_ms: Option<u64>) -> Value {
+    pub async fn wait_children(&self, run_ids: &[String], timeout: Option<Duration>) -> Value {
         let mut results = serde_json::Map::new();
-        let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+        let deadline = timeout.and_then(|duration| Instant::now().checked_add(duration));
         // Capture every drive before the first await, including siblings we
         // will not observe until after another child has finished.
         let mut drives = Vec::new();
@@ -3187,7 +3186,9 @@ fn create_dispatch_tools(coordinator: Arc<SubagentCoordinator>) -> Vec<ToolDef> 
                     })
                     .unwrap_or_default();
                 let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64());
-                let waited = coord.wait_children(&ids, timeout_ms).await;
+                let waited = coord
+                    .wait_children(&ids, timeout_ms.map(Duration::from_millis))
+                    .await;
                 Ok(sa::ordered_results(&ids, &waited["results"]))
             }
         },

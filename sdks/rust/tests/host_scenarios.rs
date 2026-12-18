@@ -401,7 +401,7 @@ async fn rust_sdk_passes_cross_language_host_scenarios() {
                         Ok("done".into())
                     },
                 )
-                .with_timeout(timeout_ms);
+                .with_timeout(Duration::from_millis(timeout_ms));
 
                 let provider = Arc::new(ReplayProvider::new(vec![
                     ReplayTurn::Static(ProviderTurnResult {

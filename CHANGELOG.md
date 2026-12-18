@@ -31,6 +31,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Rust host durations (breaking).** Use `Duration` for `default_tool_timeout`, `max_run_wall`,
+  `ToolDef.timeout`, `lease_duration`, `approval_timeout` and `wait_children`. Remove the `_ms`
+  suffix from the two agent builder methods and pass `Duration::from_millis(n)` for legacy inputs.
+  Stored timestamps, wire fields and kernel budgets retain their units.
 - **TypeScript outbox (breaking).** Move `outbox.deliver` to the agent's top-level `deliver`.
   The `outbox` field now accepts policy settings only.
 - **SDK entry points (breaking).** Import low-level workers, kernel drivers, effect reconciliation,

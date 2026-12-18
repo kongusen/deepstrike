@@ -96,6 +96,41 @@ fn deferred_spec(provider: Arc<ReplayProvider>) -> AgentSpec {
 }
 
 #[tokio::test]
+async fn duration_limits_apply_to_tool_calls_and_the_whole_run() {
+    let slow = ds_sdk::ToolBuilder::new("slow", "Wait indefinitely")
+        .execute(|_, _| std::future::pending());
+    let model = Arc::new(ReplayProvider::from_results([
+        call_turn("a", "slow", json!({})),
+        text_turn("handled"),
+        call_turn("b", "slow", json!({})),
+    ]));
+    let spec = AgentSpec::new("timer", model.clone())
+        .with_tools([slow])
+        .with_default_tool_timeout(Duration::from_millis(5))
+        .with_max_run_wall(Duration::from_secs(2));
+    let outcome = spec.run("First").await.unwrap();
+    assert!(matches!(outcome, RunOutcome::Completed { .. }));
+    assert!(model.recorded_requests()[1].turns.iter().any(|turn| {
+        matches!(turn, TurnMessage::Tool { content, is_error: true, .. } if content.contains("timed out after 5ms"))
+    }));
+    let outcome = run_agent(
+        &spec,
+        "Second",
+        RunAgentOptions {
+            default_tool_timeout: Some(Duration::from_secs(2)),
+            max_run_wall: Some(Duration::from_millis(20)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(outcome, RunOutcome::Cancelled { .. }),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
 async fn history_is_sent_before_the_goal() {
     let provider = Arc::new(ReplayProvider::from_results([text_turn(
         "And doubled, 84.",

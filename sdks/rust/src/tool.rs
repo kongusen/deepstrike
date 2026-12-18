@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ds_kernel::{Attachment, ExternalHandle, ToolErrorKind, ToolResultEnvelope, ToolSchema};
 use ds_runtime::{
@@ -126,7 +126,7 @@ pub struct ToolDef {
     pub trust_tier: TrustTier,
     pub side_effect: SideEffect,
     pub business_key: Option<BusinessKey>,
-    pub timeout_ms: Option<u64>,
+    pub timeout: Option<Duration>,
     /// Reads secrets or other sensitive data; the taint guard gates it in tainted runs.
     pub sensitive: bool,
     /// Exempt from the taint guard: the tool carries taint forward or only reaches the owner.
@@ -154,8 +154,8 @@ impl ToolDef {
         self
     }
 
-    pub fn with_timeout(mut self, timeout_ms: u64) -> Self {
-        self.timeout_ms = Some(timeout_ms);
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
         self
     }
 
@@ -244,7 +244,7 @@ where
         trust_tier,
         side_effect,
         business_key: None,
-        timeout_ms: None,
+        timeout: None,
         sensitive: false,
         taint_guard_exempt: false,
         exec: Arc::new(move |args, ctx| Box::pin(func(args, ctx))),
