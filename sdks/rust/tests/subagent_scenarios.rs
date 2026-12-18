@@ -275,7 +275,7 @@ async fn run_scenario(fixture: &Value, sc: &Value, store_kind: &str) -> Result<(
             &serde_json::from_value(fixture["parent_request"].clone()).unwrap(),
         );
     }
-    let group = |coord: &SubagentCoordinator| {
+    let group = |coord: &SubagentCoordinator, fields: &[&str]| {
         let g = store
             .as_ref()
             .unwrap()
@@ -284,11 +284,18 @@ async fn run_scenario(fixture: &Value, sc: &Value, store_kind: &str) -> Result<(
             .unwrap();
         let g = serde_json::to_value(g).unwrap();
         Value::Object(
-            GROUP_FIELDS
+            fields
                 .iter()
                 .map(|k| (k.to_string(), number(&g[*k])))
                 .collect(),
         )
+    };
+    let fields_of = |v: &Value| -> Vec<String> {
+        match v {
+            Value::Array(a) => a.iter().map(|f| f.as_str().unwrap().to_string()).collect(),
+            Value::Object(o) => o.keys().cloned().collect(),
+            _ => GROUP_FIELDS.iter().map(|f| f.to_string()).collect(),
+        }
     };
     let mut ids = Ids::new();
     let mut rounds = Rounds::new();
@@ -351,8 +358,21 @@ async fn run_scenario(fixture: &Value, sc: &Value, store_kind: &str) -> Result<(
                 Some(e) => json!([r["status"], e]),
                 None => json!([r["status"], r["cancelled"] == true]),
             }
-        } else if step.get("group").is_some() {
-            json!(["group", group(&coord)])
+        } else if let Some(fields) = step.get("group") {
+            let fields = fields_of(fields);
+            let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
+            json!(["group", group(&coord, &fields)])
+        } else if let Some(reason) = step["cancel_group"].as_str() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            store
+                .as_ref()
+                .unwrap()
+                .cancel_run_group("default", &coord.group_id, reason, now)
+                .unwrap();
+            json!(["group_cancelled", reason])
         } else if step.get("notices").is_some() {
             let texts: Vec<String> = coord
                 .drain_notices()
@@ -433,8 +453,10 @@ async fn run_scenario(fixture: &Value, sc: &Value, store_kind: &str) -> Result<(
                 .collect(),
         );
     }
-    if expect.get("group").is_some() {
-        actual["group"] = group(&coord);
+    if let Some(want) = expect.get("group") {
+        let fields = fields_of(want);
+        let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
+        actual["group"] = group(&coord, &fields);
     }
     if &actual == expect {
         return Ok(());

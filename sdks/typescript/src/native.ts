@@ -458,6 +458,7 @@ interface SubagentInputs {
     durable?: boolean; resume?: unknown;
   };
   notice: { run_id: string; agent_id: string; status: RunOutcome["status"]; detail: string };
+  admission_rejection: { message: string };
   admission: {
     depth: number; max_depth?: number; started: number; max_total_runs?: number;
     background: boolean; allow_background?: boolean;
@@ -544,6 +545,7 @@ export interface SubagentPlans {
   transition: { phase: ChildPhase; error: string | null; cancelled: boolean };
   authority: ChildRunAuthority;
   notice: { text: string };
+  admission_rejection: { rejection: { error: string; refund_started: boolean; notify: boolean } | null };
   admission: { started: number; error: string | null };
   budget: { budget: SubagentBudget; max_tokens: number | null; error: string | null };
   settlement: {
