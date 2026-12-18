@@ -297,10 +297,9 @@ class Change {
       [...ids(this.ref), id]);
     return row && JSON.parse(row.body);
   }
-  async requireUnsettled(lease: GoalLease) {
-    // An older host may have committed a meter receipt without setting the checkpoint flag.
-    if (this.head.settled || (this.head.projection.usage && await this.receipt(meterReceipt(lease))))
-      throw new Error("usage_conflict");
+  /** A stretch already metered cannot also report usage with its verdict or parked run. */
+  requireUnsettled() {
+    if (this.head.settled) throw new Error("usage_conflict");
   }
   async commit() {
     const h = this.head;
@@ -472,7 +471,7 @@ export class GoalStore {
       const running = c.head.lease!;
       // Legacy parked usage is settled on resume or drop, never again as a late report.
       const carrying = !!parked.usage && !parked.metered;
-      if (carrying) await c.requireUnsettled(running);
+      if (carrying) c.requireUnsettled();
       c.endStretch(!carrying);
       c.head.lease = { ...running, generation: randomUUID(), parked };
       Object.assign(c.entry, { kind: "parked", host: grant.host, run: parked });
@@ -584,23 +583,19 @@ export class GoalStore {
       if (h.frozen) throw new Error("goal_moved");
       const hash = digest(key);
       const meteredBy = meterIdentity(lease, hash);
+      // A repeat needs no live grant: a withdrawn host may retry its own settlement.
       const entry = await c.receipt(receipt);
-      const repeat = (entry: Entry) => {
-        if (entry.host !== host || (entry.meteredBy !== undefined && entry.meteredBy !== meteredBy))
-          throw new Error("unauthorized");
+      if (entry) {
+        if (entry.host !== host || entry.meteredBy !== meteredBy) throw new Error("unauthorized");
         const action = entry.events[0]?.action;
         if (action?.type !== "metered" || !isDeepStrictEqual(action.usage, usage)) throw new Error("usage_conflict");
         return false;
-      };
-      if (entry?.meteredBy) return repeat(entry);
+      }
 
       const granted = h.grants.some(g => g.digest === hash && g.host === host);
       const running = granted && h.lease && !h.lease.parked && meterIdentity(h.lease, hash) === meteredBy;
-      // Pre-upgrade retired objects lack the generation and cannot authorize a first report.
       const retired = h.retired?.indexOf(meteredBy) ?? -1;
       if (!running && retired < 0) throw new Error(granted ? "invalid_meter" : "unauthorized");
-      // Old receipts have no caller binding. Only honor them with independent lease proof.
-      if (entry) return repeat(entry);
       if (running) {
         h.settled = true;
         const total = { ...usage };
@@ -646,7 +641,7 @@ export class GoalStore {
       const admitted = await inspect(c, hash);
       if (!admitted) return false;
       const { grant, receipt } = admitted;
-      if (usage !== undefined) await c.requireUnsettled(lease);
+      if (usage !== undefined) c.requireUnsettled();
       c.emit({ type: "checked", criterion: lease.criterion, charge: lease.charge, verdict, sha256: hash, usage });
       c.endStretch(usage === undefined);
       Object.assign(c.entry, { kind: "checked", host: grant.host, evidence: hash, receipt, blob });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -467,33 +467,6 @@ for (const kind of kinds) {
     assert.equal(await store.meter(ref, key, last, spent), true);
     const { ledger } = await store.audit(ref, owner);
     assert.equal(replayGoal(ledger).usage.tokens, 400);
-  });
-
-  test(kind + " / a metering receipt still prevents double settlement after upgrading an old checkpoint", async t => {
-    const { store, location, pool } = await database(t, kind, () => begin);
-    const owner = goalKey();
-    await store.create(ref.tenantId, spec, owner);
-    const key = await store.grant(ref, owner, 1, "A", spec.criteria);
-    const lease = await store.claim(ref, key, 1, "structure", 100);
-    const spent = { tokens: 100, toolCalls: 0, durationMs: 1, costMicros: 0 };
-    await store.meter(ref, key, lease, spent);
-    // The first metering implementation wrote the receipt without these checkpoint fields.
-    const db = pool ? null : new DatabaseSync(location);
-    try {
-      const sql = "SELECT body FROM ds_goal_heads_v1";
-      const row = db ? db.prepare(sql).get() : (await pool.query(sql)).rows[0];
-      const head = JSON.parse(row.body);
-      delete head.settled;
-      delete head.runUsage;
-      const body = JSON.stringify(head);
-      const hash = createHash("sha256").update(JSON.stringify([ref.tenantId, ref.goalId, body])).digest("hex");
-      if (db) db.prepare("UPDATE ds_goal_heads_v1 SET body=?,hash=?").run(body, hash);
-      else await pool.query("UPDATE ds_goal_heads_v1 SET body=$1,hash=$2", [body, hash]);
-    } finally { db?.close(); }
-    await assert.rejects(store.complete(ref, key, lease, "fail", proof, spent), /usage_conflict/);
-    await assert.rejects(store.park(ref, key, lease, { runId: "r", suspensionId: "s", usage: spent }), /usage_conflict/);
-    await store.complete(ref, key, lease, "fail", proof);
-    assert.deepEqual(replayGoal((await store.audit(ref, owner)).ledger).usage, spent);
   });
 
   test(kind + " / only late first reports expire from the bounded settlement window", async t => {
