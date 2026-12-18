@@ -5,6 +5,7 @@ The format and projections are described in sdks/typescript/tests/subagent_scena
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import re
@@ -48,19 +49,30 @@ def _delegation(limits: dict[str, Any] | None, cost: Any) -> dict[str, Any]:
     return d
 
 
-def _make_tool(spec: dict[str, Any], log: list[list[Any]]):
+class _Gate:
+    """One event reports that the tool started, the other lets it return."""
+
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+        self.released = asyncio.Event()
+
+
+def _make_tool(spec: dict[str, Any], log: list[list[Any]], gates: dict[str, _Gate]):
     @tool(
         spec["name"], spec["name"],
         trust_tier=spec.get("trust", "host_trusted"), side_effect=spec.get("side_effect", "read_only"),
     )
     async def run(_args: dict[str, Any], ctx: dict[str, Any]) -> str:
         log.append([spec["name"], bool(ctx.get("tainted"))])
+        if "gate" in spec:
+            gates[spec["gate"]].entered.set()
+            await gates[spec["gate"]].released.wait()
         return spec["result"]
 
     return run
 
 
-def _build_agents(sc: dict[str, Any], log: list[list[Any]]):
+def _build_agents(sc: dict[str, Any], log: list[list[Any]], gates: dict[str, _Gate]):
     models: dict[str, ReplayProvider] = {}
     agents = []
     for a in sc["agents"]:
@@ -73,7 +85,7 @@ def _build_agents(sc: dict[str, Any], log: list[list[Any]]):
         if a.get("defer"):
             extra["governance"] = {"default_action": "defer"}
         agents.append(define_agent(
-            id=a["id"], model=models[a["id"]], tools=[_make_tool(t, log) for t in a.get("tools", [])], **extra,
+            id=a["id"], model=models[a["id"]], tools=[_make_tool(t, log, gates) for t in a.get("tools", [])], **extra,
         ))
     return agents, models
 
@@ -108,7 +120,8 @@ def _project_request(r: dict[str, Any]) -> dict[str, Any]:
 async def test_shared_subagent_scenario(sc: dict[str, Any], store_kind: str) -> None:
     store = SqliteAgentStore.open_in_memory() if store_kind == "sqlite" else None
     log: list[list[Any]] = []
-    agents, models = _build_agents(sc, log)
+    gates = {t["gate"]: _Gate() for a in sc["agents"] for t in a.get("tools", []) if "gate" in t}
+    agents, models = _build_agents(sc, log, gates)
 
     def open_coordinator(over: dict[str, Any]) -> SubagentCoordinator:
         return SubagentCoordinator(
@@ -162,7 +175,7 @@ async def test_shared_subagent_scenario(sc: dict[str, Any], store_kind: str) -> 
                 )))
             elif "cancel" in step:
                 r = coord.cancel_child(ids[step["cancel"]])
-                steps.append([r["status"], r.get("error")])
+                steps.append([r["status"], r["error"]] if r.get("error") else [r["status"], bool(r.get("cancelled"))])
             elif "group" in step:
                 steps.append(["group", await group()])
             elif "notices" in step:
@@ -173,6 +186,12 @@ async def test_shared_subagent_scenario(sc: dict[str, Any], store_kind: str) -> 
                 steps.append(["notices", texts])
             elif "tool_log" in step:
                 steps.append(["tool_log", copy.deepcopy(log)])
+            elif "until" in step:
+                await gates[step["until"]].entered.wait()
+                steps.append(["entered", step["until"]])
+            elif "release" in step:
+                gates[step["release"]].released.set()
+                steps.append(["released", step["release"]])
             elif "reopen" in step:
                 coord = open_coordinator(step["reopen"])
                 steps.append(["reopened", None])

@@ -25,6 +25,23 @@ const GROUP_FIELDS: [&str; 4] = [
 
 type ToolLog = Arc<Mutex<Vec<Value>>>;
 
+/// One semaphore reports that the tool started, the other lets it return.
+struct Gate {
+    entered: tokio::sync::Semaphore,
+    released: tokio::sync::Semaphore,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self {
+            entered: tokio::sync::Semaphore::new(0),
+            released: tokio::sync::Semaphore::new(0),
+        }
+    }
+}
+
+type Gates = HashMap<String, Arc<Gate>>;
+
 fn reply(r: &Value) -> ProviderTurnResult {
     let tokens = r["tokens"].as_u64().unwrap();
     let calls = match r["call"].as_str() {
@@ -66,6 +83,7 @@ fn delegation(limits: &Value, cost: &Value) -> DelegationPolicy {
 fn build_agents(
     sc: &Value,
     log: &ToolLog,
+    gates: &Gates,
 ) -> (Vec<AgentSpec>, HashMap<String, Arc<ReplayProvider>>) {
     let mut models = HashMap::new();
     let mut agents = Vec::new();
@@ -80,6 +98,7 @@ fn build_agents(
             let result = t["result"].as_str().unwrap().to_string();
             let log = log.clone();
             let logged = name.clone();
+            let gate = t["gate"].as_str().map(|g| gates[g].clone());
             fn_tool(
                 name.clone(),
                 name,
@@ -91,7 +110,14 @@ fn build_agents(
                 move |_args, ctx| {
                     log.lock().unwrap().push(json!([logged, ctx.tainted]));
                     let result = result.clone();
-                    async move { Ok(result) }
+                    let gate = gate.clone();
+                    async move {
+                        if let Some(gate) = gate {
+                            gate.entered.add_permits(1);
+                            gate.released.acquire().await.unwrap().forget();
+                        }
+                        Ok(result)
+                    }
                 },
             )
         });
@@ -229,7 +255,15 @@ async fn run_scenario(fixture: &Value, sc: &Value, store_kind: &str) -> Result<(
     let store: Option<Arc<dyn AgentStore>> = (store_kind == "sqlite")
         .then(|| Arc::new(SqliteAgentStore::open_in_memory().unwrap()) as _);
     let log: ToolLog = Arc::default();
-    let (agents, models) = build_agents(sc, &log);
+    let gates: Gates = sc["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|a| a["tools"].as_array().into_iter().flatten())
+        .filter_map(|t| t["gate"].as_str())
+        .map(|g| (g.to_string(), Arc::new(Gate::default())))
+        .collect();
+    let (agents, models) = build_agents(sc, &log, &gates);
     let open = |over: &Value| {
         let tainted = over["tainted"].as_bool().unwrap_or(sc["tainted"] == true);
         let limits = over.get("delegation").unwrap_or(&sc["delegation"]);
@@ -313,7 +347,10 @@ async fn run_scenario(fixture: &Value, sc: &Value, store_kind: &str) -> Result<(
             }
         } else if let Some(alias) = step["cancel"].as_str() {
             let r = coord.cancel_child(&ids[alias].clone());
-            json!([r["status"], r.get("error").cloned().unwrap_or(Value::Null)])
+            match r.get("error").filter(|e| !e.is_null()) {
+                Some(e) => json!([r["status"], e]),
+                None => json!([r["status"], r["cancelled"] == true]),
+            }
         } else if step.get("group").is_some() {
             json!(["group", group(&coord)])
         } else if step.get("notices").is_some() {
@@ -337,6 +374,12 @@ async fn run_scenario(fixture: &Value, sc: &Value, store_kind: &str) -> Result<(
             json!(["notices", texts])
         } else if step.get("tool_log").is_some() {
             json!(["tool_log", log.lock().unwrap().clone()])
+        } else if let Some(g) = step["until"].as_str() {
+            gates[g].entered.acquire().await.unwrap().forget();
+            json!(["entered", g])
+        } else if let Some(g) = step["release"].as_str() {
+            gates[g].released.add_permits(1);
+            json!(["released", g])
         } else if let Some(over) = step.get("reopen") {
             coord = open(over);
             json!(["reopened", null])
