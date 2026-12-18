@@ -344,7 +344,8 @@ async def run_agent(
 ) -> RunOutcome:
     """Execute a bounded single run.
 
-    Pass a completed result to ``continue_from`` to retain visible messages and taint.
+    Pass a completed result to ``continue_from`` to retain visible messages and taint. Turns that
+    context compaction already removed are not carried over; keep them yourself and pass ``history``.
     Alternatively, supply ``history`` with explicit turns, oldest first. A ``tool``
     message must answer a tool call of the assistant message before it. ``attachments`` are the
     goal's attachments, such as images the user sent with it (see :func:`attachment`).

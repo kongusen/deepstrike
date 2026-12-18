@@ -73,6 +73,9 @@ pub enum SdkError {
     #[error("snapshot belongs to another run")]
     SnapshotRunMismatch,
 
+    #[error("not_an_approval: expected an approval suspension, got '{0}'")]
+    NotAnApproval(String),
+
     #[error("{0}")]
     Other(String),
 }
@@ -108,6 +111,7 @@ impl SdkError {
             Self::InvalidRecovery => "invalid_recovery",
             Self::InvalidArchiveLimit => "invalid_archive_limit",
             Self::SnapshotRunMismatch => "snapshot_run_mismatch",
+            Self::NotAnApproval(_) => "not_an_approval",
             Self::Other(_) => "sdk_error",
         }
     }

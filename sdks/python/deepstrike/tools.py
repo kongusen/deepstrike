@@ -7,6 +7,7 @@ import types
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Union, get_args, get_origin, get_type_hints, overload
 
+from .errors import InvalidInput
 from .native import AgentStore, BlobStore, host_plan_delivery, host_plan_subagent, now_ms
 from .types import ToolContext
 
@@ -127,6 +128,20 @@ def _inferred_parameters(fn: Callable[..., Any], sig: inspect.Signature):
     return {"type": "object", "properties": properties, "required": required, "additionalProperties": False}, validate
 
 
+def _takes_args_dict(fn: Callable[..., Any], sig: inspect.Signature) -> bool:
+    """The explicit API passes one ``args`` dictionary, plus an optional ``ctx``."""
+    params = [p for k, p in sig.parameters.items() if k != "ctx"]
+    if len(params) != 1:
+        return False
+    annotation = get_type_hints(fn).get(params[0].name, inspect.Parameter.empty)
+    return (
+        params[0].name == "args"
+        or annotation is inspect.Parameter.empty
+        or annotation is dict
+        or get_origin(annotation) is dict
+    )
+
+
 @overload
 def tool(name: Callable[..., Any]) -> ToolDef: ...
 
@@ -156,13 +171,14 @@ def tool(
     taint_guard_exempt: bool = False,
     business_key: Callable[[dict[str, Any]], str] | None = None,
 ) -> ToolDef | Callable[[Callable[..., Any]], ToolDef]:
-    """Use @tool on typed parameters, or @tool(name, description) for the explicit args-dict API."""
+    """Typed parameters define the schema, with or without a name. Pass ``parameters`` or take a
+    single ``args`` dictionary for the explicit API."""
     if business_key is not None and side_effect != "write_irreversible":
         raise ValueError(f"business_key_requires_write_irreversible: {name}")
 
     def decorator(fn: Callable[..., Any]) -> ToolDef:
         sig = inspect.signature(fn)
-        inferred = not isinstance(name, str) and parameters is None
+        inferred = parameters is None and not _takes_args_dict(fn, sig)
         if inferred:
             schema, validate = _inferred_parameters(fn, sig)
         else:
@@ -378,7 +394,9 @@ def approval_resolution(
     """Build the resolution for an approval suspension, for :func:`resume_agent`."""
     kind = (suspension_kind or {}).get("kind")
     if kind != "approval":
-        raise ValueError(f"Expected an approval suspension, got '{kind or 'none'}'")
+        raise InvalidInput(
+            f"not_an_approval: expected an approval suspension, got '{kind or 'none'}'", code="not_an_approval"
+        )
     return {
         "kind": "approval",
         "decisions": build_approval_decisions(

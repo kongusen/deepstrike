@@ -316,3 +316,28 @@ async def test_close_contexts_and_structured_host_errors(tmp_path):
     with pytest.raises(DeepStrikeError) as error:
         await define_agent(model=ReplayProvider([]), archive=True).run("read")
     assert error.value.code == "decision_store_required"
+
+
+async def test_named_typed_tool_infers_and_args_dict_tools_stay_explicit():
+    from deepstrike import approval_resolution
+    from deepstrike.errors import InvalidInput
+
+    @tool("lookup_order", "Find an order.")
+    async def lookup(order_id: str, *, ctx):
+        return order_id
+
+    assert lookup.schema["name"] == "lookup_order"
+    assert lookup.schema["parameters"]["required"] == ["order_id"]
+    assert await lookup.fn({"order_id": "o1"}, {}) == "o1"
+
+    @tool("echo", "Echo.")
+    async def echo(args: dict[str, Any]):
+        return args
+
+    assert echo.schema["parameters"] == {"type": "object", "properties": {}}
+    assert await echo.fn({"any": 1}, {}) == {"any": 1}
+
+    with pytest.raises(InvalidInput) as error:
+        approval_resolution({"kind": "external_tool"}, approved=True, responder="alice")
+    assert error.value.code == "not_an_approval"
+    assert isinstance(error.value, ValueError)

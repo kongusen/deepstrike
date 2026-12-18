@@ -1,3 +1,4 @@
+import { DeepStrikeError } from "./error.js";
 import { hostPlanDelivery, hostPlanSubagent } from "./native.js";
 import type { AgentStore, BlobStore } from "./native.js";
 import type {
@@ -322,7 +323,9 @@ export function approvalResolution(
   input: ApprovalInput,
 ): SuspensionResolution {
   if (suspensionKind?.kind !== "approval") {
-    throw new Error(`Expected an approval suspension, got '${suspensionKind?.kind ?? "none"}'`);
+    throw new DeepStrikeError(
+      "not_an_approval", `not_an_approval: expected an approval suspension, got '${suspensionKind?.kind ?? "none"}'`,
+    );
   }
   return {
     kind: "approval",

@@ -291,7 +291,9 @@ pub struct RunAgentOptions {
 }
 
 impl RunAgentOptions {
-    /// Start a fresh run with the visible history and taint of a completed conversation.
+    /// Start a fresh run with the visible history and taint of a completed conversation. Turns
+    /// that context compaction already removed are not carried over; keep them yourself and
+    /// set `history`.
     pub fn continue_from(previous: &RunOutcome) -> Result<Self, SdkError> {
         let RunOutcome::Completed {
             messages, tainted, ..
@@ -641,6 +643,13 @@ pub fn build_approval_decisions(
     .map_err(SdkError::Other)
 }
 
+fn suspension_kind_name(kind: &SuspensionKind) -> String {
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|v| v.get("kind")?.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".into())
+}
+
 /// Build the [`SuspensionResolution`] for an approval suspension, for [`resume_agent`].
 pub fn approval_resolution(
     suspension_kind: &SuspensionKind,
@@ -648,11 +657,7 @@ pub fn approval_resolution(
 ) -> Result<SuspensionResolution, SdkError> {
     let requests = match suspension_kind {
         SuspensionKind::Approval { requests } => requests,
-        other => {
-            return Err(SdkError::Other(format!(
-                "Expected an approval suspension, got '{other:?}'"
-            )));
-        }
+        other => return Err(SdkError::NotAnApproval(suspension_kind_name(other))),
     };
     Ok(SuspensionResolution::Approval {
         decisions: build_approval_decisions(requests, input)?,

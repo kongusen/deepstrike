@@ -1990,3 +1990,23 @@ async fn tool_builder_defaults_and_archive_error_code() {
     let error: ds_sdk::DeepStrikeError = spec.run("Read").await.unwrap_err();
     assert_eq!(error.code(), "decision_store_required");
 }
+
+#[test]
+fn approval_resolution_rejects_other_suspensions_with_a_code() {
+    let kind = ds_kernel::SuspensionKind::ExternalTool {
+        call_id: "c1".into(),
+        tool_name: "ship".into(),
+        external_job_id: "job".into(),
+        summary: "Ship it".into(),
+    };
+    let input = ds_sdk::ApprovalInput {
+        approved: true,
+        responder: "alice".into(),
+        reason: None,
+        per_call: BTreeMap::new(),
+        abort_turn_on_deny: false,
+    };
+    let error = ds_sdk::approval_resolution(&kind, &input).unwrap_err();
+    assert_eq!(error.code(), "not_an_approval");
+    assert!(error.to_string().contains("'external_tool'"));
+}

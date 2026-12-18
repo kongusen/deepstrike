@@ -11,6 +11,7 @@ import {
   tool,
 } from "../dist/index.js";
 import { buildApprovalDecisions } from "../dist/advanced.js";
+import { DeepStrikeError } from "../dist/index.js";
 
 function countingTool(name, counts) {
   counts[name] = 0;
@@ -268,4 +269,11 @@ test("resume restores the trigger independently of taint acquired during the run
     assert.equal(done.status, "completed");
     assert.deepEqual(seen, [[triggerTrust, true]]);
   }
+});
+
+test("approvalResolution names a non-approval suspension with a stable code", () => {
+  assert.throws(
+    () => approvalResolution({ kind: "external_tool", call_id: "c1" }, { approved: true, responder: "alice" }),
+    e => e instanceof DeepStrikeError && e.code === "not_an_approval" && /'external_tool'/.test(e.message),
+  );
 });

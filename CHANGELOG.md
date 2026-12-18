@@ -18,12 +18,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   support TypeScript `using` declarations.
 - **Find archived runs.** `listArchives` / `list_archives` returns a page of run IDs for one
   tenant and agent, including incomplete runs. SQLite, PostgreSQL and the store RPC use
-  the same exclusive cursor and binary run ID order.
+  the same exclusive cursor and binary run ID order. PostgreSQL adds a `COLLATE "C"` index so a
+  page reads in index order instead of sorting every run of the agent.
 - **Typed tools and local storage lifecycle.** TypeScript accepts Standard Schema v1 validators,
-  Python infers inputs for bare `@tool`, and Rust adds `ToolBuilder`. Local storage supports
+  Python infers inputs from type annotations, also for `@tool("name", "description")`; a single
+  `args` dictionary or explicit `parameters` keeps the dictionary API. Rust adds `ToolBuilder`. Local storage supports
   `close()` in TypeScript and Python, plus Python context managers. Use `await SqliteGoalStore.open(path)`
   for a migrated goal store. Host errors such as a missing archive store expose
-  `DeepStrikeError.code` (Rust `SdkError::code()`).
+  `DeepStrikeError.code` (Rust `SdkError::code()`). Resolving a non-approval suspension as an
+  approval fails with `not_an_approval`.
 - **Retain the result of a live run.** Iterate `streamAgent` or `stream_agent`, then await
   `outcome()` for the result, including any suspension, or `text()` for the final output.
   Rust also provides `into_outcome` to take ownership. Existing TypeScript `.next()` callers
