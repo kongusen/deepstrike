@@ -305,3 +305,16 @@ CREATE TABLE IF NOT EXISTS rpc_receipts (
     created_at_ms BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_rpc_receipts_created ON rpc_receipts(created_at_ms);
+
+-- Only the original call owns journal state. Aliases bind subsequent call IDs
+-- without duplicating an intent, receipt or execution permission.
+CREATE TABLE IF NOT EXISTS tool_business_calls (
+    tenant_id          TEXT NOT NULL,
+    run_id             TEXT NOT NULL,
+    call_id            TEXT NOT NULL,
+    business_key_hash  TEXT NOT NULL,
+    is_origin          INTEGER NOT NULL CHECK(is_origin IN (0,1)),
+    PRIMARY KEY (tenant_id, run_id, call_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tool_business_origin
+    ON tool_business_calls(tenant_id, business_key_hash) WHERE is_origin = 1;

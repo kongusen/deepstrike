@@ -1455,6 +1455,14 @@ async fn execute_authorized_call(
         return Ok(deferred);
     }
     let use_journal = ctx.store.is_some() && def.side_effect == SideEffect::WriteIrreversible;
+    if def.business_key.is_some() && !use_journal {
+        return Err(SdkError::Other("business_effect_store_required".into()));
+    }
+    let business = def
+        .business_key
+        .as_ref()
+        .map(|key| ds_runtime::business::key(&ctx.tenant_id, &key(&call.arguments)))
+        .transpose()?;
     if use_journal {
         if let Some(ref store) = ctx.store {
             let intent = BeginToolEffectCmd {
@@ -1468,11 +1476,15 @@ async fn execute_authorized_call(
                 lease: ctx.lease.clone(),
                 now_ms: (ctx.now_fn)(),
             };
-            let legacy = owner_id
-                .is_none()
-                .then(|| ds_runtime::subagent::legacy_tool_digest(&call.arguments))
-                .filter(|old| old != &intent.args_sha256);
-            let outcome = store.begin_tool_effect_with_legacy(intent, legacy)?;
+            let outcome = if let Some(hash) = &business {
+                store.begin_business_effect(intent, hash.clone())?
+            } else {
+                let legacy = owner_id
+                    .is_none()
+                    .then(|| ds_runtime::subagent::legacy_tool_digest(&call.arguments))
+                    .filter(|old| old != &intent.args_sha256);
+                store.begin_tool_effect_with_legacy(intent, legacy)?
+            };
             match outcome {
                 BeginToolEffectOutcome::Proceed => {
                     // Recording the intent can block. Permission may have been
@@ -1539,8 +1551,11 @@ async fn execute_authorized_call(
     let exec_ctx = ToolContext {
         run_id: ctx.run_id.clone(),
         call_id: call.id.clone(),
-        idempotency_key: (def.side_effect == SideEffect::WriteIrreversible)
-            .then(|| ds_runtime::reconciliation::effect_key(&ctx.tenant_id, &ctx.run_id, &call.id)),
+        idempotency_key: business.or_else(|| {
+            (def.side_effect == SideEffect::WriteIrreversible).then(|| {
+                ds_runtime::reconciliation::effect_key(&ctx.tenant_id, &ctx.run_id, &call.id)
+            })
+        }),
         tainted: live_tainted.load(Ordering::SeqCst),
         taint: Some(live_tainted.clone()),
     };

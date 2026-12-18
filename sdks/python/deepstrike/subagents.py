@@ -62,6 +62,7 @@ def _contract(spec: AgentSpec) -> dict[str, Any]:
                 "name": t.schema["name"], "side_effect": t.side_effect,
                 "sensitive": t.sensitive, "taint_guard_exempt": t.taint_guard_exempt,
                 "trust_tier": t.trust_tier, "parameters": t.schema["parameters"],
+                **({"business_key": True} if t.business_key is not None else {}),
             }
             for t in spec.tools
         ],
@@ -975,16 +976,8 @@ class SubagentCoordinator:
                             if not self._needs_driver(recovered):
                                 return self._load_result(record, recovered)
                             permit.release()
-                        if "MemoHit" in slot:
-                            out = slot["MemoHit"]["output_json"].get("output", "")
-                            record.status = "completed"
-                            record.output = out
-                            return {
-                                "status": "completed",
-                                "child_run_id": child_run_id,
-                                "agent_id": spec.id,
-                                "output": out,
-                            }
+                        elif "Admitted" not in slot:
+                            raise RuntimeError("invalid_child_admission")
                         group_tainted = bool(slot.get("Admitted", {}).get("tainted"))
                         if "Admitted" in slot:
                             record.token_grant = slot["Admitted"].get("token_grant", record.token_grant)

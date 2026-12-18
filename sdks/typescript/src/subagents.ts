@@ -110,6 +110,7 @@ function executionContract(spec: AgentSpec): Record<string, unknown> {
     tools: (spec.tools ?? []).map(def => ({
       name: def.schema.name, parameters: def.schema.parameters, trust_tier: def.trustTier,
       side_effect: def.sideEffect, sensitive: Boolean(def.sensitive), taint_guard_exempt: Boolean(def.taintGuardExempt),
+      ...(def.businessKey && { business_key: true }),
     })),
   };
 }
@@ -1023,15 +1024,9 @@ export class SubagentCoordinator {
             record.error = "child_busy";
             return { status: "error", error: record.error, child_run_id: record.runId };
           }
-          if (slot.MemoHit) {
-            const out = (slot.MemoHit.output_json as { output?: string })?.output ?? "";
-            record.status = "completed";
-            record.output = out;
-            if (background) this.pushNotice(record, out);
-            return { status: "completed", child_run_id: childRunId, agent_id: childId, output: out };
-          }
-          groupTainted = Boolean(slot.Admitted?.tainted);
-          record.tokenGrant = slot.Admitted?.token_grant ?? record.tokenGrant;
+          if (!slot.Admitted) throw new Error("invalid_child_admission");
+          groupTainted = Boolean(slot.Admitted.tainted);
+          record.tokenGrant = slot.Admitted.token_grant ?? record.tokenGrant;
           remainingTokens = record.tokenGrant ?? remainingTokens;
         }
         admitted = true;

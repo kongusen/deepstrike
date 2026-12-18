@@ -891,6 +891,7 @@ fn read_tool_effect_row(sel: &SqliteStmt<'_>) -> Result<ToolEffectRecord, Runtim
         None => None,
     };
     Ok(ToolEffectRecord {
+        business_key_hash: sel.col_opt_text(10),
         tenant_id: sel.col_text(0),
         run_id: sel.col_text(1),
         call_id: sel.col_text(2),
@@ -1160,6 +1161,229 @@ fn insert_audit_tx(conn: &SqliteConn, ev: &AuditEventInput) -> Result<i64, Runti
     stmt.bind_text(8, &payload_str)?;
     stmt.step_row()?;
     Ok(stmt.col_i64(0))
+}
+
+/// Called under BEGIN IMMEDIATE. A new binding and the first intent either
+/// both commit or both roll back. Never insert a duplicate effect for an alias.
+fn bind_business_call(
+    conn: &SqliteConn,
+    cmd: &BeginToolEffectCmd,
+    business_key_hash: Option<String>,
+) -> Result<Option<BeginToolEffectOutcome>, RuntimeError> {
+    let bound_hash = {
+        let mut q = conn.prepare(
+            "SELECT business_key_hash FROM tool_business_calls
+             WHERE tenant_id = ?1 AND run_id = ?2 AND call_id = ?3",
+        )?;
+        q.bind_text(1, &cmd.tenant_id)?;
+        q.bind_text(2, &cmd.run_id)?;
+        q.bind_text(3, &cmd.call_id)?;
+        q.step_row()?.then(|| q.col_text(0))
+    };
+    let Some(hash) = business_key_hash else {
+        if bound_hash.is_some() {
+            return Err(RuntimeError::InvalidInput("business_key_conflict".into()));
+        }
+        return Ok(None);
+    };
+    let has_call = {
+        let mut q = conn.prepare(
+            "SELECT 1 FROM tool_effect_journal
+             WHERE tenant_id = ?1 AND run_id = ?2 AND call_id = ?3",
+        )?;
+        q.bind_text(1, &cmd.tenant_id)?;
+        q.bind_text(2, &cmd.run_id)?;
+        q.bind_text(3, &cmd.call_id)?;
+        q.step_row()?
+    };
+    let origin = {
+        let mut q = conn.prepare(
+            "SELECT j.tenant_id, j.run_id, j.call_id, j.tool_name, j.args_sha256, j.side_effect,
+                    j.status, j.result_envelope_json, j.created_at, j.updated_at, b.business_key_hash
+             FROM tool_business_calls b JOIN tool_effect_journal j USING(tenant_id, run_id, call_id)
+             WHERE b.tenant_id = ?1 AND b.business_key_hash = ?2 AND b.is_origin = 1",
+        )?;
+        q.bind_text(1, &cmd.tenant_id)?;
+        q.bind_text(2, &hash)?;
+        q.step_row()?
+            .then(|| read_tool_effect_row(&q))
+            .transpose()?
+    };
+    let plan = ds_runtime::business::Check {
+        cmd: cmd.clone(),
+        business_key_hash: hash.clone(),
+        bound_hash,
+        has_call,
+        origin,
+    }
+    .plan()?;
+    if let Some(is_origin) = plan.insert_origin {
+        if !is_origin {
+            verify_child_dispatch_tx(conn, cmd)?;
+        }
+        let mut ins = conn.prepare(
+            "INSERT INTO tool_business_calls(tenant_id,run_id,call_id,business_key_hash,is_origin)
+             VALUES(?1,?2,?3,?4,?5)",
+        )?;
+        ins.bind_text(1, &cmd.tenant_id)?;
+        ins.bind_text(2, &cmd.run_id)?;
+        ins.bind_text(3, &cmd.call_id)?;
+        ins.bind_text(4, &hash)?;
+        ins.bind_i64(5, i64::from(is_origin))?;
+        ins.step_done()?;
+    }
+    Ok(plan.replay)
+}
+
+impl<C: Deref<Target = SqliteConn> + Send> SqliteAgentStore<C> {
+    fn begin_bound_effect(
+        &self,
+        cmd: BeginToolEffectCmd,
+        legacy_args_sha256: Option<String>,
+        business_key_hash: Option<String>,
+    ) -> Result<BeginToolEffectOutcome, RuntimeError> {
+        let conn = self.lock_conn()?;
+        let tx = conn.begin_immediate()?;
+        if let Some(ref lease) = cmd.lease {
+            verify_lease_tx(&conn, lease, cmd.now_ms)?;
+        }
+        if let Some(replay) = bind_business_call(&conn, &cmd, business_key_hash)? {
+            tx.commit()?;
+            return Ok(replay);
+        }
+        let claim_gen = cmd.lease.as_ref().map(|l| l.generation as i64);
+        let claim_id = ds_runtime::subagent::effect_claim(
+            &cmd.tenant_id,
+            cmd.lease.as_ref(),
+            cmd.owner_id.as_deref(),
+            None,
+        )?;
+        {
+            let mut ins = conn.prepare(
+                "INSERT INTO tool_effect_journal(
+                    tenant_id, run_id, call_id, tool_name, args_sha256, side_effect,
+                    status, result_envelope_json, claim_generation, created_at, updated_at, claim_id, args_version
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'intent', NULL, ?7, ?8, ?8, ?9, 1)
+                 ON CONFLICT(tenant_id, run_id, call_id) DO NOTHING",
+            )?;
+            ins.bind_text(1, &cmd.tenant_id)?;
+            ins.bind_text(2, &cmd.run_id)?;
+            ins.bind_text(3, &cmd.call_id)?;
+            ins.bind_text(4, &cmd.tool_name)?;
+            ins.bind_text(5, &cmd.args_sha256)?;
+            ins.bind_text(6, &cmd.side_effect)?;
+            ins.bind_opt_i64(7, claim_gen)?;
+            ins.bind_i64(8, cmd.now_ms as i64)?;
+            ins.bind_opt_text(9, claim_id.as_deref())?;
+            ins.step_done()?;
+        }
+        if conn.changes() > 0 {
+            verify_child_dispatch_tx(&conn, &cmd)?;
+            tx.commit()?;
+            return Ok(BeginToolEffectOutcome::Proceed);
+        }
+
+        let (
+            status,
+            raw_env,
+            tool_name,
+            existing_args_sha256,
+            started_at_ms,
+            args_version,
+            side_effect,
+        ) = {
+            let mut q = conn.prepare(
+                "SELECT status, result_envelope_json, tool_name, args_sha256, created_at, args_version, side_effect
+                 FROM tool_effect_journal
+                 WHERE tenant_id = ?1 AND run_id = ?2 AND call_id = ?3",
+            )?;
+            q.bind_text(1, &cmd.tenant_id)?;
+            q.bind_text(2, &cmd.run_id)?;
+            q.bind_text(3, &cmd.call_id)?;
+            if !q.step_row()? {
+                return Err(RuntimeError::NotFound(
+                    "tool_effect_journal row vanished".into(),
+                ));
+            }
+            (
+                ToolEffectStatus::from_str(&q.col_text(0))?,
+                q.col_opt_text(1),
+                q.col_text(2),
+                q.col_text(3),
+                q.col_i64(4) as u64,
+                q.col_i64(5),
+                q.col_text(6),
+            )
+        };
+
+        if tool_name != cmd.tool_name
+            || side_effect != cmd.side_effect
+            || (existing_args_sha256 != cmd.args_sha256
+                && !(ds_runtime::reconciliation::LegacyMatch {
+                    args_version,
+                    stored_digest: existing_args_sha256.clone(),
+                    legacy_args_sha256,
+                    owner_id: cmd.owner_id.clone(),
+                    status,
+                    has_result: raw_env.is_some(),
+                })
+                .allowed())
+        {
+            return Err(RuntimeError::InvalidInput(format!(
+                "tool effect identity mismatch for call_id '{}': expected tool '{}' ({}), got '{}' ({})",
+                cmd.call_id, tool_name, existing_args_sha256, cmd.tool_name, cmd.args_sha256
+            )));
+        }
+
+        match status {
+            ToolEffectStatus::Committed => {
+                let result_envelope_json: serde_json::Value = match raw_env {
+                    Some(s) => serde_json::from_str(&s)
+                        .map_err(|e| RuntimeError::Serialization(e.to_string()))?,
+                    None => serde_json::Value::Null,
+                };
+                tx.commit()?;
+                Ok(BeginToolEffectOutcome::AlreadyCommitted {
+                    result_envelope_json,
+                })
+            }
+            ToolEffectStatus::Intent => {
+                tx.commit()?;
+                Ok(BeginToolEffectOutcome::InFlightUnknown {
+                    tool_name,
+                    started_at_ms,
+                })
+            }
+            // A failure recorded with its error is replayed: the irreversible tool may have
+            // acted before it failed, so it must not run again under the same call id.
+            ToolEffectStatus::Failed if raw_env.is_some() => {
+                let result_envelope_json: serde_json::Value =
+                    serde_json::from_str(raw_env.as_deref().unwrap_or("null"))
+                        .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
+                tx.commit()?;
+                Ok(BeginToolEffectOutcome::AlreadyCommitted {
+                    result_envelope_json,
+                })
+            }
+            ToolEffectStatus::Failed => {
+                verify_child_dispatch_tx(&conn, &cmd)?;
+                let mut upd = conn.prepare(
+                    "UPDATE tool_effect_journal
+                     SET status = 'intent', result_envelope_json = NULL, claim_generation = ?1, updated_at = ?2, claim_id = ?6, args_version = 1
+                     WHERE tenant_id = ?3 AND run_id = ?4 AND call_id = ?5",
+                )?;
+                upd.bind_opt_i64(1, claim_gen)?;
+                upd.bind_i64(2, cmd.now_ms as i64)?;
+                upd.bind_text(3, &cmd.tenant_id)?;
+                upd.bind_text(4, &cmd.run_id)?;
+                upd.bind_text(5, &cmd.call_id)?;
+                upd.bind_opt_text(6, claim_id.as_deref())?;
+                upd.step_done()?;
+                tx.commit()?;
+                Ok(BeginToolEffectOutcome::Proceed)
+            }
+        }
+    }
 }
 
 impl<C: Deref<Target = SqliteConn> + Send> AgentStore for SqliteAgentStore<C> {
@@ -2219,143 +2443,15 @@ impl<C: Deref<Target = SqliteConn> + Send> AgentStore for SqliteAgentStore<C> {
         cmd: BeginToolEffectCmd,
         legacy_args_sha256: Option<String>,
     ) -> Result<BeginToolEffectOutcome, RuntimeError> {
-        let conn = self.lock_conn()?;
-        let tx = conn.begin_immediate()?;
-        if let Some(ref lease) = cmd.lease {
-            verify_lease_tx(&conn, lease, cmd.now_ms)?;
-        }
-        let claim_gen = cmd.lease.as_ref().map(|l| l.generation as i64);
-        let claim_id = ds_runtime::subagent::effect_claim(
-            &cmd.tenant_id,
-            cmd.lease.as_ref(),
-            cmd.owner_id.as_deref(),
-            None,
-        )?;
-        {
-            let mut ins = conn.prepare(
-                "INSERT INTO tool_effect_journal(
-                    tenant_id, run_id, call_id, tool_name, args_sha256, side_effect,
-                    status, result_envelope_json, claim_generation, created_at, updated_at, claim_id, args_version
-                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'intent', NULL, ?7, ?8, ?8, ?9, 1)
-                 ON CONFLICT(tenant_id, run_id, call_id) DO NOTHING",
-            )?;
-            ins.bind_text(1, &cmd.tenant_id)?;
-            ins.bind_text(2, &cmd.run_id)?;
-            ins.bind_text(3, &cmd.call_id)?;
-            ins.bind_text(4, &cmd.tool_name)?;
-            ins.bind_text(5, &cmd.args_sha256)?;
-            ins.bind_text(6, &cmd.side_effect)?;
-            ins.bind_opt_i64(7, claim_gen)?;
-            ins.bind_i64(8, cmd.now_ms as i64)?;
-            ins.bind_opt_text(9, claim_id.as_deref())?;
-            ins.step_done()?;
-        }
-        if conn.changes() > 0 {
-            verify_child_dispatch_tx(&conn, &cmd)?;
-            tx.commit()?;
-            return Ok(BeginToolEffectOutcome::Proceed);
-        }
+        self.begin_bound_effect(cmd, legacy_args_sha256, None)
+    }
 
-        let (
-            status,
-            raw_env,
-            tool_name,
-            existing_args_sha256,
-            started_at_ms,
-            args_version,
-            side_effect,
-        ) = {
-            let mut q = conn.prepare(
-                "SELECT status, result_envelope_json, tool_name, args_sha256, created_at, args_version, side_effect
-                 FROM tool_effect_journal
-                 WHERE tenant_id = ?1 AND run_id = ?2 AND call_id = ?3",
-            )?;
-            q.bind_text(1, &cmd.tenant_id)?;
-            q.bind_text(2, &cmd.run_id)?;
-            q.bind_text(3, &cmd.call_id)?;
-            if !q.step_row()? {
-                return Err(RuntimeError::NotFound(
-                    "tool_effect_journal row vanished".into(),
-                ));
-            }
-            (
-                ToolEffectStatus::from_str(&q.col_text(0))?,
-                q.col_opt_text(1),
-                q.col_text(2),
-                q.col_text(3),
-                q.col_i64(4) as u64,
-                q.col_i64(5),
-                q.col_text(6),
-            )
-        };
-
-        if tool_name != cmd.tool_name
-            || side_effect != cmd.side_effect
-            || (existing_args_sha256 != cmd.args_sha256
-                && !(ds_runtime::reconciliation::LegacyMatch {
-                    args_version,
-                    stored_digest: existing_args_sha256.clone(),
-                    legacy_args_sha256,
-                    owner_id: cmd.owner_id.clone(),
-                    status,
-                    has_result: raw_env.is_some(),
-                })
-                .allowed())
-        {
-            return Err(RuntimeError::InvalidInput(format!(
-                "tool effect identity mismatch for call_id '{}': expected tool '{}' ({}), got '{}' ({})",
-                cmd.call_id, tool_name, existing_args_sha256, cmd.tool_name, cmd.args_sha256
-            )));
-        }
-
-        match status {
-            ToolEffectStatus::Committed => {
-                let result_envelope_json: serde_json::Value = match raw_env {
-                    Some(s) => serde_json::from_str(&s)
-                        .map_err(|e| RuntimeError::Serialization(e.to_string()))?,
-                    None => serde_json::Value::Null,
-                };
-                tx.commit()?;
-                Ok(BeginToolEffectOutcome::AlreadyCommitted {
-                    result_envelope_json,
-                })
-            }
-            ToolEffectStatus::Intent => {
-                tx.commit()?;
-                Ok(BeginToolEffectOutcome::InFlightUnknown {
-                    tool_name,
-                    started_at_ms,
-                })
-            }
-            // A failure recorded with its error is replayed: the irreversible tool may have
-            // acted before it failed, so it must not run again under the same call id.
-            ToolEffectStatus::Failed if raw_env.is_some() => {
-                let result_envelope_json: serde_json::Value =
-                    serde_json::from_str(raw_env.as_deref().unwrap_or("null"))
-                        .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
-                tx.commit()?;
-                Ok(BeginToolEffectOutcome::AlreadyCommitted {
-                    result_envelope_json,
-                })
-            }
-            ToolEffectStatus::Failed => {
-                verify_child_dispatch_tx(&conn, &cmd)?;
-                let mut upd = conn.prepare(
-                    "UPDATE tool_effect_journal
-                     SET status = 'intent', result_envelope_json = NULL, claim_generation = ?1, updated_at = ?2, claim_id = ?6, args_version = 1
-                     WHERE tenant_id = ?3 AND run_id = ?4 AND call_id = ?5",
-                )?;
-                upd.bind_opt_i64(1, claim_gen)?;
-                upd.bind_i64(2, cmd.now_ms as i64)?;
-                upd.bind_text(3, &cmd.tenant_id)?;
-                upd.bind_text(4, &cmd.run_id)?;
-                upd.bind_text(5, &cmd.call_id)?;
-                upd.bind_opt_text(6, claim_id.as_deref())?;
-                upd.step_done()?;
-                tx.commit()?;
-                Ok(BeginToolEffectOutcome::Proceed)
-            }
-        }
+    fn begin_business_effect(
+        &self,
+        cmd: BeginToolEffectCmd,
+        business_key_hash: String,
+    ) -> Result<BeginToolEffectOutcome, RuntimeError> {
+        self.begin_bound_effect(cmd, None, Some(business_key_hash))
     }
 
     fn finish_tool_effect(&self, cmd: FinishToolEffectCmd) -> Result<(), RuntimeError> {
@@ -2387,7 +2483,10 @@ impl<C: Deref<Target = SqliteConn> + Send> AgentStore for SqliteAgentStore<C> {
         let receipt = {
             let mut cur = conn.prepare(
                 "SELECT tenant_id, run_id, call_id, tool_name, args_sha256, side_effect, status,
-                        result_envelope_json, created_at, updated_at, claim_id, claim_generation
+                        result_envelope_json, created_at, updated_at,
+                        (SELECT business_key_hash FROM tool_business_calls
+                         WHERE tenant_id = ?1 AND run_id = ?2 AND call_id = ?3 AND is_origin = 1),
+                        claim_id, claim_generation
                  FROM tool_effect_journal
                  WHERE tenant_id = ?1 AND run_id = ?2 AND call_id = ?3",
             )?;
@@ -2423,8 +2522,8 @@ impl<C: Deref<Target = SqliteConn> + Send> AgentStore for SqliteAgentStore<C> {
                 )));
             }
             ds_runtime::subagent::EffectReceipt {
-                claim_id: cur.col_opt_text(10),
-                claim_generation: cur.col_opt_i64(11).map(|n| n as u64),
+                claim_id: cur.col_opt_text(11),
+                claim_generation: cur.col_opt_i64(12).map(|n| n as u64),
                 call_id: cmd.call_id.clone(),
                 result_envelope_json: cmd.result_envelope_json,
             }
@@ -2464,8 +2563,10 @@ impl<C: Deref<Target = SqliteConn> + Send> AgentStore for SqliteAgentStore<C> {
         let conn = self.lock_conn()?;
         let mut sel = conn.prepare(
             "SELECT tenant_id, run_id, call_id, tool_name, args_sha256, side_effect, status,
-                    result_envelope_json, created_at, updated_at
-             FROM tool_effect_journal
+                    result_envelope_json, created_at, updated_at,
+                    (SELECT b.business_key_hash FROM tool_business_calls b
+                     WHERE b.tenant_id=j.tenant_id AND b.run_id=j.run_id AND b.call_id=j.call_id AND b.is_origin=1)
+             FROM tool_effect_journal j
              WHERE tenant_id = ?1 AND (?2 IS NULL OR run_id = ?2) AND (?3 IS NULL OR status = ?3)
              ORDER BY created_at ASC, run_id ASC, call_id ASC
              LIMIT ?4",

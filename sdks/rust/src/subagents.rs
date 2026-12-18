@@ -213,11 +213,15 @@ fn child_contract(spec: &AgentSpec) -> Value {
         .tools
         .iter()
         .map(|tool| {
-            json!({
+            let mut contract = json!({
                 "name": tool.schema.name, "parameters": tool.schema.parameters,
                 "trust_tier": tool.trust_tier, "side_effect": tool.side_effect,
                 "sensitive": tool.sensitive, "taint_guard_exempt": tool.taint_guard_exempt,
-            })
+            });
+            if tool.business_key.is_some() {
+                contract["business_key"] = json!(true);
+            }
+            contract
         })
         .collect();
     json!({
@@ -1963,14 +1967,7 @@ impl SubagentCoordinator {
                                 denied = true;
                                 return Err(SdkError::Other("child_busy".into()));
                             }
-                            GroupSlotOutcome::MemoHit { output_json } => {
-                                let output = output_json["output"].as_str().unwrap_or("");
-                                let value = self.local_result(
-                                    &child_run_id, sa::Status::Completed,
-                                    json!({"status":"completed", "output":output}),
-                                );
-                                return Ok(ChildDispatch::Replay(value));
-                            }
+                            _ => return Err(SdkError::Other("invalid_child_admission".into())),
                         }
                     }
                     needs_settlement = true;

@@ -53,6 +53,9 @@ export async function invokeStore(
     case "saveRunCheckpoint": await s.saveRunCheckpoint(body as unknown as SaveRunCheckpointCmd); return null;
     case "loadRunCheckpoint": return await s.loadRunCheckpoint(reqTenant, String(body.runId));
     case "beginToolEffect": return await s.beginToolEffect(body as Parameters<AgentStore["beginToolEffect"]>[0]);
+    case "beginBusinessEffect":
+      if (!s.beginBusinessEffect) throw new Error("business_effect_store_required");
+      return await s.beginBusinessEffect(body as Parameters<NonNullable<AgentStore["beginBusinessEffect"]>>[0]);
     case "finishToolEffect": await s.finishToolEffect(body as Parameters<AgentStore["finishToolEffect"]>[0]); return null;
     case "listToolEffects":
       if (!s.listToolEffects) throw new Error("the backing store does not implement listToolEffects");

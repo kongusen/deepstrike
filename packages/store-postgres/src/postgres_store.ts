@@ -129,6 +129,7 @@ function jsonParam(val: unknown): string | null {
 
 function toolEffectRecord(r: Record<string, unknown>): ToolEffectRecord {
   return {
+    ...(r.business_key_hash != null && { business_key_hash: String(r.business_key_hash) }),
     tenant_id: String(r.tenant_id),
     run_id: String(r.run_id),
     call_id: String(r.call_id),
@@ -1872,11 +1873,66 @@ export class PostgresAgentStore implements AgentStore {
   }
 
   async beginToolEffect(cmd: Parameters<AgentStore["beginToolEffect"]>[0]): Promise<BeginToolEffectOutcome> {
+    return this.beginBoundEffect(cmd);
+  }
+
+  async beginBusinessEffect(cmd: Parameters<NonNullable<AgentStore["beginBusinessEffect"]>>[0]): Promise<BeginToolEffectOutcome> {
+    if (typeof cmd.business_key_hash !== "string") throw invalid("invalid_business_key");
+    return this.beginBoundEffect(cmd, cmd.business_key_hash);
+  }
+
+  private async beginBoundEffect(
+    input: Parameters<AgentStore["beginToolEffect"]>[0], businessKey?: string,
+  ): Promise<BeginToolEffectOutcome> {
+    const cmd = structuredClone(input);
     return this.withTx(async (client) => {
       if (cmd.lease) await this.verifyLease(client, cmd.lease, cmd.now_ms);
       const parent = await this.lockParentLease(client, cmd);
       const claimGen = cmd.lease?.generation ?? null;
       const claimId = effectClaim(cmd);
+      const scope = [cmd.tenant_id, cmd.run_id, cmd.call_id];
+      // Lock the call first, including ordinary calls. The business mapping
+      // may not yet exist and a concurrent caller might omit or change it.
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+        [JSON.stringify(["tool-call", ...scope])]);
+      const { rows: [bound] } = await client.query<{ business_key_hash: string }>(
+        "SELECT business_key_hash FROM tool_business_calls WHERE tenant_id=$1 AND run_id=$2 AND call_id=$3", scope,
+      );
+      if (businessKey === undefined) {
+        if (bound) throw invalid("business_key_conflict");
+      } else {
+        await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+          [JSON.stringify(["business", cmd.tenant_id, businessKey])]);
+        const { rows: [original] } = await client.query(
+          `SELECT j.*, b.business_key_hash FROM tool_business_calls b
+           JOIN tool_effect_journal j USING(tenant_id,run_id,call_id)
+           WHERE b.tenant_id=$1 AND b.business_key_hash=$2 AND b.is_origin=1 FOR UPDATE OF j`,
+          [cmd.tenant_id, businessKey],
+        );
+        const { rows: [existing] } = await client.query(
+          "SELECT 1 FROM tool_effect_journal WHERE tenant_id=$1 AND run_id=$2 AND call_id=$3", scope,
+        );
+        let plan;
+        try {
+          plan = hostPlanSubagent({
+            op: "business_check", cmd, business_key_hash: businessKey, bound_hash: bound?.business_key_hash,
+            has_call: !!existing, origin: original && toolEffectRecord(original),
+          });
+        } catch (error) {
+          throw invalid(error instanceof Error ? error.message : String(error));
+        }
+        if (plan.insert_origin !== null) {
+          if (!plan.insert_origin) {
+            this.checkParentLease(parent, cmd);
+            await this.verifyChildDispatch(client, cmd);
+          }
+          await client.query(
+            `INSERT INTO tool_business_calls(tenant_id,run_id,call_id,business_key_hash,is_origin)
+             VALUES ($1,$2,$3,$4,$5)`, [...scope, businessKey, plan.insert_origin ? 1 : 0],
+          );
+        }
+        if (plan.replay) return plan.replay;
+      }
       const ins = await client.query(
         `INSERT INTO tool_effect_journal (
            tenant_id, run_id, call_id, tool_name, args_sha256, side_effect,
@@ -1952,7 +2008,9 @@ export class PostgresAgentStore implements AgentStore {
       // Match beginToolEffect's lease -> journal -> run lock order.
       const cur = await client.query<Record<string, unknown>>(
         `SELECT tenant_id, run_id, call_id, tool_name, args_sha256, side_effect, status,
-                result_envelope_json, created_at, updated_at, claim_id, claim_generation
+                result_envelope_json, created_at, updated_at, claim_id, claim_generation,
+                (SELECT business_key_hash FROM tool_business_calls
+                 WHERE tenant_id=$1 AND run_id=$2 AND call_id=$3 AND is_origin=1) AS business_key_hash
          FROM tool_effect_journal
          WHERE tenant_id = $1 AND run_id = $2 AND call_id = $3 FOR UPDATE`,
         [cmd.tenant_id, cmd.run_id, cmd.call_id],
@@ -1995,8 +2053,10 @@ export class PostgresAgentStore implements AgentStore {
     }
     const res = await this.pool.query<Record<string, unknown>>(
       `SELECT tenant_id, run_id, call_id, tool_name, args_sha256, side_effect, status,
-              result_envelope_json, created_at, updated_at
-       FROM tool_effect_journal
+              result_envelope_json, created_at, updated_at,
+              (SELECT b.business_key_hash FROM tool_business_calls b
+               WHERE b.tenant_id=j.tenant_id AND b.run_id=j.run_id AND b.call_id=j.call_id AND b.is_origin=1) AS business_key_hash
+       FROM tool_effect_journal j
        WHERE tenant_id = $1 AND ($2::text IS NULL OR run_id = $2) AND ($3::text IS NULL OR status = $3)
        ORDER BY created_at ASC, run_id COLLATE "C" ASC, call_id COLLATE "C" ASC
        LIMIT $4`,

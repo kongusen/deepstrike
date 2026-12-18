@@ -120,6 +120,16 @@ pub trait AgentStore: Send + Sync {
         &self,
         cmd: BeginToolEffectCmd,
     ) -> Result<BeginToolEffectOutcome, RuntimeError>;
+    /// Never silently degrade cross-run protection to a per-call insert.
+    fn begin_business_effect(
+        &self,
+        _cmd: BeginToolEffectCmd,
+        _business_key_hash: String,
+    ) -> Result<BeginToolEffectOutcome, RuntimeError> {
+        Err(RuntimeError::InvalidInput(
+            "business_effect_store_required".into(),
+        ))
+    }
     /// Existing stores accept the current digest. A store that can identify
     /// older rows may additionally replay them through reconciliation::LegacyMatch.
     fn begin_tool_effect_with_legacy(

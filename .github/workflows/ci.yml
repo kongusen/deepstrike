@@ -70,6 +70,7 @@ jobs:
           bash scripts/test-subagent-recovery.sh
           bash scripts/test-rpc-recovery.sh
           bash scripts/test-effect-recovery.sh
+          bash scripts/test-business-recovery.sh
           bash scripts/test-model-replay.sh
       - name: PostgreSQL store (conformance and Node suites on PostgreSQL)
         env:

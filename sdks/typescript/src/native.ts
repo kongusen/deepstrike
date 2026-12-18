@@ -99,6 +99,7 @@ interface NativeRuntimeStoreRaw {
   saveRunCheckpoint(cmdJson: string): Promise<void>;
   loadRunCheckpoint(tenantId: string, runId: string): Promise<string | null>;
   beginToolEffect(cmdJson: string): Promise<string>;
+  beginBusinessEffect(cmdJson: string): Promise<string>;
   finishToolEffect(cmdJson: string): Promise<void>;
   listToolEffects(cmdJson: string): Promise<string>;
   enqueueOutbox(cmdJson: string): Promise<string>;
@@ -338,6 +339,11 @@ interface SubagentInputs {
   model_replay: {scope: ModelDecision["receipt"]["scope"]; previous_digest?: string; request: PreparedRequest; receipt: ModelDecision["receipt"]};
   model_trace: {tenant_id: string; agent_id: string; run_id: string; decisions: readonly ModelDecision[]; expected_turns: number};
   effect_lookup: {intent: ToolEffectRecord};
+  business_key: {tenant_id: string; business_key: string};
+  business_check: {
+    cmd: Parameters<AgentStore["beginToolEffect"]>[0]; business_key_hash: string;
+    bound_hash?: string; has_call: boolean; origin?: ToolEffectRecord;
+  };
   effect_legacy: {args_version: number; stored_digest: string; legacy_args_sha256?: string;
     owner_id?: string; status: string; has_result: boolean};
   rpc: {method: string; binding?: { tenant_id: string | null; key: string; body: Record<string, unknown> }};
@@ -450,6 +456,8 @@ export interface SubagentPlans {
   model_replay: ProviderTurnResult;
   model_trace: ProviderTurnResult[];
   effect_lookup: ToolEffectRecord & {idempotency_key: string};
+  business_key: string;
+  business_check: {insert_origin: boolean | null; replay: BeginToolEffectOutcome | null};
   effect_legacy: boolean;
   rpc: {policy: "live" | "receipt" | "wakeup" | "outbox"; key_hash?: string; request_hash?: string; omit_empty?: boolean};
   rpc_receipt: {action: "omit" | "marker" | "store" | "replay" | "claim_replayed" | "stale_lease"}
@@ -808,6 +816,8 @@ export type ToolEffectStatus = "intent" | "committed" | "failed";
 
 /** One entry of the irreversible tool-effect journal. */
 export interface ToolEffectRecord {
+  /** Digest of an explicit cross-run business operation, scoped to this tenant. */
+  business_key_hash?: string;
   tenant_id: string;
   run_id: string;
   call_id: string;
@@ -959,6 +969,10 @@ export interface AgentStore {
     lease: LeaseToken | null;
     now_ms: number;
   }): Promise<BeginToolEffectOutcome>;
+  /** Atomically reserve a cross-run operation or return its original result. */
+  beginBusinessEffect?(cmd: Parameters<AgentStore["beginToolEffect"]>[0] & {
+    business_key_hash: string;
+  }): Promise<BeginToolEffectOutcome>;
   finishToolEffect(cmd: {
     owner_id?: string;
     tenant_id: string;
@@ -1106,6 +1120,9 @@ export class SqliteAgentStore implements AgentStore {
   }
   async beginToolEffect(cmd: Parameters<AgentStore["beginToolEffect"]>[0]) {
     return JSON.parse(await this.raw.beginToolEffect(JSON.stringify(cmd))) as BeginToolEffectOutcome;
+  }
+  async beginBusinessEffect(cmd: Parameters<NonNullable<AgentStore["beginBusinessEffect"]>>[0]) {
+    return JSON.parse(await this.raw.beginBusinessEffect(JSON.stringify(cmd))) as BeginToolEffectOutcome;
   }
   async finishToolEffect(cmd: Parameters<AgentStore["finishToolEffect"]>[0]) {
     await this.raw.finishToolEffect(JSON.stringify(cmd));

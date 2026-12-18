@@ -56,6 +56,7 @@ echo "Running TypeScript → Python → Rust recovery for delegations, RPC, effe
 bash scripts/test-subagent-recovery.sh
 bash scripts/test-rpc-recovery.sh
 bash scripts/test-effect-recovery.sh
+bash scripts/test-business-recovery.sh
 bash scripts/test-model-replay.sh
 
 echo "DeepStrike v0.3 full verification passed."

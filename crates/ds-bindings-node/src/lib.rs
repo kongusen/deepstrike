@@ -688,6 +688,19 @@ impl NativeRuntimeStore {
     }
 
     #[napi]
+    pub fn begin_business_effect(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
+        let store = Arc::clone(&self.inner);
+        spawn_blocking(move || {
+            let input: ds_runtime::business::Begin =
+                serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
+            let res = store
+                .begin_business_effect(input.cmd, input.business_key_hash)
+                .map_err(to_napi_err)?;
+            serde_json::to_string(&res).map_err(to_napi_err)
+        })
+    }
+
+    #[napi]
     pub fn finish_tool_effect(&self, cmd_json: String) -> AsyncTask<VoidTask> {
         let store = Arc::clone(&self.inner);
         spawn_void(move || {

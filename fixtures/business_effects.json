@@ -1,0 +1,12 @@
+{
+  "tenant_id": "alpha",
+  "business_key": "refund:订单-42",
+  "arguments": {"order": "订单-42", "amount": 12.5, "units": 1.0},
+  "conflict": {"order": "订单-42", "amount": 15, "units": 1},
+  "receipt": {
+    "outcome": "committed",
+    "idempotency_key": "3f6b6b8a3633560d91c72553ef79c3c5f42cf59dc00cf472a2ca37b583d4c30f",
+    "receipt_id": "bank-42",
+    "content": "refunded ✓"
+  }
+}

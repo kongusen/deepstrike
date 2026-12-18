@@ -249,6 +249,8 @@ export interface ToolDef {
   schema: ToolSchema;
   trustTier: TrustTier;
   sideEffect: SideEffect;
+  /** Stable, host-defined operation ID for an irreversible write within a tenant. */
+  businessKey?: (args: Record<string, unknown>) => string;
   /**
    * Marks a tool that reads secrets or other sensitive data (credentials, config, PII). In a
    * tainted run the taint guard requires human approval before it executes, like an

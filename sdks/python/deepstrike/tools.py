@@ -76,6 +76,7 @@ class ToolDef:
     sensitive: bool = False
     # Exempt from the taint guard: the tool carries taint forward or only reaches the owner.
     taint_guard_exempt: bool = False
+    business_key: Callable[[dict[str, Any]], str] | None = None
 
 
 def tool(
@@ -87,6 +88,7 @@ def tool(
     timeout_s: float | None = None,
     sensitive: bool = False,
     taint_guard_exempt: bool = False,
+    business_key: Callable[[dict[str, Any]], str] | None = None,
 ) -> Callable[[Callable[..., Any]], ToolDef]:
     def decorator(fn: Callable[..., Any]) -> ToolDef:
         async def _invoke(args: dict[str, Any], ctx: dict[str, str]) -> Any:
@@ -111,6 +113,7 @@ def tool(
             timeout_s=timeout_s,
             sensitive=sensitive,
             taint_guard_exempt=taint_guard_exempt,
+            business_key=business_key,
         )
 
     return decorator
