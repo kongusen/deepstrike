@@ -588,6 +588,13 @@ pub(crate) async fn drive_run_with_cleanup(
         }
     };
     crate::archive::check_archive(metadata.as_ref(), archive.is_some())?;
+    if ctx.trigger_trust == "untrusted_external" {
+        metadata
+            .get_or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| SdkError::Other("invalid host_metadata".into()))?
+            .insert("trigger_trust".into(), json!(ctx.trigger_trust));
+    }
     if archive.is_some() {
         metadata
             .get_or_insert_with(|| json!({}))

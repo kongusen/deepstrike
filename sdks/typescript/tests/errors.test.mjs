@@ -4,9 +4,7 @@ import { createServer } from "node:http";
 import test from "node:test";
 import {
   AnthropicProvider,
-  classifyProviderError,
   defineAgent,
-  formatToolError,
   GeminiProvider,
   OpenAIProvider,
   ProviderError,
@@ -15,6 +13,7 @@ import {
   tool,
   ToolError,
 } from "../dist/index.js";
+import { classifyProviderError, formatToolError } from "../dist/advanced.js";
 
 // ── Tool errors ─────────────────────────────────────────────────────────────
 

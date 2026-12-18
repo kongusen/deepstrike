@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .native import AgentStore, BlobStore, host_plan_delivery, host_plan_subagent, now_ms
+from .types import ToolContext
 
 
 class ToolError(Exception):
@@ -70,7 +71,7 @@ class ToolDef:
     schema: dict[str, Any]
     trust_tier: str
     side_effect: str
-    fn: Callable[[dict[str, Any], dict[str, str]], Any]
+    fn: Callable[[dict[str, Any], ToolContext], Any]
     timeout_s: float | None = None
     # Reads secrets or other sensitive data; the taint guard gates it in tainted runs.
     sensitive: bool = False
@@ -95,7 +96,7 @@ def tool(
         raise ValueError(f"business_key_requires_write_irreversible: {name}")
 
     def decorator(fn: Callable[..., Any]) -> ToolDef:
-        async def _invoke(args: dict[str, Any], ctx: dict[str, str]) -> Any:
+        async def _invoke(args: dict[str, Any], ctx: ToolContext) -> Any:
             sig = inspect.signature(fn)
             if "ctx" in sig.parameters:
                 res = fn(args, ctx=ctx)

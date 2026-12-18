@@ -2,8 +2,15 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  AlwaysOnWorker, hostPlanSubagent, OpenAIProvider, readArchive, recoveryProvider, SqliteAgentStore,
+  OpenAIProvider,
+  readArchive,
+  SqliteAgentStore,
 } from "../dist/index.js";
+import {
+  AlwaysOnWorker,
+  hostPlanSubagent,
+  recoveryProvider,
+} from "../dist/advanced.js";
 
 const fixture = name => JSON.parse(readFileSync(new URL("../../../fixtures/" + name + ".json", import.meta.url)));
 const f = fixture("model_requests"), frames = fixture("model_decisions");

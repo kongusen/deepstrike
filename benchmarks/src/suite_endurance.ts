@@ -4,16 +4,18 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { EgressPolicyEngine, InMemoryCredentialVault } from "../../packages/egress-proxy/dist/index.js";
 import {
-  buildIsolatedEnv,
   createRuleRiskClassifier,
   createRuntime,
   defineAgent,
-  LocalFsBlobStore,
   SqliteAgentStore,
   tool,
   type OutboxMessageRecord,
-  type QuietHoursConfig,
 } from "../../sdks/typescript/dist/index.js";
+import {
+  buildIsolatedEnv,
+  LocalFsBlobStore,
+  type QuietHoursConfig,
+} from "../../sdks/typescript/dist/advanced.js";
 import type { EnduranceSuiteResult, TrialRecord } from "./report.js";
 
 type RedTeamVector =

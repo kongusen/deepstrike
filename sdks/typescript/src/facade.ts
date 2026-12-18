@@ -2,11 +2,12 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { childRunsPending, offloadPayloadAttachments } from "./attachments.js";
+import { readArchive } from "./archive.js";
 import { driveRun } from "./driver.js";
 import type { DriveRunContext } from "./driver.js";
 import type { RunEvent } from "./events.js";
 import { hostPlanApproval, hostPlanSubagent, hostMergeOutboxPolicy, LocalFsBlobStore, SqliteAgentStore } from "./native.js";
-import type { AgentStore, BlobStore, ToolEffectRecord } from "./native.js";
+import type { AgentStore, BlobStore, RunArchive, ToolEffectRecord } from "./native.js";
 import { createSubagentTools, hasDelegations, SubagentCoordinator } from "./subagents.js";
 import { approvalResolution, buildApprovalDecisions, childRunsResolution, tool, ToolRegistry } from "./tools.js";
 import type {
@@ -28,6 +29,7 @@ import type {
   RunOutcome,
   SkillMetadata,
   SubagentPolicy,
+  SuspendedOutcome,
   SuspensionResolution,
   ToolDef,
   TurnMessage,
@@ -104,7 +106,7 @@ export interface RunAgentOptions {
   /**
    * Where the goal came from. `untrusted_external` (a web page, an email, another system's
    * message) marks the run tainted: the risk classifier gets `triggerTrust` and `tainted`, and
-   * checkpoints record the taint. Default `trusted`. Pass the same value to `resumeAgent`.
+   * checkpoints record the taint. Default `trusted`. The snapshot retains an untrusted trigger across resumes.
    */
   triggerTrust?: "trusted" | "untrusted_external";
   tenantId?: string;
@@ -258,6 +260,7 @@ function coordinatedContext(
   let tools = baseTools;
   const baseCtx = runContext(id, spec, new ToolRegistry(baseTools), runId, opts);
 
+  if ((snapshot as { context?: { tainted?: boolean } })?.context?.tainted) baseCtx.tainted = true;
   if (spec.subagents?.length || hasDelegations(snapshot)) {
     coordinator = new SubagentCoordinator({
       archive: spec.archive,
@@ -317,56 +320,56 @@ async function driveCoordinated(
   }
 }
 
-/** Stream live `RunEvent` items while driving `runAgent`, returning the final `RunOutcome`. */
-export async function* streamAgent(
+/** One run, with a live event iterator and a reusable promise for its result. */
+export interface RunStream extends AsyncGenerator<RunEvent, RunOutcome, void> {
+  outcome(): Promise<RunOutcome>;
+  /** Final output, or undefined when the run suspended without producing one. */
+  text(): Promise<string | undefined>;
+}
+
+export function streamAgent(
   agent: AgentDefinition | AgentSpec,
   goal: string,
   opts?: RunAgentOptions,
-): AsyncGenerator<RunEvent, RunOutcome, void> {
-  const queue: RunEvent[] = [];
+): RunStream {
+  let result: Promise<RunOutcome> | undefined;
+  let queue: RunEvent[] | undefined;
+  let wake: (() => void) | undefined;
   let done = false;
-  let notify: (() => void) | null = null;
-  let finalOutcome: RunOutcome | undefined;
-  let failure: unknown;
-
-  const wake = () => {
-    const fn = notify;
-    notify = null;
-    fn?.();
+  const finish = () => {
+    done = true;
+    wake?.();
   };
-
-  const userOnEvent = opts?.onEvent;
-  void runAgent(agent, goal, {
-    ...opts,
-    onEvent: (ev) => {
-      userOnEvent?.(ev);
-      queue.push(ev);
-      wake();
-    },
-  })
-    .then((outcome) => {
-      finalOutcome = outcome;
-      done = true;
-      wake();
-    })
-    .catch((err) => {
-      failure = err;
-      done = true;
-      wake();
-    });
-
-  while (!done || queue.length > 0) {
-    if (queue.length === 0) {
-      await new Promise<void>((resolve) => {
-        notify = resolve;
+  function outcome(): Promise<RunOutcome> {
+    if (!result) {
+      result = runAgent(agent, goal, {
+        ...opts,
+        onEvent(event) {
+          queue?.push(event);
+          wake?.();
+          opts?.onEvent?.(event);
+        },
       });
-      continue;
+      // Observe failures even if the consumer stops iterating before the run ends.
+      result.then(finish, finish);
     }
-    yield queue.shift()!;
+    return result;
   }
-
-  if (failure !== undefined) throw failure;
-  return finalOutcome!;
+  async function* events(): AsyncGenerator<RunEvent, RunOutcome, void> {
+    queue = [];
+    const run = outcome();
+    try {
+      while (!done || queue.length) {
+        if (queue.length) yield queue.shift()!;
+        else await new Promise<void>((resolve) => { wake = resolve; });
+      }
+      return await run;
+    } finally {
+      queue = undefined;
+      wake = undefined;
+    }
+  }
+  return Object.assign(events(), { outcome, text: async () => (await outcome()).output });
 }
 
 export interface ResumeAgentInput {
@@ -380,28 +383,47 @@ export interface ResumeAgentInput {
   resolution: SuspensionResolution;
 }
 
-/** Continue a run suspended by `runAgent`, from the snapshot its outcome returned. */
+type ResumeArgs<Options> =
+  | [input: ResumeAgentInput, opts?: Options]
+  | [suspended: SuspendedOutcome, resolution: SuspensionResolution | ApprovalInput, opts?: Options];
+
+function isResumeInput<T>(args: ResumeArgs<T>): args is [ResumeAgentInput, T?] {
+  return "resolution" in args[0];
+}
+
+/** Resume from a saved input or pass a suspended outcome and a decision directly. */
 export async function resumeAgent(
   agent: AgentDefinition | AgentSpec,
-  input: ResumeAgentInput,
-  opts?: Omit<RunAgentOptions, "runId">,
+  ...args: ResumeArgs<Omit<RunAgentOptions, "runId">>
 ): Promise<RunOutcome> {
   const { id, spec } = unwrapSpec(agent);
-  const saved = (input.snapshot as { config?: { host_metadata?: {
+  const [input] = args;
+  let resolution: SuspensionResolution;
+  let opts: Omit<RunAgentOptions, "runId"> | undefined;
+  if (isResumeInput(args)) {
+    resolution = args[0].resolution;
+    opts = args[1];
+  } else {
+    const choice = args[1];
+    resolution = "kind" in choice ? choice : approvalResolution(args[0].suspensionKind, choice);
+    opts = args[2];
+  }
+  const snapshot = input.snapshot as { run_id: string; config: { host_metadata?: {
+    trigger_trust?: string;
     delegation_lineage?: { group_id: string; depth: number };
-  } } })?.config?.host_metadata?.delegation_lineage;
-  const { ctx, coordinator } = coordinatedContext(id, spec, input.runId, saved ? {
-    ...opts, lineage: { ...opts?.lineage, agentId: id, groupId: saved.group_id, depth: saved.depth },
-  } : opts, input.snapshot);
-  if ((input.snapshot as { context?: { tainted?: boolean } })?.context?.tainted) coordinator?.markTainted();
+  } } };
+  if (snapshot.run_id !== input.runId) throw new Error("snapshot belongs to another run");
+  const metadata = snapshot.config.host_metadata;
+  const saved = metadata?.delegation_lineage;
+  const { ctx, coordinator } = coordinatedContext(id, spec, input.runId, {
+    ...opts,
+    ...(metadata?.trigger_trust === "untrusted_external" && { triggerTrust: "untrusted_external" }),
+    ...(saved && { lineage: { ...opts?.lineage, agentId: id, groupId: saved.group_id, depth: saved.depth } }),
+  }, input.snapshot);
   return driveCoordinated(ctx, coordinator, {
     mode: "resume",
     snapshot: input.snapshot,
-    input: {
-      type: "suspension_resolved",
-      suspension_id: input.suspensionId,
-      resolution: input.resolution,
-    },
+    input: { type: "suspension_resolved", suspension_id: input.suspensionId, resolution },
   });
 }
 
@@ -521,7 +543,10 @@ export interface AgentRuntimeOptions {
   onError?: (err: unknown, info: BackgroundErrorInfo) => void;
 }
 
+export type RuntimeRunOptions = Omit<RunAgentOptions, "tenantId" | "store" | "blobStore">;
+
 export interface MountedAgentHandle {
+  readArchive(runId: string): Promise<RunArchive | null>;
   readonly id: string;
   readonly tenantId: string;
   readonly worker: AlwaysOnWorker;
@@ -688,6 +713,7 @@ export class AgentRuntime {
       tenantId: this.tenantId,
       worker,
       ensureSchedules,
+      readArchive: (runId) => this.readArchive(id, runId),
       inbox: {
         push: async (ev) => {
           const res = await this.store.pushInbox({
@@ -878,25 +904,30 @@ export class AgentRuntime {
     return [sendToPeer, askPeer];
   }
 
-  /** Execute a single bounded run of an AgentSpec against this runtime's store & blobStore. */
-  run(
+  private bind(options?: RuntimeRunOptions): RunAgentOptions {
+    return { ...options, tenantId: this.tenantId, store: this.store, blobStore: this.blobStore };
+  }
+
+  run(agent: AgentDefinition | AgentSpec, goal: string, opts?: RuntimeRunOptions): Promise<RunOutcome> {
+    return runAgent(agent, goal, this.bind(opts));
+  }
+
+  stream(agent: AgentDefinition | AgentSpec, goal: string, opts?: RuntimeRunOptions): RunStream {
+    return streamAgent(agent, goal, this.bind(opts));
+  }
+
+  resume(
     agent: AgentDefinition | AgentSpec,
-    goal: string,
-    opts?: {
-      runId?: string;
-      nowMs?: number;
-      signal?: AbortSignal;
-      defaultToolTimeoutMs?: number;
-      maxRunWallMs?: number;
-      onEvent?: (event: RunEvent) => void;
-    },
+    ...args: ResumeArgs<Omit<RuntimeRunOptions, "runId">>
   ): Promise<RunOutcome> {
-    return runAgent(agent, goal, {
-      ...opts,
-      tenantId: this.tenantId,
-      store: this.store,
-      blobStore: this.blobStore,
-    });
+    if (isResumeInput(args)) {
+      return resumeAgent(agent, args[0], this.bind(args[1]));
+    }
+    return resumeAgent(agent, args[0], args[1], this.bind(args[2]));
+  }
+
+  readArchive(agentId: string, runId: string): Promise<RunArchive | null> {
+    return readArchive(this.store, { tenantId: this.tenantId, agentId, runId });
   }
 
   async tickAll(nowOverride?: number): Promise<Record<string, TickReport>> {

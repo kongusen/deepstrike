@@ -2,21 +2,23 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  AlwaysOnWorker,
   approvalResolution,
   resumeAgent,
   createOtelEventSink,
   createRuntime,
   defineAgent,
-  durableFlow,
-  hostPlanMemory,
-  hostPlanSubagent,
   ReplayProvider,
   runAgent,
   SqliteAgentStore,
-  SubagentCoordinator,
   tool,
 } from "../dist/index.js";
+import {
+  AlwaysOnWorker,
+  durableFlow,
+  hostPlanMemory,
+  hostPlanSubagent,
+  SubagentCoordinator,
+} from "../dist/advanced.js";
 
 test("Memory plans agree across SDKs", () => {
   const path = new URL("../../../fixtures/memory_plan_cases.json", import.meta.url);

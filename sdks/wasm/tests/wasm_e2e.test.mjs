@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { RunKernelHandle } from "../../typescript/dist/index.js";
+import { RunKernelHandle } from "../../typescript/dist/advanced.js";
 import {
   createWasmAgent,
   InMemoryWasmBlobStore,

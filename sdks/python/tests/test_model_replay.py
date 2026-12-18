@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from deepstrike import AlwaysOnWorker, ReplayProvider, SqliteAgentStore, read_archive, tool
+from deepstrike import ReplayProvider, SqliteAgentStore, read_archive, tool
+from deepstrike.advanced import AlwaysOnWorker
 
 FRAMES = json.loads((Path(__file__).resolve().parents[3] / "fixtures/model_decisions.json").read_text())
 

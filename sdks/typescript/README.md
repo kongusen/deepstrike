@@ -64,10 +64,19 @@ const screenshot = tool({
 });
 
 // With an event listener, the provider streams: `provider_delta` carries text as it arrives.
-for await (const ev of streamAgent(editor, "Write the brief.")) {
+const stream = streamAgent(editor, "Write the brief.");
+for await (const ev of stream) {
   if (ev.type === "provider_delta" && ev.delta.type === "text") process.stdout.write(ev.delta.text);
 }
+const result = await stream.outcome();
+if (result.status === "completed") console.log(result.usage.total_tokens);
+if (result.status === "suspended") console.log(result.suspensionId);
 ```
+
+The iterator, `await stream.outcome()` and `await stream.text()` share one run. Events are live and
+are not replayed. Text is the final output, or `undefined` on suspension. Pass the suspended result
+and a host decision to `resumeAgent(editor, result, decision)`. For an approval, the decision
+includes `approved` and the authenticated `responder`. The snapshot preserves trigger trust and taint.
 
 With a blob store, attachment bytes go to the blob store and runs keep only references. `OpenAIProvider`, `OpenAIResponsesProvider`, `AnthropicProvider` and `GeminiProvider` all accept `maxTokens`, `extraBody`, `headers` and `retry`. `OpenAIProvider` sends `maxTokens` as `max_completion_tokens` to api.openai.com (`maxTokensParam` overrides it). It also sends a thinking model's `reasoning_content` (DeepSeek, Kimi, GLM, Qwen) back with the turn that produced it. `AnthropicProvider` caches the system prompt and the conversation so far (`promptCache: false` turns it off).
 
@@ -84,6 +93,17 @@ const mounted = runtime.mount(editor);
 await mounted.inbox.push({ source: "user", payload: { goal: "Weekly release brief" } });
 await runtime.start();
 ```
+
+For a bounded run, `runtime.run(editor, goal, options)` and `runtime.stream(editor, goal, options)`
+accept the same options as `runAgent` except for tenant and storage. Use `runtime.resume(editor,
+result, decision)` for those runs. For inbox work use `mounted.resolveApproval` so the worker
+consumes the decision. Set `archive: true` on the agent to read the verified history with
+`await mounted.readArchive(runId)` or `await runtime.readArchive(editor.id, runId)`. Archives can
+contain sensitive prompts and tool results.
+
+Import worker loops, driver functions, custom store plans and provider recovery from
+`@deepstrike/sdk/advanced`, for example `import { AlwaysOnWorker } from "@deepstrike/sdk/advanced"`.
+The optional goals, decisions and mandate entry points keep their existing paths.
 
 - **Zero-Env Sandboxed Execution**: `buildIsolatedEnv()`, `McpStdioClient`, and `createSandboxedExecTool()` block `process.env` secret leakage and pair with `@deepstrike/egress-proxy`.
 - **Durable Code Flows & Fail-Closed Risk Classifier**: `durableFlow()` (`RunGroup` + `Step Memoization`), `createRuleRiskClassifier()`, `createLlmRiskClassifier()`, and `createCompositeRiskClassifier()`.

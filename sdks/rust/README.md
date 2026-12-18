@@ -48,6 +48,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Streaming a run
+
+```rust
+let mut stream = ds_sdk::stream_agent(&spec, "Write the brief.", Default::default());
+while let Some(event) = stream.next().await {
+    if let ds_sdk::RunEvent::ProviderDelta {
+        delta: ds_sdk::ProviderDelta::Text { text }, ..
+    } = event {
+        print!("{text}");
+    }
+}
+let result = stream.into_outcome().await?;
+```
+
+Polling drives the run. Use `outcome().await` or `text().await` to borrow the result or its text.
+`into_outcome().await` takes ownership for error handling or to resume a suspended run.
+`AgentRuntime` provides `run`, `stream`, `resume` and their `_with_options` forms with tenant and
+storage bound. Pass a suspended outcome and a resolution to `runtime.resume(&spec, result, resolution)`.
+For inbox work use `mounted.resolve_approval`. With `spec.with_archive()`, read verified history
+through `runtime.read_archive(agent_id, run_id)?` or `mounted.read_archive(run_id)?`.
+Archives can contain sensitive prompts and tool results.
+
+Use `ds_sdk::advanced` for worker loops, driver functions, provider recovery and custom stores.
+
 ## Conversations, Images and Streaming (since 0.3.1)
 
 ```rust

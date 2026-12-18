@@ -10,8 +10,12 @@ trap 'rm -f "$DS_CROSS_SDK_DB" "$DS_CROSS_SDK_DB-wal" "$DS_CROSS_SDK_DB-shm"; rm
 node --input-type=module <<'NODE'
 import assert from "node:assert/strict";
 import {
-  AlwaysOnWorker, defineAgent, ReplayProvider, SqliteAgentStore, SubagentCoordinator, tool,
+  defineAgent,
+  ReplayProvider,
+  SqliteAgentStore,
+  tool,
 } from "./sdks/typescript/dist/index.js";
+import { AlwaysOnWorker, SubagentCoordinator } from "./sdks/typescript/dist/advanced.js";
 const store = SqliteAgentStore.open(process.env.DS_CROSS_SDK_DB);
 // One host parks an ordinary approval, another decides, and a third dispatches.
 await store.pushInbox({
@@ -96,7 +100,8 @@ NODE
 # Crash with a waiting parent and its leaf holding the group's only permit.
 node --input-type=module <<'NODE'
 import assert from "node:assert/strict";
-import { AlwaysOnWorker, defineAgent, ReplayProvider, SqliteAgentStore } from "./sdks/typescript/dist/index.js";
+import { defineAgent, ReplayProvider, SqliteAgentStore } from "./sdks/typescript/dist/index.js";
+import { AlwaysOnWorker } from "./sdks/typescript/dist/advanced.js";
 const store = SqliteAgentStore.open(process.env.DS_CROSS_SDK_DB);
 const delegate = agent_id => new ReplayProvider([{
   content: "", tool_calls: [{ id: "spawn", name: "spawn_agent", arguments: { agent_id, prompt: "inspect" } }],
@@ -126,8 +131,18 @@ import asyncio
 import json
 import os
 from pathlib import Path
-from deepstrike import (AlwaysOnWorker, ReplayProvider, SqliteAgentStore, SubagentCoordinator,
-                        define_agent, host_plan_approval, read_archive, tool)
+from deepstrike import (
+    ReplayProvider,
+    SqliteAgentStore,
+    define_agent,
+    read_archive,
+    tool,
+)
+from deepstrike.advanced import (
+    AlwaysOnWorker,
+    SubagentCoordinator,
+    host_plan_approval,
+)
 
 async def main():
     store = SqliteAgentStore.open(os.environ["DS_CROSS_SDK_DB"])

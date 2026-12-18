@@ -835,7 +835,7 @@ export async function durableFlow<R>(
       });
 
       if (outcome.status !== "completed") {
-        throw new Error(`durableFlow step '${params.stepKey}' failed: ${outcome.reason ?? outcome.status}`);
+        throw new Error(`durableFlow step '${params.stepKey}' failed: ${outcome.reason}`);
       }
       await checkStep();
       return { output: outText, memoHit: false, runId };

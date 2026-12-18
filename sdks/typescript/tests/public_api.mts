@@ -1,0 +1,43 @@
+// Compile against the package exports and declarations, as an installed SDK user would.
+import {
+  createRuntime, defineAgent, ReplayProvider, resumeAgent, streamAgent,
+  type AgentStore, type ArchivedEvent, type RunOutcome, type RunStream,
+} from "@deepstrike/sdk";
+import { AlwaysOnWorker, type DecisionTrace } from "@deepstrike/sdk/advanced";
+// @ts-expect-error Low-level plans are deliberately absent from the application entry point.
+import { hostPlanSubagent } from "@deepstrike/sdk";
+
+declare const store: AgentStore;
+const runtime = createRuntime({ store });
+const agent = defineAgent({ archive: true, model: new ReplayProvider([]) });
+const stream: RunStream = runtime.stream(agent, "test", { budget: { max_turns: 2 }, history: [] });
+const outcome: RunOutcome = await stream.outcome();
+if (outcome.status === "suspended") {
+  const id: string = outcome.suspensionId;
+  const tainted: boolean = outcome.snapshot.context.tainted;
+  const decision = { approved: false, responder: "admin" };
+  await runtime.resume(agent, outcome, decision);
+  await resumeAgent(agent, outcome, decision, { store });
+} else if (outcome.status === "completed") {
+  const output: string = outcome.output;
+  const tokens: number = outcome.usage.total_tokens;
+  // @ts-expect-error Only a suspended outcome can resume.
+  await runtime.resume(agent, outcome, { approved: true, responder: "admin" });
+}
+// @ts-expect-error Runtime storage and scope are bound by the host.
+runtime.run(agent, "test", { tenantId: "other" });
+const raw: AsyncGenerator<unknown, RunOutcome, void> = streamAgent(agent, "test", { store });
+function inspect(event: ArchivedEvent) {
+  switch (event.kind) {
+    case "model": return event.data.request.turn;
+    case "terminal": return event.data.usage.total_tokens;
+    case "approval": return event.data.kind.requests.length;
+    case "tool_resolution": return event.data.suspension_id;
+    case "resource_result": return event.data.result.call_id;
+    case "tool_results": return event.data.results.length;
+    case "mandate": return event.data.mandate_id;
+    case "child_admitted": return event.data.parent_call_id;
+    case "child_settled": return event.data.tokens_used;
+    default: return event satisfies never;
+  }
+}

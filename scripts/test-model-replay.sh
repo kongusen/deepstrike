@@ -11,7 +11,8 @@ trap 'rm -f "$DS_MODEL_DB" "$DS_MODEL_DB-wal" "$DS_MODEL_DB-shm" "$DS_MODEL_RUN"
 node --input-type=module <<'NODE'
 import { readFileSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { AlwaysOnWorker, readArchive, ReplayProvider, SqliteAgentStore, tool } from "./sdks/typescript/dist/index.js";
+import { readArchive, ReplayProvider, SqliteAgentStore, tool } from "./sdks/typescript/dist/index.js";
+import { AlwaysOnWorker } from "./sdks/typescript/dist/advanced.js";
 const frames = JSON.parse(readFileSync("fixtures/model_decisions.json"));
 const store = SqliteAgentStore.open(process.env.DS_MODEL_DB);
 const { event_id } = await store.pushInbox({tenant_id:"default",agent_id:"review",kind:"event",source:"user",
@@ -39,7 +40,8 @@ import asyncio
 import json
 import os
 from pathlib import Path
-from deepstrike import AlwaysOnWorker, ReplayProvider, SqliteAgentStore, read_archive, tool
+from deepstrike import ReplayProvider, SqliteAgentStore, read_archive, tool
+from deepstrike.advanced import AlwaysOnWorker
 
 async def main():
     run_id = Path(os.environ["DS_MODEL_RUN"]).read_text().strip()
@@ -146,7 +148,8 @@ import asyncio
 import copy
 import json
 import os
-from deepstrike import SqliteAgentStore, host_plan_subagent, read_archive
+from deepstrike import SqliteAgentStore, read_archive
+from deepstrike.advanced import host_plan_subagent
 
 async def main():
     store = SqliteAgentStore.open(os.environ["DS_MODEL_DB"])

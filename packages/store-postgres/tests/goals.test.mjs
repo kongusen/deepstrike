@@ -10,7 +10,8 @@ import test from "node:test";
 import pg from "pg";
 import { replayGoal } from "@deepstrike/sdk/goals";
 import { SqliteGoalStore, goalKey } from "@deepstrike/sdk/goals/store";
-import { SqliteAgentStore, LocalFsBlobStore } from "@deepstrike/sdk";
+import { SqliteAgentStore } from "@deepstrike/sdk";
+import { LocalFsBlobStore } from "@deepstrike/sdk/advanced";
 import { PostgresGoalStore, PostgresAgentStore, MemoryS3Client, S3BlobStore } from "../dist/index.js";
 
 const url = process.env.DEEPSTRIKE_PG_URL;

@@ -8,11 +8,12 @@ use ds_kernel::{
     ToolCall, TurnMessage,
 };
 use ds_runtime::InMemoryBlobStore;
+use ds_sdk::advanced::openai_max_tokens_param;
 use ds_sdk::{
     AgentRuntime, AgentSpec, AnthropicProvider, DeltaSink, GeminiProvider, LlmProvider,
     OpenAiProvider, OpenAiResponsesProvider, ProviderDelta, ReplayProvider, RunAgentOptions,
-    RunEvent, RunOutcome, SdkError, SideEffect, TrustTier, attachment, fn_tool,
-    openai_max_tokens_param, run_agent, tool_result,
+    RunEvent, RunOutcome, SdkError, SideEffect, TrustTier, attachment, fn_tool, run_agent,
+    tool_result,
 };
 use ds_store_sqlite::SqliteAgentStore;
 use serde_json::{Value, json};
@@ -1150,4 +1151,108 @@ async fn openai_keeps_reasoning_content_and_sends_it_back() {
     assert_eq!(assistants[0]["reasoning_content"], "need a shot");
     assert_eq!(assistants[0]["tool_calls"][0]["id"], "s1");
     assert!(assistants[1].get("reasoning_content").is_none());
+}
+
+#[tokio::test]
+async fn runtime_stream_keeps_suspension_scope_and_history() {
+    let store = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
+    let runtime = AgentRuntime::new(store.clone()).with_tenant_id("ops");
+    let model = Arc::new(ReplayProvider::from_results([
+        call_turn("a", "deploy", json!({})),
+        text_turn("Deployed."),
+    ]));
+    let spec = deferred_spec(model.clone())
+        .with_archive()
+        .with_max_turns(4);
+    let mounted = runtime.mount(spec.clone());
+    let mut stream = runtime.stream_with_options(
+        &spec,
+        "Deploy",
+        RunAgentOptions {
+            run_id: Some("deployment".into()),
+            history: sample_history(),
+            trigger_trust: "untrusted_external".into(),
+            max_turns: Some(3),
+            ..Default::default()
+        },
+    );
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event);
+    }
+    assert!(matches!(events.last(), Some(RunEvent::Suspended { .. })));
+    assert_eq!(stream.text().await.unwrap(), None);
+    let parked = stream.into_outcome().await.unwrap();
+    let RunOutcome::Suspended {
+        spec: suspension,
+        snapshot,
+        ..
+    } = &parked
+    else {
+        panic!("expected a suspension")
+    };
+    assert_eq!(snapshot.config.budget.max_turns, 3);
+    assert_eq!(
+        snapshot.config.host_metadata.as_ref().unwrap()["trigger_trust"],
+        "untrusted_external"
+    );
+    assert_eq!(model.recorded_requests()[0].turns, sample_history());
+    assert!(
+        !mounted
+            .read_archive("deployment")
+            .unwrap()
+            .unwrap()
+            .complete
+    );
+    assert!(
+        AgentRuntime::new(store)
+            .read_archive("media", "deployment")
+            .unwrap()
+            .is_none()
+    );
+    let resolution =
+        ds_sdk::approval_resolution(&suspension.kind, &ds_sdk::ApprovalInput::new(true, "ops"))
+            .unwrap();
+    let result = runtime.resume(&spec, parked, resolution).await.unwrap();
+    assert!(matches!(result, RunOutcome::Completed { output, .. } if output == "Deployed."));
+    let archive = runtime
+        .read_archive("media", "deployment")
+        .unwrap()
+        .unwrap();
+    assert!(archive.complete);
+    assert_eq!(archive.tenant_id, "ops");
+    assert_eq!(model.recorded_requests().len(), 2);
+}
+
+#[tokio::test]
+async fn stream_result_survives_early_exit_direct_await_and_failure() {
+    let model = Arc::new(ReplayProvider::from_results([
+        text_turn("first"),
+        text_turn("second"),
+    ]));
+    let spec = AgentSpec::new("stream", model.clone());
+    let mut first = ds_sdk::stream_agent(&spec, "1", Default::default());
+    assert!(matches!(
+        first.next().await,
+        Some(RunEvent::RunStarted { .. })
+    ));
+    assert_eq!(first.text().await.unwrap(), Some("first"));
+    assert!(matches!(
+        first.outcome().await,
+        Ok(RunOutcome::Completed { .. })
+    ));
+    let mut second = ds_sdk::stream_agent(&spec, "2", Default::default());
+    assert_eq!(second.text().await.unwrap(), Some("second"));
+    let mut failed = ds_sdk::stream_agent(
+        &spec,
+        "3",
+        RunAgentOptions {
+            max_turns: Some(0),
+            ..Default::default()
+        },
+    );
+    assert!(failed.next().await.is_none());
+    assert!(failed.outcome().await.is_err());
+    assert!(failed.into_outcome().await.is_err());
+    assert_eq!(model.recorded_requests().len(), 2);
 }

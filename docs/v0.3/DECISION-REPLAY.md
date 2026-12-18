@@ -4,7 +4,7 @@
 
 ## 开启
 
-在 agent 上声明 `archive`，存档就写进这次 Run 使用的 Store，不需要另外传 Store。Worker 也有同名选项。
+在 agent 上声明 `archive`，存档就写进这次 Run 使用的 Store，不需要另外传 Store。Worker 也有同名选项。手动创建 Worker 时，从 `@deepstrike/sdk/advanced`、`deepstrike.advanced` 或 `ds_sdk::advanced` 导入。
 
 | SDK | agent | Worker |
 | --- | --- | --- |
@@ -25,14 +25,16 @@
 | Python | `await read_archive(store, tenant_id=..., agent_id=..., run_id=...)` |
 | Rust | `read_archive(store.as_ref(), tenant_id, agent_id, run_id)?` |
 
-一次调用在同一个数据库快照里读出并校验整条存档，没有存档时返回空（`null` / `None`）。返回值：
+使用 Runtime 时可调用 `runtime.readArchive(agentId, runId)`，挂载后只需 `mounted.readArchive(runId)`。Python 和 Rust 使用 `read_archive`，参数顺序相同。两种入口都沿用宿主的 Store 和租户。
+
+一次调用在同一个数据库快照里读出并校验整条存档，没有存档时返回空（`null` / `None`）。三个 SDK 的存档字段都保留原始的 snake_case。TypeScript 可以根据 `kind` 推断每种事件的内容。
 
 ```ts
 interface RunArchive {
   tenant_id: string; agent_id: string; run_id: string;
   complete: boolean;   // 终态事件已写入
   digest: string;      // 最后一条记录的摘要，可单独保存作为锚点
-  events: { seq: number; kind: string; data: unknown }[];
+  events: ArchivedEvent[];
 }
 ```
 
@@ -41,7 +43,10 @@ interface RunArchive {
 ```ts
 const archive = await readArchive(store, { agentId: "review", runId })
 if (!archive?.complete) throw new Error("incomplete decision history")
-for (const { seq, kind, data } of archive.events) console.log(seq, kind)
+for (const event of archive.events) {
+  if (event.kind === "model") console.log(event.seq, event.data.request.turn)
+  if (event.kind === "terminal") console.log(event.data.usage.total_tokens)
+}
 ```
 
 ## 事件内容

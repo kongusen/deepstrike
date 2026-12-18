@@ -7,14 +7,13 @@ import test from "node:test";
 import { checkOutboxReceipts } from "./delivery.mjs";
 import { checkInboxClaims } from "./inbox_claims.mjs";
 import { checkChildAuthority, checkDelegationRecovery, checkExecutionCapacity, checkParentLease, checkTokenReservations } from "./child_authority.mjs";
+import { ReplayProvider, SqliteAgentStore } from "../../../sdks/typescript/dist/index.js";
 import {
   AlwaysOnWorker,
   hostPlanSubagent,
   reconcileToolEffect,
-  ReplayProvider,
   RunKernelHandle,
-  SqliteAgentStore,
-} from "../../../sdks/typescript/dist/index.js";
+} from "../../../sdks/typescript/dist/advanced.js";
 import {
   AesGcmEnvelopeCodec,
   DatabaseServiceHandler,

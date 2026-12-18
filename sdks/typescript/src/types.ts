@@ -124,7 +124,7 @@ export type KernelEffect =
   | ({ type: "resource_op" } & ResourceOpRequest)
   | ({ type: "suspend" } & SuspensionSpec)
   | { type: "archive_context"; archived_units: number; approx_tokens: number; summary_line: string; messages: TurnMessage[] }
-  | { type: "complete"; reason: string; output: string; usage: Record<string, unknown>; fault?: string };
+  | { type: "complete"; reason: string; output: string; usage: BudgetUsage; fault?: string };
 
 export type ResourceOpRequest =
   | { op: "read_payload_page"; call_id: string; blob_ref: string; offset: number; limit: number }
@@ -430,20 +430,35 @@ export interface OutboxMessageRecord {
   attempts: number;
 }
 
-export interface RunOutcome {
-  status: "completed" | "suspended" | "failed" | "cancelled";
-  runId: string;
-  output?: string;
-  reason?: string;
-  suspensionId?: string;
-  suspensionKind?: SuspensionKind;
-  /**
-   * Present when `status === "suspended"`: the kernel snapshot needed to resume the run.
-   * When the run had no `store`, this is the only copy — keep it and pass it to `resumeAgent`.
-   */
-  snapshot?: unknown;
-  usage?: Record<string, unknown>;
+/** Persist the whole snapshot. These are the fields a host typically inspects. */
+export interface RunSnapshot {
+  run_id: string;
+  config: RunConfig;
+  context: { tainted: boolean };
+  budget_used: BudgetUsage;
 }
+
+/** Keep this snapshot to resume a storeless run. */
+export interface SuspendedOutcome {
+  status: "suspended";
+  runId: string;
+  suspensionId: string;
+  suspensionKind: SuspensionKind;
+  snapshot: RunSnapshot;
+  output?: never;
+  usage?: never;
+  reason?: never;
+}
+
+export type RunOutcome = SuspendedOutcome | ({
+  runId: string;
+  suspensionId?: never;
+  suspensionKind?: never;
+  snapshot?: never;
+} & (
+  | { status: "completed"; output: string; usage: BudgetUsage; reason: string }
+  | { status: "failed" | "cancelled"; reason: string; output?: string; usage?: BudgetUsage }
+));
 
 /** Control command fed into `RunKernel` between turns (see `RunAgentOptions.pollControl`). */
 export type HostControlCommand =

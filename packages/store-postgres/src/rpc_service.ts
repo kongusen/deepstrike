@@ -3,9 +3,12 @@ import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type {
   AgentStore,
+  BlobStore,
+  OutboxMessageRecord,
+} from "@deepstrike/sdk";
+import type {
   DecisionEvent,
   DecisionTrace,
-  BlobStore,
   ChildRunAuthority,
   ChildRunAuthorityCmd,
   GroupSlotOutcome,
@@ -14,13 +17,12 @@ import type {
   ClaimOutboxCmd,
   ListToolEffectsCmd,
   MemorySlot,
-  OutboxMessageRecord,
   RunCheckpoint,
   SaveRunCheckpointCmd,
   ToolEffectRecord,
   SubagentPlans,
-} from "@deepstrike/sdk";
-import { hostPlanSubagent } from "@deepstrike/sdk";
+} from "@deepstrike/sdk/advanced";
+import { hostPlanSubagent } from "@deepstrike/sdk/advanced";
 import { invokeStore, type AtomicRpcStore, type RpcReceipt } from "./rpc_dispatch.js";
 import { S3BlobStore } from "./s3_blob_store.js";
 

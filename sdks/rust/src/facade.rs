@@ -276,7 +276,7 @@ pub struct RunAgentOptions {
     /// Where the goal came from: `"trusted"` (the default) or `"untrusted_external"` (a web
     /// page, an email, another system's message). An untrusted trigger marks the run tainted:
     /// the risk classifier gets `trigger_trust` and `tainted`, and checkpoints record the taint.
-    /// Pass the same value to [`resume_agent`].
+    /// Suspensions retain an untrusted trigger across resumes.
     pub trigger_trust: String,
 }
 
@@ -318,8 +318,8 @@ pub async fn run_agent(
         .clone()
         .unwrap_or_else(|| format!("run-{}", Uuid::new_v4()));
     let mut budget = ds_kernel::BudgetConfig::default();
-    if let Some(max_turns) = spec.max_turns {
-        budget.max_turns = max_turns;
+    if let Some(limit) = spec.max_turns.into_iter().chain(opts.max_turns).min() {
+        budget.max_turns = limit;
     }
     let cfg = RunConfig {
         goal_attachments: std::mem::take(&mut opts.attachments),
@@ -363,6 +363,18 @@ async fn drive_agent(
         DriveMode::Resume { snapshot, .. } | DriveMode::Checkpoint(snapshot) => Some(snapshot),
         DriveMode::Start(_) => None,
     };
+    if let Some(snapshot) = parent_snapshot {
+        ctx.tainted |= snapshot.context.tainted;
+        if snapshot
+            .config
+            .host_metadata
+            .as_ref()
+            .is_some_and(|m| m["trigger_trust"] == "untrusted_external")
+        {
+            ctx.trigger_trust = "untrusted_external".into();
+            ctx.tainted = true;
+        }
+    }
     let archive = crate::archive::Archive::for_context(&ctx)?;
     crate::archive::check_archive(
         parent_snapshot.and_then(|s| s.config.host_metadata.as_ref()),
@@ -790,6 +802,10 @@ impl MountedAgent {
 
     pub fn tenant_id(&self) -> &str {
         &self.tenant_id
+    }
+
+    pub fn read_archive(&self, run_id: &str) -> Result<Option<crate::RunArchive>, SdkError> {
+        crate::read_archive(self.store.as_ref(), &self.tenant_id, &self.agent_id, run_id)
     }
 
     pub async fn ensure_schedules(&self) -> Result<(), SdkError> {
@@ -1524,18 +1540,81 @@ impl AgentRuntime {
         spec: &AgentSpec,
         goal: impl Into<String>,
     ) -> Result<RunOutcome, SdkError> {
-        run_agent(
+        self.run_with_options(spec, goal, RunAgentOptions::default())
+            .await
+    }
+
+    fn bind(&self, mut opts: RunAgentOptions) -> RunAgentOptions {
+        opts.tenant_id = self.tenant_id.clone();
+        opts.store = Some(self.store.clone());
+        opts.blob_store = self.blob_store.clone();
+        opts.now_fn = self.now_fn.clone();
+        opts
+    }
+
+    pub async fn run_with_options(
+        &self,
+        spec: &AgentSpec,
+        goal: impl Into<String>,
+        opts: RunAgentOptions,
+    ) -> Result<RunOutcome, SdkError> {
+        run_agent(spec, goal, self.bind(opts)).await
+    }
+
+    pub fn stream(&self, spec: &AgentSpec, goal: impl Into<String>) -> crate::RunStream {
+        self.stream_with_options(spec, goal, RunAgentOptions::default())
+    }
+
+    pub fn stream_with_options(
+        &self,
+        spec: &AgentSpec,
+        goal: impl Into<String>,
+        opts: RunAgentOptions,
+    ) -> crate::RunStream {
+        crate::stream_agent(spec, goal, self.bind(opts))
+    }
+
+    pub async fn resume(
+        &self,
+        spec: &AgentSpec,
+        suspended: RunOutcome,
+        resolution: SuspensionResolution,
+    ) -> Result<RunOutcome, SdkError> {
+        self.resume_with_options(spec, suspended, resolution, RunAgentOptions::default())
+            .await
+    }
+
+    pub async fn resume_with_options(
+        &self,
+        spec: &AgentSpec,
+        suspended: RunOutcome,
+        resolution: SuspensionResolution,
+        opts: RunAgentOptions,
+    ) -> Result<RunOutcome, SdkError> {
+        let RunOutcome::Suspended {
+            run_id,
+            snapshot,
+            spec: suspension,
+        } = suspended
+        else {
+            return Err(SdkError::Other("expected a suspended run".into()));
+        };
+        resume_agent(
             spec,
-            goal,
-            RunAgentOptions {
-                tenant_id: self.tenant_id.clone(),
-                run_id: None,
-                store: Some(self.store.clone()),
-                blob_store: self.blob_store.clone(),
-                now_fn: self.now_fn.clone(),
-                ..Default::default()
-            },
+            run_id,
+            *snapshot,
+            suspension.suspension_id,
+            resolution,
+            self.bind(opts),
         )
         .await
+    }
+
+    pub fn read_archive(
+        &self,
+        agent_id: &str,
+        run_id: &str,
+    ) -> Result<Option<crate::RunArchive>, SdkError> {
+        crate::read_archive(self.store.as_ref(), &self.tenant_id, agent_id, run_id)
     }
 }

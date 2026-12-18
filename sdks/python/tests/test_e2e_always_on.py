@@ -9,15 +9,14 @@ from pathlib import Path
 import pytest
 
 from deepstrike import (
-    LocalFsBlobStore,
     ReplayProvider,
     SqliteAgentStore,
     create_runtime,
     define_agent,
-    durable_flow,
     run_agent,
     tool,
 )
+from deepstrike.advanced import LocalFsBlobStore, durable_flow
 
 CHILD_SCRIPT = str(Path(__file__).resolve().parent / "approval_worker_child.py")
 
