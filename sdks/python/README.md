@@ -117,8 +117,8 @@ when the block ends. Stop any running scheduler before leaving the block.
 Worker loops, driver functions, store plans and provider recovery now live in
 `deepstrike.advanced`, for example `from deepstrike.advanced import AlwaysOnWorker`.
 
-- **Host `AgentRuntime` & Pluggable Storage**: `storage = open_local_storage("./.deepstrike")` + `runtime = create_runtime(store=storage.store, blob_store=storage.blob_store)` + `mounted = runtime.mount(editor)` cleanly decouples stateless `AgentSpec` definitions from `SqliteAgentStore` / `LocalFsBlobStore` lifecycle, plus `durable_flow(...)`. Outbox `deliver(msg)` callbacks are **at-least-once** and must be idempotent (key external sends on `msg["id"]` or `msg["dedupe_key"]`).
-- **Execution Security Plane**: `build_isolated_env()`, `McpStdioClient`, `create_sandboxed_exec_tool()`, `EgressPolicyEngine`, `InMemoryCredentialVault`, and fail-closed `create_composite_risk_classifier()`.
+- Use `runtime = create_runtime(store=storage.store, blob_store=storage.blob_store)` and `mounted = runtime.mount(editor)` to share storage across agents. Outbox `deliver(msg)` callbacks are **at-least-once** and must be idempotent (key external sends on `msg["id"]` or `msg["dedupe_key"]`).
+- Import `durable_flow`, `LocalFsBlobStore`, `build_isolated_env`, `McpStdioClient`, `create_sandboxed_exec_tool`, `EgressPolicyEngine`, and `InMemoryCredentialVault` from `deepstrike.advanced`. Import `create_composite_risk_classifier` from `deepstrike`.
 - **Offline Test Suite**:
 
 ```bash
