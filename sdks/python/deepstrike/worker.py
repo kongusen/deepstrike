@@ -19,7 +19,7 @@ from .native import (
     host_resolve_inbox_trigger_trust,
     now_ms,
 )
-from .providers import LLMProvider
+from .providers import LLMProvider, RecoveryPolicy, resolve_recovery
 from .subagents import SubagentCoordinator, create_subagent_tools, has_saved_delegation, wait_contracts
 from .tools import ToolDef, ToolRegistry, create_always_on_tools
 from .types import GovernancePolicy, RunEvent
@@ -88,6 +88,7 @@ class AlwaysOnWorker:
         blob_store: BlobStore | None = None,
         provider: LLMProvider,
         archive: bool = False,
+        recovery: RecoveryPolicy | None = None,
         system_prompt: str = "You are an always-on assistant.",
         directives: list[str] | None = None,
         tools: list[ToolDef] | None = None,
@@ -135,8 +136,11 @@ class AlwaysOnWorker:
         self._worker_id = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
         self._store = store
         self._blob_store = blob_store
+        if recovery is not None:
+            resolve_recovery(provider, recovery)  # Reject invalid policy before claiming an inbox event.
         self._provider = provider
         self._archive = archive
+        self._recovery = recovery
         self._system_prompt = system_prompt
         self._directives = directives or []
         self._tools = tools or []
@@ -655,6 +659,7 @@ class AlwaysOnWorker:
                 agent_id=self._agent_id,
                 run_id=plan["run_id"],
                 provider=self._provider,
+                recovery=self._recovery,
                 archive=self._archive,
                 tools=registry,
                 store=self._store,
@@ -751,6 +756,7 @@ class DurableFlowContext:
         provider: LLMProvider,
         system_prompt: str,
         archive: bool = False,
+        recovery: RecoveryPolicy | None = None,
         directives: list[str] | None = None,
         tools: list[ToolDef] | None = None,
         governance: GovernancePolicy | None = None,
@@ -824,6 +830,7 @@ class DurableFlowContext:
                 agent_id=step_agent_id,
                 run_id=run_id,
                 provider=provider,
+                recovery=recovery,
                 archive=archive,
                 tools=registry,
                 store=self._store,
@@ -918,6 +925,7 @@ class DurableFlowContext:
             prompt=prompt,
             step_agent_id=agent.id,
             provider=agent.model or self._provider,
+            recovery=agent.recovery,
             archive=agent.archive,
             system_prompt=agent.system_prompt,
             directives=agent.directives,

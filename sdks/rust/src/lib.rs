@@ -28,6 +28,7 @@ pub use ds_runtime::goals::{
     self, Cycle as GoalCycle, GoalReplay, Projection as GoalProjection, Usage as GoalUsage,
     replay_goal,
 };
+pub use ds_runtime::model::Recovery as ModelRecovery;
 pub use ds_runtime::model_archive::{ArchivedEvent, RunArchive};
 #[cfg(feature = "sqlite")]
 pub use ds_store_sqlite;
@@ -41,7 +42,7 @@ pub use facade::{
 pub use facade::{LocalStorage, open_local_storage};
 pub use provider::{
     AnthropicProvider, DeltaSink, GeminiProvider, LlmProvider, OpenAiProvider,
-    OpenAiResponsesProvider, ProviderDelta, ReplayProvider, ReplayTurn,
+    OpenAiResponsesProvider, ProviderDelta, RecoveryPolicy, ReplayProvider, ReplayTurn,
 };
 pub use provider_error::{ProviderError, ProviderErrorKind, ProviderRetry};
 pub use security::{RiskClassification, RiskClassifier, RiskClassifierInput, RuleRiskClassifier};

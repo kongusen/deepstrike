@@ -1,6 +1,8 @@
+import { DeepStrikeError } from "./error.js";
 import type {
   Attachment,
   LLMProvider,
+  RecoveryPolicy,
   ModelDecision,
   PreparedRequest,
   ProviderCallOptions,
@@ -24,19 +26,19 @@ export function providerModelId(provider: LLMProvider): string {
   return p.modelId ?? p.model ?? "";
 }
 
-/** Preserve class method receivers and optional capabilities across adapters. */
-function providerAdapter(provider: LLMProvider): LLMProvider {
-  return {
-    modelId: providerModelId(provider), recoveryMode: provider.recoveryMode,
-    complete: provider.complete.bind(provider), completeKeyed: provider.completeKeyed?.bind(provider),
-    lookup: provider.lookup?.bind(provider),
-  };
-}
-
-/** Explicitly choose how to recover calls made by an ordinary, unkeyed provider. */
-export function recoveryProvider(provider: LLMProvider, mode: "resend" | "reconcile", lookup?: LLMProvider["lookup"]): LLMProvider {
-  const wrapped = providerAdapter(provider);
-  return { ...wrapped, recoveryMode: mode, lookup: lookup ?? wrapped.lookup };
+/** Resolve once per run without mutating a shared provider or dropping its receiver. */
+export function resolveRecovery(provider: LLMProvider, policy?: RecoveryPolicy) {
+  const transport = provider.recoveryMode ?? "resend";
+  const mode = policy === undefined ? transport : typeof policy === "string" ? policy : policy?.mode;
+  const lookup = typeof policy === "object" ? policy?.lookup : undefined;
+  if (policy !== undefined && (
+    (mode !== "resend" && mode !== "reconcile") ||
+    (lookup !== undefined && (mode !== "reconcile" || typeof lookup !== "function")) ||
+    (transport !== "resend" && mode !== transport)
+  )) {
+    throw new DeepStrikeError("invalid_recovery", "Choose resend or reconcile for a plain provider. Keep a custom provider's recovery mode.");
+  }
+  return { mode, lookup: lookup ?? provider.lookup?.bind(provider) };
 }
 
 type ReplayEntry = ProviderTurnResult | ((req: PreparedRequest) => ProviderTurnResult | Promise<ProviderTurnResult>);

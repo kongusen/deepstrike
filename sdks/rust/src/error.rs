@@ -61,6 +61,9 @@ pub enum SdkError {
         snapshot: Box<ds_kernel::KernelSnapshot>,
     },
 
+    #[error("invalid_recovery: keep the custom provider's recovery mode")]
+    InvalidRecovery,
+
     #[error("invalid_archive_limit: use an archive page size from 1 to 1000")]
     InvalidArchiveLimit,
 
@@ -98,6 +101,7 @@ impl SdkError {
             Self::Http(_) => "http_error",
             Self::Serialization(_) => "serialization_error",
             Self::Suspended { .. } => "suspended",
+            Self::InvalidRecovery => "invalid_recovery",
             Self::InvalidArchiveLimit => "invalid_archive_limit",
             Self::SnapshotRunMismatch => "snapshot_run_mismatch",
             Self::Other(_) => "sdk_error",

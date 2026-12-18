@@ -105,91 +105,42 @@ pub trait LlmProvider: Send + Sync {
     }
 }
 
-type ModelLookup = dyn Fn(Attempt) -> Pin<Box<dyn Future<Output = Result<Recovery, SdkError>> + Send>>
+pub type ModelLookup = dyn Fn(Attempt) -> Pin<Box<dyn Future<Output = Result<Recovery, SdkError>> + Send>>
     + Send
     + Sync;
 
-/// Explicit recovery policy for ordinary providers. Keep the provider and
-/// policy stable on takeover. Reconciliation requires a nonempty model_id.
-pub struct RecoveryProvider {
-    provider: Arc<dyn LlmProvider>,
-    mode: RecoveryMode,
-    lookup: Option<Box<ModelLookup>>,
+/// Recovery for ordinary providers. Keyed recovery remains a capability of the provider.
+#[derive(Clone)]
+pub enum RecoveryPolicy {
+    Resend,
+    Reconcile,
+    ReconcileWith(Arc<ModelLookup>),
 }
 
-impl RecoveryProvider {
-    pub fn reconcile(provider: Arc<dyn LlmProvider>) -> Self {
-        Self {
-            provider,
-            mode: RecoveryMode::Reconcile,
-            lookup: None,
-        }
-    }
-
-    pub fn resend(provider: Arc<dyn LlmProvider>) -> Self {
-        Self {
-            provider,
-            mode: RecoveryMode::Resend,
-            lookup: None,
-        }
-    }
-
-    pub fn with_lookup<F, Fut>(mut self, lookup: F) -> Self
+impl RecoveryPolicy {
+    /// A read-only host lookup. Only a verified response can finish an interrupted request.
+    pub fn reconcile_with<F, Fut>(lookup: F) -> Self
     where
         F: Fn(Attempt) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Recovery, SdkError>> + Send + 'static,
     {
-        self.lookup = Some(Box::new(move |attempt| Box::pin(lookup(attempt))));
-        self
+        Self::ReconcileWith(Arc::new(move |attempt| Box::pin(lookup(attempt))))
     }
-}
 
-#[async_trait]
-impl LlmProvider for RecoveryProvider {
-    fn model_id(&self) -> &str {
-        self.provider.model_id()
-    }
-    fn recovery_mode(&self) -> RecoveryMode {
-        self.mode
-    }
-    async fn complete_once(
-        &self,
-        request: PreparedRequest,
-        on_delta: Option<DeltaSink>,
-    ) -> Result<ProviderTurnResult, SdkError> {
-        self.provider.complete_once(request, on_delta).await
-    }
-    async fn complete_keyed(
-        &self,
-        request: PreparedRequest,
-        attempt: &Attempt,
-        on_delta: Option<DeltaSink>,
-    ) -> Result<ProviderTurnResult, SdkError> {
-        self.provider
-            .complete_keyed(request, attempt, on_delta)
-            .await
-    }
-    async fn lookup(&self, attempt: &Attempt) -> Result<Recovery, SdkError> {
-        match &self.lookup {
-            Some(lookup) => lookup(attempt.clone()).await,
-            None => self.provider.lookup(attempt).await,
+    pub(crate) fn resolve(
+        policy: Option<&Self>,
+        provider: &dyn LlmProvider,
+    ) -> Result<RecoveryMode, SdkError> {
+        let transport = provider.recovery_mode();
+        let mode = match policy {
+            None => transport,
+            Some(Self::Resend) => RecoveryMode::Resend,
+            Some(Self::Reconcile | Self::ReconcileWith(_)) => RecoveryMode::Reconcile,
+        };
+        if transport != RecoveryMode::Resend && mode != transport {
+            return Err(SdkError::InvalidRecovery);
         }
-    }
-    async fn complete(&self, request: PreparedRequest) -> Result<ProviderTurnResult, SdkError> {
-        if self.mode == RecoveryMode::Reconcile {
-            return self.provider.complete_once(request, None).await;
-        }
-        self.provider.complete(request).await
-    }
-    async fn complete_streaming(
-        &self,
-        request: PreparedRequest,
-        on_delta: DeltaSink,
-    ) -> Result<ProviderTurnResult, SdkError> {
-        if self.mode == RecoveryMode::Reconcile {
-            return self.provider.complete_once(request, Some(on_delta)).await;
-        }
-        self.provider.complete_streaming(request, on_delta).await
+        Ok(mode)
     }
 }
 

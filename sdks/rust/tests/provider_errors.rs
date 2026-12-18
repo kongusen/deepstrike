@@ -285,8 +285,10 @@ async fn reconciliation_disables_built_in_http_retries_before_any_delta() {
     let plain = OpenAiProvider::new("k", "m")
         .with_base_url(url)
         .with_retry(fast());
-    let provider = ds_sdk::advanced::RecoveryProvider::reconcile(Arc::new(plain));
-    assert!(provider.complete(request()).await.is_err());
+    let provider = Arc::new(plain);
+    let spec = ds_sdk::AgentSpec::new("review", provider.clone())
+        .with_recovery(ds_sdk::RecoveryPolicy::Reconcile);
+    assert!(spec.run("check").await.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let attempt = ds_sdk::advanced::ModelAttempt::prepare(
         ds_runtime::model::Scope {
@@ -298,7 +300,7 @@ async fn reconciliation_disables_built_in_http_retries_before_any_delta() {
         &request(),
         "m".into(),
         None,
-        provider.recovery_mode(),
+        ds_sdk::advanced::RecoveryMode::Reconcile,
         None,
     )
     .unwrap();

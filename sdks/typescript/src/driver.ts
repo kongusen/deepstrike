@@ -1,4 +1,4 @@
-import { providerModelId } from "./providers.js";
+import { providerModelId, resolveRecovery } from "./providers.js";
 import { archiveStore, DecisionArchiveError } from "./archive.js";
 import { createHash } from "node:crypto";
 import {
@@ -20,6 +20,7 @@ import type {
   KernelEffect,
   LeaseToken,
   LLMProvider,
+  RecoveryPolicy,
   MemoryProposalHandler,
   MemorySlot,
   ModelAttempt,
@@ -46,6 +47,7 @@ export interface DriveRunContext {
   agentId: string;
   runId: string;
   provider: LLMProvider;
+  recovery?: RecoveryPolicy;
   /** Keep this run's decision history in `store`; see `AgentSpec.archive`. */
   archive?: boolean;
   tools: ToolRegistry;
@@ -274,6 +276,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
   let step: StepOutput;
   let replay: ModelDecision["receipt"] | undefined;
   let pending: ModelAttempt | undefined;
+  const { mode, lookup } = resolveRecovery(ctx.provider, ctx.recovery);
   const durable = Boolean(ctx.store && (ctx.lease || ctx.childOwnerId));
   const archive = ctx.archive ? archiveStore(ctx.store, ctx.agentId) : undefined;
   const append = async (kind: string, data: unknown) => {
@@ -535,7 +538,6 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     const call = blocking.length === 1 && blocking[0].effect.type === "call_provider" ? blocking[0] : undefined;
     if ((replay || pending) && !call) throw new Error("model_decision_mismatch");
     // Keep the request before hydration and before any provider or user callback can mutate it.
-    const mode = ctx.provider.recoveryMode ?? "resend";
     const capture = call && (durable || archive || replay || pending || mode !== "resend")
       ? structuredClone(call.effect as PreparedRequest & { type?: string }) : undefined;
     if (capture) delete capture.type;
@@ -561,7 +563,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     const work = call && capture && replay
       ? replayProvider(ctx, call.effect_id, capture, replay, providerStop.signal, previous)
       : attempt && capture
-        ? dispatchAttempt(ctx, capture, attempt, providerStop.signal, nowFn, takeSnapshot, async sent => {
+        ? dispatchAttempt(ctx, capture, attempt, lookup, providerStop.signal, nowFn, takeSnapshot, async sent => {
             if (durable) await saveCheckpoint(undefined, sent);
             attempt = sent;
           })
@@ -721,7 +723,7 @@ async function replayProvider(ctx: DriveRunContext, effect_id: string, request: 
 }
 
 async function dispatchAttempt(
-  ctx: DriveRunContext, request: PreparedRequest, attempt: ModelAttempt, signal: AbortSignal, now: () => number,
+  ctx: DriveRunContext, request: PreparedRequest, attempt: ModelAttempt, lookup: LLMProvider["lookup"], signal: AbortSignal, now: () => number,
   snapshot: () => { config: RunConfig; budget_used: Record<string, unknown> },
   markSent: (sent: ModelAttempt) => Promise<void>,
 ): Promise<unknown[]> {
@@ -731,7 +733,7 @@ async function dispatchAttempt(
   let plan = hostPlanSubagent(input);
   if (plan.action === "lookup") {
     await checkChildExecution(ctx, signal);
-    const recovery = await ctx.provider.lookup?.(structuredClone(attempt), { signal });
+    const recovery = await lookup?.(structuredClone(attempt), { signal });
     await checkChildExecution(ctx, signal);
     plan = hostPlanSubagent({ ...input, recovery: recovery ?? { outcome: "pending" } });
   }

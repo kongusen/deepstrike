@@ -335,6 +335,8 @@ pub struct DriveRunContext {
     pub provider: Arc<dyn LlmProvider>,
     /// Keep this run's decision history in `store`; see [`crate::AgentSpec::archive`].
     pub archive: bool,
+    /// Defaults to the provider policy.
+    pub recovery: Option<crate::RecoveryPolicy>,
     pub tools: ToolRegistry,
     pub store: Option<Arc<dyn AgentStore>>,
     pub blob_store: Option<Arc<dyn BlobStore>>,
@@ -377,6 +379,7 @@ impl DriveRunContext {
             run_id: run_id.into(),
             provider,
             archive: false,
+            recovery: None,
             tools,
             store: None,
             blob_store: None,
@@ -635,6 +638,8 @@ pub(crate) async fn drive_run_with_cleanup(
     };
     let mut replay: Option<Receipt> = None;
     let mut pending: Option<Attempt> = None;
+    let recovery_mode =
+        crate::RecoveryPolicy::resolve(ctx.recovery.as_ref(), ctx.provider.as_ref())?;
     let durable_model = ctx.store.is_some() && (ctx.lease.is_some() || scope.child_owner.is_some());
     let mut claim_approval = ctx.lease.is_some()
         && matches!(&mode, DriveMode::Resume {snapshot, ..}
@@ -940,7 +945,7 @@ pub(crate) async fn drive_run_with_cleanup(
                         .as_ref()
                         .map(|r| r.replay(&binding, &req, previous.as_deref()))
                         .transpose()?;
-                    let mode = prov.recovery_mode();
+                    let mode = recovery_mode;
                     let attempt = if replayed.is_none()
                         && (durable_model || mode != RecoveryMode::Resend || pending.is_some())
                     {
@@ -1001,7 +1006,12 @@ pub(crate) async fn drive_run_with_cleanup(
                             if matches!(dispatch, Dispatch::Lookup) {
                                 check_child_dispatch(ctx, lt, scope.child_owner, false)?;
                                 ensure_lease_held(ctx)?;
-                                let evidence = prov.lookup(&attempt).await?;
+                                let evidence = match &ctx.recovery {
+                                    Some(crate::RecoveryPolicy::ReconcileWith(lookup)) => {
+                                        lookup(attempt.clone()).await?
+                                    }
+                                    _ => prov.lookup(&attempt).await?,
+                                };
                                 ensure_lease_held(ctx)?;
                                 dispatch = attempt.dispatch(limit, used, Some(evidence))?;
                             }

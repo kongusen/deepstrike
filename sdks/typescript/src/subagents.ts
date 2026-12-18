@@ -1172,6 +1172,7 @@ export class SubagentCoordinator {
         agentId: childId,
         runId: childRunId,
         provider: spec.model,
+        recovery: spec.recovery,
         archive: spec.archive,
         tools: registry,
         store: this.opts.store,

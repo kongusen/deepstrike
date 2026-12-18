@@ -2297,6 +2297,7 @@ impl SubagentCoordinator {
                     run_id: child_run_id.clone(),
                     provider: spec.provider.clone(),
                     archive: spec.archive,
+        recovery: spec.recovery.clone(),
                     tools: registry,
                     store: self.store.clone(),
                     blob_store: self.blob_store.clone(),

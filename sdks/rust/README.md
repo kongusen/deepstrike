@@ -73,7 +73,11 @@ Archives can contain sensitive prompts and tool results. To find background runs
 `mounted.list_archives(None, 20)?`. This returns IDs in ascending order, including unfinished runs.
 On a full page pass `ids.last().map(String::as_str)` in place of `None` to continue.
 
-Use `ds_sdk::advanced` for worker loops, driver functions, provider recovery and custom stores.
+Use `spec.with_recovery(ds_sdk::RecoveryPolicy::Reconcile)` to keep a lost response pending,
+or `RecoveryPolicy::reconcile_with(lookup)` for an async read-only lookup. Omitting the policy
+uses the provider's mode, normally resend.
+
+Use `ds_sdk::advanced` for worker loops, driver functions and custom stores.
 
 ## Conversations, Images and Streaming (since 0.3.1)
 

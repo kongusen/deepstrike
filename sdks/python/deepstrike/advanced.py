@@ -29,7 +29,6 @@ from .native import (
     replay_goal,
 )
 from .provider_error import classify_provider_error
-from .providers import RecoveryProvider
 from .security import (
     EgressCredentialBinding,
     EgressPolicyEngine,
@@ -62,7 +61,6 @@ __all__ = [
     "LeaseLostError",
     "LocalFsBlobStore",
     "McpStdioClient",
-    "RecoveryProvider",
     "RunKernelHandle",
     "SubagentCoordinator",
     "ToolRegistry",

@@ -114,7 +114,11 @@ order. On a full page, pass the last ID as `after_run_id` to continue.
 Use `with open_local_storage(path) as storage:` or `async with` to close the SQLite handle
 when the block ends. Stop any running scheduler before leaving the block.
 
-Worker loops, driver functions, store plans and provider recovery now live in
+Use `define_agent(model=model, recovery="reconcile")` to keep a lost response pending.
+Set `recovery={"mode": "reconcile", "lookup": lookup}` for an async read-only lookup.
+Omitting the policy uses the provider's mode, normally `resend`.
+
+Worker loops, driver functions and store plans now live in
 `deepstrike.advanced`, for example `from deepstrike.advanced import AlwaysOnWorker`.
 
 - Use `runtime = create_runtime(store=storage.store, blob_store=storage.blob_store)` and `mounted = runtime.mount(editor)` to share storage across agents. Outbox `deliver(msg)` callbacks are **at-least-once** and must be idempotent (key external sends on `msg["id"]` or `msg["dedupe_key"]`).

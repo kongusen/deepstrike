@@ -62,6 +62,8 @@ pub struct AgentSpec {
     /// Keep every run's decision history in the run's store. It can hold
     /// private prompts, tool results and outputs. Read it with [`crate::read_archive`].
     pub archive: bool,
+    /// Defaults to the provider policy.
+    pub recovery: Option<crate::RecoveryPolicy>,
     pub system_prompt: String,
     pub directives: Vec<String>,
     pub tools: Vec<ToolDef>,
@@ -93,6 +95,7 @@ impl AgentSpec {
             description: None,
             provider,
             archive: false,
+            recovery: None,
             system_prompt: "You are a helpful assistant.".into(),
             directives: Vec::new(),
             tools: Vec::new(),
@@ -116,6 +119,11 @@ impl AgentSpec {
             deliver: None,
             inline_limit_bytes: 8192,
         }
+    }
+
+    pub fn with_recovery(mut self, policy: crate::RecoveryPolicy) -> Self {
+        self.recovery = Some(policy);
+        self
     }
 
     /// See [`AgentSpec::archive`].
@@ -504,6 +512,7 @@ fn run_context(
         run_id,
         provider: spec.provider.clone(),
         archive: spec.archive,
+        recovery: spec.recovery.clone(),
         tools: registry,
         store: opts.store,
         blob_store: opts.blob_store,
@@ -1072,6 +1081,8 @@ impl AgentRuntime {
             AlwaysOnWorkerOptions::new(spec.id.clone(), self.store.clone(), spec.provider);
         opts.tenant_id = self.tenant_id.clone();
         opts.blob_store = self.blob_store.clone();
+        opts.archive = spec.archive;
+        opts.recovery = spec.recovery;
         opts.system_prompt = spec.system_prompt;
         opts.directives = spec.directives;
         opts.tools = spec.tools;
