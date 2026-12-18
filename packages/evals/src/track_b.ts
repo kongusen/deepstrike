@@ -194,9 +194,9 @@ export async function runTrackBEval(): Promise<TrackBResult> {
       outbox: {
         ...fixture.outbox_policy,
         quiet_hours: fixture.quiet_hours,
-        deliver: async (msg) => {
-          delivered.push({ ...msg, delivered_at_ms: virtualNow });
-        },
+      },
+      deliver: async (msg) => {
+        delivered.push({ ...msg, delivered_at_ms: virtualNow });
       },
       shouldWake: (batch) => {
         const p = batch.primary.payload_json;
