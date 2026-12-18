@@ -5,6 +5,7 @@
 //! Concrete SQLite persistence lives separately in `ds-store-sqlite`.
 
 pub mod blob;
+pub mod business;
 pub mod child_wait;
 pub mod codec;
 pub mod cron;

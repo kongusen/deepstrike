@@ -1327,6 +1327,11 @@ enum Request {
     EffectLookup {
         intent: Box<crate::ToolEffectRecord>,
     },
+    BusinessKey {
+        tenant_id: String,
+        business_key: String,
+    },
+    BusinessCheck(Box<crate::business::Check>),
     Rpc(crate::rpc::Input),
     RpcReceipt(crate::rpc::ReceiptCheck),
     EffectKey {
@@ -1549,6 +1554,15 @@ pub fn plan_json(input: &str) -> serde_json::Result<String> {
             .map_err(serde::de::Error::custom)?,
         ),
         Request::EffectLegacy(check) => serde_json::to_string(&check.allowed()),
+        Request::BusinessKey {
+            tenant_id,
+            business_key,
+        } => serde_json::to_string(
+            &crate::business::key(&tenant_id, &business_key).map_err(serde::de::Error::custom)?,
+        ),
+        Request::BusinessCheck(check) => {
+            serde_json::to_string(&check.plan().map_err(serde::de::Error::custom)?)
+        }
         Request::EffectLookup { intent } => serde_json::to_string(
             &crate::reconciliation::lookup(&intent).map_err(serde::de::Error::custom)?,
         ),

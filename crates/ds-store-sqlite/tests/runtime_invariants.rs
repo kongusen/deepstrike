@@ -1324,6 +1324,123 @@ fn tool_effect_journal_prevents_double_exec_and_replays_committed() {
 }
 
 #[test]
+fn business_call_binding_and_original_journal_are_atomic_across_connections() {
+    use ds_runtime::{ListToolEffectsCmd, business};
+    use ds_store_sqlite::sqlite_ffi::SqliteConn;
+    let dir = TempDir::new("business-reservation");
+    let path = dir.path.join("effects.sqlite");
+    let open = || SqliteAgentStore::open(&path).unwrap();
+    let base = BeginToolEffectCmd {
+        owner_id: None,
+        tenant_id: "shipping".into(),
+        run_id: "run".into(),
+        call_id: "send".into(),
+        tool_name: "ship".into(),
+        args_sha256: "a".repeat(64),
+        side_effect: "write_irreversible".into(),
+        lease: None,
+        now_ms: 100,
+    };
+    let key = business::key(&base.tenant_id, "order:订单/12").unwrap();
+    {
+        let store = open();
+        let db = SqliteConn::open(path.to_str().unwrap()).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_intent BEFORE INSERT ON tool_effect_journal
+                BEGIN SELECT RAISE(ABORT, 'intent crash'); END;",
+        )
+        .unwrap();
+        let error = store
+            .begin_business_effect(base.clone(), key.clone())
+            .unwrap_err();
+        assert!(error.to_string().contains("intent crash"));
+        db.execute_batch("DROP TRIGGER fail_intent").unwrap();
+        let mut q = db.prepare("SELECT 1 FROM tool_business_calls").unwrap();
+        assert!(!q.step_row().unwrap());
+    }
+    let stores: Vec<_> = (0..8).map(|_| open()).collect();
+    let barrier = std::sync::Barrier::new(stores.len());
+    let calls: Vec<_> = (0..stores.len())
+        .map(|i| BeginToolEffectCmd {
+            run_id: format!("run{i}"),
+            call_id: format!("call{i}"),
+            ..base.clone()
+        })
+        .collect();
+    let outcomes = thread::scope(|scope| {
+        let tasks: Vec<_> = stores
+            .iter()
+            .zip(&calls)
+            .map(|(store, cmd)| {
+                let barrier = &barrier;
+                let key = key.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    store.begin_business_effect(cmd.clone(), key).unwrap()
+                })
+            })
+            .collect();
+        tasks
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|o| **o == BeginToolEffectOutcome::Proceed)
+            .count(),
+        1
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|o| matches!(o, BeginToolEffectOutcome::InFlightUnknown { .. }))
+            .count(),
+        7
+    );
+    drop(stores);
+    let store = open();
+    let journal = store
+        .list_tool_effects(ListToolEffectsCmd {
+            tenant_id: base.tenant_id.clone(),
+            run_id: None,
+            status: None,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(journal.len(), 1);
+    let original = &journal[0];
+    assert_eq!(original.business_key_hash.as_ref(), Some(&key));
+    let env = json!({"kind":"async_pending","call_id":original.call_id,"external_job_id":"job","summary":"shipping"});
+    store
+        .finish_tool_effect(FinishToolEffectCmd {
+            owner_id: None,
+            tenant_id: base.tenant_id.clone(),
+            run_id: original.run_id.clone(),
+            call_id: original.call_id.clone(),
+            status: ToolEffectStatus::Committed,
+            result_envelope_json: Some(env.clone()),
+            lease: None,
+            now_ms: 101,
+        })
+        .unwrap();
+    for cmd in calls {
+        let mut expected = env.clone();
+        expected["call_id"] = json!(cmd.call_id);
+        assert_eq!(
+            store
+                .begin_business_effect(cmd.clone(), key.clone())
+                .unwrap(),
+            BeginToolEffectOutcome::AlreadyCommitted {
+                result_envelope_json: expected
+            }
+        );
+        assert!(store.begin_tool_effect(cmd).is_err());
+    }
+}
+
+#[test]
 fn claim_next_ready_wakeup_picks_highest_priority_unleased_agent() {
     let store = SqliteAgentStore::open_in_memory().unwrap();
     let t0 = 1_700_000_000_000u64;

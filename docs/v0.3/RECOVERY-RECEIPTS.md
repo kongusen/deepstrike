@@ -10,7 +10,19 @@ SQLite 在打开数据库时升级。PostgreSQL 部署前先运行 `store.migrat
 
 ## 外部副作用
 
-为 `write_irreversible` 工具配置持久化 Store。首次发送时，把工具上下文中的幂等键交给外部系统，并让外部系统保存可按键查询的最终结果。这个键由租户、Run 和调用 ID 派生，接管和重新投递不会改变它。相同业务操作如果产生了新的 Run 或调用 ID，需要额外传递稳定的业务单号。
+为 `write_irreversible` 工具配置持久化 Store。首次发送时，把工具上下文中的幂等键交给外部系统，并让外部系统保存可按键查询的最终结果。默认键由租户、Run 和调用 ID 派生，接管和重新投递不会改变它。
+
+要让不同 Run 共享同一业务操作，在工具声明中指定同步函数。宿主应使用已核验的业务标识，并区分操作类型。例如同一订单允许多笔退款时，用退款申请号。以下示例假设每单只允许一次退款。
+
+| SDK | 工具声明选项 |
+| --- | --- |
+| TypeScript | `businessKey: a => "refund:" + a.order` |
+| Python | `business_key=lambda a: "refund:" + a["order"]` |
+| Rust | `.with_business_key(\|a\| format!("refund:{}", a["order"].as_str().unwrap()))` |
+
+运行时计算租户与业务键的摘要。Store 在同一个事务里把首次调用绑定到唯一的 journal 意图，后续 Run 的调用只增加指向原记录的映射。同键换工具或改参数、同一次调用更换或移除业务键均会冲突。对账查询使用工具实际收到的摘要，只结算原始记录。其他调用复用该结果时将调用 ID 映射为当前调用的 ID。结果未知期间不会再次执行。映射需要和原 journal 一起保留。新配置不能自动识别升级前已按普通调用键执行的业务。
+
+PostgreSQL 先运行 `migrate()` 创建 `tool_business_calls`，SQLite 在打开时升级。使用业务键时，自定义 Store 必须实现 `beginBusinessEffect` 或 `begin_business_effect` 及对应绑定检查。见 [三语言退款恢复测试](../../scripts/test-business-recovery.sh)。
 
 | SDK | 发送请求时使用的键 | 无法确认外部结果时返回的错误 |
 | --- | --- | --- |

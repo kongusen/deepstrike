@@ -186,6 +186,7 @@ class AgentStore(Protocol):
 
     async def load_run_checkpoint(self, tenant_id: str, run_id: str) -> dict[str, Any] | None: ...
     async def begin_tool_effect(self, cmd: dict[str, Any]) -> dict[str, Any]: ...
+    async def begin_business_effect(self, cmd: dict[str, Any]) -> dict[str, Any]: ...
     async def finish_tool_effect(self, cmd: dict[str, Any]) -> None:
         """Record a call's outcome. For ``failed``, ``result_envelope_json`` carries the error: a
         retry of the call replays it instead of running the tool again."""
@@ -309,6 +310,9 @@ class SqliteAgentStore:
 
     async def begin_tool_effect(self, cmd: dict[str, Any]) -> dict[str, Any]:
         return json.loads(await asyncio.to_thread(self._raw.begin_tool_effect, json.dumps(cmd)))
+
+    async def begin_business_effect(self, cmd: dict[str, Any]) -> dict[str, Any]:
+        return json.loads(await asyncio.to_thread(self._raw.begin_business_effect, json.dumps(cmd)))
 
     async def finish_tool_effect(self, cmd: dict[str, Any]) -> None:
         await asyncio.to_thread(self._raw.finish_tool_effect, json.dumps(cmd))

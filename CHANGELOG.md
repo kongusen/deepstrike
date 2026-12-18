@@ -8,6 +8,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Irreversible tools can share a business key across runs.** A tenant's
+  original journal entry owns execution and reconciliation. Other calls
+  reuse its receipt or report an unknown outcome. A different tool or
+  argument digest conflicts. Upgrade the native bindings, database service
+  and SDKs together. Run PostgreSQL `migrate()` to add `tool_business_calls`.
+  SQLite upgrades on open. Custom stores need `beginBusinessEffect` or
+  `begin_business_effect` to support keyed tools. Rust struct literals for
+  `ToolDef` and `ToolEffectRecord` need `business_key` and `business_key_hash`
+  respectively. Use `None` to keep per-call identity. The subagent
+  coordinator now uses only delegation bindings for replay.
 - **Workers persist each model response before applying it.** Lease takeover
   and durable child recovery reuse the recorded proposal. Recording providers
   can export a full request and response trace for offline verification.

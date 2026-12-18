@@ -854,13 +854,19 @@ async function executeAuthorizedCall(
   });
 
   const useJournal = Boolean(ctx.store && def.sideEffect === "write_irreversible");
-  const idempotencyKey = def.sideEffect === "write_irreversible"
+  if (def.businessKey && (!useJournal || !ctx.store?.beginBusinessEffect)) {
+    throw new Error("business_effect_store_required");
+  }
+  const business = def.businessKey && hostPlanSubagent({
+    op: "business_key", tenant_id: ctx.tenantId, business_key: def.businessKey(structuredClone(call.arguments)),
+  });
+  const idempotencyKey = business ?? (def.sideEffect === "write_irreversible"
     ? hostPlanSubagent({ op: "effect_key", tenant_id: ctx.tenantId, run_id: ctx.runId, call_id: call.id })
-    : undefined;
+    : undefined);
   if (useJournal && ctx.store) {
     const digest = hostPlanSubagent({ op: "tool_digest", arguments: call.arguments }).digest;
-    const legacy = !ctx.childOwnerId && call.arguments != null ? sha256Canonical(call.arguments) : undefined;
-    const journalOutcome = await ctx.store.beginToolEffect({
+    const legacy = !business && !ctx.childOwnerId && call.arguments != null ? sha256Canonical(call.arguments) : undefined;
+    const intent = {
       tenant_id: ctx.tenantId,
       run_id: ctx.runId,
       call_id: call.id,
@@ -871,7 +877,10 @@ async function executeAuthorizedCall(
       lease: ctx.lease ?? null,
       ...(ctx.childOwnerId && { owner_id: ctx.childOwnerId }),
       now_ms: nowFn(),
-    });
+    };
+    const journalOutcome = business
+      ? await ctx.store.beginBusinessEffect!({ ...intent, business_key_hash: business })
+      : await ctx.store.beginToolEffect(intent);
     if (journalOutcome.status === "already_committed") {
       if (def.trustTier === "mcp_external") {
         ctx.tainted = true;

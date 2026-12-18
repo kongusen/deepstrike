@@ -74,6 +74,7 @@ export function tool(opts: {
   parameters?: Record<string, unknown>;
   trustTier?: TrustTier;
   sideEffect?: SideEffect;
+  businessKey?: ToolDef["businessKey"];
   sensitive?: boolean;
   taintGuardExempt?: boolean;
   timeoutMs?: number;
@@ -90,6 +91,7 @@ export function tool(opts: {
     },
     trustTier: opts.trustTier ?? "host_trusted",
     sideEffect: opts.sideEffect ?? "read_only",
+    ...(opts.businessKey && { businessKey: opts.businessKey }),
     ...(opts.sensitive ? { sensitive: true } : {}),
     ...(opts.taintGuardExempt ? { taintGuardExempt: true } : {}),
     timeoutMs: opts.timeoutMs,

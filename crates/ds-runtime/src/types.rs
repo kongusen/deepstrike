@@ -922,6 +922,9 @@ fn default_tool_effect_list_limit() -> usize {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolEffectRecord {
+    /// Stable across runs for host-keyed operations. The raw business key is never persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub business_key_hash: Option<String>,
     pub tenant_id: String,
     pub run_id: String,
     pub call_id: String,

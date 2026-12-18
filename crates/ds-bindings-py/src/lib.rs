@@ -474,6 +474,18 @@ impl NativeRuntimeStore {
         serde_json::to_string(&res).map_err(to_py_err)
     }
 
+    fn begin_business_effect(&self, py: Python<'_>, cmd_json: &str) -> PyResult<String> {
+        let input: ds_runtime::business::Begin =
+            serde_json::from_str(cmd_json).map_err(to_py_err)?;
+        let res = py
+            .allow_threads(|| {
+                self.inner
+                    .begin_business_effect(input.cmd, input.business_key_hash)
+            })
+            .map_err(to_py_err)?;
+        serde_json::to_string(&res).map_err(to_py_err)
+    }
+
     fn finish_tool_effect(&self, py: Python<'_>, cmd_json: &str) -> PyResult<()> {
         let cmd: FinishToolEffectCmd = serde_json::from_str(cmd_json).map_err(to_py_err)?;
         py.allow_threads(|| self.inner.finish_tool_effect(cmd))

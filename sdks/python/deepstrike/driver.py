@@ -849,7 +849,14 @@ async def _execute_call(
 
     use_journal = ctx.store is not None and tool_def.side_effect == "write_irreversible"
     idempotency_key = None
-    if tool_def.side_effect == "write_irreversible":
+    if tool_def.business_key is not None:
+        if not use_journal or not callable(getattr(ctx.store, "begin_business_effect", None)):
+            raise RuntimeError("business_effect_store_required")
+        idempotency_key = host_plan_subagent({
+            "op": "business_key", "tenant_id": ctx.tenant_id,
+            "business_key": tool_def.business_key(copy.deepcopy(call["arguments"])),
+        })
+    elif tool_def.side_effect == "write_irreversible":
         idempotency_key = host_plan_subagent({
             "op": "effect_key", "tenant_id": ctx.tenant_id, "run_id": ctx.run_id, "call_id": cid,
         })
@@ -866,13 +873,16 @@ async def _execute_call(
             **({"owner_id": ctx.owner_id} if ctx.owner_id is not None else {}),
             "now_ms": ctx.now_fn(),
         }
-        if ctx.owner_id is None and arguments:
+        if tool_def.business_key is None and ctx.owner_id is None and arguments:
             legacy = hashlib.sha256(
                 json.dumps(arguments, sort_keys=True, separators=(",", ":")).encode("utf-8")
             ).hexdigest()
             if legacy != intent["args_sha256"]:
                 intent["legacy_args_sha256"] = legacy
-        outcome = await ctx.store.begin_tool_effect(intent)
+        if tool_def.business_key is not None:
+            outcome = await ctx.store.begin_business_effect({**intent, "business_key_hash": idempotency_key})
+        else:
+            outcome = await ctx.store.begin_tool_effect(intent)
         if outcome["status"] == "already_committed":
             if tool_def.trust_tier == "mcp_external":
                 ctx.tainted = True

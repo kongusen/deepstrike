@@ -9,6 +9,8 @@ import { checkInboxClaims } from "./inbox_claims.mjs";
 import { checkChildAuthority, checkDelegationRecovery, checkExecutionCapacity, checkParentLease, checkTokenReservations } from "./child_authority.mjs";
 import {
   AlwaysOnWorker,
+  hostPlanSubagent,
+  reconcileToolEffect,
   ReplayProvider,
   RunKernelHandle,
   SqliteAgentStore,
@@ -83,6 +85,8 @@ test("Postgres DDL contains every table and index", () => {
     "skill_documents",
     "audit_events",
     "tool_effect_journal",
+    "tool_business_calls",
+    "idx_tool_business_origin",
     "run_checkpoints",
     "rpc_receipts",
     "idx_runs_memo",
@@ -725,6 +729,113 @@ test("RPC inbox claims fence all acknowledgements and retain retry membership", 
   const store = new RemoteRpcAgentStore({ transport: req => handler.handleRpc(req) });
   const { kernel } = RunKernelHandle.start({ run_id: "inbox-run", goal: "work", system_prompt: "s", tools: [] }, 1);
   await checkInboxClaims(store, kernel.snapshot());
+});
+
+test("business effects give one cross-instance grant, bind every alias and retain one journal owner", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "business-rpc-"));
+  try {
+    const db = join(dir, "calls.sqlite");
+    const connect = () => {
+      const handler = new DatabaseServiceHandler({ store: SqliteAgentStore.open(db) });
+      return new RemoteRpcAgentStore({ transport: req => {
+        if (req.path.endsWith("beginBusinessEffect")) req.headers["x-idempotency-key"] = "repeated";
+        return handler.handleRpc(req);
+      } });
+    };
+    const a = connect();
+    const scope = { tenant_id: "shipments" };
+    // Ensure the first migration has completed before starting the other instance.
+    assert.deepEqual(await a.listToolEffects(scope), []);
+    const b = connect();
+    // pg_swap opens each replica with an asynchronous migration. Finish
+    // its DDL before the eight concurrent application transactions.
+    assert.deepEqual(await b.listToolEffects(scope), []);
+    const key = (business_key) => hostPlanSubagent({ op: "business_key", ...scope, business_key });
+    const args_sha256 = hostPlanSubagent({ op: "tool_digest", arguments: { quantity: 2 } }).digest;
+    const cmd = {
+      ...scope, tool_name: "ship", side_effect: "write_irreversible", args_sha256,
+      lease: null, now_ms: 10, business_key_hash: key("order:123"),
+    };
+    const requests = Array.from({ length: 8 }, (_, n) => ({ ...cmd, run_id: "run-" + n, call_id: "call-" + n }));
+    const begun = await Promise.all(requests.map((r, n) => (n % 2 ? a : b).beginBusinessEffect(r)));
+    assert.equal(begun.filter(r => r.status === "proceed").length, 1);
+    assert.equal(begun.filter(r => r.status === "in_flight_unknown").length, 7);
+    const winner = requests[begun.findIndex(r => r.status === "proceed")];
+    const alias = requests.find(r => r !== winner);
+    assert.equal((await a.beginBusinessEffect(winner)).status, "in_flight_unknown");
+    const journal = await b.listToolEffects(scope);
+    assert.equal(journal.length, 1);
+    const [intent] = journal;
+    assert.equal(intent.call_id, winner.call_id);
+    assert.equal(intent.business_key_hash, cmd.business_key_hash);
+    const conflict = e => e.status === 409 && e.code === "business_key_conflict";
+    for (const request of [winner, alias]) {
+      const { business_key_hash, ...ordinary } = request;
+      await assert.rejects(a.beginToolEffect(ordinary), conflict);
+      await assert.rejects(b.beginBusinessEffect({ ...request, business_key_hash: key("order:124") }), conflict);
+    }
+    await assert.rejects(a.finishToolEffect({
+      ...scope, run_id: alias.run_id, call_id: alias.call_id, lease: null, status: "committed",
+      result_envelope_json: { kind: "inline", call_id: alias.call_id, content: "late", is_error: false }, now_ms: 11,
+    }), e => e.status === 404);
+    const lookup = query => ({
+      outcome: "committed", idempotency_key: query.idempotency_key, receipt_id: "delivery-123", content: "shipped",
+    });
+    await assert.rejects(reconcileToolEffect(a, { ...intent, business_key_hash: key("forged") }, lookup, 12),
+      /reconciliation intent mismatch/);
+    await reconcileToolEffect(b, intent, lookup, 13);
+    const reopened = connect();
+    for (const request of requests) {
+      assert.deepEqual(await reopened.beginBusinessEffect(request), {
+        status: "already_committed",
+        result_envelope_json: { kind: "inline", call_id: request.call_id, content: "shipped", is_error: false },
+      });
+    }
+    const [row] = await reopened.listToolEffects(scope);
+    assert.equal(row.result_envelope_json.call_id, winner.call_id);
+    assert.equal(row.result_envelope_json.ds_reconciliation.idempotency_key, cmd.business_key_hash);
+    assert.equal(row.updated_at_ms, 13);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a rejected business reservation leaves no alias and cannot reinterpret a plain journal entry", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  const cmd = {
+    tenant_id: "t", run_id: "r", call_id: "c", tool_name: "ship", side_effect: "write_irreversible",
+    args_sha256: "a".repeat(64), lease: null, now_ms: 11,
+  };
+  const bound = { ...cmd, business_key_hash: "1".repeat(64) };
+  await assert.rejects(store.beginBusinessEffect({ ...bound, owner_id: "stale" }), /stale_child_owner/);
+  assert.deepEqual(await store.listToolEffects({ tenant_id: "t" }), []);
+  assert.deepEqual(await store.beginToolEffect(cmd), { status: "proceed" });
+  await assert.rejects(store.beginBusinessEffect(bound), /business_key_conflict/);
+  assert.deepEqual(await store.beginBusinessEffect({ ...bound, call_id: "new" }), { status: "proceed" });
+  const alias = { ...bound, run_id: "second" };
+  await assert.rejects(store.beginBusinessEffect({ ...alias, owner_id: "stale" }), /stale_child_owner/);
+  assert.equal((await store.beginBusinessEffect({ ...alias, business_key_hash: "2".repeat(64) })).status, "proceed");
+});
+
+test("business failures are terminal across runs and the operation ID cannot be repurposed", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  const first = {
+    tenant_id: "t", run_id: "r", call_id: "a", tool_name: "publish", side_effect: "write_irreversible",
+    args_sha256: "a".repeat(64), business_key_hash: "b".repeat(64), lease: null, now_ms: 1,
+  };
+  const next = { ...first, run_id: "s", call_id: "b" };
+  assert.equal((await store.beginBusinessEffect(first)).status, "proceed");
+  await assert.rejects(store.beginBusinessEffect({ ...next, tool_name: "delete" }), /business_key_conflict/);
+  const failed = { kind: "inline", call_id: "a", content: "declined", is_error: true, error_kind: "recoverable" };
+  await store.finishToolEffect({
+    tenant_id: "t", run_id: "r", call_id: "a", status: "failed", result_envelope_json: failed, lease: null, now_ms: 2,
+  });
+  await assert.rejects(store.beginBusinessEffect({ ...next, args_sha256: "c".repeat(64) }), /business_key_conflict/);
+  assert.deepEqual(await store.beginBusinessEffect(next), {
+    status: "already_committed", result_envelope_json: { ...failed, call_id: "b" },
+  });
+  await assert.rejects(store.beginBusinessEffect({ ...next, business_key_hash: "d".repeat(64) }), /business_key_conflict/);
+  assert.equal((await store.listToolEffects({ tenant_id: "t" })).length, 1);
 });
 
 test("RPC idempotency binds requests and never replays live authority or effect reads", async () => {

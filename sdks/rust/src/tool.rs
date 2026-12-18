@@ -118,11 +118,14 @@ pub type ToolExecFn = Arc<
         + Sync,
 >;
 
+pub type BusinessKey = Arc<dyn Fn(&Value) -> String + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ToolDef {
     pub schema: ToolSchema,
     pub trust_tier: TrustTier,
     pub side_effect: SideEffect,
+    pub business_key: Option<BusinessKey>,
     pub timeout_ms: Option<u64>,
     /// Reads secrets or other sensitive data; the taint guard gates it in tainted runs.
     pub sensitive: bool,
@@ -132,6 +135,15 @@ pub struct ToolDef {
 }
 
 impl ToolDef {
+    /// Bind an irreversible write to one operation across calls and runs in a tenant.
+    pub fn with_business_key(
+        mut self,
+        key: impl Fn(&Value) -> String + Send + Sync + 'static,
+    ) -> Self {
+        self.business_key = Some(Arc::new(key));
+        self
+    }
+
     pub fn with_timeout(mut self, timeout_ms: u64) -> Self {
         self.timeout_ms = Some(timeout_ms);
         self
@@ -170,6 +182,7 @@ where
         },
         trust_tier,
         side_effect,
+        business_key: None,
         timeout_ms: None,
         sensitive: false,
         taint_guard_exempt: false,

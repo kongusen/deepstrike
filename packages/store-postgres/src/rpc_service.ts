@@ -83,6 +83,9 @@ function mapBackendError(err: unknown): RpcResponse {
   const msg = err instanceof Error ? err.message : String(err);
   const statusHint = (err as { status?: number })?.status;
   const codeHint = (err as { code?: string })?.code;
+  if (msg.includes("business_key_conflict")) {
+    return { status: 409, headers: { "content-type": "application/json" }, body: { error: msg, code: "business_key_conflict" } };
+  }
   if (statusHint === 409 || /fenc|stale.*lease|generation/i.test(msg)) {
     return { status: 409, headers: { "content-type": "application/json" }, body: { error: msg, code: "stale_lease" } };
   }
@@ -521,6 +524,9 @@ export class RemoteRpcAgentStore implements AgentStore {
   saveRunCheckpoint(cmd: SaveRunCheckpointCmd) { return this.rpc<void>("saveRunCheckpoint", cmd as unknown as Record<string, unknown>); }
   loadRunCheckpoint(tenantId: string, runId: string) { return this.rpc<RunCheckpoint | null>("loadRunCheckpoint", { tenantId, runId }); }
   beginToolEffect(cmd: Parameters<AgentStore["beginToolEffect"]>[0]) { return this.rpc<ReturnType<AgentStore["beginToolEffect"]> extends Promise<infer R> ? R : never>("beginToolEffect", cmd as unknown as Record<string, unknown>); }
+  beginBusinessEffect(cmd: Parameters<NonNullable<AgentStore["beginBusinessEffect"]>>[0]) {
+    return this.rpc<Awaited<ReturnType<AgentStore["beginToolEffect"]>>>("beginBusinessEffect", cmd);
+  }
   finishToolEffect(cmd: Parameters<AgentStore["finishToolEffect"]>[0]) { return this.rpc<void>("finishToolEffect", cmd as unknown as Record<string, unknown>); }
   listToolEffects(cmd: ListToolEffectsCmd) { return this.rpc<ToolEffectRecord[]>("listToolEffects", cmd as unknown as Record<string, unknown>); }
   enqueueOutbox(cmd: Parameters<AgentStore["enqueueOutbox"]>[0]) { return this.rpc<ReturnType<AgentStore["enqueueOutbox"]> extends Promise<infer R> ? R : never>("enqueueOutbox", cmd as unknown as Record<string, unknown>); }

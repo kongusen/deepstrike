@@ -79,11 +79,18 @@ pub struct EffectLookup {
     pub idempotency_key: String,
 }
 
+fn external_key(intent: &ToolEffectRecord) -> String {
+    intent
+        .business_key_hash
+        .clone()
+        .unwrap_or_else(|| effect_key(&intent.tenant_id, &intent.run_id, &intent.call_id))
+}
+
 pub fn lookup(intent: &ToolEffectRecord) -> Result<EffectLookup, RuntimeError> {
     check_intent(intent)?;
     Ok(EffectLookup {
         intent: intent.clone(),
-        idempotency_key: effect_key(&intent.tenant_id, &intent.run_id, &intent.call_id),
+        idempotency_key: external_key(intent),
     })
 }
 
@@ -124,7 +131,7 @@ fn command(
     let mut env = json!({
         "kind": "inline", "call_id": row.call_id, "content": content, "is_error": failed,
         "ds_reconciliation": {
-            "idempotency_key": effect_key(&row.tenant_id, &row.run_id, &row.call_id),
+            "idempotency_key": external_key(row),
             "receipt_id": receipt_id,
             "intent_digest": digest(json!([
                 "intent-v1", row.tenant_id, row.run_id, row.call_id, row.tool_name,
@@ -186,7 +193,7 @@ pub fn plan(
             content,
         ),
     };
-    if key != effect_key(&intent.tenant_id, &intent.run_id, &intent.call_id) {
+    if key != external_key(intent) {
         return Err(invalid("external receipt key mismatch"));
     }
     command(intent, status, &id, &content, now_ms).map(Some)
