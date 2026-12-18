@@ -88,9 +88,8 @@ export interface AgentSpec {
   /** Optional host cost estimator for computing `cost_used_usd` from provider `usage`. */
   estimateCostUsd?: (usage: Record<string, unknown>) => number;
   schedules?: AgentScheduleSpec[];
-  outbox?: Partial<OutboxPolicy> & {
-    deliver?: (msg: OutboxMessageRecord) => Promise<void>;
-  };
+  /** Delivery policy only. Set the delivery callback on the agent itself. */
+  outbox?: Partial<OutboxPolicy>;
   deliver?: (msg: OutboxMessageRecord) => Promise<void>;
   shouldWake?: (batch: WakeupBatch) => Promise<boolean> | boolean;
 }
@@ -137,8 +136,15 @@ export interface AgentDefinition {
   run(goal: string, opts?: RunAgentOptions): Promise<RunOutcome>;
 }
 
+function checkOutbox(spec: AgentSpec): void {
+  if (spec.outbox && "deliver" in spec.outbox) {
+    throw new DeepStrikeError("invalid_outbox", "Move outbox.deliver to the agent's top-level deliver callback.");
+  }
+}
+
 /** Define a stateless, portable Agent specification decoupled from any storage backend. */
 export function defineAgent(spec: AgentSpec): AgentDefinition {
+  checkOutbox(spec);
   const id = spec.id ?? "default-agent";
   const frozenSpec = Object.freeze({ ...spec, id });
   const def: AgentDefinition = {
@@ -155,6 +161,7 @@ function unwrapSpec(agent: AgentDefinition | AgentSpec): { id: string; spec: Age
   if ("spec" in agent && "run" in agent) {
     return { id: agent.id, spec: agent.spec };
   }
+  checkOutbox(agent);
   return { id: agent.id ?? "default-agent", spec: agent };
 }
 
@@ -631,9 +638,7 @@ export class AgentRuntime {
     }
     this.agentDescriptions.set(id, spec.description ?? spec.systemPrompt?.slice(0, 120) ?? "Persistent peer agent");
 
-    const { deliver: outboxDeliver, ...partialOutbox } = spec.outbox ?? {};
-    const outboxPolicy = hostMergeOutboxPolicy(partialOutbox);
-    const deliver = spec.deliver ?? outboxDeliver;
+    const outboxPolicy = hostMergeOutboxPolicy(spec.outbox ?? {});
 
     const worker = new AlwaysOnWorker({
       tenantId: this.tenantId,
@@ -669,7 +674,7 @@ export class AgentRuntime {
         this.notifyWakeup();
       },
       shouldWake: spec.shouldWake,
-      deliver,
+      deliver: spec.deliver,
       maxCoalescedEvents: this.maxCoalescedEvents,
       maxCoalescedBytes: this.maxCoalescedBytes,
       maxCoalescedTokens: this.maxCoalescedTokens,

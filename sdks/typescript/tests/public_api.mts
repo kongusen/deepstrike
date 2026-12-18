@@ -10,6 +10,9 @@ import { hostPlanSubagent } from "@deepstrike/sdk";
 declare const store: AgentStore;
 const runtime = createRuntime({ store });
 const agent = defineAgent({ archive: true, model: new ReplayProvider([]) });
+defineAgent({ model: new ReplayProvider([]), outbox: { max_per_day: 5 }, deliver: async msg => { void msg.id; } });
+// @ts-expect-error Delivery callbacks live only on the agent.
+defineAgent({ model: new ReplayProvider([]), outbox: { deliver: async () => {} } });
 const ids: string[] = await runtime.listArchives(agent.id, { limit: 3 });
 const remaining = await runtime.mount(agent).listArchives({ afterRunId: ids.at(-1) });
 // @ts-expect-error The runtime owns the tenant.

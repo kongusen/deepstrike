@@ -132,7 +132,7 @@ The optional goals, decisions and mandate entry points keep their existing paths
 
 - Import `buildIsolatedEnv`, `McpStdioClient`, `createSandboxedExecTool`, and `durableFlow` from `@deepstrike/sdk/advanced`. The sandbox tools work with `@deepstrike/egress-proxy`.
 - Import `createRuleRiskClassifier`, `createLlmRiskClassifier`, and `createCompositeRiskClassifier` from `@deepstrike/sdk`.
-- **At-Least-Once Outbox Delivery**: `deliver(msg)` callbacks run with at-least-once semantics and must be idempotent (key external sends on `msg.id` or `msg.dedupe_key`).
+- Set `deliver(msg)` directly on the agent. Use `outbox` only for policy settings such as quiet hours and rate limits. Delivery is at least once, so key external sends on `msg.id` or `msg.dedupe_key`.
 
 ## Build Native Module Locally
 

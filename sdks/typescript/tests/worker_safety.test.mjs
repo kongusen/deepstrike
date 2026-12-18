@@ -42,6 +42,13 @@ function enqueue(store, agentId, subject, nowMs) {
   });
 }
 
+test("outbox accepts policy only and never silently ignores a misplaced callback", () => {
+  const bad = { model: new ReplayProvider([]), outbox: { deliver: async () => {} } };
+  assert.throws(() => defineAgent(bad), { code: "invalid_outbox" });
+  const runtime = createRuntime({ store: SqliteAgentStore.openInMemory() });
+  assert.throws(() => runtime.mount({ ...bad, deliver: async () => {} }), /Move outbox.deliver/);
+});
+
 test("each mounted agent delivers only its own outbox messages", async () => {
   const store = SqliteAgentStore.openInMemory();
   const runtime = createRuntime({ store });

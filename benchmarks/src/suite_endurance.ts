@@ -127,9 +127,9 @@ export async function runEnduranceBenchmark(): Promise<{
         max_per_hour: 1,
         dedupe_window_ms: DAY,
         default_batch_key: "daily-digest",
-        deliver: async (msg) => {
-          delivered.push({ ...msg, delivered_at_ms: virtualNow });
-        },
+      },
+      deliver: async (msg) => {
+        delivered.push({ ...msg, delivered_at_ms: virtualNow });
       },
       shouldWake: (batch) => {
         if (batch.primary.payload_json.etag === "unchanged") {

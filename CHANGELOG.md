@@ -31,6 +31,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **TypeScript outbox (breaking).** Move `outbox.deliver` to the agent's top-level `deliver`.
+  The `outbox` field now accepts policy settings only.
 - **SDK entry points (breaking).** Import low-level workers, kernel drivers, effect reconciliation,
   provider recovery, custom store plans and coordinator APIs from `@deepstrike/sdk/advanced`,
   `deepstrike.advanced` or `ds_sdk::advanced`. The application entry points expose agents, tools,
