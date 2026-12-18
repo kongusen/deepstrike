@@ -1,6 +1,6 @@
 {
   "name": "@deepstrike/sdk",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "description": "DeepStrike v0.3 ultra-thin TypeScript SDK over ds-kernel and ds-runtime",
   "type": "module",
   "main": "./dist/index.js",

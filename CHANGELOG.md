@@ -6,6 +6,18 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-18
+
+Durable work survives worker loss end to end. A worker persists each model response before
+applying it, binds approvals and recovery to the original event, and on takeover tells prepared,
+in-flight and answered model calls apart; irreversible tools get idempotency and business keys
+that hold across runs and service replicas. Sub-agents can park their parent, recover after a
+crash, share execution permits across the delegation tree, and are admitted, refused and settled
+by one implementation in `ds-runtime` for TypeScript, Python and Rust. Mandate usage is settled
+apart from the verdict and only for issued leases. Breaking: approvals and mandate decisions
+require the original suspension ID, and workers, native bindings and stores must be upgraded
+together (run PostgreSQL `migrate()` first).
+
 ### Changed
 
 - **Opt-in decision archives survive Run completion.** Wrap a provider with
