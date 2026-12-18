@@ -60,21 +60,30 @@ The SDK supports strings, numbers, booleans, lists, literals and unions. Default
 optional. A parameter named `ctx` receives the host's `ToolContext`. For other schemas, keep using
 `@tool(name, description, parameters=...)` with a dictionary argument.
 
-## Conversations, Images and Streaming (since 0.3.1)
+## Conversations, Images and Streaming
+
+Pass a completed result to `continue_from` to start a fresh run with the previous
+conversation and its untrusted-input flag. Resume a suspended run before continuing.
+For host-managed turns, supply `history` instead.
+
+The completed result’s `messages` include the user and assistant messages still in context,
+including the latest goal, attachments and final answer. Tool exchanges and private reasoning
+are excluded. Context compaction can remove older turns. Keep results within the same tenant
+and reuse the same blob store for referenced attachments.
 
 ```python
 from deepstrike import attachment, run_agent, stream_agent, tool, tool_result
 
-# Continue an earlier conversation, and send an image with the goal.
-outcome = await run_agent(
-    editor,
-    "Does this screenshot match the release note?",
-    history=[
-        {"role": "user", "content": "What shipped in R17?"},
-        {"role": "assistant", "content": "Offline search, on May 8."},
-    ],
-    attachments=[attachment("image/png", open("screen.png", "rb").read())],
-)
+first = await run_agent(editor, "What shipped in R17?")
+if first["status"] == "completed":
+    with open("screen.png", "rb") as image:
+        follow_up = await editor.run(
+            "Does this screenshot match the release note?",
+            continue_from=first,
+            attachments=[attachment("image/png", image.read())],
+        )
+    if follow_up["status"] == "completed":
+        print(follow_up["output"])
 
 
 # A tool can return images (or PDFs) next to its text.

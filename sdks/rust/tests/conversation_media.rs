@@ -131,6 +131,92 @@ async fn duration_limits_apply_to_tool_calls_and_the_whole_run() {
 }
 
 #[tokio::test]
+async fn continue_from_carries_visible_messages_attachments_and_trust() {
+    let mut lookup = call_turn("q", "lookup", json!({}));
+    lookup.content = "private plan".into();
+    let model = Arc::new(ReplayProvider::from_results([
+        lookup,
+        text_turn("42"),
+        text_turn("84"),
+        text_turn("85"),
+    ]));
+    let tool = ds_sdk::ToolBuilder::new("lookup", "Read")
+        .execute(|_, _| async { Ok("private result".to_string()) });
+    let spec = AgentSpec::new("chat", model.clone()).with_tools([tool]);
+    let first = run_agent(
+        &spec,
+        "Read",
+        RunAgentOptions {
+            attachments: vec![attachment("image/png", PNG)],
+            trigger_trust: "untrusted_external".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let RunOutcome::Completed {
+        messages, run_id, ..
+    } = &first
+    else {
+        panic!("{first:?}")
+    };
+    assert_eq!(messages.len(), 2);
+    assert!(
+        matches!(&messages[0], TurnMessage::User {content, attachments}
+        if content == "Read" && attachments == &[attachment("image/png", PNG)])
+    );
+    assert!(
+        matches!(&messages[1], TurnMessage::Assistant {content, tool_calls, replay_envelope: None}
+        if content == "42" && tool_calls.is_empty())
+    );
+    let second = ds_sdk::stream_agent(
+        &spec,
+        "Double",
+        RunAgentOptions::continue_from(&first).unwrap(),
+    )
+    .into_outcome()
+    .await
+    .unwrap();
+    assert_eq!(model.recorded_requests()[2].turns, *messages);
+    let RunOutcome::Completed {
+        messages,
+        run_id: second_id,
+        tainted: true,
+        ..
+    } = &second
+    else {
+        panic!("{second:?}")
+    };
+    assert_ne!(run_id, second_id);
+    let third = run_agent(
+        &spec,
+        "Add one",
+        RunAgentOptions::continue_from(&second).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(model.recorded_requests()[3].turns, *messages);
+    let RunOutcome::Completed {
+        messages,
+        tainted: true,
+        ..
+    } = third
+    else {
+        panic!("{third:?}")
+    };
+    let content: Vec<_> = messages
+        .iter()
+        .map(|m| match m {
+            TurnMessage::User { content, .. } | TurnMessage::Assistant { content, .. } => {
+                content.as_str()
+            }
+            _ => panic!("unexpected internal tool message"),
+        })
+        .collect();
+    assert_eq!(content, ["Read", "42", "Double", "84", "Add one", "85"]);
+}
+
+#[tokio::test]
 async fn history_is_sent_before_the_goal() {
     let provider = Arc::new(ReplayProvider::from_results([text_turn(
         "And doubled, 84.",
@@ -1226,6 +1312,10 @@ async fn runtime_stream_keeps_suspension_scope_and_history() {
     else {
         panic!("expected a suspension")
     };
+    assert!(matches!(
+        RunAgentOptions::continue_from(&parked),
+        Err(SdkError::InvalidConversation)
+    ));
     assert_eq!(snapshot.config.budget.max_turns, 3);
     assert_eq!(
         snapshot.config.host_metadata.as_ref().unwrap()["trigger_trust"],
@@ -1261,7 +1351,24 @@ async fn runtime_stream_keeps_suspension_scope_and_history() {
         ds_sdk::approval_resolution(&suspension.kind, &ds_sdk::ApprovalInput::new(true, "ops"))
             .unwrap();
     let result = runtime.resume(&spec, parked, resolution).await.unwrap();
-    assert!(matches!(result, RunOutcome::Completed { output, .. } if output == "Deployed."));
+    let RunOutcome::Completed {
+        output,
+        messages,
+        tainted,
+        ..
+    } = result
+    else {
+        panic!("expected completion")
+    };
+    assert_eq!(output, "Deployed.");
+    assert!(tainted);
+    let history = sample_history();
+    assert_eq!(messages[..2], [history[0].clone(), history[3].clone()]);
+    assert_eq!(messages.len(), 4);
+    assert!(matches!(&messages[2], TurnMessage::User { content, .. } if content == "Deploy"));
+    assert!(
+        matches!(&messages[3], TurnMessage::Assistant { content, .. } if content == "Deployed.")
+    );
     let archive = runtime
         .read_archive("media", "deployment")
         .unwrap()

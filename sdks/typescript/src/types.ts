@@ -461,9 +461,11 @@ export type RunOutcome = SuspendedOutcome | ({
   suspensionKind?: never;
   snapshot?: never;
 } & (
-  | { status: "completed"; output: string; usage: BudgetUsage; reason: string }
+  | { status: "completed"; output: string; usage: BudgetUsage; reason: string; messages: TurnMessage[]; tainted: boolean }
   | { status: "failed" | "cancelled"; reason: string; output?: string; usage?: BudgetUsage }
 ));
+
+export type CompletedOutcome = Extract<RunOutcome, { status: "completed" }>;
 
 /** Control command fed into `RunKernel` between turns (see `RunAgentOptions.pollControl`). */
 export type HostControlCommand =

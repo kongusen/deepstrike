@@ -92,6 +92,7 @@ async fn recover_after_model_receipt_before_completion() {
         run_id,
         output,
         usage,
+        ..
     }) = worker(true).tick_once(Some(601000)).await.unwrap().outcome
     else {
         panic!("expected committed model response")
@@ -745,6 +746,7 @@ async fn cross_sdk_request_recovery() {
         run_id,
         output,
         usage,
+        ..
     }) = worker.tick_once(Some(601000)).await.unwrap().outcome
     else {
         panic!("expected recovered response")

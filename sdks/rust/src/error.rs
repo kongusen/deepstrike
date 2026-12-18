@@ -61,6 +61,9 @@ pub enum SdkError {
         snapshot: Box<ds_kernel::KernelSnapshot>,
     },
 
+    #[error("invalid_conversation: continue from a completed outcome or resume the pending run")]
+    InvalidConversation,
+
     #[error("invalid_recovery: keep the custom provider's recovery mode")]
     InvalidRecovery,
 
@@ -101,6 +104,7 @@ impl SdkError {
             Self::Http(_) => "http_error",
             Self::Serialization(_) => "serialization_error",
             Self::Suspended { .. } => "suspended",
+            Self::InvalidConversation => "invalid_conversation",
             Self::InvalidRecovery => "invalid_recovery",
             Self::InvalidArchiveLimit => "invalid_archive_limit",
             Self::SnapshotRunMismatch => "snapshot_run_mismatch",

@@ -79,25 +79,26 @@ uses the provider's mode, normally resend.
 
 Use `ds_sdk::advanced` for worker loops, driver functions and custom stores.
 
-## Conversations, Images and Streaming (since 0.3.1)
+## Conversations, Images and Streaming
+
+Pass a completed result to `RunAgentOptions::continue_from` to start a fresh run with the previous
+conversation and its untrusted-input flag. Resume a suspended run before continuing.
+For host-managed turns, supply `history` instead.
+
+The completed result’s `messages` include the user and assistant messages still in context,
+including the latest goal, attachments and final answer. Tool exchanges and private reasoning
+are excluded. Context compaction can remove older turns. Keep results within the same tenant
+and reuse the same blob store for referenced attachments.
 
 ```rust
-use ds_kernel::TurnMessage;
-use ds_sdk::{ProviderDelta, RunAgentOptions, RunEvent, attachment, run_agent, tool_result};
+use std::sync::Arc;
+use ds_sdk::{ProviderDelta, RunAgentOptions, RunEvent, attachment, run_agent};
 
+let first = spec.run("What shipped in R17?").await?;
 let outcome = run_agent(
     &spec,
     "Does this screenshot match the release note?",
     RunAgentOptions {
-        // Continue an earlier conversation.
-        history: vec![
-            TurnMessage::User { content: "What shipped in R17?".into(), attachments: vec![] },
-            TurnMessage::Assistant {
-                content: "Offline search, on May 8.".into(),
-                tool_calls: vec![],
-                replay_envelope: None,
-            },
-        ],
         // Send an image with the goal.
         attachments: vec![attachment("image/png", &std::fs::read("screen.png")?)],
         // With an event callback, the provider streams: `ProviderDelta` carries text as it arrives.
@@ -106,7 +107,7 @@ let outcome = run_agent(
                 print!("{text}");
             }
         })),
-        ..Default::default()
+        ..RunAgentOptions::continue_from(&first)?
     },
 )
 .await?;

@@ -34,6 +34,9 @@ class RunKernelHandle:
     def step(self, input_obj: dict[str, Any], ts_ms: int | None = None) -> dict[str, Any]:
         return json.loads(self._raw.step(json.dumps(input_obj), ts_ms or now_ms()))
 
+    def conversation_messages(self) -> list[dict[str, Any]]:
+        return json.loads(self._raw.conversation_messages_json())
+
     def snapshot(self) -> dict[str, Any]:
         return json.loads(self._raw.snapshot_json())
 

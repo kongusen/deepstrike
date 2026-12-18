@@ -13,6 +13,7 @@ import pytest
 
 from deepstrike import (
     AnthropicProvider,
+    DeepStrikeError,
     GeminiProvider,
     OpenAIProvider,
     OpenAIResponsesProvider,
@@ -51,6 +52,35 @@ async def test_run_agent_continues_from_history() -> None:
     req = provider.recorded_requests[0]
     assert req["turns"] == as_rendered(CONVERSATION)
     assert "goal: Make it green." in req["state_turn"]
+
+
+async def test_continue_from_preserves_visible_messages_attachments_and_trust() -> None:
+    @tool(name="lookup", description="Read")
+    async def lookup(_args: dict) -> str:
+        return "private result"
+
+    model = ReplayProvider([
+        {"content": "private plan", "replay_envelope": {"reasoning_content": "hidden"},
+         "tool_calls": [{"id": "q", "name": "lookup", "arguments": {}}]},
+        {"content": "42"}, {"content": "84"}, {"content": "85"},
+    ])
+    agent = define_agent(id="chat", model=model, tools=[lookup])
+    first = await agent.run("Read", attachments=[attachment("image/png", PNG)], trigger_trust="untrusted_external")
+    assert first["status"] == "completed"
+    assert [(m["role"], m["content"]) for m in first["messages"]] == [("user", "Read"), ("assistant", "42")]
+    assert first["messages"][0]["attachments"][0]["data"] == PNG_B64
+    assert "hidden" not in json.dumps(first["messages"]) and "private" not in json.dumps(first["messages"])
+    with pytest.raises(DeepStrikeError) as error:
+        await agent.run("Invalid", history=[], continue_from=first)
+    assert error.value.code == "invalid_conversation"
+    second = await stream_agent(agent, "Double", continue_from=json.loads(json.dumps(first))).outcome()
+    assert first["run_id"] != second["run_id"]
+    assert model.recorded_requests[2]["turns"] == first["messages"]
+    assert second["tainted"] is True
+    third = await agent.run("Add one", continue_from=second)
+    assert model.recorded_requests[3]["turns"] == second["messages"]
+    assert [m["content"] for m in third["messages"]] == ["Read", "42", "Double", "84", "Add one", "85"]
+    assert third["tainted"] is True
 
 
 async def test_malformed_history_is_rejected() -> None:

@@ -14,7 +14,7 @@ elif TYPE_CHECKING:
 
 from .archive import list_archives, read_archive
 from .errors import DeepStrikeError, InvalidInput
-from .types import GovernancePolicy, RunArchive, RunBudget, RunEvent, RunOutcome, SuspendedOutcome, ToolContext
+from .types import CompletedOutcome, GovernancePolicy, RunArchive, RunBudget, RunEvent, RunOutcome, SuspendedOutcome, ToolContext
 
 from .attachments import child_runs_pending, offload_payload_attachments
 from .driver import DriveRunContext, archive_store, check_archive, drive_run
@@ -89,6 +89,7 @@ class _RuntimeOptions(TypedDict, total=False):
 class RuntimeRunOptions(_RuntimeOptions, total=False):
     run_id: str | None
     history: list[dict[str, Any]] | None
+    continue_from: CompletedOutcome | None
     attachments: list[dict[str, Any]] | None
     initial_knowledge: list[dict[str, Any]] | None
     memory_index: list[dict[str, Any]] | None
@@ -329,6 +330,7 @@ async def run_agent(
     max_run_wall_s: float | None = None,
     on_event: Callable[[RunEvent], None] | None = None,
     history: list[dict[str, Any]] | None = None,
+    continue_from: CompletedOutcome | None = None,
     attachments: list[dict[str, Any]] | None = None,
     trigger_trust: str = "trusted",
     poll_control: Callable[[dict[str, Any]], Any] | None = None,
@@ -342,7 +344,8 @@ async def run_agent(
 ) -> RunOutcome:
     """Execute a bounded single run.
 
-    ``history`` is the conversation so far, oldest first; the run continues from it. A ``tool``
+    Pass a completed result to ``continue_from`` to retain visible messages and taint.
+    Alternatively, supply ``history`` with explicit turns, oldest first. A ``tool``
     message must answer a tool call of the assistant message before it. ``attachments`` are the
     goal's attachments, such as images the user sent with it (see :func:`attachment`).
 
@@ -372,6 +375,21 @@ async def run_agent(
         lineage=lineage,
         on_prepared_request=on_prepared_request,
     )
+
+    if continue_from is not None:
+        if (
+            history is not None
+            or not isinstance(continue_from, dict)
+            or continue_from.get("status") != "completed"
+            or not isinstance(continue_from.get("messages"), list)
+            or not isinstance(continue_from.get("tainted"), bool)
+        ):
+            raise InvalidInput(
+                "Pass a completed result as continue_from or supply history separately.",
+                code="invalid_conversation",
+            )
+        history = continue_from["messages"]
+        base_ctx.tainted |= continue_from["tainted"]
 
     coordinator = _attach_subagents(agent, base_ctx)
     cfg: dict[str, Any] = {

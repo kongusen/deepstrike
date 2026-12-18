@@ -410,6 +410,9 @@ impl DriveRunContext {
 #[derive(Debug, Clone)]
 pub enum RunOutcome {
     Completed {
+        /// Retained user and assistant messages, ready to continue in another run.
+        messages: Vec<ds_kernel::TurnMessage>,
+        tainted: bool,
         run_id: String,
         output: String,
         usage: BudgetUsage,
@@ -766,6 +769,8 @@ pub(crate) async fn drive_run_with_cleanup(
                     );
                     return Ok(match term.reason {
                         TerminationReason::Completed => RunOutcome::Completed {
+                            messages: kernel.conversation_messages(),
+                            tainted: live_tainted.load(Ordering::SeqCst),
                             run_id: ctx.run_id.clone(),
                             output: term.output,
                             usage: term.usage,

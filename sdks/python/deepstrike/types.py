@@ -13,6 +13,8 @@ class SuspendedOutcome(TypedDict):
 
 
 class CompletedOutcome(TypedDict):
+    messages: list[dict[str, Any]]
+    tainted: bool
     status: Literal["completed"]
     run_id: str
     reason: str

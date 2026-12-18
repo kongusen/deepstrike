@@ -975,6 +975,33 @@ impl ContextManager {
         });
     }
 
+    /// Visible prior messages retained after compaction. The last unit is the current final
+    /// answer. Its goal lives in RunConfig, outside the tool turns, so append that pair last.
+    pub(crate) fn conversation_history(&self) -> Vec<TurnMessage> {
+        let mut messages = Vec::new();
+        if let Some((_, previous)) = self.turns.split_last() {
+            for unit in previous {
+                if let Some(content) = &unit.user_message {
+                    messages.push(TurnMessage::User {
+                        content: content.clone(),
+                        attachments: unit.user_attachments.clone(),
+                    });
+                }
+                if unit.tool_calls.is_empty()
+                    && unit.tool_results.is_empty()
+                    && !unit.assistant_content.is_empty()
+                {
+                    messages.push(TurnMessage::Assistant {
+                        content: unit.assistant_content.clone(),
+                        tool_calls: Vec::new(),
+                        replay_envelope: None,
+                    });
+                }
+            }
+        }
+        messages
+    }
+
     pub fn append_final_assistant_only(&mut self, content: String) {
         let id = self.next_turn_unit_id;
         self.next_turn_unit_id += 1;
