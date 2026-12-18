@@ -18,7 +18,7 @@
 
 ## Quick Start
 
-Add the workspace crate in `Cargo.toml` and define a stateless `AgentSpec` with `fn_tool`:
+Add the workspace crate to `Cargo.toml`. Use `ToolBuilder` to define a read-only tool and attach it to a stateless `AgentSpec`.
 
 ```rust
 use std::sync::Arc;
@@ -105,8 +105,7 @@ A tool returns images or PDFs next to its text by returning `Ok(tool_result("Cap
 ## Host `AgentRuntime` & Security Primitives
 
 - **`AgentRuntime::new(store).with_blob_store(blob_store)`**: Owns storage (or use `open_local_storage(dir)`) and mounts stateless `AgentSpec`s via `runtime.mount(spec)` or `runtime.run(&spec, goal)`. Outbox `deliver` hooks run with **at-least-once** semantics and must be idempotent (key external sends on `msg.id` or `msg.dedupe_key`).
-- **`durable_flow`**: Deterministic `RunGroup` + `Step Memoization` for host-level Rust workflows.
-- **Security**: `RuleRiskClassifier`, `build_isolated_env()`, and shared fixture normalization (`fixtures/provider_protocol_cases.json`).
+- Import `durable_flow` and `build_isolated_env` from `ds_sdk::advanced` for durable workflows and isolated process environments. `RuleRiskClassifier` remains available at the crate root.
 
 ## Run Rust SDK Parity Tests
 

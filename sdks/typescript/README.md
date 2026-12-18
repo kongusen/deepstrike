@@ -130,8 +130,8 @@ Import worker loops, driver functions, custom store plans and provider recovery 
 `@deepstrike/sdk/advanced`, for example `import { AlwaysOnWorker } from "@deepstrike/sdk/advanced"`.
 The optional goals, decisions and mandate entry points keep their existing paths.
 
-- **Zero-Env Sandboxed Execution**: `buildIsolatedEnv()`, `McpStdioClient`, and `createSandboxedExecTool()` block `process.env` secret leakage and pair with `@deepstrike/egress-proxy`.
-- **Durable Code Flows & Fail-Closed Risk Classifier**: `durableFlow()` (`RunGroup` + `Step Memoization`), `createRuleRiskClassifier()`, `createLlmRiskClassifier()`, and `createCompositeRiskClassifier()`.
+- Import `buildIsolatedEnv`, `McpStdioClient`, `createSandboxedExecTool`, and `durableFlow` from `@deepstrike/sdk/advanced`. The sandbox tools work with `@deepstrike/egress-proxy`.
+- Import `createRuleRiskClassifier`, `createLlmRiskClassifier`, and `createCompositeRiskClassifier` from `@deepstrike/sdk`.
 - **At-Least-Once Outbox Delivery**: `deliver(msg)` callbacks run with at-least-once semantics and must be idempotent (key external sends on `msg.id` or `msg.dedupe_key`).
 
 ## Build Native Module Locally
