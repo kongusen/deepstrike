@@ -38,13 +38,15 @@ if [[ "${1:-}" == "--full" || "${1:-}" == "--network" ]]; then
   docker network connect --alias db "$network" "$container"
   start_goal_host() {
     docker run --detach --rm --pull=never --cpus=1 --memory=256m --network "$network" --network-alias "$1" \
-      --env PGPASSWORD --env GOAL_OWNER --workdir /app node:22-bookworm-slim sleep 300
+      --env PGPASSWORD --env GOAL_OWNER --workdir /app node:22-trixie-slim sleep 300
   }
   host_a=$(start_goal_host host-a)
   host_b=$(start_goal_host host-b)
   worker=packages/store-postgres/tests/goal_network.mjs
   for host in "$host_a" "$host_b"; do
-    COPYFILE_DISABLE=1 tar --no-xattrs -cf - "$worker" sdks/typescript/{dist,package.json} sdks/wasm/{dist,package.json,native/ds_bindings_wasm_lite.wasm} \
+    # The Postgres store plans tool effects in ds-runtime through the native addon. It is built
+    # on the CI runner, so the host image needs a glibc at least as new as the runner's.
+    COPYFILE_DISABLE=1 tar --no-xattrs -cf - "$worker" sdks/typescript/{dist,package.json,native/ds_native.node} sdks/wasm/{dist,package.json,native/ds_bindings_wasm_lite.wasm} \
       packages/store-postgres/{dist,package.json,schema} \
       node_modules/{pg,pg-cloudflare,pg-connection-string,pg-int8,pg-pool,pg-protocol,pg-types,pgpass,postgres-array,postgres-bytea,postgres-date,postgres-interval,split2,xtend} \
       | docker exec -i "$host" tar -xf -
