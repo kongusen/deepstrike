@@ -187,6 +187,20 @@ pub trait AgentStore: Send + Sync {
             "store does not support decision archives".into(),
         ))
     }
+    /// A page of archived run IDs in ascending binary order, including unfinished runs.
+    /// The cursor is exclusive. Implementations need not load any trace payloads.
+    fn list_archives(
+        &self,
+        _tenant_id: &str,
+        _agent_id: &str,
+        _after_run_id: Option<&str>,
+        _limit: u32,
+    ) -> Result<Vec<String>, RuntimeError> {
+        Err(RuntimeError::InvalidInput(
+            "store does not support listing archives".into(),
+        ))
+    }
+
     fn load_decision_trace(
         &self,
         _tenant_id: &str,

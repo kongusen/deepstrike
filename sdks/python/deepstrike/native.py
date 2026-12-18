@@ -6,6 +6,7 @@ import time
 from typing import Any, Literal, Protocol, TypedDict
 
 from . import _native
+from .errors import DeepStrikeError
 
 
 def now_ms() -> int:
@@ -32,6 +33,9 @@ class RunKernelHandle:
 
     def step(self, input_obj: dict[str, Any], ts_ms: int | None = None) -> dict[str, Any]:
         return json.loads(self._raw.step(json.dumps(input_obj), ts_ms or now_ms()))
+
+    def conversation_messages(self) -> list[dict[str, Any]]:
+        return json.loads(self._raw.conversation_messages_json())
 
     def snapshot(self) -> dict[str, Any]:
         return json.loads(self._raw.snapshot_json())
@@ -219,7 +223,23 @@ class AgentStore(Protocol):
 
 class SqliteAgentStore:
     def __init__(self, raw: Any) -> None:
-        self._raw = raw
+        self._handle = raw
+
+    @property
+    def _raw(self) -> Any:
+        if self._handle is None:
+            raise DeepStrikeError("store_closed: open a new SQLite store.", code="store_closed")
+        return self._handle
+
+    def close(self) -> None:
+        """Release the native handle. In-flight to_thread calls retain their own reference."""
+        self._handle = None
+
+    def __enter__(self) -> SqliteAgentStore:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     @classmethod
     def open(cls, db_path: str) -> SqliteAgentStore:
@@ -313,6 +333,16 @@ class SqliteAgentStore:
     async def append_decision(self, event: dict[str, Any]) -> None:
         """Append one observed event to a persistent run archive."""
         await asyncio.to_thread(self._raw.append_decision, json.dumps(event, allow_nan=False))
+
+    async def list_archives(
+        self, tenant_id: str, agent_id: str, *, limit: int = 50, after_run_id: str | None = None,
+    ) -> list[str]:
+        """List archived run IDs after the exclusive cursor without loading traces."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise DeepStrikeError("Use an integer archive page size from 1 to 1000.", code="invalid_archive_limit")
+        if after_run_id is not None and not isinstance(after_run_id, str):
+            raise DeepStrikeError("Use the last run ID as the archive cursor.", code="invalid_archive_cursor")
+        return await asyncio.to_thread(self._raw.list_archives, tenant_id, agent_id, limit, after_run_id)
 
     async def load_decision_trace(self, tenant_id: str, agent_id: str, run_id: str) -> dict[str, Any] | None:
         """Read a verified chain. A nonterminal trace is the recorded prefix."""

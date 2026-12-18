@@ -77,27 +77,23 @@ const status = await reconcileToolEffect(store, intent, async query => {
 | `lookup` | 先查询。匹配原键的 `completed` 直接返回响应，确认从未受理的 `missing` 才允许重发，`pending` 暂停推进 |
 | `reconcile` | 只接受查实的 `completed`。即使查不到记录也不重发，返回 `model_request_pending`。内置 HTTP 适配器在此模式关闭内部重试 |
 
-普通提供方可用 TypeScript 的 `recoveryProvider(provider, "reconcile", lookup)`、Python 的 `RecoveryProvider(provider, mode="reconcile", lookup=lookup)` 或 Rust 的 `RecoveryProvider::reconcile(provider).with_lookup(lookup)`。自定义提供方分别实现 `recoveryMode` 和 `completeKeyed`、`recovery_mode` 和 `complete_keyed`，并按需提供只读的 `lookup`。非默认模式要求稳定且非空的模型标识。适配器应把 `attempt.idempotency_key` 送至远端，由宿主验证响应来源。查证成功返回 `{outcome: "completed", idempotency_key, response}`。见 [跨语言接管](../../scripts/test-request-recovery.sh) 和 [共享分支用例](../../fixtures/model_requests.json)。
+普通提供方可以在 agent 或 Worker 上声明恢复策略。省略配置时沿用提供方策略，普通模型默认 `resend`。同一个模型可供不同 agent 共享，配置只对当前执行生效。使用 `reconcile` 时，内置 HTTP 提供方每次只发送一次。没有查证回调且提供方也无法查证时，接管会停在 `model_request_pending`。
+
+| SDK | 等待查证 | 指定只读查证回调 |
+| --- | --- | --- |
+| TypeScript | `defineAgent({ model, recovery: "reconcile" })` | `recovery: { mode: "reconcile", lookup }` |
+| Python | `define_agent(model=model, recovery="reconcile")` | `recovery={"mode": "reconcile", "lookup": lookup}` |
+| Rust | `spec.with_recovery(RecoveryPolicy::Reconcile)` | `spec.with_recovery(RecoveryPolicy::reconcile_with(lookup))` |
+
+`lookup` 与 `idempotent` 模式要求服务端按键处理请求，只有实现对应能力的提供方才能声明。agent 不能把提供方的非默认策略降级为重发。自定义提供方分别实现 `recoveryMode` 和 `completeKeyed`、`recovery_mode` 和 `complete_keyed`，并按需提供只读的 `lookup`。非默认模式要求稳定且非空的模型标识。适配器应把 `attempt.idempotency_key` 送至远端，由宿主验证响应来源。查证成功返回 `{outcome: "completed", idempotency_key, response}`。见 [跨语言接管](../../scripts/test-request-recovery.sh) 和 [共享分支用例](../../fixtures/model_requests.json)。
 
 请求摘要覆盖冻结的内核请求和附件引用。接管不得更换模型、治理规则、工具声明、上轮摘要或恢复模式。v2 回执保留 `attempt`，`provider_called` 报告本轮尝试数和重发估算。估算只覆盖驱动器能观察到的发送，在最终响应入账时合并一次。未知的输出用量、提供方内部重试和最终账单需要向服务商核实。未收到响应的尝试留在检查点中。对账未决时沿用 Worker 的失败重投和死信机制，宿主需在到达重试上限前处理。
 
-## 模型决策与离线回放
+## 模型决策的接管与存档
 
-需要同时保留审批、Mandate、工具和子任务记录时，从第一轮开始启用[持久化决策链](DECISION-REPLAY.md)。下文的回调接口仍可单独导出模型提议。
+持有租约的 Worker 和持久化子任务在收到模型完整响应后、应用该响应前保存检查点。接管者从快照重建请求，核对作用域、轮次、请求摘要、上一轮摘要和响应，发现不匹配就停止恢复。若提议包含工具调用，Worker 还会核对接管时的治理规则和对应的工具声明。回放产生 `provider_replayed` 事件，不会再次调用模型，也不会重复累计该轮用量。回执落盘前的中断仍可能导致模型服务重复计费。
 
-持有租约的 Worker 和持久化子任务在收到模型完整响应后、调用记录器和应用该响应前保存检查点。接管者从快照重建请求，核对作用域、轮次、请求摘要、上一轮摘要和响应。发现不匹配会停止恢复。若提议包含工具调用，Worker 还会核对接管时的治理规则和对应的工具声明。回放产生 `provider_replayed` 事件，不会再次调用模型或重复累计该轮用量。回执落盘前的中断仍可能导致模型服务重复计费。
-
-检查点只保留当前恢复所需的信息。要在任务结束后审计完整历史，从第一轮起配置记录器。普通前台 Run 也可使用记录器。宿主按 `receipt.scope` 去重，相同作用域只接受相同的 `receipt.digest`。在确认已持久化后再让回调返回，接管后可能重复收到同一轮。
-
-| SDK | 包装原有 provider | 验证并取回提议 |
-| --- | --- | --- |
-| TypeScript | `recordingProvider(provider, record)` | `replayModelDecisions(tenantId, agentId, runId, decisions, expectedTurns)` |
-| Python | `RecordingProvider(provider, record)` | `replay_model_decisions(tenant_id, agent_id, run_id, decisions, expected_turns)` |
-| Rust | `RecordingProvider::new(provider, record)` | `ds_sdk::replay_model_decisions(tenant_id, agent_id, run_id, &decisions, expected_turns)?` |
-
-每条 [记录](../../fixtures/model_decisions.json) 包含内核请求和响应回执。请求保留附件引用，响应包含文本、工具提议、用量及提供方返回的回放信息。用独立保存的预期轮数校验从第一轮开始的连续历史。直接采用待验数组的长度无法发现尾部丢失。
-
-离线验证只返回记录过的模型输出，不调用工具或模型，也无法还原模型内部推理、实时控制指令或宿主审批。摘要可以发现数据变化，无法证明记录来源。完整记录可能含有提示词、记忆和工具数据，宿主需要控制访问和保留期限。需要防止整份历史被替换时，单独保护末轮摘要或对存档签名。
+检查点只保留当前恢复所需的信息，Run 结束后即删除。要在任务结束后审计模型请求和回复，以及审批、工具结果、子任务和终态，在 agent 上开启 `archive`，见[决策存档](DECISION-REPLAY.md)。每条 [模型记录](../../fixtures/model_decisions.json) 包含内核请求和响应回执：请求保留附件引用，响应包含文本、工具提议、用量及提供方返回的回放信息。
 
 ## 跨语言验证
 

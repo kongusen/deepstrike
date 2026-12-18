@@ -6,7 +6,6 @@ import { checkProtocolConfounders } from "../../packages/evals/dist/index.js";
 import {
   AnthropicProvider,
   defineAgent,
-  LocalFsBlobStore,
   OpenAIProvider,
   ReplayProvider,
   runAgent,
@@ -16,6 +15,7 @@ import {
   type PreparedRequest,
   type ProviderTurnResult,
 } from "../../sdks/typescript/dist/index.js";
+import { LocalFsBlobStore } from "../../sdks/typescript/dist/advanced.js";
 import type { LlmAbSuiteResult, LlmArmMetrics, TrialRecord } from "./report.js";
 import { bootstrapConfidenceInterval, computePriceWeightedCostUsd } from "./stats.js";
 

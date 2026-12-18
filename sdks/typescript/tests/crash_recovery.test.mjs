@@ -3,16 +3,18 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 import {
+  SqliteAgentStore,
+  tool,
+  ToolError,
+} from "../dist/index.js";
+import {
   AlwaysOnWorker,
   driveRun,
   hostPlanApproval,
   listUnresolvedToolEffects,
   resolveToolEffect,
-  SqliteAgentStore,
-  tool,
-  ToolError,
   ToolRegistry,
-} from "../dist/index.js";
+} from "../dist/advanced.js";
 
 const LEASE_MS = 30_000;
 

@@ -6,7 +6,9 @@ import asyncio
 import os
 import tempfile
 
+import deepstrike
 import deepstrike._native as native
+from deepstrike.advanced import AlwaysOnWorker
 from deepstrike import ReplayProvider, SqliteAgentStore, define_agent, run_agent, tool
 
 
@@ -20,6 +22,7 @@ async def add(args: dict) -> str:
 
 
 async def main() -> None:
+    assert AlwaysOnWorker and not hasattr(deepstrike, "AlwaysOnWorker")
     store = SqliteAgentStore.open(os.path.join(tempfile.mkdtemp(), "smoke.db"))
     provider = ReplayProvider(
         [

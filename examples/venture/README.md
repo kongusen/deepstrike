@@ -140,7 +140,9 @@ DS_BASE_URL=http://127.0.0.1:8888/v1 DS_API_KEY=... DS_MODEL=your-local-model np
 
 | 文件 | 内容 |
 | --- | --- |
-| `src/core/venture.ts` | 签发、一天的流程（派发、审批、结算、验证、爬阶梯）、四问、收回 |
+| `src/core/venture.ts` | 一天的流程（派发、审批、结算、验证、爬阶梯）、四问、收回 |
+| `src/core/owner.ts` | 签发、打开委托、保管负责人密钥、给每班发放执行凭据 |
+| `src/core/world.ts` | 两个世界共用的平台接口、班次、审批和日报类型 |
 | `src/core/models.ts` | 从环境变量读真实模型、记录模型的提议、随机模型 |
 | `src/core/demo.ts` | 延时回放，`--world x|shop` |
 | `src/worlds/x/` | 模拟的 X、账号工具、离线运营模型、委托书 |

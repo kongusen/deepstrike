@@ -335,6 +335,30 @@ impl RunKernel {
         })
     }
 
+    /// History suitable for a new, independent run. Never include internal tool exchanges,
+    /// provider replay data, or a partial answer from a suspension or failure.
+    pub fn conversation_messages(&self) -> Vec<crate::abi::TurnMessage> {
+        use crate::abi::TurnMessage;
+        let Some(terminal) = self
+            .terminal
+            .as_ref()
+            .filter(|t| t.reason == TerminationReason::Completed)
+        else {
+            return Vec::new();
+        };
+        let mut messages = self.ctx.conversation_history();
+        messages.push(TurnMessage::User {
+            content: self.config.goal.clone(),
+            attachments: self.config.goal_attachments.clone(),
+        });
+        messages.push(TurnMessage::Assistant {
+            content: terminal.output.clone(),
+            tool_calls: Vec::new(),
+            replay_envelope: None,
+        });
+        messages
+    }
+
     pub fn snapshot(&self) -> KernelSnapshot {
         KernelSnapshot {
             schema_version: KERNEL_SNAPSHOT_SCHEMA_VERSION,

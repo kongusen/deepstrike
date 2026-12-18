@@ -3,16 +3,17 @@ import json
 import pytest
 
 from deepstrike import (
+    DeepStrikeError,
     ReplayProvider,
     SqliteAgentStore,
     approval_resolution,
-    build_approval_decisions,
     create_runtime,
     define_agent,
     resume_agent,
     run_agent,
     tool,
 )
+from deepstrike.advanced import build_approval_decisions
 
 DEFER_BOTH = {
     "default_action": "allow",
@@ -169,3 +170,74 @@ async def test_mounted_resolve_approval_per_call_runs_only_approved_call():
     second = await mounted.tick_once()
     assert second["outcome"]["status"] == "completed"
     assert counts == {"deploy_a": 1, "deploy_b": 0}
+
+
+async def test_runtime_stream_keeps_suspension_and_archive_scope():
+    store = SqliteAgentStore.open_in_memory()
+    runtime = create_runtime(store=store, tenant_id="ops")
+    model = ReplayProvider([
+        {"content": "", "tool_calls": [{"id": "a", "name": "deploy_a", "arguments": {}}]},
+        {"content": "Deployed."},
+    ])
+    counts = {}
+    agent = define_agent(id="deploy", model=model, archive=True, tools=counting_tools(counts, "deploy_a"),
+                         governance=DEFER_BOTH, max_turns=4)
+    mounted = runtime.mount(agent)
+    seen = []
+    stream = runtime.stream(agent, "Deploy", run_id="deployment", on_event=seen.append,
+                            trigger_trust="untrusted_external", budget={"max_turns": 3},
+                            history=[{"role": "user", "content": "Release 42"}])
+    events = [event async for event in stream]
+    assert events == seen and events[-1]["type"] == "suspended"
+    parked = await stream.outcome()
+    assert parked["status"] == "suspended"
+    assert await stream.text() is None
+    with pytest.raises(DeepStrikeError) as invalid:
+        await runtime.run(agent, "New", continue_from=parked)
+    assert invalid.value.code == "invalid_conversation"
+    assert parked["snapshot"]["config"]["budget"]["max_turns"] == 3
+    assert parked["snapshot"]["config"]["host_metadata"]["trigger_trust"] == "untrusted_external"
+    assert model.recorded_requests[0]["turns"][0]["content"] == "Release 42"
+    assert await mounted.list_archives(limit=1) == ["deployment"]
+    assert await runtime.list_archives(agent.id, after_run_id="deployment") == []
+    assert await create_runtime(store=store).list_archives(agent.id) == []
+    assert await runtime.list_archives("other") == []
+    for limit in [True, 0, 1001]:
+        with pytest.raises(DeepStrikeError) as error:
+            await mounted.list_archives(limit=limit)
+        assert error.value.code == "invalid_archive_limit"
+    assert not (await mounted.read_archive("deployment"))["complete"]
+    assert await create_runtime(store=store).read_archive(agent.id, "deployment") is None
+    resolution = approval_resolution(parked["suspension_kind"], approved=True, responder="ops")
+    with pytest.raises(DeepStrikeError) as conflicting:
+        await resume_agent(agent, parked, resolution, run_id="another")
+    assert conflicting.value.code == "invalid_suspension"
+    done = await runtime.resume(agent, json.loads(json.dumps(parked)), resolution)
+    assert done["output"] == "Deployed."
+    assert [m["content"] for m in done["messages"]] == ["Release 42", "Deploy", "Deployed."]
+    assert done["tainted"] is True
+    archive = await runtime.read_archive(agent.id, "deployment")
+    assert archive["complete"] and archive["tenant_id"] == "ops"
+    assert [e["kind"] for e in archive["events"]] == ["model", "approval", "tool_results", "model", "terminal"]
+    assert counts["deploy_a"] == 1 and len(model.recorded_requests) == 2
+
+
+async def test_stream_result_survives_early_exit_direct_await_and_failure():
+    runtime = create_runtime(store=SqliteAgentStore.open_in_memory())
+    model = ReplayProvider([{"content": "first"}, {"content": "second"}])
+    agent = define_agent(model=model)
+    first = runtime.stream(agent, "1")
+    async for event in first:
+        assert event["type"] == "run_started"
+        break
+    assert await first.text() == "first"
+    assert await first.outcome() is await first.outcome()
+    second = runtime.stream(agent, "2")
+    assert await second.text() == "second"
+    assert (await second.outcome())["usage"]["turns_used"] == 1
+    failed = runtime.stream(agent, "3", budget={"max_turns": 0})
+    with pytest.raises(ValueError, match="invalid_budget"):
+        await anext(failed)
+    with pytest.raises(ValueError, match="invalid_budget"):
+        await failed.outcome()
+    assert len(model.recorded_requests) == 2

@@ -5,15 +5,17 @@ cd "$(dirname "$0")/.."
 PY_BIN="${DEEPSTRIKE_PYTHON:-$(command -v python3.12 || command -v python3)}"
 test_dir=$(mktemp -d)
 export DS_CROSS_SDK_DB="$test_dir/runs.sqlite"
-export DS_APPROVAL_TRACE="$test_dir/approval.json"
-trap 'rm -f "$DS_CROSS_SDK_DB" "$DS_CROSS_SDK_DB-wal" "$DS_CROSS_SDK_DB-shm" "$DS_APPROVAL_TRACE"; rmdir "$test_dir"' EXIT
+trap 'rm -f "$DS_CROSS_SDK_DB" "$DS_CROSS_SDK_DB-wal" "$DS_CROSS_SDK_DB-shm"; rmdir "$test_dir"' EXIT
 
 node --input-type=module <<'NODE'
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
 import {
-  AlwaysOnWorker, defineAgent, recordingProvider, ReplayProvider, SqliteAgentStore, SubagentCoordinator, tool,
+  defineAgent,
+  ReplayProvider,
+  SqliteAgentStore,
+  tool,
 } from "./sdks/typescript/dist/index.js";
+import { AlwaysOnWorker, SubagentCoordinator } from "./sdks/typescript/dist/advanced.js";
 const store = SqliteAgentStore.open(process.env.DS_CROSS_SDK_DB);
 // One host parks an ordinary approval, another decides, and a third dispatches.
 await store.pushInbox({
@@ -21,10 +23,10 @@ await store.pushInbox({
   payload_json: { goal: "review two edits" }, available_at_ms: 1000, now_ms: 1000,
 });
 const review = await new AlwaysOnWorker({
-  agentId: "review", store, now: () => 1000, governance: { default_action: "defer" },
-  provider: recordingProvider(new ReplayProvider([{ content: "", tool_calls: ["a", "b"].map(id => ({
+  agentId: "review", store, now: () => 1000, governance: { default_action: "defer" }, archive: true,
+  provider: new ReplayProvider([{ content: "", tool_calls: ["a", "b"].map(id => ({
     id, name: "edit", arguments: { id, label: "报告", weight: 0.125 },
-  })) }]), d => writeFileSync(process.env.DS_APPROVAL_TRACE, JSON.stringify(d), { flag: "wx" })),
+  })) }]),
   tools: [tool({ name: "edit", description: "Edit", sideEffect: "write_irreversible",
     execute: async () => assert.fail("unapproved edit") })],
 }).tickOnce();
@@ -98,7 +100,8 @@ NODE
 # Crash with a waiting parent and its leaf holding the group's only permit.
 node --input-type=module <<'NODE'
 import assert from "node:assert/strict";
-import { AlwaysOnWorker, defineAgent, ReplayProvider, SqliteAgentStore } from "./sdks/typescript/dist/index.js";
+import { defineAgent, ReplayProvider, SqliteAgentStore } from "./sdks/typescript/dist/index.js";
+import { AlwaysOnWorker } from "./sdks/typescript/dist/advanced.js";
 const store = SqliteAgentStore.open(process.env.DS_CROSS_SDK_DB);
 const delegate = agent_id => new ReplayProvider([{
   content: "", tool_calls: [{ id: "spawn", name: "spawn_agent", arguments: { agent_id, prompt: "inspect" } }],
@@ -128,16 +131,27 @@ import asyncio
 import json
 import os
 from pathlib import Path
-from deepstrike import (AlwaysOnWorker, ReplayProvider, SqliteAgentStore, SubagentCoordinator,
-                        define_agent, host_plan_approval, replay_model_decisions, tool)
+from deepstrike import (
+    ReplayProvider,
+    SqliteAgentStore,
+    define_agent,
+    read_archive,
+    tool,
+)
+from deepstrike.advanced import (
+    AlwaysOnWorker,
+    SubagentCoordinator,
+    host_plan_approval,
+)
 
 async def main():
     store = SqliteAgentStore.open(os.environ["DS_CROSS_SDK_DB"])
     notices = await store.list_outbox("default", "review")
     assert len(notices) == 1
     pending = await store.load_suspension("default", notices[0]["metadata_json"]["suspension_id"])
-    first = json.loads(Path(os.environ["DS_APPROVAL_TRACE"]).read_text())
-    proposal, = replay_model_decisions("default", "review", pending["run_id"], [first], 1)
+    archive = await read_archive(store, agent_id="review", run_id=pending["run_id"])
+    assert not archive["complete"] and [e["kind"] for e in archive["events"]] == ["model"]
+    proposal = archive["events"][0]["data"]["receipt"]["response"]
     assert [r["call_id"] for r in pending["kind"]["requests"]] == [c["id"] for c in proposal["tool_calls"]] == ["a", "b"]
     await store.push_inbox(host_plan_approval({
         "suspension": pending, "approved": False, "per_call": {"b": True},

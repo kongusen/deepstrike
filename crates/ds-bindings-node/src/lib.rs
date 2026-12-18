@@ -178,6 +178,11 @@ impl NativeRunKernel {
     }
 
     #[napi]
+    pub fn conversation_messages_json(&self) -> Result<String> {
+        serde_json::to_string(&self.inner.conversation_messages()).map_err(to_napi_err)
+    }
+
+    #[napi]
     pub fn snapshot_json(&self) -> Result<String> {
         serde_json::to_string(&self.inner.snapshot()).map_err(to_napi_err)
     }
@@ -337,17 +342,46 @@ pub fn host_scan_skills_dir(
 #[cfg(feature = "sqlite")]
 #[napi]
 pub struct NativeRuntimeStore {
-    inner: Arc<SqliteAgentStore>,
+    inner: Option<Arc<SqliteAgentStore>>,
+}
+
+#[cfg(feature = "sqlite")]
+impl NativeRuntimeStore {
+    // A submitted task owns its handle until it finishes. Closing the JS handle
+    // fences off new work without invalidating outstanding native calls.
+    fn task<T>(
+        &self,
+        work: impl FnOnce(Arc<SqliteAgentStore>) -> Result<T> + Send + 'static,
+    ) -> AsyncTask<BlockingTask<T>>
+    where
+        T: Send + ToNapiValue + TypeName + 'static,
+    {
+        let store = self.inner.clone();
+        spawn_blocking(move || work(store.ok_or_else(|| to_napi_err("store_closed"))?))
+    }
+
+    fn void_task(
+        &self,
+        work: impl FnOnce(Arc<SqliteAgentStore>) -> Result<()> + Send + 'static,
+    ) -> AsyncTask<VoidTask> {
+        let store = self.inner.clone();
+        spawn_void(move || work(store.ok_or_else(|| to_napi_err("store_closed"))?))
+    }
 }
 
 #[cfg(feature = "sqlite")]
 #[napi]
 impl NativeRuntimeStore {
+    #[napi]
+    pub fn close(&mut self) {
+        self.inner.take();
+    }
+
     #[napi(factory)]
     pub fn open(db_path: String) -> Result<Self> {
         let store = SqliteAgentStore::open(db_path).map_err(to_napi_err)?;
         Ok(Self {
-            inner: Arc::new(store),
+            inner: Some(Arc::new(store)),
         })
     }
 
@@ -355,14 +389,13 @@ impl NativeRuntimeStore {
     pub fn open_in_memory() -> Result<Self> {
         let store = SqliteAgentStore::open_in_memory().map_err(to_napi_err)?;
         Ok(Self {
-            inner: Arc::new(store),
+            inner: Some(Arc::new(store)),
         })
     }
 
     #[napi]
     pub fn rpc_once(&self, input_json: String) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let input = serde_json::from_str(&input_json).map_err(to_napi_err)?;
             let reply = store.rpc_once(input).map_err(to_napi_err)?;
             serde_json::to_string(&reply).map_err(to_napi_err)
@@ -371,8 +404,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn push_inbox(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let cmd: PushInboxCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             let res = store.push_inbox(cmd).map_err(to_napi_err)?;
             serde_json::to_string(&res).map_err(to_napi_err)
@@ -381,8 +413,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn claim_next_wakeup(&self, cmd_json: String) -> AsyncTask<BlockingTask<Option<String>>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let cmd: ClaimWakeupCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             match store.claim_next_wakeup(cmd).map_err(to_napi_err)? {
                 Some(b) => Ok(Some(serde_json::to_string(&b).map_err(to_napi_err)?)),
@@ -396,8 +427,7 @@ impl NativeRuntimeStore {
         &self,
         cmd_json: String,
     ) -> AsyncTask<BlockingTask<Option<String>>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let cmd: ClaimReadyWakeupCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             match store.claim_next_ready_wakeup(cmd).map_err(to_napi_err)? {
                 Some(b) => Ok(Some(serde_json::to_string(&b).map_err(to_napi_err)?)),
@@ -408,8 +438,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn renew_lease(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let cmd: RenewLeaseCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             let res = store.renew_lease(cmd).map_err(to_napi_err)?;
             serde_json::to_string(&res).map_err(to_napi_err)
@@ -418,8 +447,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn ack_wakeup(&self, cmd_json: String) -> AsyncTask<VoidTask> {
-        let store = Arc::clone(&self.inner);
-        spawn_void(move || {
+        self.void_task(move |store| {
             let cmd: AckWakeupCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             store.ack_wakeup(cmd).map_err(to_napi_err)
         })
@@ -427,8 +455,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn nack_wakeup(&self, cmd_json: String) -> AsyncTask<VoidTask> {
-        let store = Arc::clone(&self.inner);
-        spawn_void(move || {
+        self.void_task(move |store| {
             let cmd: NackWakeupCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             store.nack_wakeup(cmd).map_err(to_napi_err)
         })
@@ -436,8 +463,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn upsert_timer(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let cmd: UpsertTimerCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             let res = store.upsert_timer(cmd).map_err(to_napi_err)?;
             serde_json::to_string(&res).map_err(to_napi_err)
@@ -452,8 +478,7 @@ impl NativeRuntimeStore {
         name: String,
         now_ms: f64,
     ) -> AsyncTask<BlockingTask<bool>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             store
                 .cancel_timer(&tenant_id, &agent_id, &name, now_ms.max(0.0) as u64)
                 .map_err(to_napi_err)
@@ -468,8 +493,7 @@ impl NativeRuntimeStore {
         name: String,
         now_ms: f64,
     ) -> AsyncTask<BlockingTask<bool>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             store
                 .cancel_followup(&tenant_id, &agent_id, &name, now_ms.max(0.0) as u64)
                 .map_err(to_napi_err)
@@ -482,8 +506,7 @@ impl NativeRuntimeStore {
         tenant_id: String,
         agent_id: String,
     ) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let res = store
                 .list_timers(&tenant_id, &agent_id)
                 .map_err(to_napi_err)?;
@@ -497,8 +520,7 @@ impl NativeRuntimeStore {
         now_ms: f64,
         tenant_id: Option<String>,
     ) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let now = now_ms.max(0.0) as u64;
             let res = match tenant_id.as_deref() {
                 Some(tid) => store.poll_due_timers_for_tenant(tid, now),
@@ -511,8 +533,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn create_run_group(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let cmd: CreateRunGroupCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             let res = store.create_run_group(cmd).map_err(to_napi_err)?;
             serde_json::to_string(&res).map_err(to_napi_err)
@@ -525,8 +546,7 @@ impl NativeRuntimeStore {
         tenant_id: String,
         group_id: String,
     ) -> AsyncTask<BlockingTask<Option<String>>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             match store
                 .get_run_group(&tenant_id, &group_id)
                 .map_err(to_napi_err)?
@@ -539,8 +559,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn acquire_group_slot(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let cmd: AcquireGroupSlotCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             let res = store.acquire_group_slot(cmd).map_err(to_napi_err)?;
             serde_json::to_string(&res).map_err(to_napi_err)
@@ -549,8 +568,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn list_child_runs(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let cmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             let res = store.list_child_runs(cmd).map_err(to_napi_err)?;
             serde_json::to_string(&res).map_err(to_napi_err)
@@ -559,8 +577,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn child_run_authority(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let cmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             let res = store.child_run_authority(cmd).map_err(to_napi_err)?;
             serde_json::to_string(&res).map_err(to_napi_err)
@@ -575,8 +592,7 @@ impl NativeRuntimeStore {
         reason: String,
         now_ms: f64,
     ) -> AsyncTask<BlockingTask<u32>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let n = store
                 .cancel_run_group(&tenant_id, &group_id, &reason, now_ms.max(0.0) as u64)
                 .map_err(to_napi_err)?;
@@ -586,8 +602,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn create_run(&self, cmd_json: String) -> AsyncTask<VoidTask> {
-        let store = Arc::clone(&self.inner);
-        spawn_void(move || {
+        self.void_task(move |store| {
             let cmd: CreateRunCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             store.create_run(cmd).map_err(to_napi_err)
         })
@@ -595,8 +610,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn commit_suspension(&self, cmd_json: String) -> AsyncTask<VoidTask> {
-        let store = Arc::clone(&self.inner);
-        spawn_void(move || {
+        self.void_task(move |store| {
             let cmd: CommitSuspensionCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             store.commit_suspension(cmd).map_err(to_napi_err)
         })
@@ -604,8 +618,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn save_run_checkpoint(&self, cmd_json: String) -> AsyncTask<VoidTask> {
-        let store = Arc::clone(&self.inner);
-        spawn_void(move || {
+        self.void_task(move |store| {
             let cmd: SaveRunCheckpointCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             store.save_run_checkpoint(cmd).map_err(to_napi_err)
         })
@@ -617,8 +630,7 @@ impl NativeRuntimeStore {
         tenant_id: String,
         run_id: String,
     ) -> AsyncTask<BlockingTask<Option<String>>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             match store
                 .load_run_checkpoint(&tenant_id, &run_id)
                 .map_err(to_napi_err)?
@@ -631,10 +643,24 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn append_decision(&self, event_json: String) -> AsyncTask<VoidTask> {
-        let store = Arc::clone(&self.inner);
-        spawn_void(move || {
+        self.void_task(move |store| {
             let event = serde_json::from_str(&event_json).map_err(to_napi_err)?;
             store.append_decision(event).map_err(to_napi_err)
+        })
+    }
+
+    #[napi]
+    pub fn list_archives(
+        &self,
+        tenant_id: String,
+        agent_id: String,
+        limit: u32,
+        after_run_id: Option<String>,
+    ) -> AsyncTask<BlockingTask<Vec<String>>> {
+        self.task(move |store| {
+            store
+                .list_archives(&tenant_id, &agent_id, after_run_id.as_deref(), limit)
+                .map_err(to_napi_err)
         })
     }
 
@@ -645,8 +671,7 @@ impl NativeRuntimeStore {
         agent_id: String,
         run_id: String,
     ) -> AsyncTask<BlockingTask<Option<String>>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             store
                 .load_decision_trace(&tenant_id, &agent_id, &run_id)
                 .map_err(to_napi_err)?
@@ -661,8 +686,7 @@ impl NativeRuntimeStore {
         tenant_id: String,
         suspension_id: String,
     ) -> AsyncTask<BlockingTask<Option<String>>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             match store
                 .load_suspension(&tenant_id, &suspension_id)
                 .map_err(to_napi_err)?
@@ -679,8 +703,7 @@ impl NativeRuntimeStore {
         now_ms: f64,
         tenant_id: Option<String>,
     ) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let now = now_ms.max(0.0) as u64;
             let res = match tenant_id.as_deref() {
                 Some(tid) => store.poll_expired_suspensions_for_tenant(tid, now),
@@ -693,8 +716,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn complete_run(&self, cmd_json: String) -> AsyncTask<VoidTask> {
-        let store = Arc::clone(&self.inner);
-        spawn_void(move || {
+        self.void_task(move |store| {
             let cmd: CompleteRunCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             store.complete_run(cmd).map_err(to_napi_err)
         })
@@ -702,8 +724,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn begin_tool_effect(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let input: ds_runtime::reconciliation::EffectBegin =
                 serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             let res = store
@@ -715,8 +736,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn begin_business_effect(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let input: ds_runtime::business::Begin =
                 serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             let res = store
@@ -728,8 +748,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn finish_tool_effect(&self, cmd_json: String) -> AsyncTask<VoidTask> {
-        let store = Arc::clone(&self.inner);
-        spawn_void(move || {
+        self.void_task(move |store| {
             let cmd: FinishToolEffectCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             store.finish_tool_effect(cmd).map_err(to_napi_err)
         })
@@ -737,8 +756,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn list_tool_effects(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let cmd: ListToolEffectsCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             let res = store.list_tool_effects(cmd).map_err(to_napi_err)?;
             serde_json::to_string(&res).map_err(to_napi_err)
@@ -747,8 +765,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn enqueue_outbox(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let cmd: EnqueueOutboxCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             let res = store.enqueue_outbox(cmd).map_err(to_napi_err)?;
             serde_json::to_string(&res).map_err(to_napi_err)
@@ -757,8 +774,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn claim_due_outbox(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let cmd: ClaimOutboxCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             let res = store.claim_due_outbox(cmd).map_err(to_napi_err)?;
             serde_json::to_string(&res).map_err(to_napi_err)
@@ -767,8 +783,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn mark_outbox_delivered(&self, cmd_json: String) -> AsyncTask<VoidTask> {
-        let store = Arc::clone(&self.inner);
-        spawn_void(move || {
+        self.void_task(move |store| {
             let cmd: ds_runtime::delivery::Receipt<MarkOutboxDeliveredCmd> =
                 serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             store.mark_outbox_delivered_fenced(cmd).map_err(to_napi_err)
@@ -777,8 +792,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn mark_outbox_failed(&self, cmd_json: String) -> AsyncTask<VoidTask> {
-        let store = Arc::clone(&self.inner);
-        spawn_void(move || {
+        self.void_task(move |store| {
             let cmd: ds_runtime::delivery::Receipt<MarkOutboxFailedCmd> =
                 serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             store.mark_outbox_failed_fenced(cmd).map_err(to_napi_err)
@@ -791,8 +805,7 @@ impl NativeRuntimeStore {
         tenant_id: String,
         agent_id: String,
     ) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let res = store
                 .list_outbox(&tenant_id, &agent_id)
                 .map_err(to_napi_err)?;
@@ -802,8 +815,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn upsert_memory(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let write = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             let res = store.upsert_memory_fenced(write).map_err(to_napi_err)?;
             serde_json::to_string(&res).map_err(to_napi_err)
@@ -817,8 +829,7 @@ impl NativeRuntimeStore {
         agent_id: String,
         record_id: String,
     ) -> AsyncTask<BlockingTask<Option<String>>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             match store
                 .get_memory(&tenant_id, &agent_id, &record_id)
                 .map_err(to_napi_err)?
@@ -835,8 +846,7 @@ impl NativeRuntimeStore {
         tenant_id: String,
         agent_id: String,
     ) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let res = store
                 .list_memory_index(&tenant_id, &agent_id)
                 .map_err(to_napi_err)?;
@@ -852,8 +862,7 @@ impl NativeRuntimeStore {
         query: String,
         top_k: u32,
     ) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let res = store
                 .search_memory(&tenant_id, &agent_id, &query, top_k as usize)
                 .map_err(to_napi_err)?;
@@ -868,8 +877,7 @@ impl NativeRuntimeStore {
         agent_id: String,
         slot: Option<String>,
     ) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let parsed = match slot {
                 Some(s) => Some(MemorySlot::from_str(&s).map_err(to_napi_err)?),
                 None => None,
@@ -883,8 +891,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn upsert_skill(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let cmd: UpsertSkillCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
             let res = store.upsert_skill(cmd).map_err(to_napi_err)?;
             serde_json::to_string(&res).map_err(to_napi_err)
@@ -897,8 +904,7 @@ impl NativeRuntimeStore {
         tenant_id: String,
         agent_id: String,
     ) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let res = store
                 .list_skill_catalog(&tenant_id, &agent_id)
                 .map_err(to_napi_err)?;
@@ -913,8 +919,7 @@ impl NativeRuntimeStore {
         agent_id: String,
         skill_name: String,
     ) -> AsyncTask<BlockingTask<Option<String>>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             match store
                 .get_skill_body(&tenant_id, &agent_id, &skill_name)
                 .map_err(to_napi_err)?
@@ -927,8 +932,7 @@ impl NativeRuntimeStore {
 
     #[napi]
     pub fn append_audit(&self, event_json: String) -> AsyncTask<BlockingTask<f64>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let ev: AuditEventInput = serde_json::from_str(&event_json).map_err(to_napi_err)?;
             let seq = store.append_audit(ev).map_err(to_napi_err)?;
             Ok(seq as f64)
@@ -943,8 +947,7 @@ impl NativeRuntimeStore {
         since_seq: f64,
         limit: u32,
     ) -> AsyncTask<BlockingTask<String>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let res = store
                 .list_audit(&tenant_id, &agent_id, since_seq as i64, limit as usize)
                 .map_err(to_napi_err)?;
@@ -960,8 +963,7 @@ impl NativeRuntimeStore {
         dir_path: String,
         now_ms: f64,
     ) -> AsyncTask<BlockingTask<u32>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let n = sync_memory_dir_to_store(
                 store.as_ref(),
                 &tenant_id,
@@ -982,8 +984,7 @@ impl NativeRuntimeStore {
         dir_path: String,
         now_ms: f64,
     ) -> AsyncTask<BlockingTask<u32>> {
-        let store = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.task(move |store| {
             let n = load_skills_from_dir(
                 store.as_ref(),
                 &tenant_id,

@@ -8,6 +8,7 @@ cd "$ROOT_DIR"
 
 echo "Compiling all TypeScript packages..."
 ./node_modules/.bin/tsc -p sdks/typescript/tsconfig.json
+./node_modules/.bin/tsc --noEmit --strict --skipLibCheck --target ES2022 --module NodeNext sdks/typescript/tests/public_api.mts
 ./node_modules/.bin/tsc -p sdks/wasm/tsconfig.json
 ./node_modules/.bin/tsc -p packages/egress-proxy/tsconfig.json
 ./node_modules/.bin/tsc -p packages/evals/tsconfig.json

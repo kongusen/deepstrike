@@ -9,8 +9,16 @@ from typing import Any
 import pytest
 
 from deepstrike import (
-    AlwaysOnWorker, ReplayProvider, SqliteAgentStore, create_runtime,
-    define_agent, host_plan_approval, host_plan_subagent, tool,
+    ReplayProvider,
+    SqliteAgentStore,
+    create_runtime,
+    define_agent,
+    tool,
+)
+from deepstrike.advanced import (
+    AlwaysOnWorker,
+    host_plan_approval,
+    host_plan_subagent,
 )
 
 

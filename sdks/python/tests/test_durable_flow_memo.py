@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from deepstrike import FlowSuspendedError, ReplayProvider, SqliteAgentStore, define_agent, durable_flow, tool
+from deepstrike import ReplayProvider, SqliteAgentStore, define_agent, tool
+from deepstrike.advanced import FlowSuspendedError, durable_flow
 
 
 def _turn(text: str) -> dict:

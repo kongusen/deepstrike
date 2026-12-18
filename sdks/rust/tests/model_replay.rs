@@ -7,12 +7,14 @@ use ds_kernel::{
 };
 use ds_runtime::model::Dispatch;
 use ds_runtime::{AgentStore, PushInboxCmd, RuntimeError, StorageCodec};
+use ds_sdk::advanced::{
+    AlwaysOnWorker, AlwaysOnWorkerOptions, ModelAttempt, ModelAttemptState, ModelDecision,
+    ModelRecovery, RecoveryMode,
+};
 use ds_sdk::{
-    AgentSpec, AlwaysOnWorker, AlwaysOnWorkerOptions, ApprovalInput, DeltaSink, LlmProvider,
-    ModelAttempt, ModelAttemptState, ModelDecision, ModelRecovery, RecordingProvider, RecoveryMode,
-    ReplayProvider, ReplayTurn, RunAgentOptions, RunEvent, RunOutcome, SdkError, SideEffect,
-    TrustTier, approval_resolution, fn_tool, replay_model_decisions, replay_stored_decisions,
-    resume_agent, run_agent,
+    AgentSpec, ApprovalInput, ArchivedEvent, DeltaSink, LlmProvider, ReplayProvider, ReplayTurn,
+    RunAgentOptions, RunArchive, RunEvent, RunOutcome, SdkError, SideEffect, TrustTier,
+    approval_resolution, fn_tool, read_archive, resume_agent, run_agent,
 };
 use ds_store_sqlite::SqliteAgentStore;
 use serde_json::{Value, json};
@@ -21,24 +23,19 @@ fn frames() -> Vec<ModelDecision> {
     serde_json::from_str(include_str!("../../../fixtures/model_decisions.json")).unwrap()
 }
 
-#[test]
-fn portable_trace_checks_scope_order_and_content() {
-    let mut trace = frames();
-    let replay =
-        |items: &[ModelDecision]| replay_model_decisions("default", "review", "trace", items, 2);
-    let responses = replay(&trace).unwrap();
-    assert_eq!(responses[0].tool_calls[0].arguments["label"], "报告");
-    assert_eq!(responses[1].content, "done");
-    assert!(replay(&trace[..1]).is_err());
-    assert!(replay_model_decisions("other", "review", "trace", &trace, 2).is_err());
-    trace.reverse();
-    assert!(replay(&trace).is_err());
-    trace.reverse();
-    trace[1].request.state_turn.push('!');
-    assert!(replay(&trace).is_err());
-    trace[1].request.state_turn.pop();
-    trace[0].receipt.response.tool_calls[0].arguments["n"] = json!(2);
-    assert!(replay(&trace).is_err());
+fn archive(store: &dyn AgentStore, agent: &str, run: &str) -> RunArchive {
+    let archive = read_archive(store, "default", agent, run).unwrap().unwrap();
+    let seqs: Vec<usize> = archive.events.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, (1..=archive.events.len()).collect::<Vec<_>>());
+    archive
+}
+
+fn history(store: &dyn AgentStore, agent: &str, run: &str) -> Vec<ArchivedEvent> {
+    archive(store, agent, run).events
+}
+
+fn kinds(events: &[ArchivedEvent]) -> Vec<&str> {
+    events.iter().map(|e| e.kind.as_str()).collect()
 }
 
 fn enqueue(store: &dyn AgentStore) -> String {
@@ -56,83 +53,66 @@ fn enqueue(store: &dyn AgentStore) -> String {
 
 #[tokio::test]
 async fn recover_after_model_receipt_before_completion() {
-    let store = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
+    let store = Arc::new(
+        SqliteAgentStore::open_in_memory()
+            .unwrap()
+            .with_codec(Arc::new(InterruptArchive("review", "model", true.into()))),
+    );
     let run = enqueue(store.as_ref());
     let model = Arc::new(ReplayProvider::from_results([frames()[1]
         .receipt
         .response
         .clone()]));
-    let trace = Arc::new(Mutex::new(Vec::new()));
-    let worker = |fail| {
-        let saved = trace.clone();
-        let provider = RecordingProvider::new(model.clone(), move |d| {
-            saved.lock().unwrap().push(d.clone());
-            if fail {
-                return Err(SdkError::Other("lost ack".into()));
-            }
-            Ok(())
-        });
-        AlwaysOnWorker::new(AlwaysOnWorkerOptions::new(
-            "review",
-            store.clone(),
-            Arc::new(RecordingProvider::persistent(
-                Arc::new(provider),
-                store.clone(),
-            )),
-        ))
+    let worker = |archive| {
+        let mut opts = AlwaysOnWorkerOptions::new("review", store.clone(), model.clone());
+        opts.archive = archive;
+        AlwaysOnWorker::new(opts)
     };
     let failure = worker(true).tick_once(Some(1000)).await.err().unwrap();
-    assert!(failure.to_string().contains("lost ack"));
+    assert!(
+        failure.to_string().contains("archive interruption"),
+        "{failure}"
+    );
     let checkpoint = store.load_run_checkpoint("default", &run).unwrap().unwrap();
     assert_eq!(
         checkpoint.snapshot.config.host_metadata.unwrap()["decision_archive"],
         true
     );
-    let ordinary = AlwaysOnWorker::new(AlwaysOnWorkerOptions::new(
-        "review",
-        store.clone(),
-        model.clone(),
-    ));
-    let error = ordinary.tick_once(Some(301000)).await.err().unwrap();
+    let error = worker(false).tick_once(Some(301000)).await.err().unwrap();
     assert!(
         error.to_string().contains("decision_archive_required"),
         "{error}"
     );
-    let prefix = store
-        .load_decision_trace("default", "review", &run)
-        .unwrap()
-        .unwrap();
-    assert!(!prefix.terminal);
-    assert_eq!(prefix.count, 1);
+    assert!(
+        read_archive(store.as_ref(), "default", "review", &run)
+            .unwrap()
+            .is_none()
+    );
     let Some(RunOutcome::Completed {
         run_id,
         output,
         usage,
-    }) = worker(false).tick_once(Some(601000)).await.unwrap().outcome
+        ..
+    }) = worker(true).tick_once(Some(601000)).await.unwrap().outcome
     else {
         panic!("expected committed model response")
     };
     assert_eq!(output, "done");
     assert_eq!(usage.total_tokens, 7);
     assert_eq!(model.recorded_requests().len(), 1);
-    let archived = replay_stored_decisions(store.as_ref(), "default", "review", &run_id).unwrap();
+    let archived = archive(store.as_ref(), "review", &run_id);
+    assert!(archived.complete);
+    assert_eq!(kinds(&archived.events), ["model", "terminal"]);
     assert_eq!(
-        archived.iter().map(|d| d.kind.as_str()).collect::<Vec<_>>(),
-        ["model", "terminal"]
+        archived.events[0].data["receipt"]["response"]["content"],
+        output
     );
-    assert_eq!(archived[1].data["output"], "done");
+    assert_eq!(archived.events[1].data["output"], "done");
     assert!(
         store
             .load_run_checkpoint("default", &run_id)
             .unwrap()
             .is_none()
-    );
-    let captured = trace.lock().unwrap();
-    assert_eq!(captured.len(), 2);
-    assert_eq!(captured[0].receipt.digest, captured[1].receipt.digest);
-    assert_eq!(
-        replay_model_decisions("default", "review", &run_id, &captured[..1], 1).unwrap()[0].content,
-        output
     );
 }
 
@@ -150,23 +130,18 @@ async fn approval_and_delegation_are_replayable_without_reexecuting_the_child() 
         let mut answer = frames()[1].receipt.response.clone();
         answer.content = "verified".into();
         let leaf = Arc::new(ReplayProvider::from_results([answer]));
-        let child_provider: Arc<dyn LlmProvider> = if record_child {
-            Arc::new(RecordingProvider::persistent(leaf.clone(), store.clone()))
-        } else {
-            leaf.clone()
-        };
-        let parent = AgentSpec::new(
-            "review",
-            Arc::new(RecordingProvider::persistent(model.clone(), store.clone())),
-        )
-        .with_subagents([AgentSpec::new("leaf", child_provider)])
-        .with_governance(GovernancePolicy {
-            rules: vec![PermissionRule {
-                tool_pattern: "spawn_agent".into(),
-                action: PermissionAction::Defer,
-            }],
-            ..Default::default()
-        });
+        let mut child = AgentSpec::new("leaf", leaf.clone());
+        child.archive = record_child;
+        let parent = AgentSpec::new("review", model.clone())
+            .with_archive()
+            .with_subagents([child])
+            .with_governance(GovernancePolicy {
+                rules: vec![PermissionRule {
+                    tool_pattern: "spawn_agent".into(),
+                    action: PermissionAction::Defer,
+                }],
+                ..Default::default()
+            });
         let opts = || RunAgentOptions {
             store: Some(store.clone()),
             ..Default::default()
@@ -186,7 +161,7 @@ async fn approval_and_delegation_are_replayable_without_reexecuting_the_child() 
         let resolution =
             approval_resolution(&spec.kind, &ApprovalInput::new(true, "operator")).unwrap();
         let mut plain = parent.clone();
-        plain.provider = model.clone();
+        plain.archive = false;
         let error = resume_agent(
             &plain,
             &run_id,
@@ -212,8 +187,7 @@ async fn approval_and_delegation_are_replayable_without_reexecuting_the_child() 
             .await
             .is_err()
         );
-        let replay =
-            || replay_stored_decisions(store.as_ref(), "default", "review", &run_id).unwrap();
+        let replay = || history(store.as_ref(), "review", &run_id);
         assert_eq!(replay().len(), 1);
         assert!(leaf.recorded_requests().is_empty());
         let outcome = resume_agent(
@@ -259,8 +233,7 @@ async fn approval_and_delegation_are_replayable_without_reexecuting_the_child() 
         assert_eq!(decisions[6].data["usage"]["total_tokens"], 11);
         let child_id = decisions[2].data["child_run_id"].as_str().unwrap();
         if record_child {
-            let child =
-                replay_stored_decisions(store.as_ref(), "default", "leaf", child_id).unwrap();
+            let child = history(store.as_ref(), "leaf", child_id);
             assert_eq!(
                 child.iter().map(|d| d.kind.as_str()).collect::<Vec<_>>(),
                 ["model", "terminal"]
@@ -268,8 +241,7 @@ async fn approval_and_delegation_are_replayable_without_reexecuting_the_child() 
             assert_eq!(child[1].data["output"], "verified");
         } else {
             assert!(
-                store
-                    .load_decision_trace("default", "leaf", child_id)
+                read_archive(store.as_ref(), "default", "leaf", child_id)
                     .unwrap()
                     .is_none()
             );
@@ -326,17 +298,11 @@ async fn interrupted_delegation_archive_stops_parent_and_recovers_each_transitio
             .response
             .clone()]));
         let worker = |record_child| {
-            let provider: Arc<dyn LlmProvider> = if record_child {
-                Arc::new(RecordingProvider::persistent(leaf.clone(), store.clone()))
-            } else {
-                leaf.clone()
-            };
-            let mut opts = AlwaysOnWorkerOptions::new(
-                "review",
-                store.clone(),
-                Arc::new(RecordingProvider::persistent(model.clone(), store.clone())),
-            );
-            opts.subagents = vec![AgentSpec::new("leaf", provider)];
+            let mut child = AgentSpec::new("leaf", leaf.clone());
+            child.archive = record_child;
+            let mut opts = AlwaysOnWorkerOptions::new("review", store.clone(), model.clone());
+            opts.archive = true;
+            opts.subagents = vec![child];
             AlwaysOnWorker::new(opts)
         };
         let err = worker(true).tick_once(Some(1000)).await.err().unwrap();
@@ -356,7 +322,7 @@ async fn interrupted_delegation_archive_stops_parent_and_recovers_each_transitio
             matches!(result, Some(RunOutcome::Completed { .. })),
             "{agent} {kind}: {result:?}"
         );
-        let decisions = replay_stored_decisions(store.as_ref(), "default", "review", &run).unwrap();
+        let decisions = history(store.as_ref(), "review", &run);
         assert_eq!(
             decisions
                 .iter()
@@ -373,7 +339,7 @@ async fn interrupted_delegation_archive_stops_parent_and_recovers_each_transitio
         );
         assert_eq!(decisions[2].data["status"], "completed");
         let child_id = decisions[1].data["child_run_id"].as_str().unwrap();
-        let child = replay_stored_decisions(store.as_ref(), "default", "leaf", child_id).unwrap();
+        let child = history(store.as_ref(), "leaf", child_id);
         assert_eq!(
             child.iter().map(|d| d.kind.as_str()).collect::<Vec<_>>(),
             ["model", "terminal"]
@@ -388,23 +354,22 @@ async fn interrupted_delegation_archive_stops_parent_and_recovers_each_transitio
 async fn cross_sdk_model_replay() {
     let path = std::env::var("DS_MODEL_DB").unwrap();
     let store = Arc::new(SqliteAgentStore::open(path).unwrap());
-    let trace: Vec<ModelDecision> =
-        serde_json::from_slice(&std::fs::read(std::env::var("DS_MODEL_TRACE").unwrap()).unwrap())
-            .unwrap();
-    let run_id = &trace[0].receipt.scope.run_id;
-    let turns = replay_model_decisions("default", "review", run_id, &trace, 2).unwrap();
-    assert_eq!(turns[0].tool_calls[0].arguments["label"], "报告");
-    assert_eq!(turns[1].content, "done");
+    let run_id = std::fs::read_to_string(std::env::var("DS_MODEL_RUN").unwrap()).unwrap();
+    let run_id = run_id.trim();
+    // TypeScript archived the first response and Python the second; neither finished.
+    let prefix = archive(store.as_ref(), "review", run_id);
+    assert!(!prefix.complete);
+    assert_eq!(kinds(&prefix.events), ["model", "tool_results", "model"]);
+    let response = |e: &ArchivedEvent| e.data["receipt"]["response"].clone();
+    assert_eq!(
+        response(&prefix.events[0])["tool_calls"][0]["arguments"]["label"],
+        "报告"
+    );
+    assert_eq!(response(&prefix.events[2])["content"], "done");
     let provider = Arc::new(ReplayProvider::from_results([]));
     let events = Arc::new(Mutex::new(Vec::new()));
-    let mut opts = AlwaysOnWorkerOptions::new(
-        "review",
-        store.clone(),
-        Arc::new(RecordingProvider::persistent(
-            provider.clone(),
-            store.clone(),
-        )),
-    );
+    let mut opts = AlwaysOnWorkerOptions::new("review", store.clone(), provider.clone());
+    opts.archive = true;
     let observed = events.clone();
     opts.on_event = Some(Arc::new(move |ev| observed.lock().unwrap().push(ev)));
     let worker = AlwaysOnWorker::new(opts);
@@ -417,24 +382,17 @@ async fn cross_sdk_model_replay() {
     assert_eq!(usage.total_tokens, 11);
     assert!(!worker.tick_once(Some(601000)).await.unwrap().woke);
     assert!(provider.recorded_requests().is_empty());
-    let archived = replay_stored_decisions(store.as_ref(), "default", "review", run_id).unwrap();
-    assert!(
-        store
-            .load_decision_trace("default", "review", run_id)
-            .unwrap()
-            .unwrap()
-            .terminal
-    );
+    let archived = archive(store.as_ref(), "review", run_id);
+    assert!(archived.complete);
     assert_eq!(
-        archived.iter().map(|d| d.kind.as_str()).collect::<Vec<_>>(),
+        kinds(&archived.events),
         ["model", "tool_results", "model", "terminal"]
     );
-    assert_eq!(archived[0].data, json!(trace[0]));
-    assert_eq!(archived[1].data["results"][0]["content"], "found");
-    assert_eq!(archived[1].data["results"][0]["call_id"], "a");
-    assert_eq!(archived[2].data, json!(trace[1]));
-    assert_eq!(archived[3].data["output"], "done");
-    assert_eq!(archived[3].data["usage"]["total_tokens"], 11);
+    assert_eq!(archived.events[..3], prefix.events[..]);
+    assert_eq!(archived.events[1].data["results"][0]["content"], "found");
+    assert_eq!(archived.events[1].data["results"][0]["call_id"], "a");
+    assert_eq!(archived.events[3].data["output"], "done");
+    assert_eq!(archived.events[3].data["usage"]["total_tokens"], 11);
     assert!(
         store
             .load_run_checkpoint("default", run_id)
@@ -660,11 +618,10 @@ async fn sent_retries_preserve_identity_and_require_keyed_confirmation() {
             .pending
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let worker = || {
-            let provider = RecordingProvider::new(service.clone(), |_| Ok(()));
             AlwaysOnWorker::new(AlwaysOnWorkerOptions::new(
                 "review",
                 store.clone(),
-                Arc::new(provider),
+                service.clone(),
             ))
         };
         let err = worker().tick_once(Some(1000)).await.err().unwrap();
@@ -701,7 +658,11 @@ async fn sent_retries_preserve_identity_and_require_keyed_confirmation() {
 
 #[tokio::test]
 async fn resend_estimates_previous_prompts_once_across_a_lost_receipt_ack() {
-    let store = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
+    let store = Arc::new(
+        SqliteAgentStore::open_in_memory()
+            .unwrap()
+            .with_codec(Arc::new(InterruptArchive("review", "model", true.into()))),
+    );
     let run = enqueue(store.as_ref());
     let provider = Arc::new(ReplayProvider::new([
         ReplayTurn::from_fn(|_| Err(SdkError::Other("interrupted".into()))),
@@ -709,15 +670,9 @@ async fn resend_estimates_previous_prompts_once_across_a_lost_receipt_ack() {
         ReplayTurn::Static(frames()[1].receipt.response.clone()),
     ]));
     let charges = Arc::new(Mutex::new(Vec::new()));
-    let worker = |fail| {
-        let wrapped = RecordingProvider::new(provider.clone(), move |_| {
-            if fail {
-                Err(SdkError::Other("lost receipt".into()))
-            } else {
-                Ok(())
-            }
-        });
-        let mut opts = AlwaysOnWorkerOptions::new("review", store.clone(), Arc::new(wrapped));
+    let worker = |_| {
+        let mut opts = AlwaysOnWorkerOptions::new("review", store.clone(), provider.clone());
+        opts.archive = true;
         let events = charges.clone();
         opts.on_event = Some(Arc::new(move |e| {
             if let RunEvent::ProviderCalled {
@@ -754,7 +709,7 @@ async fn resend_estimates_previous_prompts_once_across_a_lost_receipt_ack() {
             .err()
             .unwrap()
             .to_string()
-            .contains("lost receipt")
+            .contains("archive interruption")
     );
     let Some(RunOutcome::Completed { usage, .. }) =
         worker(false).tick_once(Some(901000)).await.unwrap().outcome
@@ -791,6 +746,7 @@ async fn cross_sdk_request_recovery() {
         run_id,
         output,
         usage,
+        ..
     }) = worker.tick_once(Some(601000)).await.unwrap().outcome
     else {
         panic!("expected recovered response")
@@ -810,6 +766,35 @@ async fn cross_sdk_request_recovery() {
 }
 
 #[tokio::test]
+async fn mounted_worker_keeps_the_agent_archive_and_recovery_policy() {
+    let store = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
+    let model = Service::new(RecoveryMode::Resend, false);
+    let spec = AgentSpec::new("review", model.clone())
+        .with_archive()
+        .with_recovery(ds_sdk::RecoveryPolicy::Reconcile);
+    let runtime = ds_sdk::AgentRuntime::new(store);
+    let mounted = runtime.mount(spec);
+    mounted
+        .push_inbox("user", "event", json!({"goal":"Read"}))
+        .unwrap();
+    let Some(RunOutcome::Completed { run_id, .. }) = mounted.tick_once(None).await.unwrap().outcome
+    else {
+        panic!("expected a completed background run");
+    };
+    assert_eq!(model.sends.lock().unwrap()[0].mode, RecoveryMode::Reconcile);
+    assert_eq!(model.recovery_mode(), RecoveryMode::Resend);
+    assert!(mounted.read_archive(&run_id).unwrap().unwrap().complete);
+    let keyed = Service::new(RecoveryMode::Lookup, false);
+    let err = AgentSpec::new("keyed", keyed.clone())
+        .with_recovery(ds_sdk::RecoveryPolicy::Resend)
+        .run("no downgrade")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_recovery");
+    assert!(keyed.sends.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn ordinary_model_can_wait_for_read_only_reconciliation() {
     struct Plain(std::sync::atomic::AtomicUsize);
     #[async_trait]
@@ -826,14 +811,12 @@ async fn ordinary_model_can_wait_for_read_only_reconciliation() {
     let store = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
     let run = enqueue(store.as_ref());
     let plain = Arc::new(Plain(0.into()));
-    let worker = |model| {
-        AlwaysOnWorker::new(AlwaysOnWorkerOptions::new(
-            "review",
-            store.clone(),
-            Arc::new(model),
-        ))
+    let worker = |policy| {
+        let mut opts = AlwaysOnWorkerOptions::new("review", store.clone(), plain.clone());
+        opts.recovery = Some(policy);
+        AlwaysOnWorker::new(opts)
     };
-    let policy = || ds_sdk::RecoveryProvider::reconcile(plain.clone());
+    let policy = || ds_sdk::RecoveryPolicy::Reconcile;
     let err = worker(policy()).tick_once(Some(1000)).await.err().unwrap();
     assert!(err.to_string().contains("lost response"));
     let err = worker(policy())
@@ -842,14 +825,14 @@ async fn ordinary_model_can_wait_for_read_only_reconciliation() {
         .err()
         .unwrap();
     assert!(err.to_string().contains("model_request_pending"));
-    let err = worker(ds_sdk::RecoveryProvider::resend(plain.clone()))
+    let err = worker(ds_sdk::RecoveryPolicy::Resend)
         .tick_once(Some(601000))
         .await
         .err()
         .unwrap();
     assert!(err.to_string().contains("model_attempt_mismatch"));
     let saved = saved_attempt(store.as_ref(), &run);
-    let provider = policy().with_lookup(move |attempt| {
+    let provider = ds_sdk::RecoveryPolicy::reconcile_with(move |attempt| {
         assert_eq!(attempt, saved);
         async move {
             Ok(ModelRecovery::Completed {
@@ -861,4 +844,22 @@ async fn ordinary_model_can_wait_for_read_only_reconciliation() {
     let tick = worker(provider).tick_once(Some(901000)).await.unwrap();
     assert!(matches!(tick.outcome,Some(RunOutcome::Completed{output,..}) if output=="done"));
     assert_eq!(plain.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_archived_agent_needs_a_store() {
+    let model = Arc::new(ReplayProvider::from_results([frames()[1]
+        .receipt
+        .response
+        .clone()]));
+    let agent = AgentSpec::new("review", model.clone()).with_archive();
+    let err = run_agent(&agent, "read", RunAgentOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("decision_store_required: agent 'review'"),
+        "{err}"
+    );
+    assert!(model.recorded_requests().is_empty());
 }

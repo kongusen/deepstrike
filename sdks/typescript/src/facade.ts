@@ -1,22 +1,26 @@
+import { DeepStrikeError } from "./error.js";
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { childRunsPending, offloadPayloadAttachments } from "./attachments.js";
+import { listArchives, readArchive } from "./archive.js";
 import { driveRun } from "./driver.js";
 import type { DriveRunContext } from "./driver.js";
 import type { RunEvent } from "./events.js";
 import { hostPlanApproval, hostPlanSubagent, hostMergeOutboxPolicy, LocalFsBlobStore, SqliteAgentStore } from "./native.js";
-import type { AgentStore, BlobStore, ToolEffectRecord } from "./native.js";
+import type { AgentStore, ArchiveListOptions, BlobStore, RunArchive, ToolEffectRecord } from "./native.js";
 import { createSubagentTools, hasDelegations, SubagentCoordinator } from "./subagents.js";
 import { approvalResolution, buildApprovalDecisions, childRunsResolution, tool, ToolRegistry } from "./tools.js";
 import type {
   ApprovalInput,
   Attachment,
+  CompletedOutcome,
   ControlPoller,
   DelegationPolicy,
   GovernancePolicy,
   InitialKnowledgeItem,
   LLMProvider,
+  RecoveryPolicy,
   MemoryIndexEntry,
   MemoryProposalHandler,
   OutboxMessageRecord,
@@ -28,6 +32,7 @@ import type {
   RunOutcome,
   SkillMetadata,
   SubagentPolicy,
+  SuspendedOutcome,
   SuspensionResolution,
   ToolDef,
   TurnMessage,
@@ -54,6 +59,14 @@ export interface AgentSpec {
   /** Concise description shown to parent agents when used as a delegated sub-agent or peer. */
   description?: string;
   model: LLMProvider;
+  /** How to handle an interrupted model request. Defaults to the provider policy. */
+  recovery?: RecoveryPolicy;
+  /**
+   * Keep every run's decision history (model requests and replies, approvals, tool results,
+   * children, terminal state) in the run's store. It can hold private prompts and outputs.
+   * Read it with `readArchive`. A sub-agent is archived only if its own spec says so.
+   */
+  archive?: boolean;
   systemPrompt?: string;
   directives?: string[];
   tools?: ToolDef[];
@@ -79,26 +92,27 @@ export interface AgentSpec {
   /** Optional host cost estimator for computing `cost_used_usd` from provider `usage`. */
   estimateCostUsd?: (usage: Record<string, unknown>) => number;
   schedules?: AgentScheduleSpec[];
-  outbox?: Partial<OutboxPolicy> & {
-    deliver?: (msg: OutboxMessageRecord) => Promise<void>;
-  };
+  /** Delivery policy only. Set the delivery callback on the agent itself. */
+  outbox?: Partial<OutboxPolicy>;
   deliver?: (msg: OutboxMessageRecord) => Promise<void>;
   shouldWake?: (batch: WakeupBatch) => Promise<boolean> | boolean;
 }
 
 export interface RunAgentOptions {
   runId?: string;
-  /**
-   * The conversation so far, oldest first; the run continues from it. Keep the turns of earlier
-   * runs (for example the user's messages and the `output` of each outcome) and pass them here.
-   */
+  /** Supply explicit turns, oldest first. Use continueFrom instead for a previous result. */
   history?: TurnMessage[];
+  /**
+   * Start a fresh run with the prior visible conversation and its trust boundary. Turns that
+   * context compaction already removed are not carried over; keep them yourself and pass `history`.
+   */
+  continueFrom?: CompletedOutcome;
   /** Attachments of the goal, such as images the user sent with it (see `attachment()`). */
   attachments?: Attachment[];
   /**
    * Where the goal came from. `untrusted_external` (a web page, an email, another system's
    * message) marks the run tainted: the risk classifier gets `triggerTrust` and `tainted`, and
-   * checkpoints record the taint. Default `trusted`. Pass the same value to `resumeAgent`.
+   * checkpoints record the taint. Default `trusted`. The snapshot retains an untrusted trigger across resumes.
    */
   triggerTrust?: "trusted" | "untrusted_external";
   tenantId?: string;
@@ -128,8 +142,15 @@ export interface AgentDefinition {
   run(goal: string, opts?: RunAgentOptions): Promise<RunOutcome>;
 }
 
+function checkOutbox(spec: AgentSpec): void {
+  if (spec.outbox && "deliver" in spec.outbox) {
+    throw new DeepStrikeError("invalid_outbox", "Move outbox.deliver to the agent's top-level deliver callback.");
+  }
+}
+
 /** Define a stateless, portable Agent specification decoupled from any storage backend. */
 export function defineAgent(spec: AgentSpec): AgentDefinition {
+  checkOutbox(spec);
   const id = spec.id ?? "default-agent";
   const frozenSpec = Object.freeze({ ...spec, id });
   const def: AgentDefinition = {
@@ -146,6 +167,7 @@ function unwrapSpec(agent: AgentDefinition | AgentSpec): { id: string; spec: Age
   if ("spec" in agent && "run" in agent) {
     return { id: agent.id, spec: agent.spec };
   }
+  checkOutbox(agent);
   return { id: agent.id ?? "default-agent", spec: agent };
 }
 
@@ -172,6 +194,8 @@ function runContext(
     agentId: id,
     runId,
     provider: spec.model,
+    recovery: spec.recovery,
+    archive: spec.archive,
     tools: registry,
     store: opts?.store,
     blobStore: opts?.blobStore,
@@ -182,7 +206,7 @@ function runContext(
     maxRunWallMs: opts?.maxRunWallMs ?? spec.maxRunWallMs,
     onEvent,
     triggerTrust: opts?.triggerTrust ?? "trusted",
-    tainted: opts?.triggerTrust === "untrusted_external",
+    tainted: opts?.triggerTrust === "untrusted_external" || opts?.continueFrom?.tainted === true,
     cancelSignal: opts?.signal,
     inlineLimitBytes: spec.inlineLimitBytes,
     pollControl: opts?.pollControl ?? spec.pollControl,
@@ -201,7 +225,7 @@ function runBudget(maxTurns: number | undefined, caps: RunConfig["budget"]): Run
     max_wall_clock_ms: caps.max_wall_clock_ms };
   for (const [k, v] of Object.entries(budget)) {
     if (v === undefined) delete budget[k as keyof typeof budget];
-    else if (!Number.isSafeInteger(v) || v < 1) throw new Error("invalid_budget");
+    else if (!Number.isSafeInteger(v) || v < 1) throw new DeepStrikeError("invalid_budget", "invalid_budget: use positive integer limits.");
   }
   return budget;
 }
@@ -219,6 +243,12 @@ export async function runAgent(
   opts?: RunAgentOptions,
 ): Promise<RunOutcome> {
   const { id, spec } = unwrapSpec(agent);
+  const prior = opts?.continueFrom;
+  if (prior !== undefined && (opts?.history !== undefined || prior?.status !== "completed"
+    || !Array.isArray(prior.messages) || typeof prior.tainted !== "boolean")) {
+    throw new DeepStrikeError("invalid_conversation", "Pass a completed result as continueFrom or supply history separately.");
+  }
+  const history = prior?.messages ?? opts?.history;
   const runId = opts?.runId ?? `run-${randomUUID()}`;
   const { ctx, coordinator } = coordinatedContext(id, spec, runId, opts);
   const config: RunConfig = {
@@ -228,7 +258,7 @@ export async function runAgent(
       delegation_lineage: { group_id: opts.lineage.groupId, depth: opts.lineage.depth },
     } }),
     ...(opts?.attachments?.length ? { goal_attachments: opts.attachments } : {}),
-    ...(opts?.history?.length ? { history: opts.history } : {}),
+    ...(history?.length ? { history } : {}),
     system_prompt: spec.systemPrompt ?? "You are a helpful assistant.",
     directives: spec.directives ?? [],
     ...(opts?.initialKnowledge?.length ? { initial_knowledge: opts.initialKnowledge } : {}),
@@ -251,9 +281,10 @@ function coordinatedContext(
   let tools = baseTools;
   const baseCtx = runContext(id, spec, new ToolRegistry(baseTools), runId, opts);
 
+  if ((snapshot as { context?: { tainted?: boolean } })?.context?.tainted) baseCtx.tainted = true;
   if (spec.subagents?.length || hasDelegations(snapshot)) {
     coordinator = new SubagentCoordinator({
-      decisionStore: spec.model.decisionStore,
+      archive: spec.archive,
       agents: spec.subagents ?? [],
       persistByDefault: true,
       parentRunId: runId,
@@ -310,56 +341,56 @@ async function driveCoordinated(
   }
 }
 
-/** Stream live `RunEvent` items while driving `runAgent`, returning the final `RunOutcome`. */
-export async function* streamAgent(
+/** One run, with a live event iterator and a reusable promise for its result. */
+export interface RunStream extends AsyncGenerator<RunEvent, RunOutcome, void> {
+  outcome(): Promise<RunOutcome>;
+  /** Final output, or undefined when the run suspended without producing one. */
+  text(): Promise<string | undefined>;
+}
+
+export function streamAgent(
   agent: AgentDefinition | AgentSpec,
   goal: string,
   opts?: RunAgentOptions,
-): AsyncGenerator<RunEvent, RunOutcome, void> {
-  const queue: RunEvent[] = [];
+): RunStream {
+  let result: Promise<RunOutcome> | undefined;
+  let queue: RunEvent[] | undefined;
+  let wake: (() => void) | undefined;
   let done = false;
-  let notify: (() => void) | null = null;
-  let finalOutcome: RunOutcome | undefined;
-  let failure: unknown;
-
-  const wake = () => {
-    const fn = notify;
-    notify = null;
-    fn?.();
+  const finish = () => {
+    done = true;
+    wake?.();
   };
-
-  const userOnEvent = opts?.onEvent;
-  void runAgent(agent, goal, {
-    ...opts,
-    onEvent: (ev) => {
-      userOnEvent?.(ev);
-      queue.push(ev);
-      wake();
-    },
-  })
-    .then((outcome) => {
-      finalOutcome = outcome;
-      done = true;
-      wake();
-    })
-    .catch((err) => {
-      failure = err;
-      done = true;
-      wake();
-    });
-
-  while (!done || queue.length > 0) {
-    if (queue.length === 0) {
-      await new Promise<void>((resolve) => {
-        notify = resolve;
+  function outcome(): Promise<RunOutcome> {
+    if (!result) {
+      result = runAgent(agent, goal, {
+        ...opts,
+        onEvent(event) {
+          queue?.push(event);
+          wake?.();
+          opts?.onEvent?.(event);
+        },
       });
-      continue;
+      // Observe failures even if the consumer stops iterating before the run ends.
+      result.then(finish, finish);
     }
-    yield queue.shift()!;
+    return result;
   }
-
-  if (failure !== undefined) throw failure;
-  return finalOutcome!;
+  async function* events(): AsyncGenerator<RunEvent, RunOutcome, void> {
+    queue = [];
+    const run = outcome();
+    try {
+      while (!done || queue.length) {
+        if (queue.length) yield queue.shift()!;
+        else await new Promise<void>((resolve) => { wake = resolve; });
+      }
+      return await run;
+    } finally {
+      queue = undefined;
+      wake = undefined;
+    }
+  }
+  return Object.assign(events(), { outcome, text: async () => (await outcome()).output });
 }
 
 export interface ResumeAgentInput {
@@ -373,28 +404,47 @@ export interface ResumeAgentInput {
   resolution: SuspensionResolution;
 }
 
-/** Continue a run suspended by `runAgent`, from the snapshot its outcome returned. */
+type ResumeArgs<Options> =
+  | [input: ResumeAgentInput, opts?: Options]
+  | [suspended: SuspendedOutcome, resolution: SuspensionResolution | ApprovalInput, opts?: Options];
+
+function isResumeInput<T>(args: ResumeArgs<T>): args is [ResumeAgentInput, T?] {
+  return "resolution" in args[0];
+}
+
+/** Resume from a saved input or pass a suspended outcome and a decision directly. */
 export async function resumeAgent(
   agent: AgentDefinition | AgentSpec,
-  input: ResumeAgentInput,
-  opts?: Omit<RunAgentOptions, "runId">,
+  ...args: ResumeArgs<Omit<RunAgentOptions, "runId" | "continueFrom" | "history">>
 ): Promise<RunOutcome> {
   const { id, spec } = unwrapSpec(agent);
-  const saved = (input.snapshot as { config?: { host_metadata?: {
+  const [input] = args;
+  let resolution: SuspensionResolution;
+  let opts: Omit<RunAgentOptions, "runId"> | undefined;
+  if (isResumeInput(args)) {
+    resolution = args[0].resolution;
+    opts = args[1];
+  } else {
+    const choice = args[1];
+    resolution = "kind" in choice ? choice : approvalResolution(args[0].suspensionKind, choice);
+    opts = args[2];
+  }
+  const snapshot = input.snapshot as { run_id: string; config: { host_metadata?: {
+    trigger_trust?: string;
     delegation_lineage?: { group_id: string; depth: number };
-  } } })?.config?.host_metadata?.delegation_lineage;
-  const { ctx, coordinator } = coordinatedContext(id, spec, input.runId, saved ? {
-    ...opts, lineage: { ...opts?.lineage, agentId: id, groupId: saved.group_id, depth: saved.depth },
-  } : opts, input.snapshot);
-  if ((input.snapshot as { context?: { tainted?: boolean } })?.context?.tainted) coordinator?.markTainted();
+  } } };
+  if (snapshot.run_id !== input.runId) throw new DeepStrikeError("snapshot_run_mismatch", "snapshot belongs to another run");
+  const metadata = snapshot.config.host_metadata;
+  const saved = metadata?.delegation_lineage;
+  const { ctx, coordinator } = coordinatedContext(id, spec, input.runId, {
+    ...opts,
+    ...(metadata?.trigger_trust === "untrusted_external" && { triggerTrust: "untrusted_external" }),
+    ...(saved && { lineage: { ...opts?.lineage, agentId: id, groupId: saved.group_id, depth: saved.depth } }),
+  }, input.snapshot);
   return driveCoordinated(ctx, coordinator, {
     mode: "resume",
     snapshot: input.snapshot,
-    input: {
-      type: "suspension_resolved",
-      suspension_id: input.suspensionId,
-      resolution: input.resolution,
-    },
+    input: { type: "suspension_resolved", suspension_id: input.suspensionId, resolution },
   });
 }
 
@@ -403,7 +453,7 @@ export async function listUnresolvedToolEffects(
   store: AgentStore,
   opts: { tenantId?: string; runId?: string; limit?: number } = {},
 ): Promise<ToolEffectRecord[]> {
-  if (!store.listToolEffects) throw new Error("this AgentStore does not implement listToolEffects");
+  if (!store.listToolEffects) throw new DeepStrikeError("unsupported_store", "this AgentStore does not implement listToolEffects");
   return store.listToolEffects({
     tenant_id: opts.tenantId ?? "default",
     run_id: opts.runId ?? null,
@@ -476,16 +526,17 @@ export interface LocalStorageBundle {
   readonly dataDir: string;
   readonly store: SqliteAgentStore;
   readonly blobStore: LocalFsBlobStore;
+  close(): void;
+  [Symbol.dispose](): void;
 }
 
 /** Explicit convenience factory for local SQLite + LocalFsBlobStore storage outside Agent definitions. */
 export function openLocalStorage(dataDir: string): LocalStorageBundle {
   mkdirSync(dataDir, { recursive: true });
-  return {
-    dataDir,
-    store: SqliteAgentStore.open(join(dataDir, "agent.db")),
-    blobStore: new LocalFsBlobStore(join(dataDir, "blobs")),
-  };
+  const blobStore = new LocalFsBlobStore(join(dataDir, "blobs"));
+  const store = SqliteAgentStore.open(join(dataDir, "agent.db"));
+  const close = () => store.close();
+  return { dataDir, store, blobStore, close, [Symbol.dispose]: close };
 }
 
 export type TickReport = {
@@ -514,7 +565,11 @@ export interface AgentRuntimeOptions {
   onError?: (err: unknown, info: BackgroundErrorInfo) => void;
 }
 
+export type RuntimeRunOptions = Omit<RunAgentOptions, "tenantId" | "store" | "blobStore">;
+
 export interface MountedAgentHandle {
+  listArchives(opts?: ArchiveListOptions): Promise<string[]>;
+  readArchive(runId: string): Promise<RunArchive | null>;
   readonly id: string;
   readonly tenantId: string;
   readonly worker: AlwaysOnWorker;
@@ -592,13 +647,11 @@ export class AgentRuntime {
   mount(agent: AgentDefinition | AgentSpec): MountedAgentHandle {
     const { id, spec } = unwrapSpec(agent);
     if (this.mounted.has(id)) {
-      throw new Error(`Agent '${id}' is already mounted on this runtime`);
+      throw new DeepStrikeError("already_mounted", `Agent '${id}' is already mounted on this runtime`);
     }
     this.agentDescriptions.set(id, spec.description ?? spec.systemPrompt?.slice(0, 120) ?? "Persistent peer agent");
 
-    const { deliver: outboxDeliver, ...partialOutbox } = spec.outbox ?? {};
-    const outboxPolicy = hostMergeOutboxPolicy(partialOutbox);
-    const deliver = spec.deliver ?? outboxDeliver;
+    const outboxPolicy = hostMergeOutboxPolicy(spec.outbox ?? {});
 
     const worker = new AlwaysOnWorker({
       tenantId: this.tenantId,
@@ -606,6 +659,8 @@ export class AgentRuntime {
       store: this.store,
       blobStore: this.blobStore,
       provider: spec.model,
+      recovery: spec.recovery,
+      archive: spec.archive,
       systemPrompt: spec.systemPrompt,
       directives: spec.directives,
       tools: spec.tools,
@@ -633,7 +688,7 @@ export class AgentRuntime {
         this.notifyWakeup();
       },
       shouldWake: spec.shouldWake,
-      deliver,
+      deliver: spec.deliver,
       maxCoalescedEvents: this.maxCoalescedEvents,
       maxCoalescedBytes: this.maxCoalescedBytes,
       maxCoalescedTokens: this.maxCoalescedTokens,
@@ -680,6 +735,8 @@ export class AgentRuntime {
       tenantId: this.tenantId,
       worker,
       ensureSchedules,
+      listArchives: (opts) => this.listArchives(id, opts),
+      readArchive: (runId) => this.readArchive(id, runId),
       inbox: {
         push: async (ev) => {
           const res = await this.store.pushInbox({
@@ -701,10 +758,10 @@ export class AgentRuntime {
       },
       resolveApproval: async (suspensionId, decision) => {
         if (!decision.responder || !decision.responder.trim()) {
-          throw new Error("Approval responder must not be empty");
+          throw new DeepStrikeError("invalid_responder", "Approval responder must not be empty");
         }
         const loaded = await this.store.loadSuspension(this.tenantId, suspensionId);
-        if (!loaded) throw new Error(`No suspended run for '${suspensionId}'`);
+        if (!loaded) throw new DeepStrikeError("suspension_not_found", `No suspended run for '${suspensionId}'`);
         const res = await this.store.pushInbox(hostPlanApproval({
           suspension: loaded,
           scope: { tenant_id: this.tenantId, agent_id: id, suspension_id: suspensionId },
@@ -870,25 +927,34 @@ export class AgentRuntime {
     return [sendToPeer, askPeer];
   }
 
-  /** Execute a single bounded run of an AgentSpec against this runtime's store & blobStore. */
-  run(
+  private bind(options?: RuntimeRunOptions): RunAgentOptions {
+    return { ...options, tenantId: this.tenantId, store: this.store, blobStore: this.blobStore };
+  }
+
+  run(agent: AgentDefinition | AgentSpec, goal: string, opts?: RuntimeRunOptions): Promise<RunOutcome> {
+    return runAgent(agent, goal, this.bind(opts));
+  }
+
+  stream(agent: AgentDefinition | AgentSpec, goal: string, opts?: RuntimeRunOptions): RunStream {
+    return streamAgent(agent, goal, this.bind(opts));
+  }
+
+  resume(
     agent: AgentDefinition | AgentSpec,
-    goal: string,
-    opts?: {
-      runId?: string;
-      nowMs?: number;
-      signal?: AbortSignal;
-      defaultToolTimeoutMs?: number;
-      maxRunWallMs?: number;
-      onEvent?: (event: RunEvent) => void;
-    },
+    ...args: ResumeArgs<Omit<RuntimeRunOptions, "runId" | "continueFrom" | "history">>
   ): Promise<RunOutcome> {
-    return runAgent(agent, goal, {
-      ...opts,
-      tenantId: this.tenantId,
-      store: this.store,
-      blobStore: this.blobStore,
-    });
+    if (isResumeInput(args)) {
+      return resumeAgent(agent, args[0], this.bind(args[1]));
+    }
+    return resumeAgent(agent, args[0], args[1], this.bind(args[2]));
+  }
+
+  listArchives(agentId: string, opts?: ArchiveListOptions): Promise<string[]> {
+    return listArchives(this.store, { ...opts, tenantId: this.tenantId, agentId });
+  }
+
+  readArchive(agentId: string, runId: string): Promise<RunArchive | null> {
+    return readArchive(this.store, { tenantId: this.tenantId, agentId, runId });
   }
 
   async tickAll(nowOverride?: number): Promise<Record<string, TickReport>> {

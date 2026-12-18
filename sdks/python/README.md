@@ -46,21 +46,44 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-## Conversations, Images and Streaming (since 0.3.1)
+## Typed tool inputs
+
+```python
+@tool
+async def lookup(order_id: str, include_items: bool = False):
+    """Read an order."""
+    return await read_order(order_id, include_items)
+```
+
+Use `@tool` or `@tool(side_effect="write_irreversible")` to infer and validate keyword arguments.
+The SDK supports strings, numbers, booleans, lists, literals and unions. Defaults make arguments
+optional. A parameter named `ctx` receives the host's `ToolContext`. For other schemas, keep using
+`@tool(name, description, parameters=...)` with a dictionary argument.
+
+## Conversations, Images and Streaming
+
+Pass a completed result to `continue_from` to start a fresh run with the previous
+conversation and its untrusted-input flag. Resume a suspended run before continuing.
+For host-managed turns, supply `history` instead.
+
+The completed result’s `messages` include the user and assistant messages still in context,
+including the latest goal, attachments and final answer. Tool exchanges and private reasoning
+are excluded. Context compaction can remove older turns. Keep results within the same tenant
+and reuse the same blob store for referenced attachments.
 
 ```python
 from deepstrike import attachment, run_agent, stream_agent, tool, tool_result
 
-# Continue an earlier conversation, and send an image with the goal.
-outcome = await run_agent(
-    editor,
-    "Does this screenshot match the release note?",
-    history=[
-        {"role": "user", "content": "What shipped in R17?"},
-        {"role": "assistant", "content": "Offline search, on May 8."},
-    ],
-    attachments=[attachment("image/png", open("screen.png", "rb").read())],
-)
+first = await run_agent(editor, "What shipped in R17?")
+if first["status"] == "completed":
+    with open("screen.png", "rb") as image:
+        follow_up = await editor.run(
+            "Does this screenshot match the release note?",
+            continue_from=first,
+            attachments=[attachment("image/png", image.read())],
+        )
+    if follow_up["status"] == "completed":
+        print(follow_up["output"])
 
 
 # A tool can return images (or PDFs) next to its text.
@@ -70,17 +93,45 @@ async def screenshot(args: dict):
 
 
 # With an event listener, the provider streams: `provider_delta` carries text as it arrives.
-async for ev in stream_agent(editor, "Write the brief."):
+stream = stream_agent(editor, "Write the brief.")
+async for ev in stream:
     if ev["type"] == "provider_delta" and ev["delta"]["type"] == "text":
         print(ev["delta"]["text"], end="", flush=True)
+result = await stream.outcome()
+if result["status"] == "completed":
+    print(result["usage"]["total_tokens"])
+elif result["status"] == "suspended":
+    print(result["suspension_id"])
 ```
+
+The iterator, `await stream.outcome()` and `await stream.text()` share one run. Events are live.
+Text is the final output, or `None` on suspension. Pass the suspended result and the host resolution
+to `await resume_agent(editor, result, resolution)`. The snapshot preserves trigger trust and taint.
 
 With a blob store, attachment bytes go to the blob store and runs keep only references. The built-in providers are `OpenAIProvider` (Chat Completions and compatible endpoints), `OpenAIResponsesProvider`, `AnthropicProvider` and `GeminiProvider`. All accept `max_tokens`, `extra_body`, `headers` and `retry`. `OpenAIProvider` sends `max_tokens` as `max_completion_tokens` to api.openai.com (`max_tokens_param` overrides it). It also sends a thinking model's `reasoning_content` (DeepSeek, Kimi, GLM, Qwen) back with the turn that produced it. `AnthropicProvider` caches the system prompt and the conversation so far (`prompt_cache=False` turns it off).
 
 ## Capabilities
 
-- **Host `AgentRuntime` & Pluggable Storage**: `storage = open_local_storage("./.deepstrike")` + `runtime = create_runtime(store=storage.store, blob_store=storage.blob_store)` + `mounted = runtime.mount(editor)` cleanly decouples stateless `AgentSpec` definitions from `SqliteAgentStore` / `LocalFsBlobStore` lifecycle, plus `durable_flow(...)`. Outbox `deliver(msg)` callbacks are **at-least-once** and must be idempotent (key external sends on `msg["id"]` or `msg["dedupe_key"]`).
-- **Execution Security Plane**: `build_isolated_env()`, `McpStdioClient`, `create_sandboxed_exec_tool()`, `EgressPolicyEngine`, `InMemoryCredentialVault`, and fail-closed `create_composite_risk_classifier()`.
+For bounded runs, `runtime.run(editor, goal, **options)`, `runtime.stream(editor, goal, **options)`
+and `await runtime.resume(editor, result, resolution)` use the runtime's storage and tenant.
+For inbox work use `mounted.resolve_approval`. Set `archive=True` to read a verified history with
+`await mounted.read_archive(run_id)` or `await runtime.read_archive(editor.id, run_id)`. These
+histories can contain sensitive prompts and tool results. To find background runs, use
+`await mounted.list_archives(limit=20)`. Results include unfinished runs in ascending run ID
+order. On a full page, pass the last ID as `after_run_id` to continue.
+
+Use `with open_local_storage(path) as storage:` or `async with` to close the SQLite handle
+when the block ends. Stop any running scheduler before leaving the block.
+
+Use `define_agent(model=model, recovery="reconcile")` to keep a lost response pending.
+Set `recovery={"mode": "reconcile", "lookup": lookup}` for an async read-only lookup.
+Omitting the policy uses the provider's mode, normally `resend`.
+
+Worker loops, driver functions and store plans now live in
+`deepstrike.advanced`, for example `from deepstrike.advanced import AlwaysOnWorker`.
+
+- Use `runtime = create_runtime(store=storage.store, blob_store=storage.blob_store)` and `mounted = runtime.mount(editor)` to share storage across agents. Outbox `deliver(msg)` callbacks are **at-least-once** and must be idempotent (key external sends on `msg["id"]` or `msg["dedupe_key"]`).
+- Import `durable_flow`, `LocalFsBlobStore`, `build_isolated_env`, `McpStdioClient`, `create_sandboxed_exec_tool`, `EgressPolicyEngine`, and `InMemoryCredentialVault` from `deepstrike.advanced`. Import `create_composite_risk_classifier` from `deepstrike`.
 - **Offline Test Suite**:
 
 ```bash

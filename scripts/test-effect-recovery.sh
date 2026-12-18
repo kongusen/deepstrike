@@ -38,7 +38,8 @@ import asyncio
 import json
 import os
 from pathlib import Path
-from deepstrike import SqliteAgentStore, list_unresolved_tool_effects, reconcile_tool_effect
+from deepstrike import SqliteAgentStore
+from deepstrike.advanced import list_unresolved_tool_effects, reconcile_tool_effect
 
 async def main():
     store = SqliteAgentStore.open(os.environ["DS_EFFECT_DB"])

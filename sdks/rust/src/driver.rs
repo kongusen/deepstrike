@@ -333,13 +333,17 @@ pub struct DriveRunContext {
     pub agent_id: String,
     pub run_id: String,
     pub provider: Arc<dyn LlmProvider>,
+    /// Keep this run's decision history in `store`; see [`crate::AgentSpec::archive`].
+    pub archive: bool,
+    /// Defaults to the provider policy.
+    pub recovery: Option<crate::RecoveryPolicy>,
     pub tools: ToolRegistry,
     pub store: Option<Arc<dyn AgentStore>>,
     pub blob_store: Option<Arc<dyn BlobStore>>,
     pub risk_classifier: Option<Arc<dyn RiskClassifier>>,
     pub risk_classifier_timeout: Duration,
-    pub default_tool_timeout_ms: Option<u64>,
-    pub max_run_wall_ms: Option<u64>,
+    pub default_tool_timeout: Option<Duration>,
+    pub max_run_wall: Option<Duration>,
     pub on_event: Option<EventCallback>,
     pub poll_control: Option<ControlPoller>,
     pub on_memory_proposal: Option<MemoryProposalFn>,
@@ -374,13 +378,15 @@ impl DriveRunContext {
             agent_id: "default-agent".to_string(),
             run_id: run_id.into(),
             provider,
+            archive: false,
+            recovery: None,
             tools,
             store: None,
             blob_store: None,
             risk_classifier: None,
             risk_classifier_timeout: Duration::from_secs(5),
-            default_tool_timeout_ms: None,
-            max_run_wall_ms: None,
+            default_tool_timeout: None,
+            max_run_wall: None,
             on_event: None,
             poll_control: None,
             on_memory_proposal: None,
@@ -404,6 +410,9 @@ impl DriveRunContext {
 #[derive(Debug, Clone)]
 pub enum RunOutcome {
     Completed {
+        /// Retained user and assistant messages, ready to continue in another run.
+        messages: Vec<ds_kernel::TurnMessage>,
+        tainted: bool,
         run_id: String,
         output: String,
         usage: BudgetUsage,
@@ -577,7 +586,7 @@ pub(crate) async fn drive_run_with_cleanup(
     cleanup: &mut Option<RunCleanup<'_>>,
     scope: DriveScope<'_>,
 ) -> Result<RunOutcome, SdkError> {
-    let archive = crate::archive::Archive::for_context(ctx);
+    let archive = crate::archive::Archive::for_context(ctx)?;
     let metadata = match &mut mode {
         DriveMode::Start(config) => &mut config.host_metadata,
         DriveMode::Checkpoint(snapshot) | DriveMode::Resume { snapshot, .. } => {
@@ -585,6 +594,13 @@ pub(crate) async fn drive_run_with_cleanup(
         }
     };
     crate::archive::check_archive(metadata.as_ref(), archive.is_some())?;
+    if ctx.trigger_trust == "untrusted_external" {
+        metadata
+            .get_or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| SdkError::Other("invalid host_metadata".into()))?
+            .insert("trigger_trust".into(), json!(ctx.trigger_trust));
+    }
     if archive.is_some() {
         metadata
             .get_or_insert_with(|| json!({}))
@@ -600,8 +616,15 @@ pub(crate) async fn drive_run_with_cleanup(
         live_tainted.store(true, Ordering::SeqCst);
     }
     let wall_deadline = ctx
-        .max_run_wall_ms
-        .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms.max(1)));
+        .max_run_wall
+        .map(|timeout| {
+            tokio::time::Instant::now()
+                .checked_add(timeout.max(Duration::from_millis(1)))
+                .ok_or_else(|| {
+                    SdkError::Other("max_run_wall exceeds the supported clock range".into())
+                })
+        })
+        .transpose()?;
 
     let mut taint_sync = KernelTaintSync {
         sent: false,
@@ -618,8 +641,9 @@ pub(crate) async fn drive_run_with_cleanup(
     };
     let mut replay: Option<Receipt> = None;
     let mut pending: Option<Attempt> = None;
+    let recovery_mode =
+        crate::RecoveryPolicy::resolve(ctx.recovery.as_ref(), ctx.provider.as_ref())?;
     let durable_model = ctx.store.is_some() && (ctx.lease.is_some() || scope.child_owner.is_some());
-    let recorder = ctx.provider.decision_recorder();
     let mut claim_approval = ctx.lease.is_some()
         && matches!(&mode, DriveMode::Resume {snapshot, ..}
         if snapshot.config.host_metadata.as_ref().is_some_and(|m| m.get("approval_claim").is_some()));
@@ -745,6 +769,8 @@ pub(crate) async fn drive_run_with_cleanup(
                     );
                     return Ok(match term.reason {
                         TerminationReason::Completed => RunOutcome::Completed {
+                            messages: kernel.conversation_messages(),
+                            tainted: live_tainted.load(Ordering::SeqCst),
                             run_id: ctx.run_id.clone(),
                             output: term.output,
                             usage: term.usage,
@@ -924,7 +950,7 @@ pub(crate) async fn drive_run_with_cleanup(
                         .as_ref()
                         .map(|r| r.replay(&binding, &req, previous.as_deref()))
                         .transpose()?;
-                    let mode = prov.recovery_mode();
+                    let mode = recovery_mode;
                     let attempt = if replayed.is_none()
                         && (durable_model || mode != RecoveryMode::Resend || pending.is_some())
                     {
@@ -955,11 +981,7 @@ pub(crate) async fn drive_run_with_cleanup(
                     } else {
                         None
                     };
-                    if attempt.is_some()
-                        || recorder.is_some()
-                        || archive.is_some()
-                        || replayed.is_some()
-                    {
+                    if attempt.is_some() || archive.is_some() || replayed.is_some() {
                         captured = Some((binding, req.clone()));
                     }
                     let blob_store = ctx.blob_store.clone();
@@ -989,7 +1011,12 @@ pub(crate) async fn drive_run_with_cleanup(
                             if matches!(dispatch, Dispatch::Lookup) {
                                 check_child_dispatch(ctx, lt, scope.child_owner, false)?;
                                 ensure_lease_held(ctx)?;
-                                let evidence = prov.lookup(&attempt).await?;
+                                let evidence = match &ctx.recovery {
+                                    Some(crate::RecoveryPolicy::ReconcileWith(lookup)) => {
+                                        lookup(attempt.clone()).await?
+                                    }
+                                    _ => prov.lookup(&attempt).await?,
+                                };
                                 ensure_lease_held(ctx)?;
                                 dispatch = attempt.dispatch(limit, used, Some(evidence))?;
                             }
@@ -1327,16 +1354,10 @@ pub(crate) async fn drive_run_with_cleanup(
                 *turn = receipt.response.clone();
                 let digest = receipt.digest.clone();
                 previous = Some(digest.clone());
-                if recorder.is_some() || archive.is_some() {
+                if let Some(log) = &archive {
                     let decision = model::Decision { request, receipt };
-                    if let Some(log) = &archive {
-                        log.append("model", serde_json::to_value(&decision)?)?;
-                        ensure_lease_held(ctx)?;
-                    }
-                    if let Some(record) = recorder {
-                        record(&decision)?;
-                        ensure_lease_held(ctx)?;
-                    }
+                    log.append("model", serde_json::to_value(&decision)?)?;
+                    ensure_lease_held(ctx)?;
                 }
                 if was_replayed {
                     emit_event(
@@ -1748,13 +1769,15 @@ async fn execute_authorized_call(
         tainted: live_tainted.load(Ordering::SeqCst),
         taint: Some(live_tainted.clone()),
     };
-    let timeout_ms = def.timeout_ms.or(ctx.default_tool_timeout_ms);
+    let timeout = def.timeout.or(ctx.default_tool_timeout);
     let exec_fut = (def.exec)(call.arguments, exec_ctx);
-    let timed_res = match timeout_ms {
-        Some(ms) => match tokio::time::timeout(Duration::from_millis(ms.max(1)), exec_fut).await {
-            Ok(inner) => Ok(inner),
-            Err(_) => Err(ms),
-        },
+    let timed_res = match timeout {
+        Some(limit) => {
+            let limit = limit.max(Duration::from_millis(1));
+            tokio::time::timeout(limit, exec_fut)
+                .await
+                .map_err(|_| limit.as_millis())
+        }
         None => Ok(exec_fut.await),
     };
 

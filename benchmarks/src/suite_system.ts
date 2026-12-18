@@ -18,13 +18,12 @@ import {
   WorkGraphExecutor,
   type WorkGraphSpec,
 } from "../../packages/workgraph/dist/index.js";
+import { ReplayProvider, SqliteAgentStore } from "../../sdks/typescript/dist/index.js";
 import {
   AlwaysOnWorker,
   LocalFsBlobStore,
-  ReplayProvider,
   RunKernelHandle,
-  SqliteAgentStore,
-} from "../../sdks/typescript/dist/index.js";
+} from "../../sdks/typescript/dist/advanced.js";
 import { loadWasmRuntime, WasmRunKernelHandle } from "../../sdks/wasm/dist/index.js";
 import type { SystemMetricEntry, SystemSuiteResult, TrialRecord } from "./report.js";
 import { measureAsync, measureSync, summarizeLatencies } from "./stats.js";

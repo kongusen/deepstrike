@@ -1,4 +1,4 @@
-import { hostPlanSubagent, type DecisionEvent, type DecisionTrace } from "@deepstrike/sdk";
+import { hostPlanSubagent, type DecisionEvent, type DecisionTrace } from "@deepstrike/sdk/advanced";
 import type { PgClientLike } from "./postgres_store.js";
 import type { StorageCodec } from "./codec.js";
 

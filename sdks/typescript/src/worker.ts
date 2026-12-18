@@ -1,3 +1,5 @@
+import { resolveRecovery } from "./providers.js";
+import { DeepStrikeError } from "./error.js";
 import { randomUUID } from "node:crypto";
 import { driveRun, type DriveRunMode } from "./driver.js";
 import type { RunEvent } from "./events.js";
@@ -20,6 +22,7 @@ import type {
   DelegationPolicy,
   GovernancePolicy,
   LLMProvider,
+  RecoveryPolicy,
   MemoryProposalHandler,
   OutboxMessageRecord,
   OutboxPolicy,
@@ -32,7 +35,7 @@ import type {
   WakeupBatch,
 } from "./types.js";
 
-export class FlowSuspendedError extends Error {
+export class FlowSuspendedError extends DeepStrikeError {
   readonly runId: string;
   readonly suspensionId: string;
   readonly suspensionKind: unknown;
@@ -46,7 +49,7 @@ export class FlowSuspendedError extends Error {
     stepKey: string;
     snapshot: unknown;
   }) {
-    super(`durableFlow step '${opts.stepKey}' suspended on '${opts.suspensionId}'`);
+    super("suspended", `durableFlow step '${opts.stepKey}' suspended on '${opts.suspensionId}'`);
     this.name = "FlowSuspendedError";
     this.runId = opts.runId;
     this.suspensionId = opts.suspensionId;
@@ -86,6 +89,9 @@ export interface AlwaysOnWorkerOptions {
   store: AgentStore;
   blobStore?: BlobStore;
   provider: LLMProvider;
+  recovery?: RecoveryPolicy;
+  /** Keep every run's decision history in `store`; see `AgentSpec.archive`. */
+  archive?: boolean;
   systemPrompt?: string;
   directives?: string[];
   tools?: ToolDef[];
@@ -141,9 +147,9 @@ export interface AlwaysOnWorkerOptions {
  * The worker could not renew its lease mid-run, so another worker may now own the agent.
  * The run was stopped before its next effect; the wakeup is retried once the lease is free.
  */
-export class LeaseLostError extends Error {
+export class LeaseLostError extends DeepStrikeError {
   constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
+    super("lease_lost", message, options);
     this.name = "LeaseLostError";
   }
 }
@@ -158,6 +164,7 @@ export class AlwaysOnWorker {
   private timerHandle: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly opts: AlwaysOnWorkerOptions) {
+    if (opts.recovery !== undefined) resolveRecovery(opts.provider, opts.recovery);
     this.tenantId = opts.tenantId ?? "default";
     this.workerId = opts.workerId ?? `worker-${randomUUID().slice(0, 8)}`;
     this.outboxPolicy = hostMergeOutboxPolicy(opts.outboxPolicy);
@@ -372,7 +379,7 @@ export class AlwaysOnWorker {
     };
     const lineage = snapshot.config.host_metadata?.delegation_lineage;
     const coordinator = new SubagentCoordinator({
-      decisionStore: this.opts.provider.decisionStore,
+      archive: this.opts.archive,
       agents, parentRunId: loaded.run_id, parentAgentId: this.opts.agentId, tenantId: this.tenantId,
       depth: lineage?.depth, groupId: lineage?.group_id, tainted: loaded.tainted,
       parentSignal: this.opts.cancelSignal, leaseSignal: guard.signal, parentLease: batch.lease,
@@ -471,7 +478,7 @@ export class AlwaysOnWorker {
         (ev) => hostResolveInboxTriggerTrust(ev.source, ev.trigger_trust ?? null) === "untrusted_external",
       );
       coordinator = new SubagentCoordinator({
-        decisionStore: this.opts.provider.decisionStore,
+        archive: this.opts.archive,
         agents: this.opts.subagents ?? [],
         parentRunId: runId,
         parentAgentId: this.opts.agentId,
@@ -558,6 +565,8 @@ export class AlwaysOnWorker {
           agentId: this.opts.agentId,
           runId: plan.run_id,
           provider: this.opts.provider,
+          recovery: this.opts.recovery,
+          archive: this.opts.archive,
           tools: registry,
           store: this.opts.store,
           blobStore: this.opts.blobStore,
@@ -712,6 +721,8 @@ export async function durableFlow<R>(
     prompt: string;
     stepAgentId: string;
     provider: LLMProvider;
+    recovery?: RecoveryPolicy;
+    archive?: boolean;
     systemPrompt: string;
     directives?: string[];
     tools: ToolDef[];
@@ -773,6 +784,8 @@ export async function durableFlow<R>(
           agentId: params.stepAgentId,
           runId,
           provider: params.provider,
+          recovery: params.recovery,
+          archive: params.archive,
           tools: registry,
           store: opts.store,
           blobStore: opts.blobStore,
@@ -830,7 +843,7 @@ export async function durableFlow<R>(
       });
 
       if (outcome.status !== "completed") {
-        throw new Error(`durableFlow step '${params.stepKey}' failed: ${outcome.reason ?? outcome.status}`);
+        throw new Error(`durableFlow step '${params.stepKey}' failed: ${outcome.reason}`);
       }
       await checkStep();
       return { output: outText, memoHit: false, runId };
@@ -859,6 +872,8 @@ export async function durableFlow<R>(
         prompt,
         stepAgentId,
         provider: spec.model ?? opts.provider,
+        recovery: spec.recovery,
+        archive: spec.archive,
         systemPrompt: spec.systemPrompt ?? "You are a focused task agent.",
         directives: spec.directives,
         tools: spec.tools ?? [],

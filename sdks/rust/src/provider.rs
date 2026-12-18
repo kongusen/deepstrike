@@ -7,7 +7,6 @@ use async_trait::async_trait;
 use ds_kernel::{
     Attachment, PreparedRequest, ProviderTurnResult, TokenUsage, ToolCall, TurnMessage,
 };
-use ds_runtime::AgentStore;
 use ds_runtime::model::{Attempt, Recovery, RecoveryMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -45,15 +44,6 @@ pub type DeltaSink = Arc<dyn Fn(ProviderDelta) + Send + Sync>;
 
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
-    /// Complete decision history is opt-in and can include sensitive prompts and results.
-    fn decision_store(&self) -> Option<Arc<dyn AgentStore>> {
-        None
-    }
-    /// A host may explicitly opt in to retaining sensitive model I/O.
-    fn decision_recorder(&self) -> Option<&DecisionRecorder> {
-        None
-    }
-
     /// Stable model identity for durable workflow memoization.
     fn model_id(&self) -> &str {
         ""
@@ -115,180 +105,42 @@ pub trait LlmProvider: Send + Sync {
     }
 }
 
-pub type DecisionRecorder =
-    dyn Fn(&ds_runtime::model::Decision) -> Result<(), SdkError> + Send + Sync;
-
-/// The driver may deliver the same receipt after a crash. Key the sink by scope and verify its digest.
-pub struct RecordingProvider {
-    provider: Arc<dyn LlmProvider>,
-    record: Option<Box<DecisionRecorder>>,
-    archive: Option<Arc<dyn AgentStore>>,
-}
-
-impl RecordingProvider {
-    pub fn new(
-        provider: Arc<dyn LlmProvider>,
-        record: impl Fn(&ds_runtime::model::Decision) -> Result<(), SdkError> + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            provider,
-            record: Some(Box::new(record)),
-            archive: None,
-        }
-    }
-
-    /// Archive this agent's decisions and its direct child lifecycle events.
-    /// To include a child's own prompts and replies, wrap its provider separately.
-    pub fn persistent(provider: Arc<dyn LlmProvider>, store: Arc<dyn AgentStore>) -> Self {
-        Self {
-            provider,
-            record: None,
-            archive: Some(store),
-        }
-    }
-}
-
-#[async_trait]
-impl LlmProvider for RecordingProvider {
-    fn decision_store(&self) -> Option<Arc<dyn AgentStore>> {
-        self.archive
-            .clone()
-            .or_else(|| self.provider.decision_store())
-    }
-    fn decision_recorder(&self) -> Option<&DecisionRecorder> {
-        self.record
-            .as_deref()
-            .or_else(|| self.provider.decision_recorder())
-    }
-    fn model_id(&self) -> &str {
-        self.provider.model_id()
-    }
-    fn recovery_mode(&self) -> RecoveryMode {
-        self.provider.recovery_mode()
-    }
-    async fn complete_once(
-        &self,
-        request: PreparedRequest,
-        on_delta: Option<DeltaSink>,
-    ) -> Result<ProviderTurnResult, SdkError> {
-        self.provider.complete_once(request, on_delta).await
-    }
-    async fn complete_keyed(
-        &self,
-        request: PreparedRequest,
-        attempt: &Attempt,
-        on_delta: Option<DeltaSink>,
-    ) -> Result<ProviderTurnResult, SdkError> {
-        self.provider
-            .complete_keyed(request, attempt, on_delta)
-            .await
-    }
-    async fn lookup(&self, attempt: &Attempt) -> Result<Recovery, SdkError> {
-        self.provider.lookup(attempt).await
-    }
-    async fn complete(&self, request: PreparedRequest) -> Result<ProviderTurnResult, SdkError> {
-        self.provider.complete(request).await
-    }
-    async fn complete_streaming(
-        &self,
-        request: PreparedRequest,
-        on_delta: DeltaSink,
-    ) -> Result<ProviderTurnResult, SdkError> {
-        self.provider.complete_streaming(request, on_delta).await
-    }
-}
-
-type ModelLookup = dyn Fn(Attempt) -> Pin<Box<dyn Future<Output = Result<Recovery, SdkError>> + Send>>
+pub type ModelLookup = dyn Fn(Attempt) -> Pin<Box<dyn Future<Output = Result<Recovery, SdkError>> + Send>>
     + Send
     + Sync;
 
-/// Explicit recovery policy for ordinary providers. Keep the provider and
-/// policy stable on takeover. Reconciliation requires a nonempty model_id.
-pub struct RecoveryProvider {
-    provider: Arc<dyn LlmProvider>,
-    mode: RecoveryMode,
-    lookup: Option<Box<ModelLookup>>,
+/// Recovery for ordinary providers. Keyed recovery remains a capability of the provider.
+#[derive(Clone)]
+pub enum RecoveryPolicy {
+    Resend,
+    Reconcile,
+    ReconcileWith(Arc<ModelLookup>),
 }
 
-impl RecoveryProvider {
-    pub fn reconcile(provider: Arc<dyn LlmProvider>) -> Self {
-        Self {
-            provider,
-            mode: RecoveryMode::Reconcile,
-            lookup: None,
-        }
-    }
-
-    pub fn resend(provider: Arc<dyn LlmProvider>) -> Self {
-        Self {
-            provider,
-            mode: RecoveryMode::Resend,
-            lookup: None,
-        }
-    }
-
-    pub fn with_lookup<F, Fut>(mut self, lookup: F) -> Self
+impl RecoveryPolicy {
+    /// A read-only host lookup. Only a verified response can finish an interrupted request.
+    pub fn reconcile_with<F, Fut>(lookup: F) -> Self
     where
         F: Fn(Attempt) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Recovery, SdkError>> + Send + 'static,
     {
-        self.lookup = Some(Box::new(move |attempt| Box::pin(lookup(attempt))));
-        self
+        Self::ReconcileWith(Arc::new(move |attempt| Box::pin(lookup(attempt))))
     }
-}
 
-#[async_trait]
-impl LlmProvider for RecoveryProvider {
-    fn decision_store(&self) -> Option<Arc<dyn AgentStore>> {
-        self.provider.decision_store()
-    }
-    fn decision_recorder(&self) -> Option<&DecisionRecorder> {
-        self.provider.decision_recorder()
-    }
-    fn model_id(&self) -> &str {
-        self.provider.model_id()
-    }
-    fn recovery_mode(&self) -> RecoveryMode {
-        self.mode
-    }
-    async fn complete_once(
-        &self,
-        request: PreparedRequest,
-        on_delta: Option<DeltaSink>,
-    ) -> Result<ProviderTurnResult, SdkError> {
-        self.provider.complete_once(request, on_delta).await
-    }
-    async fn complete_keyed(
-        &self,
-        request: PreparedRequest,
-        attempt: &Attempt,
-        on_delta: Option<DeltaSink>,
-    ) -> Result<ProviderTurnResult, SdkError> {
-        self.provider
-            .complete_keyed(request, attempt, on_delta)
-            .await
-    }
-    async fn lookup(&self, attempt: &Attempt) -> Result<Recovery, SdkError> {
-        match &self.lookup {
-            Some(lookup) => lookup(attempt.clone()).await,
-            None => self.provider.lookup(attempt).await,
+    pub(crate) fn resolve(
+        policy: Option<&Self>,
+        provider: &dyn LlmProvider,
+    ) -> Result<RecoveryMode, SdkError> {
+        let transport = provider.recovery_mode();
+        let mode = match policy {
+            None => transport,
+            Some(Self::Resend) => RecoveryMode::Resend,
+            Some(Self::Reconcile | Self::ReconcileWith(_)) => RecoveryMode::Reconcile,
+        };
+        if transport != RecoveryMode::Resend && mode != transport {
+            return Err(SdkError::InvalidRecovery);
         }
-    }
-    async fn complete(&self, request: PreparedRequest) -> Result<ProviderTurnResult, SdkError> {
-        if self.mode == RecoveryMode::Reconcile {
-            return self.provider.complete_once(request, None).await;
-        }
-        self.provider.complete(request).await
-    }
-    async fn complete_streaming(
-        &self,
-        request: PreparedRequest,
-        on_delta: DeltaSink,
-    ) -> Result<ProviderTurnResult, SdkError> {
-        if self.mode == RecoveryMode::Reconcile {
-            return self.provider.complete_once(request, Some(on_delta)).await;
-        }
-        self.provider.complete_streaming(request, on_delta).await
+        Ok(mode)
     }
 }
 

@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   approvalResolution,
-  buildApprovalDecisions,
   createRuntime,
   defineAgent,
   ReplayProvider,
@@ -11,6 +10,8 @@ import {
   SqliteAgentStore,
   tool,
 } from "../dist/index.js";
+import { buildApprovalDecisions } from "../dist/advanced.js";
+import { DeepStrikeError } from "../dist/index.js";
 
 function countingTool(name, counts) {
   counts[name] = 0;
@@ -179,4 +180,100 @@ test("mounted resolveApproval with perCall runs only the approved call", async (
   assert.equal(second.outcome.status, "completed");
   assert.equal(counts.deploy_a, 1);
   assert.equal(counts.deploy_b, 0);
+});
+
+test("runtime stream keeps the suspended outcome, scope and history through approval", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  const runtime = createRuntime({ tenantId: "ops", store });
+  const model = new ReplayProvider([
+    { content: "", tool_calls: [{ id: "a", name: "deploy_a", arguments: {} }] },
+    { content: "Deployed." },
+  ]);
+  const counts = {};
+  const agent = defineAgent({ id: "deploy", model, archive: true, governance: deferBoth,
+    tools: [countingTool("deploy_a", counts)], maxTurns: 4 });
+  const mounted = runtime.mount(agent);
+  const seen = [];
+  const stream = runtime.stream(agent, "Deploy", {
+    runId: "deployment", history: [{ role: "user", content: "Release 42" }],
+    triggerTrust: "untrusted_external", budget: { max_turns: 3 }, onEvent: e => seen.push(e.type),
+  });
+  const events = [];
+  for await (const event of stream) events.push(event.type);
+  assert.deepEqual(events, seen);
+  assert.equal(events.at(-1), "suspended");
+  const parked = await stream.outcome();
+  assert.equal(await stream.text(), undefined);
+  assert.equal(parked.status, "suspended");
+  await assert.rejects(runtime.run(agent, "New", { continueFrom: parked }), { code: "invalid_conversation" });
+  assert.equal(parked.snapshot.config.budget.max_turns, 3);
+  assert.equal(parked.snapshot.config.host_metadata.trigger_trust, "untrusted_external");
+  assert.equal(model.recordedRequests[0].turns[0].content, "Release 42");
+  assert.deepEqual(await mounted.listArchives({ tenantId: "other", agentId: "other" }), ["deployment"]);
+  assert.deepEqual(await runtime.listArchives(agent.id, { afterRunId: "deployment" }), []);
+  assert.deepEqual(await createRuntime({ store }).listArchives(agent.id), []);
+  assert.equal((await mounted.readArchive(parked.runId)).complete, false);
+  assert.equal(await createRuntime({ store }).readArchive(agent.id, parked.runId), null);
+  const result = await runtime.resume(agent, structuredClone(parked), { approved: true, responder: "ops" });
+  assert.equal(result.output, "Deployed.");
+  assert.deepEqual(result.messages.map(m => m.content), ["Release 42", "Deploy", "Deployed."]);
+  assert.equal(result.tainted, true);
+  const archive = await runtime.readArchive(agent.id, parked.runId);
+  assert.equal(archive.complete, true);
+  assert.equal(archive.tenant_id, "ops");
+  assert.deepEqual(archive.events.map(e => e.kind), ["model", "approval", "tool_results", "model", "terminal"]);
+  assert.equal(counts.deploy_a, 1);
+  assert.equal(model.recordedRequests.length, 2);
+});
+
+test("stream completion is reusable after early exit, without iteration and after failure", async () => {
+  const runtime = createRuntime({ store: SqliteAgentStore.openInMemory() });
+  const model = new ReplayProvider([{ content: "first" }, { content: "second" }]);
+  const agent = defineAgent({ model });
+  const first = runtime.stream(agent, "1");
+  for await (const event of first) {
+    assert.equal(event.type, "run_started");
+    break;
+  }
+  assert.equal(await first.text(), "first");
+  assert.equal(await first.outcome(), await first.outcome());
+  const second = runtime.stream(agent, "2");
+  assert.equal(await second.text(), "second");
+  assert.equal((await second.outcome()).usage.turns_used, 1);
+  assert.equal(model.recordedRequests.length, 2);
+  const failed = runtime.stream(agent, "3", { budget: { max_turns: 0 } });
+  await assert.rejects(failed.next(), /invalid_budget/);
+  await assert.rejects(failed.outcome(), /invalid_budget/);
+  assert.equal(model.recordedRequests.length, 2);
+});
+
+test("resume restores the trigger independently of taint acquired during the run", async () => {
+  for (const triggerTrust of ["trusted", "untrusted_external"]) {
+    const seen = [];
+    const call = name => ({ content: "", tool_calls: [{ id: name, name, arguments: {} }] });
+    const agent = defineAgent({
+      model: new ReplayProvider([call("fetch"), call("review"), call("inspect"), { content: "done" }]),
+      tools: [
+        tool({ name: "fetch", description: "fetch", trustTier: "mcp_external", execute: () => "data" }),
+        tool({ name: "review", description: "review", execute: () => "ok" }),
+        tool({ name: "inspect", description: "inspect", execute: () => "ok" }),
+      ],
+      governance: { default_action: "allow", rules: [
+        { tool_pattern: "review", action: "defer" }, { tool_pattern: "inspect", action: "auto_or_defer" },
+      ] },
+      riskClassifier: async input => { seen.push([input.triggerTrust, input.tainted]); return { decision: "allow" }; },
+    });
+    const suspended = await runAgent(agent, "review", { triggerTrust });
+    assert.equal(suspended.status, "suspended");
+    const done = await resumeAgent(agent, suspended, { approved: true, responder: "ops" });
+    assert.equal(done.status, "completed");
+    assert.deepEqual(seen, [[triggerTrust, true]]);
+  }
+});
+
+test("approvalResolution names a non-approval suspension with a stable code", () => {
+  assert.throws(
+    () => approvalResolution({ kind: "external_tool", call_id: "c1" }, { approved: true, responder: "alice" }),
+    e => e instanceof DeepStrikeError && e.code === "not_an_approval" && /'external_tool'/.test(e.message),
+  );
 });

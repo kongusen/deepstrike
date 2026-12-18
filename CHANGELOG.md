@@ -6,17 +6,75 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Follow-up conversations.** Pass a completed result to `continueFrom` in TypeScript,
+  `continue_from` in Python or `RunAgentOptions::continue_from(&result)?` in Rust. A new run
+  retains visible `messages`, user attachments and the `tainted` flag. Compaction can drop older
+  turns. Use the archive to inspect tool exchanges.
+- **Bound mandate operations.** `openMandate` binds the owner and stores. A dispatch can
+  ask a host `review` callback to resolve each approval round. A complete `perCall` map
+  no longer requires a default decision. Both SQLite stores and `openLocalStorage`
+  support TypeScript `using` declarations.
+- **Find archived runs.** `listArchives` / `list_archives` returns a page of run IDs for one
+  tenant and agent, including incomplete runs. SQLite, PostgreSQL and the store RPC use
+  the same exclusive cursor and binary run ID order. PostgreSQL adds a `COLLATE "C"` index so a
+  page reads in index order instead of sorting every run of the agent.
+- **Typed tools and local storage lifecycle.** TypeScript accepts Standard Schema v1 validators,
+  Python infers inputs from type annotations, also for `@tool("name", "description")`; a single
+  `args` dictionary or explicit `parameters` keeps the dictionary API. Rust adds `ToolBuilder`. Local storage supports
+  `close()` in TypeScript and Python, plus Python context managers. Use `await SqliteGoalStore.open(path)`
+  for a migrated goal store. Host errors such as a missing archive store expose
+  `DeepStrikeError.code` (Rust `SdkError::code()`). Resolving a non-approval suspension as an
+  approval fails with `not_an_approval`.
+- **Retain the result of a live run.** Iterate `streamAgent` or `stream_agent`, then await
+  `outcome()` for the result, including any suspension, or `text()` for the final output.
+  Rust also provides `into_outcome` to take ownership. Existing TypeScript `.next()` callers
+  still receive the generator's return value.
+- **Runtime operations share tenant and storage.** Use `run`, `stream`, `resume` and
+  `readArchive` (`read_archive` in Python and Rust). Mounted handles read by run ID.
+  Pass a suspended outcome directly to resume a bounded run. New snapshots retain the original
+  untrusted trigger independently of taint acquired later. Python also supports per-run budgets.
+
 ### Changed
 
+- **Rust outcome matching (breaking).** Match `RunOutcome::Completed { output, .. }` or include
+  the new `messages` and `tainted` fields. Use `..Default::default()` for new run options.
+- **Model recovery (breaking).** Replace `recoveryProvider` / `RecoveryProvider` with the
+  agent or worker's `recovery` option (`RecoveryPolicy` in Rust). Choose `reconcile` to
+  wait for a verified response. Only a keyed provider can opt into `lookup` or `idempotent`.
+- **Rust host durations (breaking).** Use `Duration` for `default_tool_timeout`, `max_run_wall`,
+  `ToolDef.timeout`, `lease_duration`, `approval_timeout` and `wait_children`. Remove the `_ms`
+  suffix from the two agent builder methods and pass `Duration::from_millis(n)` for legacy inputs.
+  Stored timestamps, wire fields and kernel budgets retain their units.
+- **TypeScript outbox (breaking).** Move `outbox.deliver` to the agent's top-level `deliver`.
+  The `outbox` field now accepts policy settings only.
+- **SDK entry points (breaking).** Import low-level workers, kernel drivers, effect reconciliation,
+  custom store plans and coordinator APIs from `@deepstrike/sdk/advanced`,
+  `deepstrike.advanced` or `ds_sdk::advanced`. The application entry points expose agents, tools,
+  providers, risk classifiers, runtimes, archives and their types. TypeScript narrows
+  `RunOutcome` by status and `ArchivedEvent` by kind. Python ships typed results and events.
+
+- **Decision archives are turned on per agent and read in one call (breaking).** Set
+  `archive: true` on an agent (`defineAgent`, Python `define_agent(archive=True)`, Rust
+  `AgentSpec::with_archive`) or on `AlwaysOnWorker`; the run writes its history to the store it
+  already uses, so the archive and the run can no longer name different stores. Child agents and
+  `Mandate.dispatch` follow their own spec's `archive`. Read a run with `readArchive(store,
+  {tenantId, agentId, runId})` (Python `read_archive`, Rust `read_archive`): one verified snapshot
+  `{complete, digest, events: [{seq, kind, data}]}` with every model request whole, or `null`
+  when nothing was archived. Removed: `persistentProvider` and Python/Rust
+  `RecordingProvider.persistent`; the callback recorder `recordingProvider`, Python/Rust
+  `RecordingProvider`, `LLMProvider.recordModelDecision` and Rust `DecisionRecorder`;
+  `replayModelDecisions` and `replayStoredDecisions` (and their Python and Rust forms); the
+  provider's `decisionStore`. `loadDecisionTrace` and `appendDecision` remain as the interface
+  for custom stores. See `docs/v0.3/DECISION-REPLAY.md`.
 - **A decision archive grows with what each turn adds.** A model entry used to store the whole
   request, so a long run's archive grew with the square of its turns. `ds-runtime` now stores
   each model request after the first as the fields and trailing turns that changed since the
   previous one, and replay rebuilds the full requests. In a 40-turn test run, each stored entry
   stays the same size and the archive is about a fifth of its former size. All SDKs and both
   stores get this through the shared plan. Breaking: archives written by 0.3.6 are not read.
-  `loadDecisionTrace` (Python `load_decision_trace`) returns rows as stored: a version 2 model
-  row carries `data.base` instead of `data.request`. `replayStoredDecisions` still returns every
-  event whole. See `docs/v0.3/DECISION-REPLAY.md`.
+  Only a custom store sees the compact rows.
 
 ## [0.3.6] - 2026-12-18
 

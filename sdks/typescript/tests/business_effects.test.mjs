@@ -2,8 +2,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  listUnresolvedToolEffects, reconcileToolEffect, ReplayProvider, runAgent, SqliteAgentStore, tool, ToolError,
+  ReplayProvider,
+  runAgent,
+  SqliteAgentStore,
+  tool,
+  ToolError,
 } from "../dist/index.js";
+import { listUnresolvedToolEffects, reconcileToolEffect } from "../dist/advanced.js";
 
 const f = JSON.parse(readFileSync(new URL("../../../fixtures/business_effects.json", import.meta.url)));
 const businessKey = args => "refund:" + args.order;

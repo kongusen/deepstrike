@@ -10,17 +10,19 @@ from pathlib import Path
 import pytest
 
 from deepstrike import (
-    EgressCredentialBinding,
-    EgressPolicyEngine,
-    InMemoryCredentialVault,
-    McpStdioClient,
     ReplayProvider,
     create_composite_risk_classifier,
     create_llm_risk_classifier,
     create_rule_risk_classifier,
-    create_sandboxed_exec_tool,
     define_agent,
     tool,
+)
+from deepstrike.advanced import (
+    EgressCredentialBinding,
+    EgressPolicyEngine,
+    InMemoryCredentialVault,
+    McpStdioClient,
+    create_sandboxed_exec_tool,
 )
 from deepstrike.providers import normalize_provider_turn
 

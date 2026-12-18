@@ -3,16 +3,18 @@ import { readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 import {
-  AlwaysOnWorker,
-  createAlwaysOnTools,
-  hostPlanDelivery,
   createRuntime,
   defineAgent,
-  LeaseLostError,
   ReplayProvider,
   SqliteAgentStore,
   tool,
 } from "../dist/index.js";
+import {
+  AlwaysOnWorker,
+  createAlwaysOnTools,
+  hostPlanDelivery,
+  LeaseLostError,
+} from "../dist/advanced.js";
 
 test("shared delivery plans through the Node binding", () => {
   const path = new URL("../../../fixtures/delivery_plan_cases.json", import.meta.url);
@@ -39,6 +41,13 @@ function enqueue(store, agentId, subject, nowMs) {
     now_ms: nowMs,
   });
 }
+
+test("outbox accepts policy only and never silently ignores a misplaced callback", () => {
+  const bad = { model: new ReplayProvider([]), outbox: { deliver: async () => {} } };
+  assert.throws(() => defineAgent(bad), { code: "invalid_outbox" });
+  const runtime = createRuntime({ store: SqliteAgentStore.openInMemory() });
+  assert.throws(() => runtime.mount({ ...bad, deliver: async () => {} }), /Move outbox.deliver/);
+});
 
 test("each mounted agent delivers only its own outbox messages", async () => {
   const store = SqliteAgentStore.openInMemory();

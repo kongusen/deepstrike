@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  AlwaysOnWorker, createRuntime, defineAgent, durableFlow, ReplayProvider, SqliteAgentStore, tool,
+  createRuntime,
+  defineAgent,
+  ReplayProvider,
+  SqliteAgentStore,
+  tool,
 } from "../dist/index.js";
+import { AlwaysOnWorker, durableFlow } from "../dist/advanced.js";
 
 const answer = (content) => ({ content, tool_calls: [], usage: { input_tokens: 1, output_tokens: 1 } });
 const calls = (...tool_calls) => ({ content: "", tool_calls });

@@ -1,9 +1,5 @@
 import { randomUUID } from "node:crypto";
 import {
-  driveRun,
-  hostComputeStepDigest,
-  hostPlanSubagent,
-  ToolRegistry,
   type AgentStore,
   type ApprovalInput,
   type BlobStore,
@@ -11,6 +7,12 @@ import {
   type RunEvent,
   type RunOutcome,
 } from "@deepstrike/sdk";
+import {
+  driveRun,
+  hostComputeStepDigest,
+  hostPlanSubagent,
+  ToolRegistry,
+} from "@deepstrike/sdk/advanced";
 import { computeCriticalPath, renderMermaid, validateWorkGraph } from "./dag.js";
 import type {
   WorkGraphRunResult,

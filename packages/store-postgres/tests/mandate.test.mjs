@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import pg from "pg";
-import { approvalResolution, defineAgent, persistentProvider, ReplayProvider, replayStoredDecisions, SqliteAgentStore, tool } from "@deepstrike/sdk";
+import { approvalResolution, defineAgent, readArchive, ReplayProvider, SqliteAgentStore, tool } from "@deepstrike/sdk";
 import { goalKey, SqliteGoalStore } from "@deepstrike/sdk/goals/store";
 import * as Mandate from "@deepstrike/sdk/mandate";
 import { PostgresAgentStore, PostgresGoalStore } from "../dist/index.js";
@@ -135,20 +135,45 @@ test("authority narrows: unlisted and over-cap tools are denied, a looser host p
 });
 
 for (const kind of kinds) {
+  test(kind + " / a bound mandate keeps an incomplete review parked for the original round", async t => {
+    const { goals, agents } = await stores(t, kind);
+    const { ref, ownerKey, workerKey } = await issued(goals);
+    const mandate = Mandate.openMandate({ store: goals, agentStore: agents, ref, ownerKey });
+    const w = world();
+    const run = { agent: defineAgent({ model: script(), tools: w.tools }), workerKey, verify: w.verify };
+    let suspensionId;
+    await assert.rejects(mandate.dispatch({
+      ...run, criterion: "reported", goal: "check",
+      review(round) {
+        suspensionId = round.suspensionId;
+        assert.equal(round.requests[0].call_id, "c_issue");
+        return { responder: "Lin", perCall: {} };
+      },
+    }), err => err.code === "incomplete_approval");
+    assert.equal((await mandate.pending()).suspensionId, suspensionId);
+    assert.equal((await mandate.status()).next.working.waitingOn, suspensionId);
+    assert.deepEqual(w.ran, ["read_page"]);
+    const result = await mandate.decide({ ...run, suspensionId, responder: "Lin", perCall: { c_issue: true } });
+    assert.equal(result.verdict, "pass");
+    assert.deepEqual(w.ran, ["read_page", "open_issue"]);
+    assert.equal(await mandate.pending(), null);
+  });
+
   test(kind + " / persistent replay binds the effective mandate once across approval and settlement", async t => {
     const { goals, agents } = await stores(t, kind);
     const { ref, workerKey } = await issued(goals);
     const w = world();
     const model = script();
-    const agent = defineAgent({ id: "watcher", model: persistentProvider(model, agents), tools: w.tools });
+    const agent = defineAgent({ id: "watcher", model, archive: true, tools: w.tools });
     const base = { store: goals, ref, workerKey, agent, agentStore: agents, verify: w.verify };
     const parked = await Mandate.dispatch({ ...base, criterion: "reported", goal: "Check the zh page" });
     assert.equal(parked.status, "parked");
     const scope = [ref.tenantId, agent.id, parked.outcome.runId];
-    const prefix = await agents.loadDecisionTrace(...scope);
-    assert.equal(prefix.terminal, false);
-    assert.deepEqual(prefix.events.map(row => row.event.kind), ["mandate", "model", "tool_results", "model"]);
-    const mandate = prefix.events[0].event;
+    const run = { tenantId: ref.tenantId, agentId: agent.id, runId: parked.outcome.runId };
+    const prefix = await readArchive(agents, run);
+    assert.equal(prefix.complete, false);
+    assert.deepEqual(prefix.events.map(e => e.kind), ["mandate", "model", "tool_results", "model"]);
+    const mandate = prefix.events[0];
     assert.equal(mandate.data.mandate_id, ref.goalId);
     assert.equal(mandate.data.version, 1);
     assert.equal(mandate.data.terms_digest, Mandate.draft(terms).digest);
@@ -159,10 +184,11 @@ for (const kind of kinds) {
       ...base, suspensionId: parked.outcome.suspensionId, approved: true, responder: "Lin",
     });
     assert.equal(done.verdict, "pass");
+    const archive = await readArchive(agents, run);
+    assert.equal(archive.complete, true);
+    assert.deepEqual(archive.events.slice(0, prefix.events.length), prefix.events);
+    const { events } = archive;
     const trace = await agents.loadDecisionTrace(...scope);
-    assert.equal(trace.terminal, true);
-    assert.deepEqual(trace.events.slice(0, prefix.count), prefix.events);
-    const events = await replayStoredDecisions(agents, ...scope);
     assert.deepEqual(events.map(e => e.kind), [
       "mandate", "model", "tool_results", "model", "approval", "tool_results", "model", "terminal",
     ]);
@@ -171,7 +197,8 @@ for (const kind of kinds) {
     assert.equal(events[5].data.results[0].content, "issue #1");
     assert.equal(events[7].data.usage.total_tokens, 360);
     await assert.rejects(agents.appendDecision({
-      ...mandate, data: { ...mandate.data, version: 2 },
+      tenant_id: ref.tenantId, agent_id: agent.id, run_id: parked.outcome.runId,
+      kind: mandate.kind, data: { ...mandate.data, version: 2 },
     }), /decision_event_conflict/);
     assert.deepEqual(await agents.loadDecisionTrace(...scope), trace);
     assert.equal(model.recordedRequests.length, 3);

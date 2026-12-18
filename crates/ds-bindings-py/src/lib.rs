@@ -83,6 +83,14 @@ impl NativeRunKernel {
         serde_json::to_string(&out).map_err(to_py_err)
     }
 
+    fn conversation_messages_json(&self) -> PyResult<String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("kernel mutex poisoned"))?;
+        serde_json::to_string(&guard.0.conversation_messages()).map_err(to_py_err)
+    }
+
     fn snapshot_json(&self) -> PyResult<String> {
         let guard = self
             .inner
@@ -429,6 +437,22 @@ impl NativeRuntimeStore {
         let event = serde_json::from_str(event_json).map_err(to_py_err)?;
         py.allow_threads(|| self.inner.append_decision(event))
             .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (tenant_id, agent_id, limit, after_run_id=None))]
+    fn list_archives(
+        &self,
+        py: Python<'_>,
+        tenant_id: &str,
+        agent_id: &str,
+        limit: u32,
+        after_run_id: Option<&str>,
+    ) -> PyResult<Vec<String>> {
+        py.allow_threads(|| {
+            self.inner
+                .list_archives(tenant_id, agent_id, after_run_id, limit)
+        })
+        .map_err(to_py_err)
     }
 
     fn load_decision_trace(

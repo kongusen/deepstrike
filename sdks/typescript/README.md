@@ -41,20 +41,45 @@ const outcome = await runAgent(editor, "Use read_release. What shipped and when?
 console.log(outcome.output);
 ```
 
-## Conversations, Images and Streaming (since 0.3.1)
+## Typed tool inputs
+
+Pass a [Standard Schema](https://standardschema.dev/schema) validator as `parameters`.
+The SDK sends the validator's [JSON input schema](https://standardschema.dev/json-schema)
+to the model. If the validator only supports validation, supply the input JSON Schema in
+`jsonSchema`. The SDK awaits validation before calling `execute` with the inferred output type.
+A rejected value yields a tool error with code `invalid_tool_arguments`. Plain JSON Schema
+parameters still work as before.
+
+```ts
+const lookup = tool({
+  name: "lookup", description: "Read an order", parameters: orderSchema,
+  execute: ({ orderId }) => readOrder(orderId),
+});
+```
+
+## Conversations, Images and Streaming
+
+Pass a completed result to `continueFrom` to start a fresh run with the previous
+conversation and its untrusted-input flag. Resume a suspended run before continuing.
+For host-managed turns, supply `history` instead.
+
+The completed result’s `messages` include the user and assistant messages still in context,
+including the latest goal, attachments and final answer. Tool exchanges and private reasoning
+are excluded. Context compaction can remove older turns. Keep results within the same tenant
+and reuse the same blob store for referenced attachments.
 
 ```ts
 import { readFileSync } from "node:fs";
 import { attachment, runAgent, streamAgent, tool, toolResult } from "@deepstrike/sdk";
 
-// Continue an earlier conversation, and send an image with the goal.
-const outcome = await runAgent(editor, "Does this screenshot match the release note?", {
-  history: [
-    { role: "user", content: "What shipped in R17?" },
-    { role: "assistant", content: "Offline search, on May 8." },
-  ],
-  attachments: [attachment("image/png", readFileSync("screen.png"))],
-});
+const first = await runAgent(editor, "What shipped in R17?");
+if (first.status === "completed") {
+  const next = await editor.run("Does this screenshot match the release note?", {
+    continueFrom: first,
+    attachments: [attachment("image/png", readFileSync("screen.png"))],
+  });
+  if (next.status === "completed") console.log(next.output);
+}
 
 // A tool can return images (or PDFs) next to its text.
 const screenshot = tool({
@@ -64,10 +89,19 @@ const screenshot = tool({
 });
 
 // With an event listener, the provider streams: `provider_delta` carries text as it arrives.
-for await (const ev of streamAgent(editor, "Write the brief.")) {
+const stream = streamAgent(editor, "Write the brief.");
+for await (const ev of stream) {
   if (ev.type === "provider_delta" && ev.delta.type === "text") process.stdout.write(ev.delta.text);
 }
+const result = await stream.outcome();
+if (result.status === "completed") console.log(result.usage.total_tokens);
+if (result.status === "suspended") console.log(result.suspensionId);
 ```
+
+The iterator, `await stream.outcome()` and `await stream.text()` share one run. Events are live and
+are not replayed. Text is the final output, or `undefined` on suspension. Pass the suspended result
+and a host decision to `resumeAgent(editor, result, decision)`. For an approval, the decision
+includes `approved` and the authenticated `responder`. The snapshot preserves trigger trust and taint.
 
 With a blob store, attachment bytes go to the blob store and runs keep only references. `OpenAIProvider`, `OpenAIResponsesProvider`, `AnthropicProvider` and `GeminiProvider` all accept `maxTokens`, `extraBody`, `headers` and `retry`. `OpenAIProvider` sends `maxTokens` as `max_completion_tokens` to api.openai.com (`maxTokensParam` overrides it). It also sends a thinking model's `reasoning_content` (DeepSeek, Kimi, GLM, Qwen) back with the turn that produced it. `AnthropicProvider` caches the system prompt and the conversation so far (`promptCache: false` turns it off).
 
@@ -83,11 +117,35 @@ const runtime = createRuntime({ store: storage.store, blobStore: storage.blobSto
 const mounted = runtime.mount(editor);
 await mounted.inbox.push({ source: "user", payload: { goal: "Weekly release brief" } });
 await runtime.start();
+// At shutdown, finish in-flight work before releasing the local SQLite handle.
+await runtime.stop();
+storage.close();
 ```
 
-- **Zero-Env Sandboxed Execution**: `buildIsolatedEnv()`, `McpStdioClient`, and `createSandboxedExecTool()` block `process.env` secret leakage and pair with `@deepstrike/egress-proxy`.
-- **Durable Code Flows & Fail-Closed Risk Classifier**: `durableFlow()` (`RunGroup` + `Step Memoization`), `createRuleRiskClassifier()`, `createLlmRiskClassifier()`, and `createCompositeRiskClassifier()`.
-- **At-Least-Once Outbox Delivery**: `deliver(msg)` callbacks run with at-least-once semantics and must be idempotent (key external sends on `msg.id` or `msg.dedupe_key`).
+TypeScript callers can use `using storage = openLocalStorage("./.deepstrike")` to release
+the handle on scope exit. `SqliteAgentStore` and `SqliteGoalStore` also support `using`.
+Await any work that needs a store before leaving its scope.
+
+For a bounded run, `runtime.run(editor, goal, options)` and `runtime.stream(editor, goal, options)`
+accept the same options as `runAgent` except for tenant and storage. Use `runtime.resume(editor,
+result, decision)` for those runs. For inbox work use `mounted.resolveApproval` so the worker
+consumes the decision. Set `archive: true` on the agent to read the verified history with
+`await mounted.readArchive(runId)` or `await runtime.readArchive(editor.id, runId)`. Archives can
+contain sensitive prompts and tool results. Discover background run IDs with
+`await mounted.listArchives({ limit: 20 })`. Results include unfinished runs in ascending run ID
+order. On a full page, pass the last ID as `afterRunId` to continue.
+
+Use `defineAgent({ model, recovery: "reconcile" })` to keep a lost response pending.
+Set `recovery: { mode: "reconcile", lookup }` for a read-only receipt lookup. Without
+an explicit policy, the SDK uses the provider's mode, normally `resend`.
+
+Import worker loops, driver functions and custom store plans from
+`@deepstrike/sdk/advanced`, for example `import { AlwaysOnWorker } from "@deepstrike/sdk/advanced"`.
+The optional goals, decisions and mandate entry points keep their existing paths.
+
+- Import `buildIsolatedEnv`, `McpStdioClient`, `createSandboxedExecTool`, and `durableFlow` from `@deepstrike/sdk/advanced`. The sandbox tools work with `@deepstrike/egress-proxy`.
+- Import `createRuleRiskClassifier`, `createLlmRiskClassifier`, and `createCompositeRiskClassifier` from `@deepstrike/sdk`.
+- Set `deliver(msg)` directly on the agent. Use `outbox` only for policy settings such as quiet hours and rate limits. Delivery is at least once, so key external sends on `msg.id` or `msg.dedupe_key`.
 
 ## Build Native Module Locally
 

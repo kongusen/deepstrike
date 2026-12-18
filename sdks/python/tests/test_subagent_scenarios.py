@@ -15,7 +15,8 @@ from typing import Any
 
 import pytest
 
-from deepstrike import ReplayProvider, SqliteAgentStore, SubagentCoordinator, define_agent, tool
+from deepstrike import ReplayProvider, SqliteAgentStore, define_agent, tool
+from deepstrike.advanced import SubagentCoordinator
 
 FIXTURE = json.loads(
     (Path(__file__).resolve().parents[3] / "fixtures" / "subagent_scenarios.json").read_text("utf-8")

@@ -1,18 +1,15 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import inspect
 import json
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Literal, Protocol
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Protocol, TypedDict
 
-if TYPE_CHECKING:
-    from .native import AgentStore
-
+from .errors import InvalidInput
 from .provider_error import (
     ProviderError,
     ProviderRetry,
@@ -92,86 +89,37 @@ def provider_model_id(provider: LLMProvider) -> str:
     return getattr(provider, "model_id", None) or getattr(provider, "model", None) or ""
 
 
-class RecordingProvider:
-    """Opt in to sensitive model I/O. Deduplicate repeated records by scope and digest."""
-
-    def __init__(self, provider: LLMProvider, record: Callable[[dict[str, Any]], Any] | None) -> None:
-        self._provider = provider
-        self.model_id = provider_model_id(provider)
-        self.complete = provider.complete
-        self.recovery_mode = getattr(provider, "recovery_mode", "resend")
-        self.complete_keyed = getattr(provider, "complete_keyed", None)
-        self.lookup = getattr(provider, "lookup", None)
-        self.record_model_decision = record
-        self.decision_store: AgentStore | None = getattr(provider, "decision_store", None)
-
-    @classmethod
-    def persistent(cls, provider: LLMProvider, store: AgentStore) -> RecordingProvider:
-        """Opt this provider's runs into durable recording of sensitive decisions."""
-        if not all(callable(getattr(store, name, None)) for name in ("append_decision", "load_decision_trace")):
-            raise ValueError("decision_store_required")
-        wrapped = cls(provider, getattr(provider, "record_model_decision", None))
-        wrapped.decision_store = store
-        return wrapped
+ModelLookup = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
-class RecoveryProvider:
-    """Configure how a durable driver handles interrupted model requests.
-
-    In reconcile mode the built-in HTTP providers perform one send. A custom
-    adapter is responsible for disabling its own retries. An async ``lookup`` may
-    return ``{"outcome": "pending"}`` or a verified ``completed`` result containing
-    ``idempotency_key`` and ``response``. Only lookup mode permits another send
-    after a confirmed ``missing`` result with the matching key.
-    """
-
-    def __init__(
-        self,
-        provider: LLMProvider,
-        mode: Literal["resend", "reconcile", "lookup", "idempotent"] = "reconcile",
-        lookup: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
-    ) -> None:
-        self.model_id = provider_model_id(provider)
-        self.recovery_mode = mode
-        self.record_model_decision = getattr(provider, "record_model_decision", None)
-        self.decision_store = getattr(provider, "decision_store", None)
-        self.lookup = lookup if lookup is not None else getattr(provider, "lookup", None)
-        self.complete_keyed = getattr(provider, "complete_keyed", None)
-        while isinstance(provider, RecordingProvider):
-            provider = provider._provider
-        if mode == "reconcile" and isinstance(provider, (OpenAIProvider, OpenAIResponsesProvider, AnthropicProvider, GeminiProvider)):
-            provider = copy.copy(provider)
-            provider._retry = False
-        self.complete = provider.complete
+class _WithLookup(TypedDict, total=False):
+    lookup: ModelLookup
 
 
-async def replay_stored_decisions(
-    store: AgentStore, tenant_id: str, agent_id: str, run_id: str,
-) -> list[dict[str, Any]]:
-    """Verify and read a recorded run or its available prefix without executing it."""
-    from .native import host_plan_subagent
-
-    if not callable(getattr(store, "load_decision_trace", None)):
-        raise ValueError("decision_store_required")
-    trace = await store.load_decision_trace(tenant_id, agent_id, run_id)
-    if trace is None:
-        raise ValueError("decision_trace_not_found")
-    return host_plan_subagent({
-        "op": "decision_replay", "tenant_id": tenant_id, "agent_id": agent_id,
-        "run_id": run_id, "trace": trace,
-    })
+class _Reconcile(_WithLookup):
+    mode: Literal["reconcile"]
 
 
-def replay_model_decisions(
-    tenant_id: str, agent_id: str, run_id: str, decisions: list[dict[str, Any]], expected_turns: int,
-) -> list[dict[str, Any]]:
-    """Verify and replay model proposals without running a provider or a tool."""
-    from .native import host_plan_subagent
+class _Resend(TypedDict):
+    mode: Literal["resend"]
 
-    return host_plan_subagent({
-        "op": "model_trace", "tenant_id": tenant_id, "agent_id": agent_id, "run_id": run_id,
-        "decisions": decisions, "expected_turns": expected_turns,
-    })
+
+RecoveryPolicy = Literal["resend", "reconcile"] | _Reconcile | _Resend
+
+
+def resolve_recovery(provider: LLMProvider, policy: RecoveryPolicy | None) -> tuple[str, ModelLookup | None]:
+    """Resolve one run's policy without mutating the provider or weakening a keyed transport."""
+    transport = getattr(provider, "recovery_mode", "resend")
+    mode = transport if policy is None else policy.get("mode") if isinstance(policy, dict) else policy
+    lookup = policy.get("lookup") if isinstance(policy, dict) else None
+    if policy is not None and (
+        mode not in ("resend", "reconcile")
+        or (lookup is not None and (mode != "reconcile" or not callable(lookup)))
+        or (transport != "resend" and mode != transport)
+    ):
+        raise InvalidInput("Choose resend or reconcile for a plain provider. Keep a custom provider's recovery mode.",
+                           code="invalid_recovery")
+    return mode, lookup if lookup is not None else getattr(provider, "lookup", None)
 
 
 class ReplayProvider:
@@ -454,7 +402,22 @@ def _openai_reasoning_envelope(reasoning: str | None) -> dict[str, str] | None:
     return {"reasoning_content": reasoning} if reasoning else None
 
 
-class OpenAIProvider:
+class _HttpProvider:
+    _retry: ProviderRetry | Literal[False] | None
+
+    async def _attempt(self, request: dict[str, Any], on_delta: DeltaCallback | None) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def complete_once(self, request: dict[str, Any], on_delta: DeltaCallback | None = None) -> dict[str, Any]:
+        """Reconciliation permits a single transport submission."""
+        return await self._attempt(request, on_delta)
+
+    async def complete(self, request: dict[str, Any], on_delta: DeltaCallback | None = None) -> dict[str, Any]:
+        """Retry transient failures with backoff until the first streamed delta."""
+        return await with_provider_retry(self._retry, on_delta, lambda d: self._attempt(request, d))
+
+
+class OpenAIProvider(_HttpProvider):
     """OpenAI Chat Completions, or any endpoint that speaks it (DeepSeek, Kimi, Qwen, GLM, Ollama, ...).
 
     ``max_tokens_param`` names the field that carries ``max_tokens``. Default:
@@ -481,11 +444,6 @@ class OpenAIProvider:
         self._extra_body = dict(extra_body or {})
         self._headers = dict(headers or {})
         self._retry = retry
-
-    async def complete(self, request: dict[str, Any], on_delta: DeltaCallback | None = None) -> dict[str, Any]:
-        """One model call. Rate limits, server errors and network failures are retried with
-        backoff (``retry``; ``False`` turns it off) as long as nothing has streamed."""
-        return await with_provider_retry(self._retry, on_delta, lambda d: self._attempt(request, d))
 
     async def _attempt(self, request: dict[str, Any], on_delta: DeltaCallback | None) -> dict[str, Any]:
         body: dict[str, Any] = {"model": self._model, "messages": _openai_messages(request)}
@@ -657,7 +615,7 @@ def _anthropic_turn(blocks: list[dict[str, Any]], usage: dict[str, Any] | None) 
     )
 
 
-class AnthropicProvider:
+class AnthropicProvider(_HttpProvider):
     """Anthropic Messages.
 
     ``prompt_cache`` (default ``True``) sets cache breakpoints after the stable system prompt,
@@ -685,10 +643,6 @@ class AnthropicProvider:
         self._extra_body = dict(extra_body or {})
         self._headers = dict(headers or {})
         self._retry = retry
-
-    async def complete(self, request: dict[str, Any], on_delta: DeltaCallback | None = None) -> dict[str, Any]:
-        """One model call, retried like ``OpenAIProvider.complete``."""
-        return await with_provider_retry(self._retry, on_delta, lambda d: self._attempt(request, d))
 
     async def _attempt(self, request: dict[str, Any], on_delta: DeltaCallback | None) -> dict[str, Any]:
         cache = {"cache_control": {"type": "ephemeral"}} if self._prompt_cache else {}
@@ -929,7 +883,7 @@ def _responses_turn(data: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-class OpenAIResponsesProvider:
+class OpenAIResponsesProvider(_HttpProvider):
     """OpenAI Responses API. Requests are stateless (``store: false``).
 
     With ``reasoning`` (for example ``{"effort": "medium", "summary": "auto"}``), the model's
@@ -957,10 +911,6 @@ class OpenAIResponsesProvider:
         self._extra_body = dict(extra_body or {})
         self._headers = dict(headers or {})
         self._retry = retry
-
-    async def complete(self, request: dict[str, Any], on_delta: DeltaCallback | None = None) -> dict[str, Any]:
-        """One model call, retried like ``OpenAIProvider.complete``."""
-        return await with_provider_retry(self._retry, on_delta, lambda d: self._attempt(request, d))
 
     async def _attempt(self, request: dict[str, Any], on_delta: DeltaCallback | None) -> dict[str, Any]:
         body: dict[str, Any] = {"model": self._model, "input": _responses_input(request), "store": False}
@@ -1158,7 +1108,7 @@ def _gemini_turn(parts: list[dict[str, Any]], data: dict[str, Any], turn: int) -
     )
 
 
-class GeminiProvider:
+class GeminiProvider(_HttpProvider):
     """Google Gemini (Generative Language API).
 
     The model's parts, thought signatures included, are sent back verbatim on later turns, as
@@ -1186,10 +1136,6 @@ class GeminiProvider:
         self._extra_body = dict(extra_body or {})
         self._headers = dict(headers or {})
         self._retry = retry
-
-    async def complete(self, request: dict[str, Any], on_delta: DeltaCallback | None = None) -> dict[str, Any]:
-        """One model call, retried like ``OpenAIProvider.complete``."""
-        return await with_provider_retry(self._retry, on_delta, lambda d: self._attempt(request, d))
 
     async def _attempt(self, request: dict[str, Any], on_delta: DeltaCallback | None) -> dict[str, Any]:
         generation: dict[str, Any] = {}

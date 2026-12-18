@@ -11,6 +11,23 @@
      └── 终止：账本先提交，再关闭挂起的 Run，列出结果不明的副作用
 ```
 
+## 绑定委托上下文
+
+同一个宿主多次操作一份委托时，可以用 `openMandate` 绑定存储、租户和负责人。句柄不缓存授权或账本状态。执行方仍然要提供自己的 `workerKey`，审批回调必须由宿主核实答复人的身份。
+
+```ts
+const mandate = Mandate.openMandate({ store: goals, agentStore: agents, ref, ownerKey })
+const result = await mandate.dispatch({
+  workerKey, agent, verify, goal: "核对安装页", criterion: "reported",
+  async review({ requests, interrupts }) {
+    const { responder, perCall } = await askOwner(requests, interrupts)
+    return { responder, perCall }
+  },
+})
+```
+
+没有传 `review` 时，派发会在挂起处返回。可在另一个进程重新打开句柄，调用 `pending()` 读取审批请求，再调用 `decide({ workerKey, agent, verify, suspensionId, responder, perCall })`。省略 `approved` 时，`perCall` 必须覆盖本轮全部请求。缺少答复会保留原挂起，等待主持人补齐。审批期间若有撤权、停止或换轮，恢复时会重新检查。
+
 ## 一次完整的委托
 
 ```ts
@@ -18,9 +35,8 @@ import { approvalResolution, SqliteAgentStore } from "@deepstrike/sdk";
 import { goalKey, SqliteGoalStore } from "@deepstrike/sdk/goals/store";
 import * as Mandate from "@deepstrike/sdk/mandate";
 
-const goals = new SqliteGoalStore("goals.sqlite");
+const goals = await SqliteGoalStore.open("goals.sqlite");
 const agents = SqliteAgentStore.open("agents.sqlite");
-await goals.migrate();
 
 // 1. 起草并确认。界面展示条款和摘要，负责人提交他看到的摘要。
 const { terms, digest } = Mandate.draft({

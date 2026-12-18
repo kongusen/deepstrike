@@ -5,6 +5,17 @@
 // this store takes row locks (FOR UPDATE, SKIP LOCKED) or an advisory lock instead.
 import { createHash, randomUUID } from "node:crypto";
 import {
+  type AgentStore,
+  type ArchiveListOptions,
+  type MemoryIndexEntry,
+  type OutboxMessageRecord,
+  type OutboxPolicy,
+  type SkillMetadata,
+  type SuspensionKind,
+  type WakeupBatch,
+} from "@deepstrike/sdk";
+import {
+  archivePage,
   hostPlanInbox,
   hostCronNextFireAfter,
   hostDecideOutbox,
@@ -14,7 +25,6 @@ import {
   hostResolveInboxTriggerTrust,
   hostScanMemoryDir,
   hostScanSkillsDir,
-  type AgentStore,
   type BeginToolEffectOutcome,
   type ChildRunAuthority,
   type ChildRunAuthorityCmd,
@@ -28,18 +38,12 @@ import {
   type InboxEventRecord,
   type LeaseToken,
   type ListToolEffectsCmd,
-  type MemoryIndexEntry,
   type MemorySlot,
-  type OutboxMessageRecord,
-  type OutboxPolicy,
   type OutboxPriority,
   type RunCheckpoint,
   type SaveRunCheckpointCmd,
-  type SkillMetadata,
-  type SuspensionKind,
   type ToolEffectRecord,
-  type WakeupBatch,
-} from "@deepstrike/sdk";
+} from "@deepstrike/sdk/advanced";
 import { PassthroughCodec, type StorageCodec } from "./codec.js";
 import { getPgInitSql } from "./migrations.js";
 import { appendEvent, readTrace } from "./decision_archive.js";
@@ -1837,6 +1841,16 @@ export class PostgresAgentStore implements AgentStore {
   async appendDecision(event: DecisionEvent): Promise<void> {
     const frozen: DecisionEvent = JSON.parse(JSON.stringify(event));
     await this.withTx(client => appendEvent(client, this.codec, frozen));
+  }
+
+  async listArchives(tenantId: string, agentId: string, opts?: ArchiveListOptions): Promise<string[]> {
+    const { limit, afterRunId } = archivePage(opts);
+    const { rows } = await this.pool.query<{ run_id: string }>(
+      `SELECT run_id FROM decision_heads WHERE tenant_id = $1 AND agent_id = $2
+       AND run_id COLLATE "C" > $3 ORDER BY run_id COLLATE "C" LIMIT $4`,
+      [tenantId, agentId, afterRunId ?? "", limit],
+    );
+    return rows.map(row => row.run_id);
   }
 
   async loadDecisionTrace(tenantId: string, agentId: string, runId: string): Promise<DecisionTrace | null> {

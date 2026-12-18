@@ -30,7 +30,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { defineAgent, ReplayProvider, SqliteAgentStore, SubagentCoordinator, tool } from "../dist/index.js";
+import { defineAgent, ReplayProvider, SqliteAgentStore, tool } from "../dist/index.js";
+import { SubagentCoordinator } from "../dist/advanced.js";
 
 const fixture = JSON.parse(readFileSync(new URL("../../../fixtures/subagent_scenarios.json", import.meta.url), "utf8"));
 const GROUP_FIELDS = ["runs_started", "runs_active", "tokens_used", "cost_used_usd"];

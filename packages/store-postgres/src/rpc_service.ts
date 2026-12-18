@@ -3,9 +3,13 @@ import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type {
   AgentStore,
+  ArchiveListOptions,
+  BlobStore,
+  OutboxMessageRecord,
+} from "@deepstrike/sdk";
+import type {
   DecisionEvent,
   DecisionTrace,
-  BlobStore,
   ChildRunAuthority,
   ChildRunAuthorityCmd,
   GroupSlotOutcome,
@@ -14,13 +18,12 @@ import type {
   ClaimOutboxCmd,
   ListToolEffectsCmd,
   MemorySlot,
-  OutboxMessageRecord,
   RunCheckpoint,
   SaveRunCheckpointCmd,
   ToolEffectRecord,
   SubagentPlans,
-} from "@deepstrike/sdk";
-import { hostPlanSubagent } from "@deepstrike/sdk";
+} from "@deepstrike/sdk/advanced";
+import { archivePage, hostPlanSubagent } from "@deepstrike/sdk/advanced";
 import { invokeStore, type AtomicRpcStore, type RpcReceipt } from "./rpc_dispatch.js";
 import { S3BlobStore } from "./s3_blob_store.js";
 
@@ -526,6 +529,9 @@ export class RemoteRpcAgentStore implements AgentStore {
   saveRunCheckpoint(cmd: SaveRunCheckpointCmd) { return this.rpc<void>("saveRunCheckpoint", cmd as unknown as Record<string, unknown>); }
   loadRunCheckpoint(tenantId: string, runId: string) { return this.rpc<RunCheckpoint | null>("loadRunCheckpoint", { tenantId, runId }); }
   appendDecision(event: DecisionEvent) { return this.rpc<void>("appendDecision", structuredClone({ ...event })); }
+  listArchives(tenantId: string, agentId: string, opts?: ArchiveListOptions) {
+    return this.rpc<string[]>("listArchives", { tenantId, agentId, ...archivePage(opts) });
+  }
   loadDecisionTrace(tenantId: string, agentId: string, runId: string) {
     return this.rpc<DecisionTrace | null>("loadDecisionTrace", { tenantId, agentId, runId });
   }

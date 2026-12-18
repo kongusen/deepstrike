@@ -9,9 +9,17 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypeVar
 
 from .attachments import child_runs_pending
-from .driver import ChildExecutionAction, DecisionArchiveError, DriveRunContext, check_archive, drive_run
+from .driver import (
+    ChildExecutionAction,
+    DecisionArchiveError,
+    DriveRunContext,
+    archive_store,
+    check_archive,
+    drive_run,
+)
 from .native import AgentStore, BlobStore, host_plan_subagent, now_ms
 from .tools import ToolDef, ToolRegistry, tool
+from .types import RunEvent, ToolContext
 
 if TYPE_CHECKING:
     from .facade import AgentSpec
@@ -216,9 +224,9 @@ class SubagentCoordinator:
         depth: int = 0,
         tainted: bool = False,
         store: AgentStore | None = None,
-        decision_store: AgentStore | None = None,
+        archive: bool = False,
         blob_store: BlobStore | None = None,
-        on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_event: Callable[[RunEvent], None] | None = None,
         parent_cancel_event: asyncio.Event | None = None,
         parent_lease: dict[str, Any] | None = None,
         ensure_active: Callable[[], None] | None = None,
@@ -235,7 +243,7 @@ class SubagentCoordinator:
         self.depth = depth
         self.tainted = bool(tainted)
         self._store = store
-        self._decision_store = decision_store
+        self._decision_store = archive_store(archive, store, parent_agent_id)
         self._archive_failure: DecisionArchiveError | None = None
         self._blob_store = blob_store
         self._on_event = on_event
@@ -474,11 +482,11 @@ class SubagentCoordinator:
                 seen.add(rid)
                 spec = self._check_contract(agents.get(row["agent_id"]), row["request"], rid)
                 if suspension := row.get("suspension"):
-                    check_archive(spec.model, suspension["snapshot"])
-                elif getattr(spec.model, "decision_store", None) is None:
+                    check_archive(archive_store(spec.archive, self._store, spec.id), suspension["snapshot"])
+                elif not spec.archive:
                     checkpoint = await self._store.load_run_checkpoint(self.tenant_id, rid)
                     if checkpoint:
-                        check_archive(spec.model, checkpoint["snapshot"])
+                        check_archive(None, checkpoint["snapshot"])
                 pending.append((rid, {a.id: a for a in spec.subagents}))
         return direct
 
@@ -1114,7 +1122,7 @@ class SubagentCoordinator:
                 child_tools = list(spec.tools)
                 nested_specs = spec.subagents if context["can_spawn"] else []
                 saved = (checkpoint or resume or parked or {}).get("snapshot")
-                check_archive(spec.model, saved)
+                check_archive(archive_store(spec.archive, self._store, spec.id), saved)
                 # A changed registry must not hide the original parent's live delegations.
                 if nested_specs or has_saved_delegation(saved):
                     nested = SubagentCoordinator(
@@ -1126,7 +1134,7 @@ class SubagentCoordinator:
                         depth=child_depth,
                         tainted=child_tainted,
                         store=self._store,
-                        decision_store=getattr(spec.model, "decision_store", None),
+                        archive=spec.archive,
                         blob_store=self._blob_store,
                         on_event=self._on_event,
                         parent_cancel_event=record.cancel_event,
@@ -1154,8 +1162,8 @@ class SubagentCoordinator:
                 }
                 last_child_turns = list(start_history)
 
-                def _forwarded_on_event(ev: dict[str, Any]) -> None:
-                    out_ev = {**ev, "lineage": lineage} if "lineage" not in ev else ev
+                def _forwarded_on_event(ev: RunEvent) -> None:
+                    out_ev: RunEvent = {**ev, "lineage": lineage} if "lineage" not in ev else ev
                     if spec.on_event is not None:
                         spec.on_event(out_ev)
                     if self._on_event is not None and self._on_event is not spec.on_event:
@@ -1205,6 +1213,8 @@ class SubagentCoordinator:
                     agent_id=spec.id,
                     run_id=child_run_id,
                     provider=spec.model,
+                    recovery=spec.recovery,
+                    archive=spec.archive,
                     tools=registry,
                     store=self._store,
                     blob_store=self._blob_store,
@@ -1782,7 +1792,7 @@ def create_subagent_tools(coordinator: SubagentCoordinator, *, defer_waits: bool
     """Builds the 4 Claude-Code-style sub-agent coordination tools backed by ``SubagentCoordinator``."""
     catalog = "\n".join(f"- {a['id']}: {a['description']}" for a in coordinator.list_available_agents())
 
-    def _taint_reader(ctx: dict[str, Any], run_ids: list[Any]) -> None:
+    def _taint_reader(ctx: ToolContext, run_ids: list[Any]) -> None:
         # A tainted child's output taints the run that reads it (no laundering via delegation).
         if coordinator.children_tainted(r for r in run_ids if r):
             mark = ctx.get("mark_tainted")
@@ -1808,7 +1818,7 @@ def create_subagent_tools(coordinator: SubagentCoordinator, *, defer_waits: bool
         },
         side_effect="read_only",
     )
-    async def spawn_agent(args: dict[str, Any], ctx: dict[str, Any]) -> str | dict[str, Any]:
+    async def spawn_agent(args: dict[str, Any], ctx: ToolContext) -> str | dict[str, Any]:
         if ctx.get("tainted"):
             coordinator.mark_tainted()
         if defer_waits and (pending := coordinator.pending_wait("spawn_agent", args, ctx["call_id"])):
@@ -1838,7 +1848,7 @@ def create_subagent_tools(coordinator: SubagentCoordinator, *, defer_waits: bool
         },
         side_effect="read_only",
     )
-    async def send_to_agent(args: dict[str, Any], ctx: dict[str, Any]) -> str | dict[str, Any]:
+    async def send_to_agent(args: dict[str, Any], ctx: ToolContext) -> str | dict[str, Any]:
         if ctx.get("tainted"):
             coordinator.mark_tainted()
         if defer_waits and (pending := coordinator.pending_wait("send_to_agent", args, ctx["call_id"])):
@@ -1865,7 +1875,7 @@ def create_subagent_tools(coordinator: SubagentCoordinator, *, defer_waits: bool
         },
         side_effect="read_only",
     )
-    async def wait_agents(args: dict[str, Any], ctx: dict[str, Any]) -> str | dict[str, Any]:
+    async def wait_agents(args: dict[str, Any], ctx: ToolContext) -> str | dict[str, Any]:
         if defer_waits and (pending := coordinator.pending_wait("wait_agents", args, ctx["call_id"])):
             return pending
         ids = [str(x) for x in (args.get("run_ids") or [])]

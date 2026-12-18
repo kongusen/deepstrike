@@ -1,4 +1,5 @@
 /** Transactional, tenant-scoped persistence for trusted Goals hosts. */
+import { DeepStrikeError } from "./error.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
@@ -207,7 +208,7 @@ function fence(h: Head, key: string, lease: GoalLease, now: number, parked = fal
   if (grant.host !== lease.host || !grant.criteria.includes(lease.criterion) ||
       !h.lease || !isDeepStrictEqual(h.lease, lease) ||
       now >= (parked ? h.contract.limits?.deadline ?? Infinity : h.lease.expiresAt))
-    throw new Error("stale_lease");
+    throw new DeepStrikeError("stale_lease");
   if (!h.lease.parked !== !parked) throw new Error(parked ? "not_parked" : "lease_parked");
   return grant;
 }
@@ -1014,6 +1015,16 @@ async function history(db: GoalConnection, ref: GoalRef, h: Head, entries?: Entr
 const queues = new Map<string, Promise<void>>();
 export class SqliteGoalStore extends GoalStore {
   private readonly handle: DatabaseSync;
+  static async open(path: string, options: GoalStoreOptions = {}): Promise<SqliteGoalStore> {
+    const store = new SqliteGoalStore(path, options);
+    try {
+      await store.migrate();
+      return store;
+    } catch (error) {
+      store.close();
+      throw error;
+    }
+  }
   constructor(path: string, options: GoalStoreOptions = {}) {
     const sqlite = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
     const handle = new sqlite.DatabaseSync(path);
@@ -1054,5 +1065,6 @@ export class SqliteGoalStore extends GoalStore {
     }, options.blobs);
     this.handle = handle;
   }
+  [Symbol.dispose]() { this.close(); }
   close() { this.handle.close(); }
 }

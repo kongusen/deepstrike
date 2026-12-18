@@ -1,4 +1,5 @@
-import { providerModelId } from "./providers.js";
+import { providerModelId, resolveRecovery } from "./providers.js";
+import { archiveStore, DecisionArchiveError } from "./archive.js";
 import { createHash } from "node:crypto";
 import {
   hydrateRequestAttachments,
@@ -19,6 +20,7 @@ import type {
   KernelEffect,
   LeaseToken,
   LLMProvider,
+  RecoveryPolicy,
   MemoryProposalHandler,
   MemorySlot,
   ModelAttempt,
@@ -31,24 +33,23 @@ import type {
   RunConfig,
   RunLineage,
   RunOutcome,
+  RunSnapshot,
   StepOutput,
   SuspensionSpec,
   ToolDef,
   ToolResultEnvelope,
 } from "./types.js";
 
-/** A failed archive write must also interrupt any parent awaiting this run. */
-export class DecisionArchiveError extends Error {
-  constructor(cause: unknown) {
-    super(cause instanceof Error ? cause.message : String(cause), { cause });
-  }
-}
+export { DecisionArchiveError } from "./archive.js";
 
 export interface DriveRunContext {
   tenantId: string;
   agentId: string;
   runId: string;
   provider: LLMProvider;
+  recovery?: RecoveryPolicy;
+  /** Keep this run's decision history in `store`; see `AgentSpec.archive`. */
+  archive?: boolean;
   tools: ToolRegistry;
   store?: AgentStore;
   blobStore?: BlobStore;
@@ -275,9 +276,9 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
   let step: StepOutput;
   let replay: ModelDecision["receipt"] | undefined;
   let pending: ModelAttempt | undefined;
+  const { mode, lookup } = resolveRecovery(ctx.provider, ctx.recovery);
   const durable = Boolean(ctx.store && (ctx.lease || ctx.childOwnerId));
-  const archive = ctx.provider.decisionStore;
-  if (archive && !archive.appendDecision) throw new Error("decision_store_required");
+  const archive = ctx.archive ? archiveStore(ctx.store, ctx.agentId) : undefined;
   const append = async (kind: string, data: unknown) => {
     ctx.signal?.throwIfAborted();
     try {
@@ -296,9 +297,12 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
   let previous = startOrResume.mode === "start" ? undefined
     : (startOrResume.snapshot as {config: RunConfig}).config.host_metadata?.model_cursor as string | undefined;
   const takeSnapshot = () => {
-    const snapshot = kernel.snapshot() as { config: RunConfig; budget_used: Record<string, unknown> };
+    const snapshot = kernel.snapshot() as RunSnapshot;
     ctx.coordinator?.saveNoticeCursor(snapshot);
     ctx.onInterruptedUsage?.(snapshot.budget_used);
+    if (ctx.triggerTrust === "untrusted_external") {
+      snapshot.config.host_metadata = { ...snapshot.config.host_metadata, trigger_trust: ctx.triggerTrust };
+    }
     if (previous) snapshot.config.host_metadata = { ...snapshot.config.host_metadata, model_cursor: previous };
     if (archive) snapshot.config.host_metadata = { ...snapshot.config.host_metadata, decision_archive: true };
     return snapshot;
@@ -444,13 +448,10 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
         reason: term.reason,
         tsMs: nowFn(),
       });
-      return {
-        status,
-        runId: ctx.runId,
-        output: term.output,
-        reason: term.reason,
-        usage: term.usage,
-      };
+      const result = { runId: ctx.runId, output: term.output, reason: term.reason, usage: term.usage };
+      return status === "completed"
+        ? { ...result, status, messages: kernel.conversationMessages(), tainted: isTainted(ctx) }
+        : { ...result, status };
     }
 
     if (step.phase === "suspended") {
@@ -534,8 +535,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     const call = blocking.length === 1 && blocking[0].effect.type === "call_provider" ? blocking[0] : undefined;
     if ((replay || pending) && !call) throw new Error("model_decision_mismatch");
     // Keep the request before hydration and before any provider or user callback can mutate it.
-    const mode = ctx.provider.recoveryMode ?? "resend";
-    const capture = call && (durable || archive || replay || pending || mode !== "resend" || ctx.provider.recordModelDecision)
+    const capture = call && (durable || archive || replay || pending || mode !== "resend")
       ? structuredClone(call.effect as PreparedRequest & { type?: string }) : undefined;
     if (capture) delete capture.type;
     let attempt: ModelAttempt | undefined;
@@ -560,7 +560,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     const work = call && capture && replay
       ? replayProvider(ctx, call.effect_id, capture, replay, providerStop.signal, previous)
       : attempt && capture
-        ? dispatchAttempt(ctx, capture, attempt, providerStop.signal, nowFn, takeSnapshot, async sent => {
+        ? dispatchAttempt(ctx, capture, attempt, lookup, providerStop.signal, nowFn, takeSnapshot, async sent => {
             if (durable) await saveCheckpoint(undefined, sent);
             attempt = sent;
           })
@@ -596,8 +596,6 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
         if (durable && !replay) await saveCheckpoint(receipt);
         ctx.signal?.throwIfAborted();
         if (archive) await append("model", structuredClone({ request: capture, receipt }));
-        ctx.signal?.throwIfAborted();
-        if (ctx.provider.recordModelDecision) await ctx.provider.recordModelDecision(structuredClone({ request: capture, receipt }));
         ctx.signal?.throwIfAborted();
         previous = receipt.digest;
         // Apply exactly the committed response even if a callback retained a mutable reference.
@@ -722,7 +720,7 @@ async function replayProvider(ctx: DriveRunContext, effect_id: string, request: 
 }
 
 async function dispatchAttempt(
-  ctx: DriveRunContext, request: PreparedRequest, attempt: ModelAttempt, signal: AbortSignal, now: () => number,
+  ctx: DriveRunContext, request: PreparedRequest, attempt: ModelAttempt, lookup: LLMProvider["lookup"], signal: AbortSignal, now: () => number,
   snapshot: () => { config: RunConfig; budget_used: Record<string, unknown> },
   markSent: (sent: ModelAttempt) => Promise<void>,
 ): Promise<unknown[]> {
@@ -732,7 +730,7 @@ async function dispatchAttempt(
   let plan = hostPlanSubagent(input);
   if (plan.action === "lookup") {
     await checkChildExecution(ctx, signal);
-    const recovery = await ctx.provider.lookup?.(structuredClone(attempt), { signal });
+    const recovery = await lookup?.(structuredClone(attempt), { signal });
     await checkChildExecution(ctx, signal);
     plan = hostPlanSubagent({ ...input, recovery: recovery ?? { outcome: "pending" } });
   }
