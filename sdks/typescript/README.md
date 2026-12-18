@@ -126,7 +126,11 @@ contain sensitive prompts and tool results. Discover background run IDs with
 `await mounted.listArchives({ limit: 20 })`. Results include unfinished runs in ascending run ID
 order. On a full page, pass the last ID as `afterRunId` to continue.
 
-Import worker loops, driver functions, custom store plans and provider recovery from
+Use `defineAgent({ model, recovery: "reconcile" })` to keep a lost response pending.
+Set `recovery: { mode: "reconcile", lookup }` for a read-only receipt lookup. Without
+an explicit policy, the SDK uses the provider's mode, normally `resend`.
+
+Import worker loops, driver functions and custom store plans from
 `@deepstrike/sdk/advanced`, for example `import { AlwaysOnWorker } from "@deepstrike/sdk/advanced"`.
 The optional goals, decisions and mandate entry points keep their existing paths.
 

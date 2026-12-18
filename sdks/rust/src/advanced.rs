@@ -9,7 +9,7 @@ pub use crate::facade::{
     reconcile_tool_effect, resolve_tool_effect,
 };
 pub use crate::provider::{
-    GEMINI_CALL_PREFIX, RecoveryProvider, normalize_provider_turn, normalize_provider_turn_json,
+    GEMINI_CALL_PREFIX, normalize_provider_turn, normalize_provider_turn_json,
     openai_max_tokens_param,
 };
 pub use crate::security::build_isolated_env;

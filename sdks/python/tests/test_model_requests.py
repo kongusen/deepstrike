@@ -20,7 +20,6 @@ from deepstrike import (
 )
 from deepstrike.advanced import (
     AlwaysOnWorker,
-    RecoveryProvider,
     host_plan_subagent,
 )
 
@@ -107,9 +106,9 @@ async def push(store):
     })
 
 
-def worker(store, provider, tick, events=None, archive=False):
+def worker(store, provider, tick, events=None, archive=False, recovery=None):
     return AlwaysOnWorker(
-        agent_id="review", store=store, provider=provider, archive=archive,
+        agent_id="review", store=store, provider=provider, archive=archive, recovery=recovery,
         now_fn=lambda: 1000 + tick * 300000, on_event=events.append if events is not None else None,
     )
 
@@ -214,11 +213,10 @@ async def test_unsent_request_is_safe_to_send_and_response_replaces_attempt(monk
     monkeypatch.setattr(store, "save_run_checkpoint", interrupt)
     plain = ReplayProvider([RESPONSE])
     plain.model_id = REQUESTS["model_id"]
-    provider = RecoveryProvider(plain)
     with pytest.raises(RuntimeError, match="crash before dispatch"):
-        await worker(store, provider, 0).tick_once()
+        await worker(store, plain, 0, recovery="reconcile").tick_once()
     assert not plain.recorded_requests
-    assert (await worker(store, provider, 1).tick_once())["outcome"]["output"] == "done"
+    assert (await worker(store, plain, 1, recovery="reconcile").tick_once())["outcome"]["output"] == "done"
     assert states == ["sent", "sent", "response"] and len(plain.recorded_requests) == 1
 
 
@@ -228,8 +226,11 @@ async def test_plain_transport_cannot_claim_idempotency_or_lookup():
         await push(store)
         plain = ReplayProvider([RESPONSE])
         plain.model_id = REQUESTS["model_id"]
+        with pytest.raises(RuntimeError, match="Choose resend or reconcile"):
+            await worker(store, plain, 0, recovery=mode).tick_once()
+        plain.recovery_mode = mode
         with pytest.raises(RuntimeError, match="model_keyed_dispatch_required"):
-            await worker(store, RecoveryProvider(plain, mode), 0).tick_once()
+            await worker(store, plain, 0).tick_once()
         assert not plain.recorded_requests
 
 
@@ -250,11 +251,10 @@ async def test_resend_charges_estimated_prompt_once_even_if_the_archive_loses_it
 
     store.append_decision = lost_ack
     transport = ReplayProvider([interrupt, RESPONSE])
-    model = RecoveryProvider(transport, mode="resend")
     for tick, why in enumerate(["transport crash", "archive crash"]):
         with pytest.raises(RuntimeError, match=why):
-            await worker(store, model, tick, events, archive=True).tick_once()
-    result = (await worker(store, model, 2, events, archive=True).tick_once())["outcome"]
+            await worker(store, transport, tick, events, archive=True, recovery="resend").tick_once()
+    result = (await worker(store, transport, 2, events, archive=True, recovery="resend").tick_once())["outcome"]
     estimate = transport.recorded_requests[0]["estimated_tokens"]
     assert result["usage"]["total_tokens"] == 7 + estimate
     trace = await archived_models(store, result["run_id"])
@@ -276,15 +276,14 @@ async def test_builtin_reconcile_disables_internal_http_retries_without_mutating
     monkeypatch.setattr(adapter, "_attempt", failed)
     policy = ProviderRetry(max_retries=2, base_delay=0)
     transport = adapter(api_key="unused", model=REQUESTS["model_id"], retry=policy)
-    model = RecoveryProvider(transport)
     with pytest.raises(ProviderError, match="lost"):
-        await worker(store, model, 0).tick_once()
+        await worker(store, transport, 0, recovery="reconcile").tick_once()
     with pytest.raises(RuntimeError, match="model_request_pending"):
-        await worker(store, model, 1).tick_once()
+        await worker(store, transport, 1, recovery="reconcile").tick_once()
     assert len(calls) == 1 and transport._retry is policy
 
     async def confirmed(attempt):
         return evidence("completed", attempt["idempotency_key"])
 
-    resolved = await worker(store, RecoveryProvider(transport, lookup=confirmed), 2).tick_once()
+    resolved = await worker(store, transport, 2, recovery={"mode": "reconcile", "lookup": confirmed}).tick_once()
     assert resolved["outcome"]["output"] == "done" and len(calls) == 1

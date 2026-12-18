@@ -18,7 +18,7 @@ from .attachments import (
     offload_config_attachments,
 )
 from .native import AgentStore, BlobStore, RunKernelHandle, host_plan_memory, host_plan_subagent, now_ms
-from .providers import LLMProvider, accepts_on_delta, provider_model_id
+from .providers import LLMProvider, ModelLookup, RecoveryPolicy, accepts_on_delta, provider_model_id, resolve_recovery
 from .types import RunEvent, RunOutcome
 from .tools import ToolDef, ToolRegistry, format_tool_error, format_tool_output_with_blob
 
@@ -58,6 +58,7 @@ class DriveRunContext:
     store: AgentStore | None = None
     #: Keep this run's decision history in ``store``; see ``AgentSpec.archive``.
     archive: bool = False
+    recovery: RecoveryPolicy | None = None
     blob_store: BlobStore | None = None
     risk_classifier: Callable[[dict[str, Any]], Any] | None = None
     risk_classifier_timeout_s: float = 5.0
@@ -229,6 +230,7 @@ async def drive_run(
         if ctx.ensure_active is not None:
             ctx.ensure_active()
 
+    mode, lookup = resolve_recovery(ctx.provider, ctx.recovery)
     durable = ctx.store is not None and (ctx.owner_id is not None or ctx.lease is not None)
     taint_sync = _KernelTaintSync(ctx)
     if config is not None:
@@ -449,7 +451,6 @@ async def drive_run(
                          "effect_id": call["effect_id"]}
                 if durable or replay is not None or archive is not None:
                     capture = copy.deepcopy(request)
-                mode = getattr(ctx.provider, "recovery_mode", "resend")
                 prepared = None
                 if replay is None and (durable or mode != "resend" or pending is not None):
                     prepared = host_plan_subagent({
@@ -462,7 +463,7 @@ async def drive_run(
                         claim_approval = False
                         await _save_checkpoint(ctx, kernel, previous, attempt=prepared)
                     pending = None
-                work = _dispatch_provider(ctx, kernel, scope, request, previous, replay, prepared, durable)
+                work = _dispatch_provider(ctx, kernel, scope, request, previous, replay, prepared, durable, lookup)
             else:
                 if (claim_approval or _needs_checkpoint(ctx, blocking)) and ctx.store is not None:
                     claim_approval = False
@@ -565,6 +566,7 @@ async def _save_checkpoint(
 async def _dispatch_provider(
     ctx: DriveRunContext, kernel: RunKernelHandle, scope: dict[str, str], request: dict[str, Any],
     previous: str | None, receipt: dict[str, Any] | None, attempt: dict[str, Any] | None, durable: bool,
+    lookup: ModelLookup | None,
 ) -> list[dict[str, Any]]:
     """Ask the runtime whether to send, look up a previous send or use its response."""
     effect_id = scope["effect_id"]
@@ -587,7 +589,6 @@ async def _dispatch_provider(
                 await ctx.check_child_authority()
             if ctx.ensure_active is not None:
                 ctx.ensure_active()
-            lookup = getattr(ctx.provider, "lookup", None)
             evidence = await lookup(copy.deepcopy(attempt)) if lookup else {"outcome": "pending"}
             if ctx.ensure_active is not None:
                 ctx.ensure_active()
@@ -619,7 +620,9 @@ async def _dispatch_provider(
         if keyed is not None:
             complete = keyed
             args.append(copy.deepcopy(sent))
-        elif sent["mode"] != "reconcile":
+        elif sent["mode"] == "reconcile":
+            complete = getattr(ctx.provider, "complete_once", complete)
+        else:
             raise RuntimeError("model_keyed_dispatch_required")
 
     frame = {"run_id": ctx.run_id, "turn": request["turn"], "effect_id": effect_id}

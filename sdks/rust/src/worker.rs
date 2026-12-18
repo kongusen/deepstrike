@@ -124,6 +124,8 @@ pub struct AlwaysOnWorkerOptions {
     pub provider: Arc<dyn LlmProvider>,
     /// Keep every run's decision history in `store`; see [`crate::AgentSpec::archive`].
     pub archive: bool,
+    /// Defaults to the provider policy.
+    pub recovery: Option<crate::RecoveryPolicy>,
     pub system_prompt: String,
     pub directives: Vec<String>,
     pub tools: Vec<ToolDef>,
@@ -185,6 +187,7 @@ impl AlwaysOnWorkerOptions {
             blob_store: None,
             provider,
             archive: false,
+            recovery: None,
             system_prompt: "You are an always-on assistant.".into(),
             directives: Vec::new(),
             tools: Vec::new(),
@@ -290,6 +293,7 @@ impl AlwaysOnWorker {
     }
 
     pub async fn tick_once(&self, now_override: Option<u64>) -> Result<TickReport, SdkError> {
+        crate::RecoveryPolicy::resolve(self.opts.recovery.as_ref(), self.opts.provider.as_ref())?;
         let clock: NowFn = match now_override {
             Some(fixed) => Arc::new(move || fixed),
             None => self.opts.now_fn.clone(),
@@ -956,6 +960,7 @@ impl AlwaysOnWorker {
             run_id: plan_run_id,
             provider: self.opts.provider.clone(),
             archive: self.opts.archive,
+            recovery: self.opts.recovery.clone(),
             tools: registry,
             store: Some(store.clone()),
             blob_store: self.opts.blob_store.clone(),
@@ -1036,6 +1041,7 @@ impl DurableFlowContext {
         step_agent_id: &str,
         provider: Arc<dyn LlmProvider>,
         archive: bool,
+        recovery: Option<crate::RecoveryPolicy>,
         system_prompt: &str,
         directives: Vec<String>,
         tools: Vec<ToolDef>,
@@ -1141,6 +1147,7 @@ impl DurableFlowContext {
                     run_id: run_id.clone(),
                     provider,
                     archive,
+                    recovery,
                     tools: registry,
                     store: Some(self.store.clone()),
                     blob_store: self.blob_store.clone(),
@@ -1267,6 +1274,7 @@ impl DurableFlowContext {
             &self.agent_id,
             self.provider.clone(),
             false,
+            None,
             "You are a focused task agent.",
             Vec::new(),
             tools,
@@ -1294,6 +1302,7 @@ impl DurableFlowContext {
             &spec.id,
             spec.provider.clone(),
             spec.archive,
+            spec.recovery.clone(),
             &spec.system_prompt,
             spec.directives.clone(),
             spec.tools.clone(),

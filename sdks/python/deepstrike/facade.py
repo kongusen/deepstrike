@@ -28,7 +28,7 @@ from .native import (
     host_plan_subagent,
     now_ms,
 )
-from .providers import LLMProvider
+from .providers import LLMProvider, RecoveryPolicy
 from .subagents import SubagentCoordinator, create_subagent_tools, has_saved_delegation
 from .tools import (
     ToolDef,
@@ -112,6 +112,7 @@ class AgentSpec:
         description: str | None = None,
         model: LLMProvider,
         archive: bool = False,
+        recovery: RecoveryPolicy | None = None,
         system_prompt: str = "You are a helpful assistant.",
         directives: list[str] | None = None,
         tools: list[ToolDef] | None = None,
@@ -144,6 +145,7 @@ class AgentSpec:
         #: and outputs. Read it with ``read_archive``. A sub-agent is archived only if its own
         #: spec says so.
         self.archive = archive
+        self.recovery = recovery
         self.system_prompt = system_prompt
         self.directives = list(directives or [])
         self.tools = list(tools or [])
@@ -215,6 +217,7 @@ def _run_context(
         agent_id=agent.id,
         run_id=run_id,
         provider=agent.model,
+        recovery=agent.recovery,
         archive=agent.archive,
         tools=registry if registry is not None else agent.registry,
         store=store,
@@ -821,6 +824,7 @@ class AgentRuntime:
             store=self.store,
             blob_store=self.blob_store,
             provider=agent.model,
+            recovery=agent.recovery,
             system_prompt=agent.system_prompt,
             directives=agent.directives,
             tools=agent.tools,

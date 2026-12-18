@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  defineAgent,
   OpenAIProvider,
   readArchive,
   SqliteAgentStore,
@@ -9,7 +10,6 @@ import {
 import {
   AlwaysOnWorker,
   hostPlanSubagent,
-  recoveryProvider,
 } from "../dist/advanced.js";
 
 const fixture = name => JSON.parse(readFileSync(new URL("../../../fixtures/" + name + ".json", import.meta.url)));
@@ -53,11 +53,11 @@ async function scenario() {
   const events = [];
   const models = async () => (await readArchive(store, {agentId:"review", runId:`run:inbox:${event_id}`}))
     .events.filter(e => e.kind === "model").map(e => e.data);
-  const tick = provider => {
+  const tick = (provider, recovery) => {
     const ts = now;
     now += 300000;
     return new AlwaysOnWorker({store,agentId:"review",now:()=>ts,onEvent:e=>events.push(e),
-      provider,archive:true}).tickOnce();
+      provider,recovery,archive:true}).tickOnce();
   };
   return {store,tick,events,models};
 }
@@ -150,10 +150,25 @@ test("reconciliation mode blocks HTTP retries, silent downgrades and model chang
   const {tick} = await scenario();
   let calls = 0;
   const http = model => new OpenAIProvider({apiKey:"test",model,fetch:async()=>{calls++; throw new Error("lost");}});
-  const first = recoveryProvider(http("v1"),"reconcile");
-  await assert.rejects(tick(first), /lost/);
-  await assert.rejects(tick(first), /model_request_pending/);
+  const first = http("v1");
+  await assert.rejects(tick(first, "reconcile"), /lost/);
+  await assert.rejects(tick(first, "reconcile"), /model_request_pending/);
   await assert.rejects(tick(http("v1")), /model_attempt_mismatch/);
-  await assert.rejects(tick(recoveryProvider(http("v2"),"reconcile")), /model_attempt_mismatch/);
+  await assert.rejects(tick(http("v2"), "reconcile"), /model_attempt_mismatch/);
+  const result = await tick(first, { mode: "reconcile", lookup: async attempt =>
+    ({ outcome: "completed", idempotency_key: attempt.idempotency_key, response }) });
+  assert.equal(result.outcome.output, "done");
   assert.equal(calls,1);
+});
+
+test("agent recovery applies to bounded runs without mutating a shared model", async () => {
+  const flags = [];
+  const model = { modelId: "plain", async complete(_, opts) { flags.push(opts?.disableRetries); return response; } };
+  await defineAgent({ model, recovery: "reconcile" }).run("Check");
+  await defineAgent({ model }).run("Check");
+  assert.deepEqual(flags, [true, undefined]);
+  await assert.rejects(defineAgent({ model, recovery: "lookup" }).run("No"), { code: "invalid_recovery" });
+  await assert.rejects(defineAgent({ model: { ...model, recoveryMode: "lookup" }, recovery: "resend" }).run("No"),
+    { code: "invalid_recovery" });
+  assert.equal(flags.length, 2);
 });

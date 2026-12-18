@@ -1213,6 +1213,7 @@ class SubagentCoordinator:
                     agent_id=spec.id,
                     run_id=child_run_id,
                     provider=spec.model,
+                    recovery=spec.recovery,
                     archive=spec.archive,
                     tools=registry,
                     store=self._store,

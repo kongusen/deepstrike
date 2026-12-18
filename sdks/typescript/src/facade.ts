@@ -19,6 +19,7 @@ import type {
   GovernancePolicy,
   InitialKnowledgeItem,
   LLMProvider,
+  RecoveryPolicy,
   MemoryIndexEntry,
   MemoryProposalHandler,
   OutboxMessageRecord,
@@ -57,6 +58,8 @@ export interface AgentSpec {
   /** Concise description shown to parent agents when used as a delegated sub-agent or peer. */
   description?: string;
   model: LLMProvider;
+  /** How to handle an interrupted model request. Defaults to the provider policy. */
+  recovery?: RecoveryPolicy;
   /**
    * Keep every run's decision history (model requests and replies, approvals, tool results,
    * children, terminal state) in the run's store. It can hold private prompts and outputs.
@@ -188,6 +191,7 @@ function runContext(
     agentId: id,
     runId,
     provider: spec.model,
+    recovery: spec.recovery,
     archive: spec.archive,
     tools: registry,
     store: opts?.store,
@@ -646,6 +650,7 @@ export class AgentRuntime {
       store: this.store,
       blobStore: this.blobStore,
       provider: spec.model,
+      recovery: spec.recovery,
       archive: spec.archive,
       systemPrompt: spec.systemPrompt,
       directives: spec.directives,

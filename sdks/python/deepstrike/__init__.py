@@ -27,6 +27,7 @@ from .providers import (
     LLMProvider,
     OpenAIProvider,
     OpenAIResponsesProvider,
+    RecoveryPolicy,
     ReplayProvider,
 )
 from .security import (
@@ -64,6 +65,7 @@ __all__ = [
     "ProviderError",
     "ProviderErrorKind",
     "ProviderRetry",
+    "RecoveryPolicy",
     "ReplayProvider",
     "RunAgentOptions",
     "RunArchive",

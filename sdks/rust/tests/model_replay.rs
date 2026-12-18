@@ -764,6 +764,35 @@ async fn cross_sdk_request_recovery() {
 }
 
 #[tokio::test]
+async fn mounted_worker_keeps_the_agent_archive_and_recovery_policy() {
+    let store = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
+    let model = Service::new(RecoveryMode::Resend, false);
+    let spec = AgentSpec::new("review", model.clone())
+        .with_archive()
+        .with_recovery(ds_sdk::RecoveryPolicy::Reconcile);
+    let runtime = ds_sdk::AgentRuntime::new(store);
+    let mounted = runtime.mount(spec);
+    mounted
+        .push_inbox("user", "event", json!({"goal":"Read"}))
+        .unwrap();
+    let Some(RunOutcome::Completed { run_id, .. }) = mounted.tick_once(None).await.unwrap().outcome
+    else {
+        panic!("expected a completed background run");
+    };
+    assert_eq!(model.sends.lock().unwrap()[0].mode, RecoveryMode::Reconcile);
+    assert_eq!(model.recovery_mode(), RecoveryMode::Resend);
+    assert!(mounted.read_archive(&run_id).unwrap().unwrap().complete);
+    let keyed = Service::new(RecoveryMode::Lookup, false);
+    let err = AgentSpec::new("keyed", keyed.clone())
+        .with_recovery(ds_sdk::RecoveryPolicy::Resend)
+        .run("no downgrade")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_recovery");
+    assert!(keyed.sends.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn ordinary_model_can_wait_for_read_only_reconciliation() {
     struct Plain(std::sync::atomic::AtomicUsize);
     #[async_trait]
@@ -780,14 +809,12 @@ async fn ordinary_model_can_wait_for_read_only_reconciliation() {
     let store = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
     let run = enqueue(store.as_ref());
     let plain = Arc::new(Plain(0.into()));
-    let worker = |model| {
-        AlwaysOnWorker::new(AlwaysOnWorkerOptions::new(
-            "review",
-            store.clone(),
-            Arc::new(model),
-        ))
+    let worker = |policy| {
+        let mut opts = AlwaysOnWorkerOptions::new("review", store.clone(), plain.clone());
+        opts.recovery = Some(policy);
+        AlwaysOnWorker::new(opts)
     };
-    let policy = || ds_sdk::advanced::RecoveryProvider::reconcile(plain.clone());
+    let policy = || ds_sdk::RecoveryPolicy::Reconcile;
     let err = worker(policy()).tick_once(Some(1000)).await.err().unwrap();
     assert!(err.to_string().contains("lost response"));
     let err = worker(policy())
@@ -796,14 +823,14 @@ async fn ordinary_model_can_wait_for_read_only_reconciliation() {
         .err()
         .unwrap();
     assert!(err.to_string().contains("model_request_pending"));
-    let err = worker(ds_sdk::advanced::RecoveryProvider::resend(plain.clone()))
+    let err = worker(ds_sdk::RecoveryPolicy::Resend)
         .tick_once(Some(601000))
         .await
         .err()
         .unwrap();
     assert!(err.to_string().contains("model_attempt_mismatch"));
     let saved = saved_attempt(store.as_ref(), &run);
-    let provider = policy().with_lookup(move |attempt| {
+    let provider = ds_sdk::RecoveryPolicy::reconcile_with(move |attempt| {
         assert_eq!(attempt, saved);
         async move {
             Ok(ModelRecovery::Completed {

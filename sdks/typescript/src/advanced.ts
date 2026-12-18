@@ -16,7 +16,7 @@ export {
   childRunsPending, hydrateRequestAttachments, isChildRunsPending, isToolResultWithAttachments,
   offloadAttachments, offloadConfigAttachments, offloadPayloadAttachments, type ChildRunsPendingResult,
 } from "./attachments.js";
-export { normalizeProviderTurn, openAIMaxTokensParam, providerModelId, recoveryProvider } from "./providers.js";
+export { normalizeProviderTurn, openAIMaxTokensParam, providerModelId } from "./providers.js";
 export {
   classifyProviderError, isAbortError, providerErrorBody, providerHttpError, providerStreamError,
   providerTransportError, withProviderRetry, type ProviderErrorOptions,

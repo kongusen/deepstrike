@@ -336,6 +336,11 @@ export type ModelRecovery =
   | { outcome: "missing"; idempotency_key: string }
   | { outcome: "completed"; idempotency_key: string; response: ProviderTurnResult };
 
+/** Ordinary providers may resend or wait for verified evidence. Keyed modes belong to the provider. */
+export type RecoveryPolicy = "resend" | "reconcile"
+  | { mode: "reconcile"; lookup?: LLMProvider["lookup"] }
+  | { mode: "resend"; lookup?: never };
+
 export interface LLMProvider {
   readonly modelId?: string;
   readonly recoveryMode?: RecoveryMode;

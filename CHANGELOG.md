@@ -31,6 +31,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Model recovery (breaking).** Replace `recoveryProvider` / `RecoveryProvider` with the
+  agent or worker's `recovery` option (`RecoveryPolicy` in Rust). Choose `reconcile` to
+  wait for a verified response. Only a keyed provider can opt into `lookup` or `idempotent`.
 - **Rust host durations (breaking).** Use `Duration` for `default_tool_timeout`, `max_run_wall`,
   `ToolDef.timeout`, `lease_duration`, `approval_timeout` and `wait_children`. Remove the `_ms`
   suffix from the two agent builder methods and pass `Duration::from_millis(n)` for legacy inputs.
@@ -38,7 +41,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **TypeScript outbox (breaking).** Move `outbox.deliver` to the agent's top-level `deliver`.
   The `outbox` field now accepts policy settings only.
 - **SDK entry points (breaking).** Import low-level workers, kernel drivers, effect reconciliation,
-  provider recovery, custom store plans and coordinator APIs from `@deepstrike/sdk/advanced`,
+  custom store plans and coordinator APIs from `@deepstrike/sdk/advanced`,
   `deepstrike.advanced` or `ds_sdk::advanced`. The application entry points expose agents, tools,
   providers, risk classifiers, runtimes, archives and their types. TypeScript narrows
   `RunOutcome` by status and `ArchivedEvent` by kind. Python ships typed results and events.

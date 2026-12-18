@@ -1,3 +1,4 @@
+import { resolveRecovery } from "./providers.js";
 import { DeepStrikeError } from "./error.js";
 import { randomUUID } from "node:crypto";
 import { driveRun, type DriveRunMode } from "./driver.js";
@@ -21,6 +22,7 @@ import type {
   DelegationPolicy,
   GovernancePolicy,
   LLMProvider,
+  RecoveryPolicy,
   MemoryProposalHandler,
   OutboxMessageRecord,
   OutboxPolicy,
@@ -87,6 +89,7 @@ export interface AlwaysOnWorkerOptions {
   store: AgentStore;
   blobStore?: BlobStore;
   provider: LLMProvider;
+  recovery?: RecoveryPolicy;
   /** Keep every run's decision history in `store`; see `AgentSpec.archive`. */
   archive?: boolean;
   systemPrompt?: string;
@@ -161,6 +164,7 @@ export class AlwaysOnWorker {
   private timerHandle: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly opts: AlwaysOnWorkerOptions) {
+    if (opts.recovery !== undefined) resolveRecovery(opts.provider, opts.recovery);
     this.tenantId = opts.tenantId ?? "default";
     this.workerId = opts.workerId ?? `worker-${randomUUID().slice(0, 8)}`;
     this.outboxPolicy = hostMergeOutboxPolicy(opts.outboxPolicy);
@@ -561,6 +565,7 @@ export class AlwaysOnWorker {
           agentId: this.opts.agentId,
           runId: plan.run_id,
           provider: this.opts.provider,
+          recovery: this.opts.recovery,
           archive: this.opts.archive,
           tools: registry,
           store: this.opts.store,
@@ -716,6 +721,7 @@ export async function durableFlow<R>(
     prompt: string;
     stepAgentId: string;
     provider: LLMProvider;
+    recovery?: RecoveryPolicy;
     archive?: boolean;
     systemPrompt: string;
     directives?: string[];
@@ -778,6 +784,7 @@ export async function durableFlow<R>(
           agentId: params.stepAgentId,
           runId,
           provider: params.provider,
+          recovery: params.recovery,
           archive: params.archive,
           tools: registry,
           store: opts.store,
@@ -865,6 +872,7 @@ export async function durableFlow<R>(
         prompt,
         stepAgentId,
         provider: spec.model ?? opts.provider,
+        recovery: spec.recovery,
         archive: spec.archive,
         systemPrompt: spec.systemPrompt ?? "You are a focused task agent.",
         directives: spec.directives,

@@ -13,6 +13,11 @@ const agent = defineAgent({ archive: true, model: new ReplayProvider([]) });
 defineAgent({ model: new ReplayProvider([]), outbox: { max_per_day: 5 }, deliver: async msg => { void msg.id; } });
 // @ts-expect-error Delivery callbacks live only on the agent.
 defineAgent({ model: new ReplayProvider([]), outbox: { deliver: async () => {} } });
+defineAgent({ model: new ReplayProvider([]), recovery: { mode: "reconcile", lookup: async attempt => ({
+  outcome: "completed", idempotency_key: attempt.idempotency_key, response: { content: "verified", tool_calls: [] },
+}) } });
+// @ts-expect-error Keyed dispatch requires a provider implementation.
+defineAgent({ model: new ReplayProvider([]), recovery: "idempotent" });
 const ids: string[] = await runtime.listArchives(agent.id, { limit: 3 });
 const remaining = await runtime.mount(agent).listArchives({ afterRunId: ids.at(-1) });
 // @ts-expect-error The runtime owns the tenant.

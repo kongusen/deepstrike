@@ -17,7 +17,6 @@ from deepstrike import (
 )
 from deepstrike.advanced import (
     AlwaysOnWorker,
-    RecoveryProvider,
     SubagentCoordinator,
 )
 
@@ -134,7 +133,7 @@ async def test_cold_worker_recovers_after_archive_ack_loss(tmp_path, interrupt_a
     assert len(calls) == 1 and len(provider.recorded_requests) == 2
 
 
-async def test_approval_resume_requires_archive_and_keeps_provider_wrappers():
+async def test_approval_resume_requires_archive_and_keeps_recovery_policy():
     store = SqliteAgentStore.open_in_memory()
     calls = []
 
@@ -145,8 +144,7 @@ async def test_approval_resume_requires_archive_and_keeps_provider_wrappers():
 
     plain = ReplayProvider(TURNS)
     plain.model_id = "test/review"
-    model = RecoveryProvider(plain)
-    agent = define_agent(id="review", model=model, archive=True, tools=[lookup],
+    agent = define_agent(id="review", model=plain, recovery="reconcile", archive=True, tools=[lookup],
                          governance={"default_action": "defer"})
     paused = await run_agent(agent, "Read", run_id="approval", store=store)
     assert paused["snapshot"]["config"]["host_metadata"]["decision_archive"] is True
