@@ -15,6 +15,58 @@ use crate::governance::{
 };
 use crate::voice;
 
+impl TurnSettlementSnapshot {
+    /// The host must check the same calls that restore will dispatch, before
+    /// consuming an approval or a parked lease. Never let a later duplicate
+    /// silently replace the call whose arguments were reviewed.
+    pub fn validate_calls(&self) -> Result<(), KernelFault> {
+        let mut calls = BTreeMap::new();
+        for call in &self.assistant_turn.tool_calls {
+            if call.id.trim().is_empty() || calls.insert(call.id.as_str(), call).is_some() {
+                return Err(KernelFault::CorruptSnapshot(
+                    "blank or duplicate tool call id".into(),
+                ));
+            }
+        }
+        if self
+            .assistant_turn
+            .tool_calls
+            .iter()
+            .map(|c| &c.id)
+            .ne(&self.ordered_call_ids)
+        {
+            return Err(KernelFault::CorruptSnapshot(
+                "inconsistent tool call order".into(),
+            ));
+        }
+        // Removing each item also checks that the parked siblings and the
+        // calls requiring approval are distinct, even if their bodies match.
+        for call in &self.parked_calls {
+            if calls.remove(call.id.as_str()) != Some(call) || self.settled.contains_key(&call.id) {
+                return Err(KernelFault::CorruptSnapshot(
+                    "invalid parked tool call".into(),
+                ));
+            }
+        }
+        let active = match self.active_suspension.as_ref().map(|s| &s.kind) {
+            Some(SuspensionKind::Approval { requests }) => requests.as_slice(),
+            _ => &[],
+        };
+        for req in self.parked_approvals.iter().chain(active) {
+            if self.settled.contains_key(&req.call_id)
+                || calls.remove(req.call_id.as_str()).is_none_or(|call| {
+                    call.name != req.tool_name || call.arguments != req.arguments_json
+                })
+            {
+                return Err(KernelFault::CorruptSnapshot(
+                    "approval does not match the pending tool arguments".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 struct TurnSettlement {
     assistant_turn: ProviderTurnResult,
@@ -122,6 +174,9 @@ pub struct RunKernel {
     repeat_fuse: RepeatFuseState,
     budget_used: BudgetUsage,
     pending_provider_effect: Option<EffectId>,
+    pending_provider_notices: Option<Vec<String>>,
+    settlement_state_turn: Option<String>,
+    replay_provider: bool,
     turn_settlement: Option<TurnSettlement>,
     final_report_turn: bool,
     terminal: Option<RunTerminal>,
@@ -205,6 +260,9 @@ impl RunKernel {
             repeat_fuse,
             budget_used,
             pending_provider_effect: None,
+            pending_provider_notices: None,
+            settlement_state_turn: None,
+            replay_provider: false,
             turn_settlement: None,
             final_report_turn: false,
             terminal: None,
@@ -227,6 +285,9 @@ impl RunKernel {
             });
         }
         validate_context_config(&snapshot.config.context)?;
+        if let Some(turn) = &snapshot.turn_settlement {
+            turn.validate_calls()?;
+        }
 
         let mut governance = GovernancePipeline::from_policy(&snapshot.config.governance);
         governance.restore_rate_windows(snapshot.rate_limit_windows);
@@ -263,6 +324,9 @@ impl RunKernel {
             repeat_fuse,
             budget_used: snapshot.budget_used,
             pending_provider_effect: snapshot.pending_provider_effect,
+            replay_provider: snapshot.pending_provider_notices.is_some(),
+            pending_provider_notices: snapshot.pending_provider_notices,
+            settlement_state_turn: snapshot.settlement_state_turn,
             turn_settlement: snapshot.turn_settlement.map(TurnSettlement::from_snapshot),
             final_report_turn: snapshot.final_report_turn,
             terminal: snapshot.terminal,
@@ -291,6 +355,11 @@ impl RunKernel {
             repeat_fuse: self.repeat_fuse.snapshot(),
             rate_limit_windows: self.governance.snapshot_rate_windows(),
             pending_provider_effect: self.pending_provider_effect.clone(),
+            pending_provider_notices: self.pending_provider_notices.clone(),
+            settlement_state_turn: self
+                .turn_settlement
+                .as_ref()
+                .and(self.settlement_state_turn.clone()),
             final_report_turn: self.final_report_turn,
             terminal: self.terminal.clone(),
             config: self.config.clone(),
@@ -312,9 +381,40 @@ impl RunKernel {
     /// A host that snapshots the kernel after an effect is emitted but before it has run (a
     /// checkpoint) calls this after `restore` to finish the interrupted step. Because the
     /// call ids do not change, the host's tool-effect journal recognises calls that already
-    /// started. Only tool and resource effects can be re-issued; a pending provider call
-    /// cannot, so the kernel must be awaiting the host.
+    /// started. A restored provider checkpoint re-renders the existing turn without
+    /// allocating a new effect, charging the prompt again or draining future notices.
     pub fn outstanding_effects(&mut self) -> Result<StepOutput, KernelFault> {
+        if self.replay_provider && self.phase == RunPhase::AwaitingHost {
+            if let (Some(id), Some(notices)) = (
+                &self.pending_provider_effect,
+                &self.pending_provider_notices,
+            ) {
+                let queued = self.ctx.drain_notices();
+                for text in notices {
+                    self.ctx.push_notice(text.clone());
+                }
+                let request = self.ctx.render_request(
+                    self.turn,
+                    &self.config.tools,
+                    self.config.exposure_baseline.as_deref(),
+                    &self.governance,
+                    !self.final_report_turn,
+                );
+                self.settlement_state_turn = Some(request.state_turn.clone());
+                self.ctx.drain_notices();
+                for text in queued {
+                    self.ctx.push_notice(text);
+                }
+                return Ok(StepOutput {
+                    phase: self.phase,
+                    effects: vec![EffectEnvelope {
+                        effect_id: id.clone(),
+                        effect: KernelEffect::CallProvider(request),
+                    }],
+                    observations: std::mem::take(&mut self.pending_observations),
+                });
+            }
+        }
         if self.phase != RunPhase::AwaitingHost || self.pending_provider_effect.is_some() {
             let phase = if self.pending_provider_effect.is_some() {
                 "awaiting_provider"
@@ -503,21 +603,25 @@ impl RunKernel {
     /// repeat one within a turn, or restart its numbering every turn. Ids that are already
     /// unique are kept, so the provider sees its own ids echoed back. Deterministic, so a
     /// replayed turn gets the same ids.
-    fn issue_call_ids(&mut self, turn: &mut ProviderTurnResult) {
+    pub fn issue_call_ids(
+        issued: &mut BTreeSet<String>,
+        turn_number: u32,
+        turn: &mut ProviderTurnResult,
+    ) {
         let mut rewritten = false;
         for (idx, call) in turn.tool_calls.iter_mut().enumerate() {
-            if call.id.trim().is_empty() || self.issued_call_ids.contains(&call.id) {
-                let base = format!("ds_t{}_{}", self.turn, idx);
+            if call.id.trim().is_empty() || issued.contains(&call.id) {
+                let base = format!("ds_t{turn_number}_{idx}");
                 let mut id = base.clone();
                 let mut n = 1;
-                while self.issued_call_ids.contains(&id) {
+                while issued.contains(&id) {
                     id = format!("{base}_{n}");
                     n += 1;
                 }
                 call.id = id;
                 rewritten = true;
             }
-            self.issued_call_ids.insert(call.id.clone());
+            issued.insert(call.id.clone());
         }
         // A provider envelope echoes the raw turn, ids included: replaying it would contradict
         // the ids the tool results now answer, so the turn is rendered from its calls instead.
@@ -545,7 +649,9 @@ impl RunKernel {
             return Err(KernelFault::UnknownEffectId(effect_id.0));
         }
         self.pending_provider_effect = None;
-        self.issue_call_ids(&mut turn);
+        self.pending_provider_notices = None;
+        self.replay_provider = false;
+        Self::issue_call_ids(&mut self.issued_call_ids, self.turn, &mut turn);
 
         if let Some(usage) = turn.usage {
             self.budget_used.input_tokens = self
@@ -573,14 +679,17 @@ impl RunKernel {
             }
         }
 
-        if self.final_report_turn {
+        if self.final_report_turn || turn.tool_calls.is_empty() {
+            // A final answer may consume the last token. A provider overrun still counts in full.
+            let reason = match self.config.budget.max_tokens {
+                Some(limit) if self.budget_used.total_tokens > limit => {
+                    TerminationReason::MaxTokens
+                }
+                _ if self.final_report_turn => TerminationReason::NoProgress,
+                _ => TerminationReason::Completed,
+            };
             self.ctx.append_final_assistant_only(turn.content.clone());
-            return Ok(self.finish_terminal(TerminationReason::NoProgress, turn.content, None));
-        }
-
-        if turn.tool_calls.is_empty() {
-            self.ctx.append_final_assistant_only(turn.content.clone());
-            return Ok(self.finish_terminal(TerminationReason::Completed, turn.content, None));
+            return Ok(self.finish_terminal(reason, turn.content, None));
         }
 
         if let Some(reason) = self.check_hard_budget_before_tools() {
@@ -1539,7 +1648,8 @@ impl RunKernel {
             allow_tools,
         );
         // Volatile notices are delivered for this single request and cleared after rendering.
-        let _ = self.ctx.drain_notices();
+        self.pending_provider_notices = Some(self.ctx.drain_notices());
+        self.settlement_state_turn = Some(req.state_turn.clone());
 
         self.budget_used.kernel_text_tokens = self
             .budget_used
@@ -1585,6 +1695,8 @@ impl RunKernel {
     ) -> StepOutput {
         self.phase = RunPhase::Terminal;
         self.pending_provider_effect = None;
+        self.pending_provider_notices = None;
+        self.replay_provider = false;
         self.turn_settlement = None;
         let term = RunTerminal {
             reason,
@@ -1802,20 +1914,29 @@ impl RunKernel {
                     .arguments
                     .get("record_id")
                     .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
                     .map(String::from);
                 let query = call
                     .arguments
                     .get("query")
                     .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
                     .map(String::from);
                 if record_id.is_none() && query.is_none() {
                     return Err("memory_read requires 'record_id' or 'query'".into());
                 }
-                let top_k = call
-                    .arguments
-                    .get("top_k")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(5) as u32;
+                let top_k = match call.arguments.get("top_k") {
+                    None => 5,
+                    Some(value) => value
+                        .as_u64()
+                        .filter(|k| (1..=voice::MEMORY_READ_MAX_RESULTS).contains(k))
+                        .ok_or_else(|| {
+                            format!(
+                                "memory_read requires integer 'top_k' from 1 to {}",
+                                voice::MEMORY_READ_MAX_RESULTS
+                            )
+                        })? as u32,
+                };
                 Ok(ResourceOpRequest::ReadMemory {
                     call_id: call.id.clone(),
                     record_id,

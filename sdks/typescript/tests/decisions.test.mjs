@@ -57,3 +57,13 @@ test("interrupts come first, in a fixed order, and levels can be tightened per m
   assert.deepEqual(tightened.map(d => [d.kind, d.level]),
     [["reconcile_effect", "interrupt"], ["sign_off", "interrupt"], ["approve_calls", "digest"]]);
 });
+
+test("an expired approval disappears from the decision queue at the deadline and remains closed after polling", () => {
+  const at = (now, expires_at_ms) => pendingDecisions({
+    now, mandate: "test", suspensions: [{ suspension_id: "s", expires_at_ms, kind: { kind: "approval", requests: [] } }],
+  });
+  assert.equal(at(9, 10).length, 1);
+  assert.deepEqual(at(10, 10), []);
+  assert.deepEqual(at(undefined, 0), []);
+  assert.equal(at(10, null).length, 1);
+});

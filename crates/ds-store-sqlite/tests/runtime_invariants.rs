@@ -17,11 +17,13 @@ use ds_runtime::markdown::{
     load_skills_from_dir, mirror_memory_doc_to_dir, sync_memory_dir_to_store,
 };
 use ds_runtime::store::AgentStore;
+use ds_runtime::subagent::ExecutionAction;
 use ds_runtime::{
-    AckWakeupCmd, AcquireGroupSlotCmd, BeginToolEffectCmd, BeginToolEffectOutcome, ClaimOutboxCmd,
-    ClaimReadyWakeupCmd, ClaimWakeupCmd, CommitSuspensionCmd, CompleteRunCmd, CreateRunCmd,
-    CreateRunGroupCmd, DEFAULT_TENANT_ID, EnqueueOutboxCmd, FinishToolEffectCmd, GroupSlotOutcome,
-    LeaseToken, MarkOutboxDeliveredCmd, MarkOutboxFailedCmd, MemorySlot, MissedPolicy,
+    AckWakeupCmd, AcquireGroupSlotCmd, BeginToolEffectCmd, BeginToolEffectOutcome,
+    ChildApprovalClaim, ChildRunAuthorityCmd, ClaimOutboxCmd, ClaimReadyWakeupCmd, ClaimWakeupCmd,
+    CommitSuspensionCmd, CompleteRunCmd, CreateRunCmd, CreateRunGroupCmd, DEFAULT_TENANT_ID,
+    DelegationBinding, EnqueueOutboxCmd, FinishToolEffectCmd, GroupSlotOutcome, LeaseToken,
+    ListChildRunsCmd, MarkOutboxDeliveredCmd, MarkOutboxFailedCmd, MemorySlot, MissedPolicy,
     NackWakeupCmd, OutboxPolicy, OutboxPriority, PushInboxCmd, QuietHoursConfig, RenewLeaseCmd,
     RuntimeError, SaveRunCheckpointCmd, TimerKind, ToolEffectStatus, UpsertMemoryCmd,
     UpsertTimerCmd,
@@ -574,6 +576,7 @@ fn atomic_commit_suspension_with_real_ds_kernel_and_codec_roundtrip() {
     stale_lease.generation = 999;
     let err = store
         .commit_suspension(CommitSuspensionCmd {
+            owner_id: None,
             tenant_id: DEFAULT_TENANT_ID.into(),
             run_id: "run-ops-1".into(),
             agent_id: "ops-agent".into(),
@@ -600,6 +603,7 @@ fn atomic_commit_suspension_with_real_ds_kernel_and_codec_roundtrip() {
     // Valid lease commit succeeds atomically
     store
         .commit_suspension(CommitSuspensionCmd {
+            owner_id: None,
             tenant_id: DEFAULT_TENANT_ID.into(),
             run_id: "run-ops-1".into(),
             agent_id: "ops-agent".into(),
@@ -798,6 +802,7 @@ fn run_group_budgets_taint_cascade_cancel_step_memo_and_multitenant_isolation() 
             root_agent_id: "root".into(),
             max_total_runs: Some(5),
             max_concurrent: 1,
+            max_unfinished: None,
             max_spawn_depth: 2,
             max_total_tokens: Some(1_000),
             max_total_cost_usd: None,
@@ -812,29 +817,41 @@ fn run_group_budgets_taint_cascade_cancel_step_memo_and_multitenant_isolation() 
     // Acquire slot 1 with parent_tainted = true -> taints RunGroup monotonically
     let adm = store
         .acquire_group_slot(AcquireGroupSlotCmd {
+            token_grant: None,
+            delegation: None,
             tenant_id: "tenant-a".into(),
             group_id: "grp-1".into(),
             run_id: "r1".into(),
             agent_id: "worker".into(),
             parent_run_id: None,
             spawn_depth: 1,
+            parent_lease: None,
             parent_tainted: true,
             step_memo_key: Some("audit:a.ts".into()),
             input_digest: Some("sha-aaa".into()),
             now_ms: 200,
         })
         .unwrap();
-    assert_eq!(adm, GroupSlotOutcome::Admitted { tainted: true });
+    assert_eq!(
+        adm,
+        GroupSlotOutcome::Admitted {
+            tainted: true,
+            token_grant: None
+        }
+    );
 
     // Concurrency cap = 1 -> second concurrent run fails with QuotaExceeded
     let busy = store
         .acquire_group_slot(AcquireGroupSlotCmd {
+            token_grant: None,
+            delegation: None,
             tenant_id: "tenant-a".into(),
             group_id: "grp-1".into(),
             run_id: "r2".into(),
             agent_id: "worker".into(),
             parent_run_id: None,
             spawn_depth: 1,
+            parent_lease: None,
             parent_tainted: false,
             step_memo_key: Some("audit:b.ts".into()),
             input_digest: Some("sha-bbb".into()),
@@ -846,6 +863,7 @@ fn run_group_budgets_taint_cascade_cancel_step_memo_and_multitenant_isolation() 
     // Complete r1 -> decrements runs_active, records Step Memo
     store
         .complete_run(CompleteRunCmd {
+            owner_id: None,
             tenant_id: "tenant-a".into(),
             run_id: "r1".into(),
             status: "completed".into(),
@@ -862,12 +880,15 @@ fn run_group_budgets_taint_cascade_cancel_step_memo_and_multitenant_isolation() 
     // Retry same step_memo_key + input_digest -> instant 0-cost MemoHit!
     let hit = store
         .acquire_group_slot(AcquireGroupSlotCmd {
+            token_grant: None,
+            delegation: None,
             tenant_id: "tenant-a".into(),
             group_id: "grp-1".into(),
             run_id: "r1-retry".into(),
             agent_id: "worker".into(),
             parent_run_id: None,
             spawn_depth: 1,
+            parent_lease: None,
             parent_tainted: false,
             step_memo_key: Some("audit:a.ts".into()),
             input_digest: Some("sha-aaa".into()),
@@ -884,12 +905,15 @@ fn run_group_budgets_taint_cascade_cancel_step_memo_and_multitenant_isolation() 
     // Depth check
     let deep = store
         .acquire_group_slot(AcquireGroupSlotCmd {
+            token_grant: None,
+            delegation: None,
             tenant_id: "tenant-a".into(),
             group_id: "grp-1".into(),
             run_id: "r-deep".into(),
             agent_id: "worker".into(),
             parent_run_id: Some("r1".into()),
             spawn_depth: 3,
+            parent_lease: None,
             parent_tainted: false,
             step_memo_key: None,
             input_digest: None,
@@ -901,19 +925,28 @@ fn run_group_budgets_taint_cascade_cancel_step_memo_and_multitenant_isolation() 
     // Start r2 and cascade-cancel the group
     let adm2 = store
         .acquire_group_slot(AcquireGroupSlotCmd {
+            token_grant: None,
+            delegation: None,
             tenant_id: "tenant-a".into(),
             group_id: "grp-1".into(),
             run_id: "r2".into(),
             agent_id: "worker".into(),
             parent_run_id: None,
             spawn_depth: 1,
+            parent_lease: None,
             parent_tainted: false, // group taint MUST still propagate!
             step_memo_key: None,
             input_digest: None,
             now_ms: 330,
         })
         .unwrap();
-    assert_eq!(adm2, GroupSlotOutcome::Admitted { tainted: true });
+    assert_eq!(
+        adm2,
+        GroupSlotOutcome::Admitted {
+            tainted: true,
+            token_grant: None
+        }
+    );
 
     let cancelled = store
         .cancel_run_group("tenant-a", "grp-1", "abort", 400)
@@ -1207,6 +1240,7 @@ fn tool_effect_journal_prevents_double_exec_and_replays_committed() {
     // 1. Crash mid-flight after Intent -> retry sees InFlightUnknown (must NOT re-execute)
     let b1 = store
         .begin_tool_effect(BeginToolEffectCmd {
+            owner_id: None,
             tenant_id: "default".into(),
             run_id: "run:inbox:e1".into(),
             call_id: "call_deploy".into(),
@@ -1221,6 +1255,7 @@ fn tool_effect_journal_prevents_double_exec_and_replays_committed() {
 
     let b2 = store
         .begin_tool_effect(BeginToolEffectCmd {
+            owner_id: None,
             tenant_id: "default".into(),
             run_id: "run:inbox:e1".into(),
             call_id: "call_deploy".into(),
@@ -1242,6 +1277,7 @@ fn tool_effect_journal_prevents_double_exec_and_replays_committed() {
     // 2. Clean commit -> subsequent begin sees AlreadyCommitted with exact cached envelope
     let b3 = store
         .begin_tool_effect(BeginToolEffectCmd {
+            owner_id: None,
             tenant_id: "default".into(),
             run_id: "run:inbox:e2".into(),
             call_id: "call_notify".into(),
@@ -1256,6 +1292,7 @@ fn tool_effect_journal_prevents_double_exec_and_replays_committed() {
     let env = json!({ "kind": "inline", "call_id": "call_notify", "content": "sent-ok", "is_error": false });
     store
         .finish_tool_effect(FinishToolEffectCmd {
+            owner_id: None,
             tenant_id: "default".into(),
             run_id: "run:inbox:e2".into(),
             call_id: "call_notify".into(),
@@ -1267,6 +1304,7 @@ fn tool_effect_journal_prevents_double_exec_and_replays_committed() {
         .unwrap();
     let b4 = store
         .begin_tool_effect(BeginToolEffectCmd {
+            owner_id: None,
             tenant_id: "default".into(),
             run_id: "run:inbox:e2".into(),
             call_id: "call_notify".into(),
@@ -1283,6 +1321,123 @@ fn tool_effect_journal_prevents_double_exec_and_replays_committed() {
             result_envelope_json: env
         }
     );
+}
+
+#[test]
+fn business_call_binding_and_original_journal_are_atomic_across_connections() {
+    use ds_runtime::{ListToolEffectsCmd, business};
+    use ds_store_sqlite::sqlite_ffi::SqliteConn;
+    let dir = TempDir::new("business-reservation");
+    let path = dir.path.join("effects.sqlite");
+    let open = || SqliteAgentStore::open(&path).unwrap();
+    let base = BeginToolEffectCmd {
+        owner_id: None,
+        tenant_id: "shipping".into(),
+        run_id: "run".into(),
+        call_id: "send".into(),
+        tool_name: "ship".into(),
+        args_sha256: "a".repeat(64),
+        side_effect: "write_irreversible".into(),
+        lease: None,
+        now_ms: 100,
+    };
+    let key = business::key(&base.tenant_id, "order:订单/12").unwrap();
+    {
+        let store = open();
+        let db = SqliteConn::open(path.to_str().unwrap()).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_intent BEFORE INSERT ON tool_effect_journal
+                BEGIN SELECT RAISE(ABORT, 'intent crash'); END;",
+        )
+        .unwrap();
+        let error = store
+            .begin_business_effect(base.clone(), key.clone())
+            .unwrap_err();
+        assert!(error.to_string().contains("intent crash"));
+        db.execute_batch("DROP TRIGGER fail_intent").unwrap();
+        let mut q = db.prepare("SELECT 1 FROM tool_business_calls").unwrap();
+        assert!(!q.step_row().unwrap());
+    }
+    let stores: Vec<_> = (0..8).map(|_| open()).collect();
+    let barrier = std::sync::Barrier::new(stores.len());
+    let calls: Vec<_> = (0..stores.len())
+        .map(|i| BeginToolEffectCmd {
+            run_id: format!("run{i}"),
+            call_id: format!("call{i}"),
+            ..base.clone()
+        })
+        .collect();
+    let outcomes = thread::scope(|scope| {
+        let tasks: Vec<_> = stores
+            .iter()
+            .zip(&calls)
+            .map(|(store, cmd)| {
+                let barrier = &barrier;
+                let key = key.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    store.begin_business_effect(cmd.clone(), key).unwrap()
+                })
+            })
+            .collect();
+        tasks
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|o| **o == BeginToolEffectOutcome::Proceed)
+            .count(),
+        1
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|o| matches!(o, BeginToolEffectOutcome::InFlightUnknown { .. }))
+            .count(),
+        7
+    );
+    drop(stores);
+    let store = open();
+    let journal = store
+        .list_tool_effects(ListToolEffectsCmd {
+            tenant_id: base.tenant_id.clone(),
+            run_id: None,
+            status: None,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(journal.len(), 1);
+    let original = &journal[0];
+    assert_eq!(original.business_key_hash.as_ref(), Some(&key));
+    let env = json!({"kind":"async_pending","call_id":original.call_id,"external_job_id":"job","summary":"shipping"});
+    store
+        .finish_tool_effect(FinishToolEffectCmd {
+            owner_id: None,
+            tenant_id: base.tenant_id.clone(),
+            run_id: original.run_id.clone(),
+            call_id: original.call_id.clone(),
+            status: ToolEffectStatus::Committed,
+            result_envelope_json: Some(env.clone()),
+            lease: None,
+            now_ms: 101,
+        })
+        .unwrap();
+    for cmd in calls {
+        let mut expected = env.clone();
+        expected["call_id"] = json!(cmd.call_id);
+        assert_eq!(
+            store
+                .begin_business_effect(cmd.clone(), key.clone())
+                .unwrap(),
+            BeginToolEffectOutcome::AlreadyCommitted {
+                result_envelope_json: expected
+            }
+        );
+        assert!(store.begin_tool_effect(cmd).is_err());
+    }
 }
 
 #[test]
@@ -1493,6 +1648,7 @@ fn run_checkpoint_round_trips_is_fenced_and_is_cleared_when_the_run_settles() {
     let (kernel, dispatched) = kernel_awaiting_charge(run_id);
     let save = |lease: &LeaseToken, now_ms: u64| {
         store.save_run_checkpoint(SaveRunCheckpointCmd {
+            owner_id: None,
             tenant_id: DEFAULT_TENANT_ID.into(),
             run_id: run_id.into(),
             agent_id: "ops".into(),
@@ -1537,6 +1693,7 @@ fn run_checkpoint_round_trips_is_fenced_and_is_cleared_when_the_run_settles() {
 
     store
         .complete_run(CompleteRunCmd {
+            owner_id: None,
             tenant_id: DEFAULT_TENANT_ID.into(),
             run_id: run_id.into(),
             status: "completed".into(),
@@ -1560,6 +1717,7 @@ fn run_checkpoint_round_trips_is_fenced_and_is_cleared_when_the_run_settles() {
     let (kernel_b, _) = kernel_awaiting_charge("run-b");
     store
         .save_run_checkpoint(SaveRunCheckpointCmd {
+            owner_id: None,
             tenant_id: DEFAULT_TENANT_ID.into(),
             run_id: "run-b".into(),
             agent_id: "ops".into(),
@@ -1571,6 +1729,7 @@ fn run_checkpoint_round_trips_is_fenced_and_is_cleared_when_the_run_settles() {
         .unwrap();
     store
         .commit_suspension(CommitSuspensionCmd {
+            owner_id: None,
             tenant_id: DEFAULT_TENANT_ID.into(),
             run_id: "run-b".into(),
             agent_id: "ops".into(),
@@ -1738,6 +1897,7 @@ fn inbox_coalescing_caps_trigger_trust_migration_and_tenant_polls() {
     let (kernel_c, _) = kernel_awaiting_charge("run-follow");
     assert!(matches!(
         store.commit_suspension(CommitSuspensionCmd {
+            owner_id: None,
             tenant_id: "t1".into(),
             run_id: "run-follow".into(),
             agent_id: "pm".into(),
@@ -1781,6 +1941,7 @@ fn inbox_coalescing_caps_trigger_trust_migration_and_tenant_polls() {
 
     store
         .commit_suspension(CommitSuspensionCmd {
+            owner_id: None,
             tenant_id: "t1".into(),
             run_id: "run-follow".into(),
             agent_id: "pm".into(),
@@ -1868,6 +2029,7 @@ fn inbox_coalescing_caps_trigger_trust_migration_and_tenant_polls() {
     let (kernel_t2, _) = kernel_awaiting_charge("run-t2-exp");
     store
         .commit_suspension(CommitSuspensionCmd {
+            owner_id: None,
             tenant_id: "t2".into(),
             run_id: "run-t2-exp".into(),
             agent_id: "a2".into(),
@@ -1955,6 +2117,7 @@ fn inbox_coalescing_caps_trigger_trust_migration_and_tenant_polls() {
 
     let err_cross = store
         .complete_run(CompleteRunCmd {
+            owner_id: None,
             tenant_id: "t1".into(),
             run_id: "run-complete-cross".into(),
             status: "completed".into(),
@@ -1984,6 +2147,7 @@ fn inbox_coalescing_caps_trigger_trust_migration_and_tenant_polls() {
 
     store
         .complete_run(CompleteRunCmd {
+            owner_id: None,
             tenant_id: "t1".into(),
             run_id: "run-complete-ok".into(),
             status: "completed".into(),
@@ -2130,6 +2294,7 @@ fn p0_and_p1_store_invariants_enforced() {
     assert_eq!(
         store
             .begin_tool_effect(BeginToolEffectCmd {
+                owner_id: None,
                 tenant_id: "t1".into(),
                 run_id: "run-eff".into(),
                 call_id: "c1".into(),
@@ -2144,6 +2309,7 @@ fn p0_and_p1_store_invariants_enforced() {
     );
     let mismatch = store
         .begin_tool_effect(BeginToolEffectCmd {
+            owner_id: None,
             tenant_id: "t1".into(),
             run_id: "run-eff".into(),
             call_id: "c1".into(),
@@ -2157,6 +2323,7 @@ fn p0_and_p1_store_invariants_enforced() {
     assert!(matches!(mismatch, RuntimeError::InvalidInput(_)));
     let revert_err = store
         .finish_tool_effect(FinishToolEffectCmd {
+            owner_id: None,
             tenant_id: "t1".into(),
             run_id: "run-eff".into(),
             call_id: "c1".into(),
@@ -2169,6 +2336,7 @@ fn p0_and_p1_store_invariants_enforced() {
     assert!(matches!(revert_err, RuntimeError::InvalidInput(_)));
     store
         .finish_tool_effect(FinishToolEffectCmd {
+            owner_id: None,
             tenant_id: "t1".into(),
             run_id: "run-eff".into(),
             call_id: "c1".into(),
@@ -2182,6 +2350,7 @@ fn p0_and_p1_store_invariants_enforced() {
         .unwrap();
     let overwrite_err = store
         .finish_tool_effect(FinishToolEffectCmd {
+            owner_id: None,
             tenant_id: "t1".into(),
             run_id: "run-eff".into(),
             call_id: "c1".into(),
@@ -2203,6 +2372,7 @@ fn p0_and_p1_store_invariants_enforced() {
             root_agent_id: "a1".into(),
             max_total_runs: Some(5),
             max_concurrent: 2,
+            max_unfinished: None,
             max_spawn_depth: 2,
             max_total_tokens: Some(1000),
             max_total_cost_usd: Some(10.0),
@@ -2212,12 +2382,15 @@ fn p0_and_p1_store_invariants_enforced() {
         .unwrap();
     store
         .acquire_group_slot(AcquireGroupSlotCmd {
+            token_grant: None,
+            delegation: None,
             tenant_id: "t1".into(),
             group_id: "grp-c".into(),
             run_id: "r-canc".into(),
             agent_id: "a1".into(),
             parent_run_id: None,
             spawn_depth: 1,
+            parent_lease: None,
             parent_tainted: false,
             step_memo_key: None,
             input_digest: None,
@@ -2232,6 +2405,7 @@ fn p0_and_p1_store_invariants_enforced() {
     );
     let neg_cost = store
         .complete_run(CompleteRunCmd {
+            owner_id: None,
             tenant_id: "t1".into(),
             run_id: "r-canc".into(),
             status: "completed".into(),
@@ -2247,6 +2421,7 @@ fn p0_and_p1_store_invariants_enforced() {
     assert!(matches!(neg_cost, RuntimeError::InvalidInput(_)));
     store
         .complete_run(CompleteRunCmd {
+            owner_id: None,
             tenant_id: "t1".into(),
             run_id: "r-canc".into(),
             status: "completed".into(),
@@ -2391,7 +2566,9 @@ fn upgrade_from_v0_3_0_sqlite_schema_and_data_preserves_state() {
          CREATE TABLE timers (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default', agent_id TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, cron_expr TEXT, timezone TEXT NOT NULL DEFAULT 'UTC', next_fire_at INTEGER NOT NULL, missed_policy TEXT NOT NULL DEFAULT 'coalesce', payload_json TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE (tenant_id, agent_id, name));
          CREATE TABLE run_groups (tenant_id TEXT NOT NULL DEFAULT 'default', group_id TEXT NOT NULL, root_agent_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', max_total_runs INTEGER, max_concurrent INTEGER NOT NULL DEFAULT 8, max_spawn_depth INTEGER NOT NULL DEFAULT 3, max_total_tokens INTEGER, max_total_cost_usd REAL, runs_started INTEGER NOT NULL DEFAULT 0, runs_active INTEGER NOT NULL DEFAULT 0, tokens_used INTEGER NOT NULL DEFAULT 0, cost_used_usd REAL NOT NULL DEFAULT 0.0, tainted INTEGER NOT NULL DEFAULT 0, cancel_reason TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (tenant_id, group_id));
          CREATE TABLE runs_and_suspensions (tenant_id TEXT NOT NULL DEFAULT 'default', run_id TEXT NOT NULL, agent_id TEXT NOT NULL, group_id TEXT, parent_run_id TEXT, spawn_depth INTEGER NOT NULL DEFAULT 0, thread_id TEXT, step_memo_key TEXT, input_digest TEXT, status TEXT NOT NULL, suspension_id TEXT UNIQUE, suspension_kind TEXT, suspension_meta_json TEXT, suspension_expires_at INTEGER, snapshot_schema_ver INTEGER, snapshot_blob BLOB, output_json TEXT, tainted INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (tenant_id, run_id));
-         INSERT INTO runs_and_suspensions VALUES ('default', 'run-v030-susp', 'a-up', NULL, NULL, 0, NULL, NULL, NULL, 'suspended', 'susp-030', 'external_tool', '{{\"kind\":\"external_tool\",\"call_id\":\"c1\",\"tool_name\":\"ext\",\"external_job_id\":\"j1\",\"summary\":\"wait\"}}', 999999, 1, X'{blob_hex}', NULL, 0, 1000, 1000);
+         INSERT INTO run_groups (tenant_id, group_id, root_agent_id, max_total_tokens, runs_started, runs_active, tokens_used, created_at, updated_at)
+           VALUES ('default', 'group-030', 'a-up', 10, 2, 1, 7, 1000, 1000);
+         INSERT INTO runs_and_suspensions VALUES ('default', 'run-v030-susp', 'a-up', 'group-030', NULL, 0, NULL, NULL, NULL, 'suspended', 'susp-030', 'external_tool', '{{\"kind\":\"external_tool\",\"call_id\":\"c1\",\"tool_name\":\"ext\",\"external_job_id\":\"j1\",\"summary\":\"wait\"}}', 999999, 1, X'{blob_hex}', NULL, 0, 1000, 1000);
          CREATE TABLE outbox_messages (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default', agent_id TEXT NOT NULL, run_id TEXT, channel TEXT NOT NULL, priority TEXT NOT NULL DEFAULT 'normal', dedupe_key TEXT, batch_key TEXT, subject TEXT NOT NULL, body TEXT NOT NULL, metadata_json TEXT, status TEXT NOT NULL DEFAULT 'queued', suppression_reason TEXT, not_before INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, sent_at INTEGER);
          CREATE TABLE memory_documents (tenant_id TEXT NOT NULL DEFAULT 'default', agent_id TEXT NOT NULL, id TEXT NOT NULL, slot TEXT NOT NULL, name TEXT NOT NULL, summary TEXT NOT NULL, body_markdown TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, pinned INTEGER NOT NULL DEFAULT 0, source_run_id TEXT, updated_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, deleted_at INTEGER, PRIMARY KEY (tenant_id, agent_id, id), UNIQUE (tenant_id, agent_id, slot, name));
          CREATE TABLE skill_documents (tenant_id TEXT NOT NULL DEFAULT 'default', scope_id TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL, when_to_use TEXT, allowed_tools_json TEXT NOT NULL DEFAULT '[]', lease_turns INTEGER NOT NULL DEFAULT 3, body_markdown TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (tenant_id, scope_id, name));
@@ -2436,11 +2613,23 @@ fn upgrade_from_v0_3_0_sqlite_schema_and_data_preserves_state() {
         .unwrap()
         .unwrap();
     let _restored = RunKernel::restore(susp.snapshot).unwrap();
+    // This parked legacy step has no delegated parent and therefore resumes
+    // outside the coordinator. It keeps its execution permit.
+    let group = store
+        .get_run_group(DEFAULT_TENANT_ID, "group-030")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (group.runs_active, group.tokens_used, group.tokens_reserved),
+        (1, 7, 0)
+    );
+    assert_eq!((group.max_unfinished, group.runs_executing), (None, 1));
 
     // 3) Legacy 0.3.0 failed(NULL) journal row still allows retry; committed row replays & resists overwrite.
     assert_eq!(
         store
             .begin_tool_effect(BeginToolEffectCmd {
+                owner_id: None,
                 tenant_id: DEFAULT_TENANT_ID.into(),
                 run_id: "run-v030".into(),
                 call_id: "c-fail-null".into(),
@@ -2456,6 +2645,7 @@ fn upgrade_from_v0_3_0_sqlite_schema_and_data_preserves_state() {
     assert!(matches!(
         store
             .begin_tool_effect(BeginToolEffectCmd {
+                owner_id: None,
                 tenant_id: DEFAULT_TENANT_ID.into(),
                 run_id: "run-v030".into(),
                 call_id: "c-committed".into(),
@@ -2472,6 +2662,7 @@ fn upgrade_from_v0_3_0_sqlite_schema_and_data_preserves_state() {
     // 4) Migrated run_checkpoints table works cleanly & clears suspended status.
     store
         .save_run_checkpoint(SaveRunCheckpointCmd {
+            owner_id: None,
             tenant_id: DEFAULT_TENANT_ID.into(),
             run_id: "run-v030-susp".into(),
             agent_id: "a-up".into(),
@@ -2489,6 +2680,783 @@ fn upgrade_from_v0_3_0_sqlite_schema_and_data_preserves_state() {
     );
 }
 
+fn child_slot(
+    parent_lease: Option<LeaseToken>,
+    owner_id: Option<&str>,
+    now_ms: u64,
+) -> AcquireGroupSlotCmd {
+    AcquireGroupSlotCmd {
+        token_grant: None,
+        delegation: owner_id.map(|id| DelegationBinding {
+            owner_id: id.into(),
+            request: json!({"goal": "private-request"}),
+        }),
+        tenant_id: "t".into(),
+        group_id: "g".into(),
+        run_id: "child".into(),
+        agent_id: "worker".into(),
+        parent_run_id: Some("parent".into()),
+        spawn_depth: 1,
+        parent_lease,
+        parent_tainted: false,
+        step_memo_key: None,
+        input_digest: owner_id.map(|_| "digest".into()),
+        now_ms,
+    }
+}
+
+#[test]
+fn token_grants_are_reserved_once_across_connections_and_released_at_settlement() {
+    let tmp = TempDir::new("ds-grants");
+    let path = tmp.path.join("grants.db");
+    let store = SqliteAgentStore::open(&path).unwrap();
+    let config = CreateRunGroupCmd {
+        tenant_id: "t".into(),
+        group_id: "g".into(),
+        root_agent_id: "root".into(),
+        max_total_runs: None,
+        max_concurrent: 4,
+        max_unfinished: None,
+        max_spawn_depth: 2,
+        max_total_tokens: Some(10),
+        max_total_cost_usd: None,
+        tainted: false,
+        now_ms: 1,
+    };
+    assert!(matches!(
+        store.create_run_group(CreateRunGroupCmd {
+            max_total_tokens: Some(u64::MAX),
+            ..config.clone()
+        }),
+        Err(RuntimeError::InvalidInput(_))
+    ));
+    store.create_run_group(config).unwrap();
+    let slot = |id: &str, grant| AcquireGroupSlotCmd {
+        run_id: id.into(),
+        parent_run_id: Some(format!("parent-{id}")),
+        token_grant: grant,
+        ..child_slot(None, Some("owner"), 2)
+    };
+    let balance = || {
+        let g = store.get_run_group("t", "g").unwrap().unwrap();
+        (
+            g.tokens_reserved,
+            g.tokens_used,
+            g.runs_active,
+            g.runs_started,
+        )
+    };
+    // Both parents observe ten available tokens before racing to reserve six.
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let handles = ["a", "b"].map(|id| {
+        let other = SqliteAgentStore::open(&path).unwrap();
+        let gate = gate.clone();
+        thread::spawn(move || {
+            let group = other.get_run_group("t", "g").unwrap().unwrap();
+            gate.wait();
+            assert_eq!(group.tokens_reserved, 0);
+            (id, other.acquire_group_slot(slot(id, Some(6))))
+        })
+    });
+    let results = handles.map(|h| h.join().unwrap());
+    let mut winners = Vec::new();
+    for (id, result) in results {
+        match result {
+            Ok(GroupSlotOutcome::Admitted {
+                token_grant: Some(6),
+                ..
+            }) => winners.push(id),
+            Err(RuntimeError::QuotaExceeded(reason)) if reason == "max_total_tokens_exceeded" => (),
+            other => panic!("unexpected admission: {other:?}"),
+        }
+    }
+    assert_eq!(winners.len(), 1);
+    assert_eq!(balance(), (6, 0, 1, 1));
+    store.acquire_group_slot(slot("c", Some(4))).unwrap();
+    assert!(matches!(
+        store.acquire_group_slot(slot("unreserved", None)),
+        Err(RuntimeError::QuotaExceeded(_))
+    ));
+    assert_eq!(balance(), (10, 0, 2, 2));
+    let finish = |id: &str, tokens_used| CompleteRunCmd {
+        owner_id: Some("owner".into()),
+        tenant_id: "t".into(),
+        run_id: id.into(),
+        status: "completed".into(),
+        output_json: json!({"output": "ok"}),
+        tokens_used,
+        cost_used_usd: 0.,
+        lease: None,
+        acked_inbox_ids: vec![],
+        follow_up_inbox_events: vec![],
+        now_ms: 3,
+    };
+    assert!(matches!(
+        store.complete_run(finish(winners[0], u64::MAX)),
+        Err(RuntimeError::InvalidInput(_))
+    ));
+    assert_eq!(balance(), (10, 0, 2, 2));
+    store.complete_run(finish(winners[0], 2)).unwrap();
+    store.complete_run(finish(winners[0], 9)).unwrap();
+    assert_eq!(balance(), (4, 2, 1, 2));
+    assert!(matches!(
+        store.acquire_group_slot(slot("large", Some(5))),
+        Err(RuntimeError::QuotaExceeded(_))
+    ));
+    store.acquire_group_slot(slot("d", Some(4))).unwrap();
+    assert_eq!(balance(), (8, 2, 2, 3));
+    store.cancel_run_group("t", "g", "stop", 3).unwrap();
+    assert_eq!(balance(), (0, 2, 0, 3));
+    // A late charge after cancellation must neither recreate the grant nor
+    // truncate actual provider usage to the original four-token allowance.
+    store.complete_run(finish("c", 9)).unwrap();
+    store.complete_run(finish("c", 9)).unwrap();
+    assert_eq!(balance(), (0, 11, 0, 3));
+}
+
+fn admit_child(
+    store: &SqliteAgentStore,
+    parent_lease: Option<LeaseToken>,
+    owner_id: Option<&str>,
+) -> (CommitSuspensionCmd, ChildRunAuthorityCmd) {
+    store
+        .create_run_group(CreateRunGroupCmd {
+            tenant_id: "t".into(),
+            group_id: "g".into(),
+            root_agent_id: "parent".into(),
+            max_total_runs: None,
+            max_concurrent: 1,
+            max_unfinished: None,
+            max_spawn_depth: 1,
+            max_total_tokens: None,
+            max_total_cost_usd: None,
+            tainted: true,
+            now_ms: 1,
+        })
+        .unwrap();
+    store
+        .acquire_group_slot(child_slot(parent_lease, owner_id, 2))
+        .unwrap();
+    let requests = vec![ds_kernel::ApprovalRequestItem {
+        call_id: "c1".into(),
+        tool_name: "charge".into(),
+        arguments_json: json!({"amount": 1}),
+        policy_reason: "confirm".into(),
+        risk_hint: None,
+    }];
+    let suspension = CommitSuspensionCmd {
+        owner_id: owner_id.map(str::to_owned),
+        tenant_id: "t".into(),
+        run_id: "child".into(),
+        agent_id: "worker".into(),
+        lease: None,
+        suspension_id: "first".into(),
+        kind: ds_kernel::SuspensionKind::Approval {
+            requests: requests.clone(),
+        },
+        expires_at_ms: Some(10),
+        snapshot: kernel_awaiting_charge("child").0.snapshot(),
+        acked_inbox_ids: vec![],
+        approval_channel: None,
+        follow_up_inbox_events: vec![],
+        tainted: false,
+        now_ms: 3,
+    };
+    let claim = ChildRunAuthorityCmd {
+        owner_id: owner_id.map(str::to_owned),
+        execution: None,
+        resume: None,
+        tenant_id: "t".into(),
+        group_id: "g".into(),
+        run_id: "child".into(),
+        now_ms: 4,
+        claim: Some(ChildApprovalClaim {
+            suspension_id: "first".into(),
+            requests,
+        }),
+    };
+    (suspension, claim)
+}
+
+fn push_parent_event(first: &SqliteAgentStore) {
+    first
+        .push_inbox(PushInboxCmd {
+            tenant_id: "t".into(),
+            agent_id: "parent".into(),
+            source: "user".into(),
+            kind: "event".into(),
+            trigger_trust: None,
+            dedupe_key: None,
+            coalesce_key: None,
+            priority: 50,
+            payload_json: json!({}),
+            max_attempts: 5,
+            available_at_ms: 1,
+            now_ms: 1,
+        })
+        .unwrap();
+}
+
+fn parent_wake() -> ClaimWakeupCmd {
+    ClaimWakeupCmd {
+        tenant_id: "t".into(),
+        agent_id: "parent".into(),
+        worker_id: "w".into(),
+        lease_ms: 4,
+        now_ms: 1,
+        max_coalesced_events: None,
+        max_coalesced_bytes: None,
+        max_coalesced_tokens: None,
+    }
+}
+
+#[test]
+fn effect_receipts_are_bound_to_the_original_worker_attempt_even_after_restart() {
+    let tmp = TempDir::new("ds-effect-lease");
+    let path = tmp.path.join("effects.db");
+    let first = SqliteAgentStore::open(&path).unwrap();
+    push_parent_event(&first);
+    let lease = first
+        .claim_next_wakeup(parent_wake())
+        .unwrap()
+        .unwrap()
+        .lease;
+    let begin = BeginToolEffectCmd {
+        tenant_id: "t".into(),
+        run_id: "r".into(),
+        call_id: "pay".into(),
+        tool_name: "charge".into(),
+        args_sha256: "h".into(),
+        side_effect: "write_irreversible".into(),
+        owner_id: None,
+        lease: Some(lease.clone()),
+        now_ms: 2,
+    };
+    assert!(matches!(
+        first.begin_tool_effect(BeginToolEffectCmd {
+            tenant_id: "another".into(),
+            ..begin.clone()
+        }),
+        Err(RuntimeError::FencingRejected(_))
+    ));
+    assert_eq!(
+        first.begin_tool_effect(begin.clone()).unwrap(),
+        BeginToolEffectOutcome::Proceed
+    );
+    drop(first);
+
+    let store = SqliteAgentStore::open(&path).unwrap();
+    let renewed = store
+        .renew_lease(RenewLeaseCmd {
+            lease,
+            extend_ms: 10,
+            now_ms: 3,
+        })
+        .unwrap();
+    let receipt = FinishToolEffectCmd {
+        tenant_id: "t".into(),
+        run_id: "r".into(),
+        call_id: "pay".into(),
+        status: ToolEffectStatus::Committed,
+        result_envelope_json: Some(json!({
+            "kind": "inline", "call_id": "pay", "content": "paid", "is_error": false
+        })),
+        owner_id: None,
+        lease: Some(renewed.clone()),
+        now_ms: 6,
+    };
+    // A renewal can still settle the first attempt. A confirmed failure
+    // without a receipt can then be retried, binding a fresh claim.
+    store
+        .finish_tool_effect(FinishToolEffectCmd {
+            status: ToolEffectStatus::Failed,
+            result_envelope_json: None,
+            ..receipt.clone()
+        })
+        .unwrap();
+    let now_ms = renewed.expires_at_ms;
+    let next = store
+        .claim_next_wakeup(ClaimWakeupCmd {
+            now_ms,
+            ..parent_wake()
+        })
+        .unwrap()
+        .unwrap();
+    assert!(next.lease.generation > renewed.generation);
+    let retry = BeginToolEffectCmd {
+        lease: Some(next.lease.clone()),
+        now_ms,
+        ..begin
+    };
+    assert_eq!(
+        store.begin_tool_effect(retry.clone()).unwrap(),
+        BeginToolEffectOutcome::Proceed
+    );
+    let then = next.lease.expires_at_ms;
+    let later = store
+        .claim_next_wakeup(ClaimWakeupCmd {
+            now_ms: then,
+            ..parent_wake()
+        })
+        .unwrap()
+        .unwrap();
+    let active = BeginToolEffectCmd {
+        lease: Some(later.lease.clone()),
+        now_ms: then,
+        ..retry
+    };
+    assert!(matches!(
+        store.begin_tool_effect(active.clone()).unwrap(),
+        BeginToolEffectOutcome::InFlightUnknown { .. }
+    ));
+    assert!(matches!(
+        store.finish_tool_effect(FinishToolEffectCmd {
+            lease: Some(later.lease),
+            now_ms: then,
+            ..receipt.clone()
+        }),
+        Err(RuntimeError::FencingRejected(_))
+    ));
+    store
+        .finish_tool_effect(FinishToolEffectCmd {
+            lease: None,
+            now_ms: then,
+            ..receipt.clone()
+        })
+        .unwrap();
+    assert_eq!(
+        store.begin_tool_effect(active).unwrap(),
+        BeginToolEffectOutcome::AlreadyCommitted {
+            result_envelope_json: receipt.result_envelope_json.unwrap()
+        }
+    );
+}
+
+#[test]
+fn parent_lease_is_fenced_after_a_restart_without_giving_children_release_rights() {
+    let tmp = TempDir::new("ds-parent-lease");
+    let path = tmp.path.join("child.db");
+    let first = SqliteAgentStore::open(&path).unwrap();
+    push_parent_event(&first);
+    let wake = parent_wake();
+    let batch = first.claim_next_wakeup(wake.clone()).unwrap().unwrap();
+    let (suspension, mut claim) = admit_child(&first, Some(batch.lease.clone()), None);
+    assert!(matches!(
+        first.commit_suspension(CommitSuspensionCmd {
+            lease: Some(batch.lease.clone()),
+            ..suspension.clone()
+        }),
+        Err(RuntimeError::InvalidInput(_))
+    ));
+    first.commit_suspension(suspension).unwrap();
+    drop(first);
+
+    let reopened = SqliteAgentStore::open(&path).unwrap();
+    let renewed = reopened
+        .renew_lease(RenewLeaseCmd {
+            lease: batch.lease.clone(),
+            extend_ms: 4,
+            now_ms: 3,
+        })
+        .unwrap();
+    assert!(renewed.expires_at_ms > batch.lease.expires_at_ms);
+    claim.now_ms = batch.lease.expires_at_ms;
+    assert_eq!(
+        reopened.child_run_authority(claim.clone()).unwrap().status,
+        "running"
+    );
+
+    claim.now_ms = renewed.expires_at_ms;
+    claim.claim = None;
+    assert!(matches!(
+        reopened.child_run_authority(claim.clone()),
+        Err(RuntimeError::FencingRejected(_))
+    ));
+    let next = reopened
+        .claim_next_wakeup(ClaimWakeupCmd {
+            now_ms: renewed.expires_at_ms,
+            ..wake
+        })
+        .unwrap()
+        .unwrap();
+    // Even if the same worker reacquires the lease, its old child cannot act.
+    assert!(next.lease.generation > batch.lease.generation);
+    assert!(matches!(
+        reopened.child_run_authority(claim),
+        Err(RuntimeError::FencingRejected(_))
+    ));
+    let done = CompleteRunCmd {
+        owner_id: None,
+        tenant_id: "t".into(),
+        run_id: "child".into(),
+        status: "completed".into(),
+        output_json: json!({}),
+        tokens_used: 1,
+        cost_used_usd: 0.25,
+        lease: None,
+        acked_inbox_ids: vec![],
+        follow_up_inbox_events: vec![],
+        now_ms: renewed.expires_at_ms,
+    };
+    assert!(matches!(
+        reopened.complete_run(done),
+        Err(RuntimeError::FencingRejected(_))
+    ));
+    assert_eq!(
+        reopened
+            .get_run_group("t", "g")
+            .unwrap()
+            .unwrap()
+            .tokens_used,
+        0
+    );
+}
+
+#[test]
+fn delegated_claim_survives_process_takeover_without_reviving_the_old_owner() {
+    const DB: &str = "DS_TEST_TAKEOVER_SQLITE_DB";
+    let open = |path: &PathBuf| {
+        SqliteAgentStore::open(path)
+            .unwrap()
+            .with_codec(Arc::new(XorCodec(0x5a)))
+    };
+    let resume = json!({"resolution":{"kind":"approval", "decisions":[
+        {"call_id":"c1", "approved":true, "responder":"private-responder"}
+    ]}});
+    let output = json!({"output":"ok", "history":[{"role":"user","content":"private-history"}]});
+    let done = |owner: &str| CompleteRunCmd {
+        owner_id: Some(owner.into()),
+        tenant_id: "t".into(),
+        run_id: "child".into(),
+        status: "completed".into(),
+        output_json: output.clone(),
+        tokens_used: 7,
+        cost_used_usd: 0.25,
+        lease: None,
+        acked_inbox_ids: vec![],
+        follow_up_inbox_events: vec![],
+        now_ms: 6,
+    };
+    if let Some(path) = std::env::var_os(DB) {
+        // A fresh process knows the parent identity, but has neither the old
+        // driver's token nor any in-memory suspension or approval decisions.
+        let path = PathBuf::from(path);
+        let second = open(&path);
+        let next = second
+            .claim_next_wakeup(ClaimWakeupCmd {
+                worker_id: "successor".into(),
+                now_ms: 5,
+                ..parent_wake()
+            })
+            .unwrap()
+            .unwrap();
+        let slot = child_slot(Some(next.lease), Some("new-owner"), 5);
+        // A failed decode must roll back the transfer. This generation must
+        // still be able to claim with the correct codec.
+        let wrong_codec = SqliteAgentStore::open(&path).unwrap();
+        assert!(matches!(
+            wrong_codec.acquire_group_slot(slot.clone()),
+            Err(RuntimeError::Serialization(_))
+        ));
+        let GroupSlotOutcome::Recovered { child } = second.acquire_group_slot(slot).unwrap() else {
+            panic!("expected a takeover");
+        };
+        assert_eq!(child.status, "running");
+        assert_eq!(child.request["goal"], "private-request");
+        assert_eq!(child.resume, Some(resume));
+        assert_eq!(child.suspension.unwrap().suspension_id, "first");
+        second.complete_run(done("new-owner")).unwrap();
+        return;
+    }
+
+    let tmp = TempDir::new("ds-takeover");
+    let path = tmp.path.join("child.db");
+    let first = open(&path);
+    push_parent_event(&first);
+    let batch = first.claim_next_wakeup(parent_wake()).unwrap().unwrap();
+    assert_eq!(batch.lease.expires_at_ms, 5);
+    let (suspension, mut claim) = admit_child(&first, Some(batch.lease), Some("old-owner"));
+    first.commit_suspension(suspension).unwrap();
+    assert_eq!(
+        first.child_run_authority(claim.clone()).unwrap().status,
+        "stale"
+    );
+    assert!(first.load_suspension("t", "first").unwrap().is_some());
+    claim.resume = Some(resume);
+    assert_eq!(first.child_run_authority(claim).unwrap().status, "running");
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "delegated_claim_survives_process_takeover_without_reviving_the_old_owner",
+        ])
+        .env(DB, &path)
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{child:?}");
+    assert!(matches!(
+        first.complete_run(done("old-owner")),
+        Err(RuntimeError::FencingRejected(reason)) if reason == "stale_child_owner"
+    ));
+    let children = first
+        .list_child_runs(ListChildRunsCmd {
+            tenant_id: "t".into(),
+            group_id: "g".into(),
+            parent_run_id: "parent".into(),
+        })
+        .unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].output_json, Some(output));
+    assert!(children[0].resume.is_none());
+    assert!(children[0].suspension.is_none());
+    let group = first.get_run_group("t", "g").unwrap().unwrap();
+    assert_eq!(
+        (group.runs_started, group.runs_active, group.tokens_used),
+        (1, 0, 7)
+    );
+    drop(first);
+    let data = fs::read(path).unwrap();
+    assert!(!data.windows(b"private-".len()).any(|s| s == b"private-"));
+}
+
+#[test]
+fn execution_is_exclusive_across_resume_and_reacquisition() {
+    let tmp = TempDir::new("ds-execution");
+    let path = tmp.path.join("permits.db");
+    let first = SqliteAgentStore::open(&path).unwrap();
+    let second = SqliteAgentStore::open(&path).unwrap();
+    first
+        .create_run(CreateRunCmd {
+            tenant_id: "t".into(),
+            group_id: Some("g".into()),
+            ..create_run_cmd("run:inbox:root", 1)
+        })
+        .unwrap();
+    let (suspension, claim) = admit_child(&first, None, None);
+    let counts = || {
+        let g = first.get_run_group("t", "g").unwrap().unwrap();
+        (g.runs_started, g.runs_active, g.runs_executing)
+    };
+    assert_eq!(counts(), (1, 1, 1));
+    // A root can report usage without owning any of its children's permits.
+    first
+        .complete_run(CompleteRunCmd {
+            owner_id: None,
+            tenant_id: "t".into(),
+            run_id: "run:inbox:root".into(),
+            status: "completed".into(),
+            output_json: json!(null),
+            tokens_used: 3,
+            cost_used_usd: 0.0,
+            lease: None,
+            acked_inbox_ids: vec![],
+            follow_up_inbox_events: vec![],
+            now_ms: 3,
+        })
+        .unwrap();
+    assert_eq!(counts(), (1, 1, 1));
+    assert_eq!(
+        first.get_run_group("t", "g").unwrap().unwrap().tokens_used,
+        3
+    );
+    first.commit_suspension(suspension).unwrap();
+    assert_eq!(counts(), (1, 1, 0));
+    second
+        .acquire_group_slot(AcquireGroupSlotCmd {
+            run_id: "other".into(),
+            ..child_slot(None, None, 3)
+        })
+        .unwrap();
+    assert_eq!(counts(), (2, 2, 1));
+    assert_eq!(
+        first.child_run_authority(claim.clone()).unwrap().status,
+        "busy"
+    );
+    assert!(first.load_suspension("t", "first").unwrap().is_some());
+
+    let permit = |execution| ChildRunAuthorityCmd {
+        run_id: "other".into(),
+        execution,
+        claim: None,
+        ..claim.clone()
+    };
+    for _ in 0..2 {
+        let yielded = second
+            .child_run_authority(permit(Some(ExecutionAction::Yield)))
+            .unwrap();
+        assert_eq!(yielded.status, "waiting");
+    }
+    assert_eq!(counts(), (2, 2, 0));
+    assert_eq!(
+        first.child_run_authority(permit(None)).unwrap().status,
+        "waiting"
+    );
+    assert!(
+        first
+            .begin_tool_effect(BeginToolEffectCmd {
+                owner_id: None,
+                tenant_id: "t".into(),
+                run_id: "other".into(),
+                call_id: "write".into(),
+                tool_name: "charge".into(),
+                args_sha256: "h".into(),
+                side_effect: "write_irreversible".into(),
+                lease: None,
+                now_ms: 4,
+            })
+            .is_err()
+    );
+
+    // Two different rows race for the same execution permit. A rejected
+    // claimant must retain the exact approval and be retryable.
+    let barrier = std::sync::Barrier::new(2);
+    let mut results = thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            barrier.wait();
+            second
+                .child_run_authority(permit(Some(ExecutionAction::Acquire)))
+                .unwrap()
+                .status
+        });
+        barrier.wait();
+        [
+            first.child_run_authority(claim.clone()).unwrap().status,
+            other.join().unwrap(),
+        ]
+    });
+    assert_eq!(counts(), (2, 2, 1));
+    if results[0] == "busy" {
+        assert!(first.load_suspension("t", "first").unwrap().is_some());
+        second
+            .child_run_authority(permit(Some(ExecutionAction::Yield)))
+            .unwrap();
+        assert_eq!(
+            first.child_run_authority(claim.clone()).unwrap().status,
+            "running"
+        );
+    }
+    results.sort();
+    assert_eq!(results, ["busy", "running"]);
+    assert!(first.load_suspension("t", "first").unwrap().is_none());
+    assert_eq!(counts(), (2, 2, 1));
+    assert_eq!(second.cancel_run_group("t", "g", "stop", 5).unwrap(), 2);
+    assert_eq!(counts(), (2, 0, 0));
+    assert_eq!(
+        first
+            .child_run_authority(permit(Some(ExecutionAction::Acquire)))
+            .unwrap()
+            .status,
+        "cancelled"
+    );
+}
+
+#[test]
+fn child_approval_and_cancelled_usage_are_single_use_across_store_connections() {
+    let tmp = TempDir::new("ds-child-authority");
+    let path = tmp.path.join("child.db");
+    let first = SqliteAgentStore::open(&path).unwrap();
+    let second = SqliteAgentStore::open(&path).unwrap();
+    let (suspension, claim) = admit_child(&first, None, None);
+    first.commit_suspension(suspension.clone()).unwrap();
+    let mut forged = claim.clone();
+    forged.claim.as_mut().unwrap().requests[0].arguments_json = json!({"amount": 2});
+    assert_eq!(second.child_run_authority(forged).unwrap().status, "stale");
+    let other = second
+        .child_run_authority(ChildRunAuthorityCmd {
+            owner_id: None,
+            resume: None,
+            tenant_id: "other".into(),
+            ..claim.clone()
+        })
+        .unwrap();
+    assert_eq!(other.status, "stale");
+    assert!(!other.tainted);
+
+    // Two independent SQLite writers try to spend the approval at the same time.
+    let barrier = std::sync::Barrier::new(2);
+    let attempt = |store: &SqliteAgentStore| {
+        barrier.wait();
+        let result = store.child_run_authority(claim.clone()).unwrap();
+        assert!(result.tainted);
+        result.status
+    };
+    let mut outcomes = thread::scope(|scope| {
+        let other = scope.spawn(|| attempt(&second));
+        [attempt(&first), other.join().unwrap()]
+    });
+    outcomes.sort();
+    assert_eq!(outcomes, ["running", "stale"]);
+    assert!(first.load_suspension("t", "first").unwrap().is_none());
+    assert!(second.commit_suspension(suspension.clone()).is_err());
+
+    // A later suspension invalidates the first claim and stays expired after polling.
+    first
+        .commit_suspension(CommitSuspensionCmd {
+            suspension_id: "second".into(),
+            ..suspension
+        })
+        .unwrap();
+    assert_eq!(
+        second.child_run_authority(claim.clone()).unwrap().status,
+        "stale"
+    );
+    let mut expired = claim.clone();
+    expired.claim.as_mut().unwrap().suspension_id = "second".into();
+    expired.now_ms = 10;
+    assert_eq!(first.poll_expired_suspensions(10).unwrap().len(), 1);
+    assert_eq!(
+        second.child_run_authority(expired.clone()).unwrap().status,
+        "expired"
+    );
+    assert_eq!(first.cancel_run_group("t", "g", "stop", 11).unwrap(), 1);
+    assert_eq!(
+        second.child_run_authority(expired).unwrap().status,
+        "cancelled"
+    );
+    assert!(
+        second
+            .begin_tool_effect(BeginToolEffectCmd {
+                owner_id: None,
+                tenant_id: "t".into(),
+                run_id: "child".into(),
+                call_id: "c1".into(),
+                tool_name: "charge".into(),
+                args_sha256: "h".into(),
+                side_effect: "write_irreversible".into(),
+                lease: None,
+                now_ms: 12,
+            })
+            .is_err()
+    );
+    let done = CompleteRunCmd {
+        owner_id: None,
+        tenant_id: "t".into(),
+        run_id: "child".into(),
+        status: "completed".into(),
+        output_json: json!({"late":true}),
+        tokens_used: 9,
+        cost_used_usd: 0.25,
+        lease: None,
+        acked_inbox_ids: vec![],
+        follow_up_inbox_events: vec![],
+        now_ms: 13,
+    };
+    second.complete_run(done.clone()).unwrap();
+    first.complete_run(done).unwrap();
+    let reopened = SqliteAgentStore::open(&path).unwrap();
+    let group = reopened.get_run_group("t", "g").unwrap().unwrap();
+    assert_eq!(
+        (group.runs_active, group.tokens_used, group.cost_used_usd),
+        (0, 9, 0.25)
+    );
+    let result = reopened
+        .child_run_authority(ChildRunAuthorityCmd {
+            claim: None,
+            ..claim
+        })
+        .unwrap();
+    assert_eq!(result.status, "cancelled");
+}
+
 #[test]
 fn inv11_and_inv14_monotonic_taint_and_terminal_stability() {
     let store = SqliteAgentStore::open_in_memory().unwrap();
@@ -2498,6 +3466,7 @@ fn inv11_and_inv14_monotonic_taint_and_terminal_stability() {
     // INV-11: taint starts true on checkpoint and cannot be cleared back to false.
     store
         .save_run_checkpoint(SaveRunCheckpointCmd {
+            owner_id: None,
             tenant_id: DEFAULT_TENANT_ID.into(),
             run_id: "run-inv11-14".into(),
             agent_id: "a-inv".into(),
@@ -2509,6 +3478,7 @@ fn inv11_and_inv14_monotonic_taint_and_terminal_stability() {
         .unwrap();
     store
         .save_run_checkpoint(SaveRunCheckpointCmd {
+            owner_id: None,
             tenant_id: DEFAULT_TENANT_ID.into(),
             run_id: "run-inv11-14".into(),
             agent_id: "a-inv".into(),
@@ -2529,6 +3499,7 @@ fn inv11_and_inv14_monotonic_taint_and_terminal_stability() {
     // Monotonic taint carries onto suspension and cannot be cleared by subsequent suspension save.
     store
         .commit_suspension(CommitSuspensionCmd {
+            owner_id: None,
             tenant_id: DEFAULT_TENANT_ID.into(),
             run_id: "run-inv11-14".into(),
             agent_id: "a-inv".into(),
@@ -2546,6 +3517,7 @@ fn inv11_and_inv14_monotonic_taint_and_terminal_stability() {
         .unwrap();
     store
         .commit_suspension(CommitSuspensionCmd {
+            owner_id: None,
             tenant_id: DEFAULT_TENANT_ID.into(),
             run_id: "run-inv11-14".into(),
             agent_id: "a-inv".into(),
@@ -2572,6 +3544,7 @@ fn inv11_and_inv14_monotonic_taint_and_terminal_stability() {
     // INV-14: complete_run settles terminal state; later complete_run/commit_suspension/checkpoint cannot alter it.
     store
         .complete_run(CompleteRunCmd {
+            owner_id: None,
             tenant_id: DEFAULT_TENANT_ID.into(),
             run_id: "run-inv11-14".into(),
             status: "completed".into(),
@@ -2588,6 +3561,7 @@ fn inv11_and_inv14_monotonic_taint_and_terminal_stability() {
     // Idempotent/conflicting second complete_run leaves row unchanged (no panic/overwrite).
     store
         .complete_run(CompleteRunCmd {
+            owner_id: None,
             tenant_id: DEFAULT_TENANT_ID.into(),
             run_id: "run-inv11-14".into(),
             status: "failed".into(),
@@ -2610,6 +3584,7 @@ fn inv11_and_inv14_monotonic_taint_and_terminal_stability() {
     );
     assert!(matches!(
         store.commit_suspension(CommitSuspensionCmd {
+            owner_id: None,
             tenant_id: DEFAULT_TENANT_ID.into(),
             run_id: "run-inv11-14".into(),
             agent_id: "a-inv".into(),
@@ -2628,6 +3603,7 @@ fn inv11_and_inv14_monotonic_taint_and_terminal_stability() {
     ));
     assert!(matches!(
         store.save_run_checkpoint(SaveRunCheckpointCmd {
+            owner_id: None,
             tenant_id: DEFAULT_TENANT_ID.into(),
             run_id: "run-inv11-14".into(),
             agent_id: "a-inv".into(),

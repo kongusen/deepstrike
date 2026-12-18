@@ -7,9 +7,8 @@ use ds_runtime::RuntimeError;
 use ds_runtime::blob::{BlobRangePage, BlobStore, LocalFsBlobStore};
 use ds_runtime::cron::next_fire_after;
 use ds_runtime::host_plan::{
-    PartialOutboxPolicy, PlanApprovalInput, PlanWakeupInput, StepDigestInput, compute_step_digest,
-    derive_wakeup_run_id, merge_outbox_policy, plan_approval_resolution, plan_wakeup,
-    resolve_inbox_trigger_trust,
+    PartialOutboxPolicy, PlanWakeupInput, ScopedStep, derive_wakeup_run_id, merge_outbox_policy,
+    plan_wakeup, resolve_inbox_trigger_trust, scoped_step_digest,
 };
 #[cfg(feature = "sqlite")]
 use ds_runtime::markdown::{load_skills_from_dir, sync_memory_dir_to_store};
@@ -19,11 +18,11 @@ use ds_runtime::outbox::{OutboxDecisionInput, decide_outbox};
 use ds_runtime::store::AgentStore;
 #[cfg(feature = "sqlite")]
 use ds_runtime::{
-    AckWakeupCmd, AcquireGroupSlotCmd, AuditEventInput, BeginToolEffectCmd, ClaimOutboxCmd,
-    ClaimReadyWakeupCmd, ClaimWakeupCmd, CommitSuspensionCmd, CompleteRunCmd, CreateRunCmd,
-    CreateRunGroupCmd, EnqueueOutboxCmd, FinishToolEffectCmd, ListToolEffectsCmd,
-    MarkOutboxDeliveredCmd, MarkOutboxFailedCmd, MemorySlot, NackWakeupCmd, PushInboxCmd,
-    RenewLeaseCmd, SaveRunCheckpointCmd, UpsertMemoryCmd, UpsertSkillCmd, UpsertTimerCmd,
+    AckWakeupCmd, AcquireGroupSlotCmd, AuditEventInput, ClaimOutboxCmd, ClaimReadyWakeupCmd,
+    ClaimWakeupCmd, CommitSuspensionCmd, CompleteRunCmd, CreateRunCmd, CreateRunGroupCmd,
+    EnqueueOutboxCmd, FinishToolEffectCmd, ListToolEffectsCmd, MarkOutboxDeliveredCmd,
+    MarkOutboxFailedCmd, MemorySlot, NackWakeupCmd, PushInboxCmd, RenewLeaseCmd,
+    SaveRunCheckpointCmd, UpsertSkillCmd, UpsertTimerCmd,
 };
 #[cfg(feature = "sqlite")]
 use ds_store_sqlite::SqliteAgentStore;
@@ -221,6 +220,31 @@ pub fn replay_goal(input_json: String) -> Result<String> {
 }
 
 #[napi]
+pub fn host_plan_delivery(input_json: String) -> Result<String> {
+    ds_runtime::delivery::plan_json(&input_json).map_err(to_napi_err)
+}
+
+#[napi]
+pub fn host_plan_inbox(input_json: String) -> Result<u32> {
+    let input: ds_runtime::inbox::CoalescingInput =
+        serde_json::from_str(&input_json).map_err(to_napi_err)?;
+    input
+        .coalesced_len()
+        .map(|count| count as u32)
+        .map_err(to_napi_err)
+}
+
+#[napi]
+pub fn host_plan_memory(input_json: String) -> Result<String> {
+    ds_runtime::memory::plan_json(&input_json).map_err(to_napi_err)
+}
+
+#[napi]
+pub fn host_plan_subagent(input_json: String) -> Result<String> {
+    ds_runtime::subagent::plan_json(&input_json).map_err(to_napi_err)
+}
+
+#[napi]
 pub fn host_plan_wakeup(input_json: String) -> Result<String> {
     let input: PlanWakeupInput = serde_json::from_str(&input_json).map_err(to_napi_err)?;
     let plan = plan_wakeup(input).map_err(to_napi_err)?;
@@ -229,8 +253,9 @@ pub fn host_plan_wakeup(input_json: String) -> Result<String> {
 
 #[napi]
 pub fn host_plan_approval(input_json: String) -> Result<String> {
-    let input: PlanApprovalInput = serde_json::from_str(&input_json).map_err(to_napi_err)?;
-    let decision = plan_approval_resolution(input).map_err(to_napi_err)?;
+    let input: ds_runtime::resolution::ApprovalCommand =
+        serde_json::from_str(&input_json).map_err(to_napi_err)?;
+    let decision = input.plan().map_err(to_napi_err)?;
     serde_json::to_string(&decision).map_err(to_napi_err)
 }
 
@@ -246,8 +271,8 @@ pub fn host_merge_outbox_policy(partial_json: Option<String>) -> Result<String> 
 
 #[napi]
 pub fn host_compute_step_digest(input_json: String) -> Result<String> {
-    let input: StepDigestInput = serde_json::from_str(&input_json).map_err(to_napi_err)?;
-    Ok(compute_step_digest(input))
+    let input: ScopedStep = serde_json::from_str(&input_json).map_err(to_napi_err)?;
+    Ok(scoped_step_digest(input))
 }
 
 #[napi]
@@ -331,6 +356,16 @@ impl NativeRuntimeStore {
         let store = SqliteAgentStore::open_in_memory().map_err(to_napi_err)?;
         Ok(Self {
             inner: Arc::new(store),
+        })
+    }
+
+    #[napi]
+    pub fn rpc_once(&self, input_json: String) -> AsyncTask<BlockingTask<String>> {
+        let store = Arc::clone(&self.inner);
+        spawn_blocking(move || {
+            let input = serde_json::from_str(&input_json).map_err(to_napi_err)?;
+            let reply = store.rpc_once(input).map_err(to_napi_err)?;
+            serde_json::to_string(&reply).map_err(to_napi_err)
         })
     }
 
@@ -426,6 +461,22 @@ impl NativeRuntimeStore {
     }
 
     #[napi]
+    pub fn cancel_followup(
+        &self,
+        tenant_id: String,
+        agent_id: String,
+        name: String,
+        now_ms: f64,
+    ) -> AsyncTask<BlockingTask<bool>> {
+        let store = Arc::clone(&self.inner);
+        spawn_blocking(move || {
+            store
+                .cancel_followup(&tenant_id, &agent_id, &name, now_ms.max(0.0) as u64)
+                .map_err(to_napi_err)
+        })
+    }
+
+    #[napi]
     pub fn list_timers(
         &self,
         tenant_id: String,
@@ -497,6 +548,26 @@ impl NativeRuntimeStore {
     }
 
     #[napi]
+    pub fn list_child_runs(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
+        let store = Arc::clone(&self.inner);
+        spawn_blocking(move || {
+            let cmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
+            let res = store.list_child_runs(cmd).map_err(to_napi_err)?;
+            serde_json::to_string(&res).map_err(to_napi_err)
+        })
+    }
+
+    #[napi]
+    pub fn child_run_authority(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
+        let store = Arc::clone(&self.inner);
+        spawn_blocking(move || {
+            let cmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
+            let res = store.child_run_authority(cmd).map_err(to_napi_err)?;
+            serde_json::to_string(&res).map_err(to_napi_err)
+        })
+    }
+
+    #[napi]
     pub fn cancel_run_group(
         &self,
         tenant_id: String,
@@ -559,6 +630,32 @@ impl NativeRuntimeStore {
     }
 
     #[napi]
+    pub fn append_decision(&self, event_json: String) -> AsyncTask<VoidTask> {
+        let store = Arc::clone(&self.inner);
+        spawn_void(move || {
+            let event = serde_json::from_str(&event_json).map_err(to_napi_err)?;
+            store.append_decision(event).map_err(to_napi_err)
+        })
+    }
+
+    #[napi]
+    pub fn load_decision_trace(
+        &self,
+        tenant_id: String,
+        agent_id: String,
+        run_id: String,
+    ) -> AsyncTask<BlockingTask<Option<String>>> {
+        let store = Arc::clone(&self.inner);
+        spawn_blocking(move || {
+            store
+                .load_decision_trace(&tenant_id, &agent_id, &run_id)
+                .map_err(to_napi_err)?
+                .map(|trace| serde_json::to_string(&trace).map_err(to_napi_err))
+                .transpose()
+        })
+    }
+
+    #[napi]
     pub fn load_suspension(
         &self,
         tenant_id: String,
@@ -607,8 +704,24 @@ impl NativeRuntimeStore {
     pub fn begin_tool_effect(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
         let store = Arc::clone(&self.inner);
         spawn_blocking(move || {
-            let cmd: BeginToolEffectCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
-            let res = store.begin_tool_effect(cmd).map_err(to_napi_err)?;
+            let input: ds_runtime::reconciliation::EffectBegin =
+                serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
+            let res = store
+                .begin_tool_effect_with_legacy(input.cmd, input.legacy_args_sha256)
+                .map_err(to_napi_err)?;
+            serde_json::to_string(&res).map_err(to_napi_err)
+        })
+    }
+
+    #[napi]
+    pub fn begin_business_effect(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
+        let store = Arc::clone(&self.inner);
+        spawn_blocking(move || {
+            let input: ds_runtime::business::Begin =
+                serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
+            let res = store
+                .begin_business_effect(input.cmd, input.business_key_hash)
+                .map_err(to_napi_err)?;
             serde_json::to_string(&res).map_err(to_napi_err)
         })
     }
@@ -656,9 +769,9 @@ impl NativeRuntimeStore {
     pub fn mark_outbox_delivered(&self, cmd_json: String) -> AsyncTask<VoidTask> {
         let store = Arc::clone(&self.inner);
         spawn_void(move || {
-            let cmd: MarkOutboxDeliveredCmd =
+            let cmd: ds_runtime::delivery::Receipt<MarkOutboxDeliveredCmd> =
                 serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
-            store.mark_outbox_delivered(cmd).map_err(to_napi_err)
+            store.mark_outbox_delivered_fenced(cmd).map_err(to_napi_err)
         })
     }
 
@@ -666,8 +779,9 @@ impl NativeRuntimeStore {
     pub fn mark_outbox_failed(&self, cmd_json: String) -> AsyncTask<VoidTask> {
         let store = Arc::clone(&self.inner);
         spawn_void(move || {
-            let cmd: MarkOutboxFailedCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
-            store.mark_outbox_failed(cmd).map_err(to_napi_err)
+            let cmd: ds_runtime::delivery::Receipt<MarkOutboxFailedCmd> =
+                serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
+            store.mark_outbox_failed_fenced(cmd).map_err(to_napi_err)
         })
     }
 
@@ -690,8 +804,8 @@ impl NativeRuntimeStore {
     pub fn upsert_memory(&self, cmd_json: String) -> AsyncTask<BlockingTask<String>> {
         let store = Arc::clone(&self.inner);
         spawn_blocking(move || {
-            let cmd: UpsertMemoryCmd = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
-            let res = store.upsert_memory(cmd).map_err(to_napi_err)?;
+            let write = serde_json::from_str(&cmd_json).map_err(to_napi_err)?;
+            let res = store.upsert_memory_fenced(write).map_err(to_napi_err)?;
             serde_json::to_string(&res).map_err(to_napi_err)
         })
     }

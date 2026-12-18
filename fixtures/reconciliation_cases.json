@@ -1,0 +1,44 @@
+{
+  "arguments": {
+    "10": true,
+    "2": "雪",
+    "cost": 1.0,
+    "qty": 0.25
+  },
+  "legacy": {
+    "rust": "021a09366d2287f87d7369b5dfb46e1008c2af6b513fe1da9908339a570a22aa",
+    "typescript": "0adae02a94d3a0b354707f0131f8c61cd14866388907eb643055b25451b49b91",
+    "python": "23e998da3a95c3cf0eebca05827fc793b130709d64cadbae5c0ffe61ea718bde"
+  },
+  "intent": {
+    "tenant_id": "alpha",
+    "run_id": "order/中文",
+    "call_id": "publish-1",
+    "tool_name": "publish",
+    "args_sha256": "0585ac899257998a813c9c4a620c9a7bef37448d020a8ce12fa92cc89afc0fc9",
+    "side_effect": "write_irreversible",
+    "status": "intent",
+    "result_envelope_json": null,
+    "created_at_ms": 100,
+    "updated_at_ms": 100
+  },
+  "receipt": {
+    "outcome": "committed",
+    "idempotency_key": "1f5e27edfc3fc97154df69b5907d9fa4bb6058e307b997eb2b46835b953c33d8",
+    "receipt_id": "provider:42",
+    "content": "published ✓"
+  },
+  "invalid": [
+    {"intent": {"status": "committed"}, "error": "unresolved irreversible"},
+    {"intent": {"side_effect": "read_only"}, "error": "unresolved irreversible"},
+    {"intent": {"result_envelope_json": {"kind": "inline"}}, "error": "unresolved irreversible"},
+    {"receipt": {"idempotency_key": "wrong"}, "error": "external receipt key mismatch"},
+    {"receipt": {"receipt_id": "  "}, "error": "missing external receipt id"},
+    {"intent": {"tenant_id": "other"}, "error": "external receipt key mismatch"},
+    {"intent": {"run_id": "other"}, "error": "external receipt key mismatch"},
+    {"intent": {"call_id": "other"}, "error": "external receipt key mismatch"},
+    {"intent": {"args_sha256": "different"}, "error": "reconciliation intent mismatch"},
+    {"intent": {"tool_name": "different"}, "error": "reconciliation intent mismatch"},
+    {"intent": {"created_at_ms": 50}, "error": "reconciliation intent mismatch"}
+  ]
+}

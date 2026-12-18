@@ -301,3 +301,191 @@ test("WorkGraph runs WorkNodeSpec backed by defineAgent and attaches RunLineage"
   assert.equal(res.outputs.wrap, "[WRAP] ANALYZED:ANALYZER_PROMPT");
   assert.ok(seenEvents.some((e) => e.lineage?.agentId === "analyzer" && e.lineage?.groupId === "wg:agent-spec-dag"));
 });
+
+function approvalGraph(maxConcurrent = 1) {
+  const store = SqliteAgentStore.openInMemory();
+  const calls = { provider: 0, writes: 0 };
+  const provider = {
+    modelId: "m1",
+    async complete(req) {
+      calls.provider++;
+      if (req.state_turn.includes("check") && !req.turns.some(t => t.role === "tool")) {
+        return {
+          content: "", tool_calls: [{ id: "t1", name: "act", arguments: { key: 1 } }],
+          usage: { input_tokens: 1, output_tokens: 1 },
+        };
+      }
+      return { content: "ok", tool_calls: [], usage: { input_tokens: 1, output_tokens: 1 } };
+    },
+  };
+  const spec = {
+    graphId: "approvals",
+    maxConcurrent,
+    nodes: [{
+      id: "first", kind: "agent", deps: [], prompt: "check",
+      tools: [tool({
+        name: "act", description: "Apply change", sideEffect: "write_reversible",
+        execute: async () => { calls.writes++; return "done"; },
+      })],
+      governance: { rules: [{ tool_pattern: "act", action: "defer" }] },
+    }],
+  };
+  const executor = () => new WorkGraphExecutor({ store, provider });
+  const approve = (id) => executor().resumeApproval(spec, id, { approved: true, responder: "operator" });
+  return { store, calls, provider, spec, executor, approve };
+}
+
+test("two fresh executors reading the same approval execute a reversible tool only once", async () => {
+  const { store, calls, spec, executor, approve } = approvalGraph();
+  const first = await executor().run(spec);
+  const id = first.suspendedNodes[0].suspensionId;
+  const load = store.loadSuspension.bind(store);
+  let release;
+  const barrier = new Promise(resolve => { release = resolve; });
+  let reads = 0;
+  store.loadSuspension = async (...args) => {
+    const row = await load(...args);
+    if (++reads === 2) release();
+    await barrier;
+    return row;
+  };
+  const outcomes = await Promise.allSettled([approve(id), approve(id)]);
+  assert.deepEqual(outcomes.filter(o => o.status === "fulfilled").map(o => o.value.status), ["completed"]);
+  assert.match(outcomes.find(o => o.status === "rejected").reason.message, /revision conflict/i);
+  await assert.rejects(approve(id), /not awaiting approval/);
+  assert.deepEqual(calls, { provider: 2, writes: 1 });
+  assert.equal((await executor().loadSnapshot(spec.graphId)).status, "completed");
+});
+
+test("approval validates the original run, calls, expiry and configuration before claiming", async () => {
+  const { store, calls, provider, spec, executor, approve } = approvalGraph();
+  const first = await executor().run(spec);
+  const id = first.suspendedNodes[0].suspensionId;
+  provider.modelId = "changed";
+  await assert.rejects(approve(id), /no longer matches/);
+  provider.modelId = "m1";
+  const load = store.loadSuspension.bind(store);
+  store.loadSuspension = async (...args) => ({ ...await load(...args), run_id: "foreign" });
+  await assert.rejects(approve(id), /no longer matches/);
+  store.loadSuspension = async (...args) => {
+    const row = await load(...args);
+    row.kind.requests[0].arguments_json.key = 2;
+    return row;
+  };
+  await assert.rejects(approve(id), /no longer matches/);
+  store.loadSuspension = async (...args) => ({ ...await load(...args), expires_at_ms: 1 });
+  await assert.rejects(approve(id), /expired/);
+  store.loadSuspension = load;
+  assert.deepEqual(calls, { provider: 1, writes: 0 });
+  assert.equal((await approve(id)).status, "completed");
+  assert.equal(calls.writes, 1);
+});
+
+test("a lost acknowledgement after the approval claim prevents replay by run or resume", async () => {
+  const { store, calls, spec, executor, approve } = approvalGraph();
+  const first = await executor().run(spec);
+  const id = first.suspendedNodes[0].suspensionId;
+  const write = store.upsertMemory.bind(store);
+  store.upsertMemory = async cmd => {
+    await write(cmd);
+    throw new Error("lost acknowledgement");
+  };
+  await assert.rejects(approve(id), /lost acknowledgement/);
+  store.upsertMemory = write;
+  await assert.rejects(approve(id), /not awaiting approval/);
+  await assert.rejects(executor().run(spec), /Reconcile/);
+  assert.deepEqual(calls, { provider: 1, writes: 0 });
+  assert.equal((await executor().cancel(spec)).status, "cancelled");
+});
+
+test("a suspended parentless run holds its permit, while an independent reducer can progress", async () => {
+  const { calls, spec, executor, approve } = approvalGraph(1);
+  spec.nodes.push(
+    { id: "second", kind: "agent", deps: [], prompt: "independent" },
+    { id: "reduce", kind: "reduce", deps: [], reducer: () => "free" },
+  );
+  const first = await executor().run(spec);
+  assert.equal(first.status, "suspended");
+  assert.equal(first.snapshot.nodes.second.status, "pending");
+  assert.equal(first.outputs.reduce, "free");
+  assert.deepEqual((await executor().run(spec)).suspendedNodes, first.suspendedNodes);
+  assert.deepEqual(calls, { provider: 1, writes: 0 });
+  const final = await approve(first.suspendedNodes[0].suspensionId);
+  assert.equal(final.status, "completed");
+  assert.equal(final.outputs.second, "ok");
+  assert.deepEqual(calls, { provider: 3, writes: 1 });
+  await executor().cancel(spec);
+  await assert.rejects(executor().run(spec), /cancelled/);
+  assert.equal((await executor().loadSnapshot(spec.graphId)).status, "cancelled");
+  assert.deepEqual(calls, { provider: 3, writes: 1 });
+});
+
+test("cancellation wins over an in-flight result and fences the next effect", async () => {
+  const { calls, spec, provider, executor } = approvalGraph();
+  let release, started;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const entered = new Promise(resolve => { started = resolve; });
+  spec.nodes[0].governance = { rules: [{ tool_pattern: "act", action: "allow" }] };
+  const complete = provider.complete;
+  provider.complete = async req => {
+    started();
+    await blocked;
+    return complete(req);
+  };
+  const running = executor().run(spec);
+  await entered;
+  await executor().cancel(spec);
+  release();
+  await assert.rejects(running, /cancelled|revision conflict/i);
+  assert.equal((await executor().loadSnapshot(spec.graphId)).status, "cancelled");
+  assert.equal(calls.writes, 0);
+});
+
+test("WorkGraph memoization includes the model, execution privileges, directives, budget and taint", async () => {
+  const { calls, spec, provider, executor } = approvalGraph();
+  const node = spec.nodes[0];
+  node.prompt = "no action";
+  node.agent = { id: "worker", model: provider };
+  const run = async () => (await executor().run(spec)).snapshot.nodes.first.memoHit === true;
+  assert.equal(await run(), false);
+  assert.equal(await run(), true);
+  const changes = [
+    () => { provider.modelId = "m2"; },
+    () => { node.governance = { rules: [{ tool_pattern: "act", action: "deny" }] }; },
+    () => { node.tools[0].schema.description = "Different operation"; },
+    () => { node.tools[0].sideEffect = "write_irreversible"; },
+    () => { node.agent.id = "other"; },
+    () => { node.agent.directives = ["only review"]; },
+    () => { node.agent.maxTurns = 4; },
+    () => { node.tainted = true; },
+  ];
+  for (const change of changes) {
+    change();
+    assert.equal(await run(), false, change.toString());
+    assert.equal(await run(), true);
+  }
+  assert.equal(calls.provider, 1 + changes.length);
+});
+
+test("cancellation retries a conflicting final snapshot revision", async () => {
+  const { store, spec, executor } = approvalGraph();
+  const first = await executor().run(spec);
+  const write = store.upsertMemory.bind(store);
+  let count = 0;
+  store.upsertMemory = async cmd => {
+    if (++count === 1) await write({ ...cmd, body_markdown: JSON.stringify(first.snapshot) });
+    return write(cmd);
+  };
+  assert.equal((await executor().cancel(spec)).status, "cancelled");
+  assert.equal(count, 2);
+  assert.equal((await executor().loadSnapshot(spec.graphId)).status, "cancelled");
+});
+
+test("model memory cannot authorize WorkGraph execution", async () => {
+  const { store, spec, executor, approve, calls } = approvalGraph();
+  const first = await executor().run(spec);
+  const read = store.listMemoryDocuments.bind(store);
+  store.listMemoryDocuments = async (...args) => (await read(...args)).map(doc => ({ ...doc, updated_by: "model" }));
+  await assert.rejects(approve(first.suspendedNodes[0].suspensionId), /Untrusted/);
+  assert.equal(calls.writes, 0);
+});

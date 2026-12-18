@@ -1,9 +1,37 @@
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 8;
 
 pub const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version    INTEGER PRIMARY KEY,
     applied_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rpc_receipts (
+    key_hash        TEXT PRIMARY KEY NOT NULL,
+    request_hash    TEXT NOT NULL,
+    response_blob   BLOB NOT NULL,
+    created_at_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rpc_receipts_created ON rpc_receipts(created_at_ms);
+
+CREATE TABLE IF NOT EXISTS decision_heads (
+    tenant_id  TEXT NOT NULL,
+    agent_id   TEXT NOT NULL,
+    run_id     TEXT NOT NULL,
+    head_blob  BLOB NOT NULL,
+    PRIMARY KEY (tenant_id, agent_id, run_id)
+);
+
+CREATE TABLE IF NOT EXISTS decision_events (
+    tenant_id   TEXT NOT NULL,
+    agent_id    TEXT NOT NULL,
+    run_id      TEXT NOT NULL,
+    seq         INTEGER NOT NULL CHECK(seq > 0),
+    event_key   TEXT NOT NULL,
+    digest      TEXT NOT NULL,
+    event_blob  BLOB NOT NULL,
+    PRIMARY KEY (tenant_id, agent_id, run_id, seq),
+    UNIQUE (tenant_id, agent_id, run_id, event_key)
 );
 
 CREATE TABLE IF NOT EXISTS agent_leases (
@@ -29,6 +57,7 @@ CREATE TABLE IF NOT EXISTS inbox_events (
     payload_json     TEXT NOT NULL,
     status           TEXT NOT NULL DEFAULT 'pending',
     claim_generation INTEGER,
+    batch_id         TEXT,
     attempts         INTEGER NOT NULL DEFAULT 0,
     max_attempts     INTEGER NOT NULL DEFAULT 5,
     available_at     INTEGER NOT NULL,
@@ -68,6 +97,7 @@ CREATE TABLE IF NOT EXISTS run_groups (
     status             TEXT NOT NULL DEFAULT 'active',
     max_total_runs     INTEGER,
     max_concurrent     INTEGER NOT NULL DEFAULT 8,
+    max_unfinished     INTEGER CHECK(max_unfinished >= 0),
     max_spawn_depth    INTEGER NOT NULL DEFAULT 3,
     max_total_tokens   INTEGER,
     max_total_cost_usd REAL,
@@ -97,6 +127,16 @@ CREATE TABLE IF NOT EXISTS runs_and_suspensions (
     suspension_kind       TEXT,
     suspension_meta_json  TEXT,
     suspension_expires_at INTEGER,
+    suspension_timed_out  INTEGER NOT NULL DEFAULT 0,
+    cancel_usage_pending  INTEGER NOT NULL DEFAULT 0,
+    parent_lease_json     TEXT,
+    child_owner_id        TEXT,
+    delegation_blob       BLOB,
+    delegation_resume_blob BLOB,
+    child_history_blob    BLOB,
+    token_grant           INTEGER CHECK(token_grant > 0),
+    execution_yielded     INTEGER NOT NULL DEFAULT 0,
+    group_admitted        INTEGER NOT NULL DEFAULT 0,
     snapshot_schema_ver   INTEGER,
     snapshot_blob         BLOB,
     output_json           TEXT,
@@ -185,16 +225,31 @@ CREATE TABLE IF NOT EXISTS audit_events (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_agent_ts ON audit_events(tenant_id, agent_id, ts);
 
+-- Only the original call owns journal state. Aliases bind subsequent call IDs
+-- without duplicating an intent, receipt or execution permission.
+CREATE TABLE IF NOT EXISTS tool_business_calls (
+    tenant_id          TEXT NOT NULL,
+    run_id             TEXT NOT NULL,
+    call_id            TEXT NOT NULL,
+    business_key_hash  TEXT NOT NULL,
+    is_origin          INTEGER NOT NULL CHECK(is_origin IN (0,1)),
+    PRIMARY KEY (tenant_id, run_id, call_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tool_business_origin
+    ON tool_business_calls(tenant_id, business_key_hash) WHERE is_origin = 1;
+
 CREATE TABLE IF NOT EXISTS tool_effect_journal (
     tenant_id            TEXT NOT NULL DEFAULT 'default',
     run_id               TEXT NOT NULL,
     call_id              TEXT NOT NULL,
     tool_name            TEXT NOT NULL,
     args_sha256          TEXT NOT NULL,
+    args_version         INTEGER NOT NULL DEFAULT 0,
     side_effect          TEXT NOT NULL,
     status               TEXT NOT NULL,
     result_envelope_json TEXT,
     claim_generation     INTEGER,
+    claim_id             TEXT,
     created_at           INTEGER NOT NULL,
     updated_at           INTEGER NOT NULL,
     PRIMARY KEY (tenant_id, run_id, call_id)

@@ -94,6 +94,8 @@ impl From<ToolError> for String {
 pub struct ToolContext {
     pub run_id: String,
     pub call_id: String,
+    /// Send this key with irreversible requests and retain it with the receipt.
+    pub idempotency_key: Option<String>,
     /// The run's taint when the call started.
     pub tainted: bool,
     /// The run's live taint flag; set it through [`ToolContext::mark_tainted`].
@@ -116,11 +118,14 @@ pub type ToolExecFn = Arc<
         + Sync,
 >;
 
+pub type BusinessKey = Arc<dyn Fn(&Value) -> String + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ToolDef {
     pub schema: ToolSchema,
     pub trust_tier: TrustTier,
     pub side_effect: SideEffect,
+    pub business_key: Option<BusinessKey>,
     pub timeout_ms: Option<u64>,
     /// Reads secrets or other sensitive data; the taint guard gates it in tainted runs.
     pub sensitive: bool,
@@ -130,6 +135,25 @@ pub struct ToolDef {
 }
 
 impl ToolDef {
+    /// Bind an irreversible write to one operation across calls and runs in a tenant.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless the tool is [`SideEffect::WriteIrreversible`]: other tools have no journal
+    /// entry for the key to bind.
+    pub fn with_business_key(
+        mut self,
+        key: impl Fn(&Value) -> String + Send + Sync + 'static,
+    ) -> Self {
+        assert!(
+            self.side_effect == SideEffect::WriteIrreversible,
+            "business_key_requires_write_irreversible: {}",
+            self.schema.name
+        );
+        self.business_key = Some(Arc::new(key));
+        self
+    }
+
     pub fn with_timeout(mut self, timeout_ms: u64) -> Self {
         self.timeout_ms = Some(timeout_ms);
         self
@@ -168,6 +192,7 @@ where
         },
         trust_tier,
         side_effect,
+        business_key: None,
         timeout_ms: None,
         sensitive: false,
         taint_guard_exempt: false,
@@ -303,10 +328,8 @@ pub fn create_always_on_tools(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let delay = args
-                    .get("delay_seconds")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(60);
+                let next_fire = ds_runtime::delivery::followup_time(now, &args["delay_seconds"])
+                    .map_err(|e| e.to_string())?;
                 let reason = args
                     .get("reason")
                     .and_then(|v| v.as_str())
@@ -320,7 +343,7 @@ pub fn create_always_on_tools(
                         name,
                         cron_expr: None,
                         timezone: "UTC".into(),
-                        next_fire_at_ms: Some(now + delay * 1000),
+                        next_fire_at_ms: Some(next_fire),
                         missed_policy: MissedPolicy::Coalesce,
                         payload_json: json!({ "reason": reason }),
                         created_by: "model".into(),
@@ -354,7 +377,7 @@ pub fn create_always_on_tools(
             async move {
                 let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let ok = s
-                    .cancel_timer(&tid, &aid, name, now)
+                    .cancel_followup(&tid, &aid, name, now)
                     .map_err(|e| e.to_string())?;
                 Ok(json!({ "cancelled": ok }).to_string())
             }

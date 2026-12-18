@@ -13,6 +13,7 @@ export type GoalPolicy = { requireApproval: boolean; budget?: number; deadline?:
 export type GoalAction<C extends string = string> =
   | { type: "started" | "abandoned"; criterion: C; charge: number }
   | { type: "checked"; criterion: C; charge: number; verdict: Decision["verdict"]; sha256: string; usage?: GoalUsage }
+  | { type: "metered"; charge: number; usage: GoalUsage }
   | { type: "invalidated"; criterion: C; sha256: string }
   | { type: "approved"; actor: string }
   | { type: "observed"; actor: string; newRound: boolean }

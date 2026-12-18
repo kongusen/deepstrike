@@ -4,13 +4,18 @@
 // Each test works in its own schema.
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import pg from "pg";
+import { checkOutboxReceipts } from "./delivery.mjs";
 import * as sdk from "../../../sdks/typescript/dist/index.js";
-import { AesGcmEnvelopeCodec, getPgInitSql, PostgresAgentStore, StaleLeaseError } from "../dist/index.js";
+import { checkInboxClaims } from "./inbox_claims.mjs";
+import { checkChildAuthority, checkDelegationRecovery, checkExecutionCapacity, checkParentLease, checkTokenReservations } from "./child_authority.mjs";
+import {
+  AesGcmEnvelopeCodec, DatabaseServiceHandler, getPgInitSql, PostgresAgentStore, RemoteRpcAgentStore, StaleLeaseError,
+} from "../dist/index.js";
 
 const url = process.env.DEEPSTRIKE_PG_URL;
 const skip = url ? false : "set DEEPSTRIKE_PG_URL to run the PostgreSQL conformance tests";
@@ -32,6 +37,136 @@ async function pgStore(opts = {}) {
   await store.migrate();
   return { store, pool, schema };
 }
+
+test("PostgreSQL persists one encoded decision chain across replicas and detects truncation", { skip }, async () => {
+  const codec = new AesGcmEnvelopeCodec({ keyId: "trace", key: randomBytes(32) });
+  const { pool, store } = await pgStore({ codec });
+  const second = new PostgresAgentStore(pool, { codec });
+  const frames = JSON.parse(readFileSync(new URL("../../../fixtures/model_decisions.json", import.meta.url)));
+  const scope = { tenant_id: "default", agent_id: "review", run_id: "trace" };
+  const event = { ...scope, kind: "model", data: frames[0] };
+  const load = () => second.loadDecisionTrace("default", "review", "trace");
+  assert.equal(await load(), null);
+  const broken = new PostgresAgentStore(pool, {
+    codec: {
+      name: "fault", decode: input => codec.decode(input),
+      encode(input) {
+        if (JSON.parse(input).state) throw new Error("head failed");
+        return codec.encode(input);
+      },
+    },
+  });
+  await assert.rejects(broken.appendDecision(event), /head failed/);
+  assert.equal(await load(), null);
+  await Promise.all([store.appendDecision(event), second.appendDecision(event)]);
+  await second.migrate();
+  const res = await pool.query("SELECT event_blob FROM decision_events");
+  assert.equal(res.rowCount, 1);
+  assert.equal(res.rows[0].event_blob.includes("system_stable"), false);
+  const result = content => ({ ...scope, kind: "tool_results", data: {
+    effect_id: "eff-2", results: [{ kind: "inline", call_id: "a", content, is_error: false }],
+  } });
+  const race = await Promise.allSettled([store.appendDecision(result("found")), second.appendDecision(result("other"))]);
+  assert.equal(race.filter(r => r.status === "fulfilled").length, 1);
+  assert.match(race.find(r => r.status === "rejected").reason.message, /decision_event_conflict/);
+  await store.appendDecision({ ...scope, kind: "model", data: frames[1] });
+  await second.appendDecision(event);
+  const trace = await load();
+  assert.equal(trace.count, 3);
+  assert.deepEqual(trace.events.map(e => e.event.kind), ["model", "tool_results", "model"]);
+  assert.equal(trace.digest, trace.events.at(-1).digest);
+  assert.equal(await second.loadDecisionTrace("default", "other", "trace"), null);
+  await pool.query("DELETE FROM decision_events WHERE seq=3");
+  await assert.rejects(load(), /decision_trace_mismatch/);
+  await assert.rejects(store.appendDecision(event), /decision_trace_mismatch/);
+  await pool.query("DELETE FROM decision_heads");
+  await assert.rejects(load(), /decision_trace_mismatch/);
+});
+
+test("parallel model followups share one admission limit and preserve host timers", { skip }, async () => {
+  const { store } = await pgStore({ timerLimits: { max_active_followups: 1, min_followup_delay_ms: 1 } });
+  const timer = (name, created_by = "model") => store.upsertTimer({
+    tenant_id: "t", agent_id: "a", name, kind: "followup", next_fire_at_ms: 100,
+    timezone: "UTC", missed_policy: "coalesce", payload_json: {}, created_by, now_ms: 1,
+  });
+  const results = await Promise.allSettled(Array.from({ length: 8 }, (_, i) => timer(String(i))));
+  assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+  for (const r of results) if (r.status === "rejected") assert.match(r.reason.message, /quota exceeded/);
+  const [active] = await store.listTimers("t", "a");
+  await timer(active.name);
+  assert.equal(await store.cancelFollowup("t", "a", active.name, 2), true);
+  await timer("host", "host");
+  await assert.rejects(timer("host"), /own follow-up timers/);
+  assert.equal(await store.cancelFollowup("t", "a", "host", 3), false);
+  assert.equal(await store.cancelTimer("t", "a", "host", 4), true);
+});
+
+test("PostgreSQL rejects stale outbox receipts after takeover and immediate retry", { skip }, async () => {
+  const { store } = await pgStore();
+  await checkOutboxReceipts(store);
+});
+
+test("PostgreSQL RPC rolls back the mutation when receipt encoding fails", { skip }, async () => {
+  const codec = new AesGcmEnvelopeCodec({ keyId: "receipt", key: randomBytes(32) });
+  const { pool, store } = await pgStore({ codec });
+  const broken = new PostgresAgentStore(pool, {
+    codec: { name: "fault", encode() { throw new Error("simulated receipt failure"); }, decode: b => b },
+  });
+  const client = backend => {
+    const handler = new DatabaseServiceHandler({ store: backend });
+    return new RemoteRpcAgentStore({ transport: req => handler.handleRpc(req), idempotencyKey: () => "operation-1" });
+  };
+  const failure = client(broken);
+  const inbox = { tenant_id: "t", agent_id: "a", source: "user", kind: "event", payload_json: {},
+    available_at_ms: 100, now_ms: 100 };
+  const skill = { tenant_id: "t", scope_id: "a", name: "writer", description: "secret text",
+    body_markdown: "secret text", allowed_tools: [], lease_turns: 5, now_ms: 100 };
+  // Both methods that open a transaction and ordinary single queries must roll back.
+  await assert.rejects(failure.pushInbox(inbox), /simulated receipt failure/);
+  await assert.rejects(failure.upsertSkill(skill), /simulated receipt failure/);
+  for (const table of ["inbox_events", "skill_documents", "rpc_receipts"]) {
+    assert.equal((await pool.query(`SELECT * FROM ${table}`)).rowCount, 0);
+  }
+  const success = client(store);
+  const committed = await success.pushInbox(inbox);
+  const doc = await success.upsertSkill(skill);
+  await store.migrate();
+  const restarted = client(new PostgresAgentStore(pool, { codec }));
+  assert.deepEqual(await restarted.pushInbox(inbox), committed);
+  assert.deepEqual(await restarted.upsertSkill(skill), doc);
+  assert.equal((await pool.query("SELECT * FROM inbox_events")).rowCount, 1);
+  assert.equal(Number((await pool.query("SELECT revision FROM skill_documents")).rows[0].revision), 1);
+  const receipts = await pool.query("SELECT * FROM rpc_receipts");
+  assert.equal(receipts.rowCount, 2);
+  for (const row of receipts.rows) {
+    assert.match(row.key_hash, /^[0-9a-f]{64}$/);
+    assert.ok(!row.response_blob.includes("secret text"));
+    assert.ok(!row.response_blob.includes(committed.event_id));
+  }
+});
+
+test("PostgreSQL RPC skips idle poll receipts and refuses expired batches without renewing", { skip }, async () => {
+  const { store, pool } = await pgStore();
+  const handler = new DatabaseServiceHandler({ store });
+  const remote = new RemoteRpcAgentStore({ transport: req => handler.handleRpc(req) });
+  const scope = { tenant_id: "t", agent_id: "a" };
+  const claim = { ...scope, now_ms: 100, worker_id: "worker", lease_ms: 30_000 };
+  assert.equal(await remote.claimNextWakeup(claim), null);
+  assert.equal(await remote.claimNextReadyWakeup({ ...claim, agent_ids: ["a"] }), null);
+  assert.deepEqual(await remote.claimDueOutbox({ ...scope, limit: 10, now_ms: 100 }), []);
+  assert.deepEqual(await remote.pollDueTimers(100), []);
+  assert.deepEqual(await remote.pollExpiredSuspensions(100, "t"), []);
+  assert.equal((await pool.query("SELECT * FROM rpc_receipts")).rowCount, 0);
+
+  await store.pushInbox({ ...scope, source: "user", kind: "event", payload_json: {}, now_ms: 100, available_at_ms: 1 });
+  const request = { method: "POST", path: "/v1/store/claimNextWakeup", headers: { "x-idempotency-key": "a" }, body: claim };
+  const first = await handler.handleRpc(request);
+  assert.equal(first.status, 200);
+  await pool.query("UPDATE rpc_receipts SET created_at_ms = created_at_ms - 30000");
+  assert.equal((await handler.handleRpc(request)).body.code, "stale_lease");
+  const lease = await pool.query("SELECT lease_expires_at FROM agent_leases");
+  assert.equal(Number(lease.rows[0].lease_expires_at), first.body.result.lease.expires_at_ms);
+});
 
 test.after(async () => {
   await Promise.all(pools.map((p) => p.end()));
@@ -406,6 +541,23 @@ test("PostgresAgentStore matches SqliteAgentStore call for call", { skip }, asyn
   }
 });
 
+test("concurrent memory create with expected revision zero elects one writer", { skip }, async () => {
+  const { store } = await pgStore();
+  const cmd = {
+    tenant_id: T, agent_id: "worker", slot: "active_tasks", name: "workgraph:daily", pinned: false,
+    summary: "daily", updated_by: "system", expected_revision: 0, now_ms: 1,
+  };
+  const results = await Promise.allSettled(Array.from({ length: 12 }, (_, i) =>
+    store.upsertMemory({ ...cmd, body_markdown: String(i) })));
+  const wins = results.filter(r => r.status === "fulfilled");
+  assert.equal(wins.length, 1);
+  assert.equal(wins[0].value.revision, 1);
+  for (const r of results) {
+    if (r.status === "rejected") assert.match(r.reason.message, /expected revision 0, found 1/);
+  }
+  assert.deepEqual(await store.getMemory(T, cmd.agent_id, wins[0].value.id), wins[0].value);
+});
+
 test("concurrent claims: one worker holds the lease, the others are fenced out", { skip }, async () => {
   const { store } = await pgStore();
   for (let i = 0; i < 5; i++) {
@@ -492,12 +644,99 @@ test("migrate is repeatable and upgrades a schema created before 0.3.1", { skip 
   await pool.query(
     "INSERT INTO inbox_events (id, agent_id, source, kind, payload_json, available_at, created_at) VALUES ('old', 'a', 's', 'k', '{}', 1, 1)",
   );
+  await pool.query(`
+    INSERT INTO run_groups (group_id, root_agent_id, runs_started, runs_active, created_at, updated_at)
+    VALUES ('legacy', 'a', 2, 2, 1, 1);
+    INSERT INTO runs_and_suspensions (run_id, agent_id, status, suspension_id, created_at, updated_at)
+    VALUES ('old-wait', 'b', 'suspended', 's', 1, 1), ('old-cancel', 'b', 'cancelled', NULL, 1, 1),
+           ('old-run', 'b', 'running', NULL, 1, 1),
+           ('run:inbox:a', 'a', 'running', NULL, 1, 1);
+    UPDATE runs_and_suspensions SET group_id = 'legacy';
+    UPDATE runs_and_suspensions SET parent_run_id = 'run:inbox:a' WHERE run_id = 'old-wait';
+    INSERT INTO inbox_events (id, agent_id, source, kind, payload_json, dedupe_key, available_at, created_at)
+    VALUES ('expired', 'b', 'timer', 'suspension_resolved', '{}', 'suspension_timeout:s', 2, 2);
+  `);
   const store = new PostgresAgentStore(pool, { notifyOnPush: false });
   await store.migrate();
   await store.migrate();
+  assert.equal(await store.loadDecisionTrace("default", "a", "run:inbox:a"), null);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM tool_business_calls")).rows[0].n, 0);
+  const legacy = await store.getRunGroup("default", "legacy");
+  assert.deepEqual([legacy.max_unfinished, legacy.runs_active, legacy.runs_executing], [undefined, 2, 1]);
+  const upgraded = await pool.query("SELECT suspension_timed_out, cancel_usage_pending FROM runs_and_suspensions ORDER BY run_id");
+  assert.deepEqual(upgraded.rows, [
+    { suspension_timed_out: false, cancel_usage_pending: false },
+    { suspension_timed_out: false, cancel_usage_pending: false },
+    { suspension_timed_out: true, cancel_usage_pending: false },
+    { suspension_timed_out: false, cancel_usage_pending: false },
+  ]);
+  const admitted = await pool.query("SELECT run_id FROM runs_and_suspensions WHERE group_admitted ORDER BY run_id");
+  assert.deepEqual(admitted.rows, [{ run_id: "old-run" }, { run_id: "old-wait" }]);
+  const bound = await pool.query(`
+    SELECT run_id FROM runs_and_suspensions WHERE child_owner_id IS NOT NULL OR delegation_blob IS NOT NULL
+      OR delegation_resume_blob IS NOT NULL OR child_history_blob IS NOT NULL OR token_grant IS NOT NULL`);
+  assert.deepEqual(bound.rows, []);
   await store.pushInbox({ tenant_id: "default", agent_id: "a", source: "s", kind: "k", payload_json: {}, available_at_ms: 1, now_ms: 1 });
   const first = await store.claimNextWakeup({ tenant_id: "default", agent_id: "a", worker_id: "w", lease_ms: 1000, now_ms: 2 });
   assert.equal(first.primary.id, "old", "rows from before the upgrade keep their place");
+});
+
+test("approval claims and execution permits serialize across sibling rows", { skip }, async () => {
+  const { store } = await pgStore();
+  await checkExecutionCapacity(store, await realSnapshot());
+});
+
+test("child approvals have one claimant and cancelled children settle usage only once", { skip }, async () => {
+  const { store } = await pgStore();
+  await checkChildAuthority(store, await realSnapshot());
+});
+
+test("children are fenced by their parent's current lease and cannot release it", { skip }, async () => {
+  const { store } = await pgStore();
+  await checkParentLease(store, await realSnapshot());
+});
+
+test("delegations recover once, fence previous owners and encode requests and history at rest", { skip }, async () => {
+  const codec = new AesGcmEnvelopeCodec({ keyId: "k1", key: randomBytes(32) });
+  const { store, pool } = await pgStore({ codec });
+  await checkDelegationRecovery(store, await realSnapshot());
+  const { rows: [row] } = await pool.query(
+    "SELECT delegation_blob, child_history_blob, output_json FROM runs_and_suspensions WHERE run_id = 'child'",
+  );
+  assert.equal(row.delegation_blob.includes("secret-request"), false);
+  assert.equal(row.child_history_blob.includes("sensitive-history"), false);
+  assert.deepEqual(row.output_json, { output: "ok" });
+});
+
+test("concurrent admissions cannot spend the same token balance", { skip }, async () => {
+  const { store } = await pgStore();
+  await checkTokenReservations(store);
+});
+
+test("group cancellation races with child settlement without reversing lock order", { skip }, async () => {
+  const { store } = await pgStore();
+  const group = { tenant_id: T, group_id: "race" };
+  const child = { ...group, run_id: "r", agent_id: "worker", now_ms: 2 };
+  await store.createRunGroup({
+    ...group, root_agent_id: "root", max_concurrent: 1, max_spawn_depth: 2, tainted: false, now_ms: 1,
+  });
+  await store.acquireGroupSlot({ ...child, parent_run_id: "parent", spawn_depth: 1, parent_tainted: false, token_grant: 10 });
+  assert.equal((await store.getRunGroup(T, group.group_id)).tokens_reserved, 10);
+  const done = {
+    ...child, status: "completed", tokens_used: 13, cost_used_usd: 0.25, output_json: { ok: true }, acked_inbox_ids: [],
+  };
+  const [cancelled] = await Promise.all([
+    store.cancelRunGroup(T, group.group_id, "stop", 3),
+    store.completeRun(done),
+    store.completeRun(done),
+  ]);
+  const status = await store.childRunAuthority(child);
+  assert.equal(status.status, cancelled ? "cancelled" : "completed");
+  const after = await store.getRunGroup(T, group.group_id);
+  assert.equal(after.runs_active, 0);
+  assert.equal(after.tokens_reserved, undefined);
+  assert.equal(after.tokens_used, 13);
+  assert.equal(after.cost_used_usd, 0.25);
 });
 
 test("INV-11 and INV-14: monotonic taint and terminal run/effect stability", { skip }, async () => {
@@ -593,4 +832,10 @@ test("INV-11 and INV-14: monotonic taint and terminal run/effect stability", { s
       }),
     /terminal state/,
   );
+});
+
+
+test("Postgres inbox claims fence all acknowledgements and retain retry membership", { skip }, async () => {
+  const { store } = await pgStore();
+  await checkInboxClaims(store, await realSnapshot());
 });

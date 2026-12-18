@@ -206,6 +206,31 @@ async fn wakeup_that_failed_before_any_checkpoint_starts_over_on_retry() {
 }
 
 #[tokio::test]
+async fn lease_loss_during_intent_recording_stops_a_root_tool_before_dispatch() {
+    let h = Harness::new();
+    let charges = Arc::new(AtomicUsize::new(0));
+    let tools = ds_sdk::ToolRegistry::new([irreversible("charge", charges.clone(), None)]);
+    let config = serde_json::from_value(json!({
+        "run_id": "test", "goal": "charge", "tools": tools.schemas()
+    }))
+    .unwrap();
+    let mut ctx = ds_sdk::DriveRunContext::new("test", ModelFollowing::new(vec!["charge"]), tools);
+    ctx.store = Some(h.store.clone());
+    let guard = ds_sdk::LeaseGuard::new();
+    ctx.lease_guard = Some(guard.clone());
+    ctx.on_event = Some(Arc::new(move |event| {
+        if matches!(event, ds_sdk::RunEvent::ToolStart { .. }) {
+            guard.mark_lost("lost lease");
+        }
+    }));
+    assert!(matches!(
+        ds_sdk::drive_run(&ctx, ds_sdk::DriveMode::Start(config)).await,
+        Err(SdkError::LeaseLost(_))
+    ));
+    assert_eq!(charges.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn crash_inside_irreversible_tool_does_not_run_it_again_when_another_worker_retries() {
     let h = Harness::new();
     let charges = Arc::new(AtomicUsize::new(0));
@@ -453,4 +478,207 @@ async fn resolve_tool_effect_records_an_unknown_outcome_and_the_retry_replays_it
 
     gate.notify_one();
     assert!(crashed.await.expect("join").is_err());
+}
+
+#[tokio::test]
+async fn queued_approval_cannot_outrun_expiry_and_duplicate_timeout_only_acknowledges() {
+    let h = Harness::new();
+    let deploys = Arc::new(AtomicUsize::new(0));
+    let provider = ModelFollowing::new(vec!["deploy"]);
+    let worker = h.worker(
+        "ops",
+        provider.clone(),
+        vec![irreversible("deploy", deploys.clone(), None)],
+        GovernancePolicy {
+            default_action: PermissionAction::Defer,
+            ..Default::default()
+        },
+    );
+    h.push_event();
+    let Some(RunOutcome::Suspended { spec, .. }) = worker.tick_once(None).await.unwrap().outcome
+    else {
+        panic!("expected approval");
+    };
+    let load = || {
+        h.store
+            .load_suspension("default", &spec.suspension_id.0)
+            .unwrap()
+            .unwrap()
+    };
+    let suspension = load();
+    let now_ms = h.now.load(Ordering::SeqCst);
+    h.store
+        .commit_suspension(ds_runtime::CommitSuspensionCmd {
+            owner_id: None,
+            tenant_id: suspension.tenant_id.clone(),
+            run_id: suspension.run_id.clone(),
+            agent_id: suspension.agent_id.clone(),
+            lease: None,
+            suspension_id: suspension.suspension_id.clone(),
+            kind: suspension.kind.clone(),
+            expires_at_ms: Some(now_ms + 10),
+            snapshot: suspension.snapshot.clone(),
+            acked_inbox_ids: vec![],
+            approval_channel: None,
+            follow_up_inbox_events: vec![],
+            tainted: false,
+            now_ms,
+        })
+        .unwrap();
+    let mut approval = PlanApprovalInput {
+        suspension,
+        approved: true,
+        responder: "ops".into(),
+        call_id: None,
+        reason: None,
+        abort_turn_on_deny: false,
+        now_ms,
+    };
+    assert!(
+        plan_approval_resolution(PlanApprovalInput {
+            responder: " ".into(),
+            ..approval.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        plan_approval_resolution(PlanApprovalInput {
+            call_id: Some("wrong".into()),
+            ..approval.clone()
+        })
+        .is_err()
+    );
+    h.store
+        .push_inbox(plan_approval_resolution(approval.clone()).unwrap())
+        .unwrap();
+    h.advance(10);
+    approval.now_ms += 10;
+    assert_eq!(
+        h.store
+            .poll_expired_suspensions(approval.now_ms)
+            .unwrap()
+            .len(),
+        1
+    );
+    approval.suspension = load();
+    assert!(
+        plan_approval_resolution(approval)
+            .unwrap_err()
+            .to_string()
+            .contains("expired")
+    );
+    let (_, output) = completed_output(worker.tick_once(None).await.unwrap().outcome);
+    assert!(output.contains("suspension timed out"));
+    assert_eq!(deploys.load(Ordering::SeqCst), 0);
+    let duplicate = worker.tick_once(None).await.unwrap();
+    assert!(duplicate.woke && duplicate.outcome.is_none());
+    assert!(!worker.tick_once(None).await.unwrap().woke);
+    assert_eq!(provider.answered(), 2);
+}
+
+#[tokio::test]
+async fn invalid_resolutions_cannot_spend_a_pending_approval_or_redirect_its_reply() {
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../../fixtures/approval_wakeup_cases.json")).unwrap();
+    let h = Harness::new();
+    let deploys = Arc::new(AtomicUsize::new(0));
+    let provider = ModelFollowing::new(vec!["deploy"]);
+    let worker = h.worker(
+        "ops",
+        provider.clone(),
+        vec![irreversible("deploy", deploys.clone(), None)],
+        GovernancePolicy {
+            default_action: PermissionAction::Defer,
+            ..Default::default()
+        },
+    );
+    h.push_event();
+    let Some(RunOutcome::Suspended { spec, .. }) = worker.tick_once(None).await.unwrap().outcome
+    else {
+        panic!("expected approval");
+    };
+    let now_ms = h.now.load(Ordering::SeqCst);
+    let suspension = h
+        .store
+        .load_suspension("default", &spec.suspension_id.0)
+        .unwrap()
+        .unwrap();
+    let approval = PlanApprovalInput {
+        suspension,
+        approved: true,
+        responder: "ops".into(),
+        call_id: None,
+        reason: None,
+        abort_turn_on_deny: false,
+        now_ms,
+    };
+    let mut damaged = approval.clone();
+    let calls = &mut damaged
+        .suspension
+        .snapshot
+        .turn_settlement
+        .as_mut()
+        .unwrap()
+        .assistant_turn
+        .tool_calls;
+    let mut duplicate = calls[0].clone();
+    duplicate.arguments = json!({"text": "not reviewed"});
+    calls.push(duplicate);
+    assert!(
+        plan_approval_resolution(damaged)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate tool call id")
+    );
+    let mut valid = plan_approval_resolution(approval).unwrap();
+    for case in cases {
+        let mut event = valid.clone();
+        event.dedupe_key = None;
+        if let Some(patch) = case["payload"].as_object() {
+            event
+                .payload_json
+                .as_object_mut()
+                .unwrap()
+                .extend(patch.clone());
+        }
+        if let Some(source) = case["source"].as_str() {
+            event.source = source.into();
+        }
+        if let Some(trust) = case["trigger_trust"].as_str() {
+            event.trigger_trust = Some(trust.into());
+        }
+        h.store.push_inbox(event).unwrap();
+        let error = worker
+            .tick_once(None)
+            .await
+            .err()
+            .expect("invalid decision");
+        assert!(
+            error.to_string().contains(case["error"].as_str().unwrap()),
+            "{case}: {error}"
+        );
+    }
+    assert_eq!(deploys.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.answered(), 1);
+    valid.payload_json["reply_to_agent_id"] = json!("unrelated");
+    valid.payload_json["reply_to_suspension_id"] = json!("other");
+    valid.payload_json["reply_to_call_id"] = json!("other");
+    h.store.push_inbox(valid).unwrap();
+    completed_output(worker.tick_once(None).await.unwrap().outcome);
+    assert_eq!(deploys.load(Ordering::SeqCst), 1);
+    assert!(
+        h.store
+            .claim_next_wakeup(ds_runtime::ClaimWakeupCmd {
+                tenant_id: "default".into(),
+                agent_id: "unrelated".into(),
+                worker_id: "test".into(),
+                lease_ms: LEASE_MS,
+                now_ms,
+                max_coalesced_events: None,
+                max_coalesced_bytes: None,
+                max_coalesced_tokens: None,
+            })
+            .unwrap()
+            .is_none()
+    );
 }

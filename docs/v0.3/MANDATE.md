@@ -49,7 +49,7 @@ await Mandate.deliver(goals, { ref, ownerKey, decisions: view.next.decisions, ou
 // 4. 人作出决定后继续；撤销、停止或改版之后，这一步会失败，Run 不会继续。
 const s = await agents.loadSuspension(ref.tenantId, view.next.working!.waitingOn!);
 await Mandate.resume({ store: goals, ref, workerKey, agentStore: agents, agent, verify,
-  resolution: approvalResolution(s!.kind, { approved: true, responder: "Lin" }) });
+  suspensionId: s!.suspension_id, resolution: approvalResolution(s!.kind, { approved: true, responder: "Lin" }) });
 
 // 5. 签收或叫停。
 await goals.approve(ref, ownerKey, 1, signedBytes);
@@ -95,7 +95,7 @@ await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore:
 - 金额不得超过该工具的 `cap`，否则报 `exceeds_spend_cap`；
 - 账本中已记录的用量、本次 Run 已经花掉的、正在执行中的调用，加上这次的金额，不得超过 `budget.costMicros`，否则报 `budget_exhausted:costMicros`。
 
-金额不是非负整数（比如参数缺失或格式错误）时报 `invalid_price`。被拒的调用作为工具错误返回给模型，什么都不花。执行成功的金额计入本次 Run 的 `costMicros`，随验证结论一起写进账本，所以 `status` 报告的花费等于外部世界实际扣掉的钱。需要审批的收费工具先挂起；批准之后、执行之前仍然要核对金额。
+金额不是非负整数（比如参数缺失或格式错误）时报 `invalid_price`。被拒的调用作为工具错误返回给模型，什么都不花。执行成功的金额计入本次 Run 的 `costMicros`，在停表或验证之前作为 `metered` 写进账本，所以 `status` 报告的花费等于外部世界实际扣掉的钱。需要审批的收费工具先挂起；批准之后、执行之前仍然要核对金额。
 
 ### 小额自动，大额审批
 
@@ -115,7 +115,9 @@ await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore:
 
 ### 回答停表的审批
 
-`pending(store, { ref, ownerKey, agentStore })` 只读地列出停表 Run 正在等待的审批请求。`decide({ ...dispatchInput, approved, perCall, responder })` 按调用作答，然后继续 Run，相当于“读出挂起、构造审批结果、`resume`”三步合一。账本在停表之后记录了停止、撤销或改版的，`decide` 和 `resume` 一样拒绝继续。
+`pending(store, { ref, ownerKey, agentStore })` 只读地列出停表 Run 正在等待的审批请求。`decide({ ...dispatchInput, suspensionId, approved, perCall, responder })` 按调用作答，然后继续 Run。
+
+`decide` 和 `resume` 都要求传入审批人看到的 `suspensionId`，可从当时的 `pending` 结果或 `dispatch` 返回的 `outcome` 获取。收到迟到的审批时，请保留原编号。缺失或不匹配的编号会被拒绝，即使新一轮复用了同一个工具调用 ID。账本在停表之后记录了停止、撤销或改版的，`decide` 和 `resume` 一样拒绝继续。
 
 ## 解锁阶梯
 
@@ -125,9 +127,15 @@ await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore:
 
 ## 挂起时停表
 
-Run 因审批挂起时，`dispatch` 调用 `GoalStore.park` 把租约停在这个挂起上。停表期间租约不过期，派发次数照常计入，其他宿主不能领取，提交结果和不可逆操作都会被拒绝。撤销、停止、改版和截止仍然会终止它。`resume` 先调用 `unpark`，账本同意后才加载快照继续 Run。所以撤销与审批竞争时，以账本的提交顺序裁决。
+Run 因审批挂起时，`dispatch` 调用 `GoalStore.park` 把租约停在这个挂起上。停表期间租约不过期，派发次数照常计入，其他宿主不能领取，提交结果和不可逆操作都会被拒绝。撤销、停止、改版和截止仍然会终止它。每次 `park` 和 `unpark` 都签发新的租约代次，保留原来的派发计数。即使到期时间相同，旧租约也不能继续工作。
 
-Run 结束时，`dispatch` 关闭它在 AgentStore 中的记录，再调用宿主的 `verify`，由验证器的结论和本次累计用量调用 `complete`。模型输出里的“已完成”不会成为结论（M-08）。Run ID 由目标和派发次数决定，崩溃后重试同一次派发时保持不变，副作用日志因此能识别重复调用。
+`resume` 先读取快照，核对租户、agent、Run、挂起编号和实际待决调用。校验通过后，`unpark` 在事务内检查刚读到的租约代次和截止时间。两位审批人同时提交时，只有首先成功恢复该轮的审批能生效。撤销与审批竞争时，以账本的提交顺序裁决。
+
+恢复时，宿主当前的有效策略必须与快照一致。新挂起记录还保存请求和执行契约的摘要，核对工具参数、工具权限、信任等级以及是否配置了定价与风险分类回调。发生变化时返回 `resume_contract_changed`，原轮次保持挂起。策略已经撤回时应终止该轮。旧记录缺少摘要，只能根据快照校验。回调的实现和外部服务行为无法从声明推断，宿主应自行管理版本。仅已到期的挂起可提交 `timed_out`。
+
+Run 停下时，`dispatch` 和 `resume` 先用 `GoalStore.meter` 结算这一段。挂起时先结算，再写 AgentStore 的挂起记录，最后在目标账本停表。结算失败会阻止挂起写入。重试沿用第一次上报的用量，包括时长。Run 抛错、租约丢失时也会尝试结算，然后报告原来的错误。结案时先关闭 AgentStore 中的记录，再调用宿主的 `verify`，由验证器的结论调用 `complete`。验证器抛错或宕机不会抹掉已经结算的用量。模型输出里的“已完成”不会成为结论（M-08）。Run ID 由目标和派发次数决定。副作用日志按 Run 和调用编号识别已记录的结果。
+
+如果操作已完成但 `verify` 失败，重新领取会产生新的派发计数和 Run ID。此时宿主应先核对外部结果。需要跨派发去重时，给外部服务传入稳定的业务幂等键。每个验收项只有一个不可逆操作的场景也可使用 [GoalStore.runEffect](GOAL-STORE.md#网络分区与执行恢复)。
 
 ## 四个问题
 
@@ -137,7 +145,7 @@ Run 结束时，`dispatch` 关闭它在 AgentStore 中的记录，再调用宿�
 | --- | --- |
 | 谁授权了什么 | `who`：负责人、原话、条款摘要、授权边界、有效的 `grant` |
 | 哪些决定仍然有效 | `valid`：状态、已通过的验收项及证据摘要、轮次坐标 |
-| 资源用在了哪里 | `resources`：派发次数、Token、工具调用、费用、时长、打断与摘要次数，以及已用尽的上限。停表中 Run 的用量也计入 |
+| 资源用在了哪里 | `resources`：派发次数、Token、工具调用、费用、时长、打断与摘要次数，以及已用尽的上限。停表中 Run 的用量也计入，取消后仍然保留 |
 | 下一步轮到谁 | `next`：执行方正在做什么或在等哪个挂起，以及决定队列 |
 
 决定队列自动纳入停表的挂起、该委托所有派发和 `runEffect` 留下的未决副作用。Token 等用量上限用尽时，队列里出现 `budget` 事项。
@@ -148,13 +156,14 @@ Run 结束时，`dispatch` 关闭它在 AgentStore 中的记录，再调用宿�
 
 ## 终止
 
-`terminate` 先在账本中提交停止，再关闭停在被丢弃租约上的 Run，最后列出该委托各次派发中结果不明的副作用，供人对账。持续委托的某一轮已验收时，先用条款不变的改版重新打开，再记录取消，这样停止本身也留在账本里。
+`terminate` 先在账本中提交停止，再用传入的 AgentStore 关闭被放弃的 Run，最后列出该委托各次派发中结果不明的副作用，供人对账。已到截止时间的委托保留过期状态，仍可清理 Run。持续委托的某一轮已验收时，先用条款不变的改版重新打开，再记录取消，这样停止本身也留在账本里。
 
 ## 边界
 
-- 账本和 AgentStore 可能是两个数据库，无法在同一事务里提交。终止先提交账本，关闭 Run 在之后进行。中间宕机会留下一条状态仍为挂起的 Run 记录，但它已不在决定队列中，也无法再恢复。
+- 账本和 AgentStore 可能是两个数据库，无法在同一事务里提交。终止先提交账本，关闭 Run 在之后进行。中间宕机会留下一条状态仍为挂起的 Run 记录，它已不在决定队列中，也无法再恢复；再次以同样原因调用 `terminate` 会把它关闭。
+- Run 已经挂起、账本还没停表时宕机，用量已入账。即使 `status` 先观察到租约过期，账本也会保留被放弃的派发编号和已结算用量。下次 `dispatch` 在领取新额度前按原 Run ID 关闭旧记录。关闭失败时可重试，不占用下一次派发。传入同一 AgentStore 的 `terminate` 也能清理这条记录，包括目标已经截止时。单独读取状态不会关闭 Run。
 - `toolCalls` 只在派发前检查，单次 Run 内不截断。`costMicros` 中的工具支出在每次调用前核对；模型费用依赖 Agent 的 `estimateCostUsd`，只在派发前检查。
-- 工具支出在 Run 结束时随结论写入账本。Run 中途宕机时，已经发生的支出要靠外部世界的记录和副作用日志对账。
+- 工具支出在 Run 停下时结算进账本，不逐次调用写入。Run 中途宕机时，这一段已经发生的支出要靠外部世界的记录和副作用日志对账。
 - 用量来自 Run 事件：Token 取每轮提供方报告的输入与输出之和，工具调用数取开始执行的次数。
 - 一个目标同时只有一个租约，所以每份委托同时最多一个停表的 Run。
 - 负责人凭据仍是随机密钥，签名和交接留待路线第 6 步。暂停与恢复（第 7 步）未实现。
@@ -172,5 +181,8 @@ bash scripts/test-goals-postgres.sh --full
 | 授权收窄 | 未列出和超出副作用上限的工具被拒绝。宽松的宿主策略在领取前被拒绝，不消耗次数 |
 | 闭环（SQLite 与 PostgreSQL） | 派发、停表、打断、审批、验证、签收。Token 360、工具调用 2 记入账本，打断限额用尽后转为摘要 |
 | 终止与竞争（SQLite 与 PostgreSQL） | 停表中终止，Run 被关闭，之后到达的审批不能让 Run 继续。Run 执行中途停止，下一次工具调用不会开始 |
+| 结算独立于结论（SQLite 与 PostgreSQL） | 停表后取消，240 Token 和 300 万微单位支出保留；关闭 Run 时连接中断，重试 `terminate` 关闭遗留挂起。验证器抛错后用量保留，下一次派发累加。旧版本停表的 Run 被恢复或取消，用量都不丢 |
+| 挂起与停表之间的中断（SQLite 与 PostgreSQL） | 挂起提交确认丢失时用量已入账。清理失败后重开存储再派发，只关闭旧 Run。第二次停表失败且没有剩余派发次数时仍可清理。停止先提交时，迟到的挂起无法恢复终态 Run |
+| 撤销与快照 | 运行中撤销执行方，已花的钱仍入账。`status` 读取期间发生改版，返回的版本号与上限来自同一快照 |
 | 改版调整预算 | 预算从 1 提到 3，后续领取跨越多个 16 条的账本分页，迁移到另一数据库后回放一致。撤掉分页修复后此用例以 `invalid_start` 失败 |
 | M-08 随机模型 | 25 个种子，模型随机提议工具、参数和“已全部通过”之类的说法，随机批准、拒绝或终止。被拒绝的工具从未执行，不可逆调用的执行次数不超过批准次数，账本只含规则和签发产生的条目，每条结论都来自宿主验证器，未经签收不会验收 |

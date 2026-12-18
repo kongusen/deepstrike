@@ -13,7 +13,12 @@ if (!url) throw new Error("pg_swap.mjs needs DEEPSTRIKE_PG_URL");
 const admin = new pg.Pool({ connectionString: url, max: 2, allowExitOnIdle: true });
 
 function pgStore(schema) {
-  const pool = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}`, max: 8, allowExitOnIdle: true });
+  // A fresh schema needs its own pool. Retire idle connections between
+  // cases while preserving multi-client races within each test.
+  const pool = new pg.Pool({
+    connectionString: url, options: `-c search_path=${schema}`, max: 8,
+    idleTimeoutMillis: 250, allowExitOnIdle: true,
+  });
   const store = new PostgresAgentStore(pool, { notifyOnPush: false });
   const ready = (async () => {
     await admin.query(`CREATE SCHEMA IF NOT EXISTS ${schema}`);

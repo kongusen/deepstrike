@@ -4,12 +4,14 @@ import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 import {
   AlwaysOnWorker,
+  driveRun,
   hostPlanApproval,
   listUnresolvedToolEffects,
   resolveToolEffect,
   SqliteAgentStore,
   tool,
   ToolError,
+  ToolRegistry,
 } from "../dist/index.js";
 
 const LEASE_MS = 30_000;
@@ -103,6 +105,52 @@ test("a wakeup that failed before any checkpoint starts over on retry", async ()
   const retried = await worker.tickOnce();
   assert.equal(retried.outcome?.status, "completed");
   assert.equal(model.calls, 1);
+});
+
+test("lease loss during intent recording stops a root tool before dispatch", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  const begin = store.beginToolEffect.bind(store);
+  const guard = new AbortController();
+  store.beginToolEffect = async (cmd) => {
+    const result = await begin(cmd);
+    guard.abort(new Error("lost lease"));
+    return result;
+  };
+  const counts = {};
+  const tools = new ToolRegistry([irreversible("charge", counts)]);
+  await assert.rejects(driveRun({
+    tenantId: "default", agentId: "ops", runId: "test", provider: modelFollowing(["charge"]),
+    tools, store, signal: guard.signal, triggerTrust: "trusted",
+  }, { mode: "start", config: { run_id: "test", goal: "charge", tools: tools.schemas() } }), /lost lease/);
+  assert.equal((await listUnresolvedToolEffects(store)).length, 1);
+  assert.equal(counts.charge, 0);
+});
+
+test("a lost commit receipt never records a successful irreversible call as a failed tool", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  const finish = store.finishToolEffect.bind(store);
+  const writes = [];
+  store.finishToolEffect = async (cmd) => {
+    writes.push(cmd.status);
+    if (writes.length === 1) throw new Error("receipt unavailable");
+    await finish(cmd);
+  };
+  let now = 1_000_000;
+  const counts = {};
+  const worker = new AlwaysOnWorker({
+    agentId: "ops", store, provider: modelFollowing(["charge"]),
+    tools: [irreversible("charge", counts)], now: () => now,
+  });
+  await pushEvent(store, now);
+  await assert.rejects(worker.tickOnce(), /receipt unavailable/);
+  assert.deepEqual(writes, ["committed"]);
+  const [pending] = await listUnresolvedToolEffects(store);
+  await resolveToolEffect(store, {
+    runId: pending.run_id, callId: pending.call_id, outcome: "committed", content: "paid", nowMs: now,
+  });
+  now += 600_000;
+  assert.equal((await worker.tickOnce()).outcome.output, "paid");
+  assert.equal(counts.charge, 1);
 });
 
 test("a crash inside an irreversible tool does not run it again when another worker retries", async () => {
@@ -258,4 +306,110 @@ test("resolveToolEffect records an unknown outcome, and the retry replays it", a
 
   charge.release();
   await assert.rejects(crashed);
+});
+
+test("a queued approval cannot outrun expiry and a duplicate timeout only acknowledges", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  let now = 1000;
+  const counts = {};
+  const provider = modelFollowing(["deploy"]);
+  const worker = new AlwaysOnWorker({
+    agentId: "ops", store, provider, tools: [irreversible("deploy", counts)],
+    governance: { default_action: "defer" }, now: () => now,
+  });
+  await pushEvent(store, now);
+  const first = (await worker.tickOnce()).outcome;
+  const suspension = await store.loadSuspension("default", first.suspensionId);
+  await store.commitSuspension({
+    ...suspension, lease: null, acked_inbox_ids: [], expires_at_ms: now + 10, now_ms: now,
+  });
+  const approval = { suspension, approved: true, responder: "ops", now_ms: now };
+  assert.throws(() => hostPlanApproval({ ...approval, responder: " " }), /responder/);
+  assert.throws(() => hostPlanApproval({ ...approval, call_id: "wrong" }), /not pending/);
+  await store.pushInbox(hostPlanApproval(approval));
+  now += 10;
+  assert.equal((await store.pollExpiredSuspensions(now, "default")).length, 1);
+  const expired = await store.loadSuspension("default", first.suspensionId);
+  assert.throws(() => hostPlanApproval({ ...approval, suspension: expired, now_ms: now }), /expired/);
+  const resumed = (await worker.tickOnce()).outcome;
+  assert.match(resumed.output, /suspension timed out/);
+  assert.equal(counts.deploy, 0);
+  const duplicate = await worker.tickOnce();
+  assert.ok(duplicate.woke && !duplicate.outcome);
+  assert.equal((await worker.tickOnce()).woke, false);
+  assert.equal(provider.calls, 2);
+});
+
+test("invalid resolutions cannot spend a pending approval or redirect its reply", async () => {
+  const { readFileSync } = await import("node:fs");
+  const cases = JSON.parse(readFileSync(new URL("../../../fixtures/approval_wakeup_cases.json", import.meta.url)));
+  const store = SqliteAgentStore.openInMemory();
+  const provider = modelFollowing(["deploy"]);
+  const counts = {};
+  const worker = new AlwaysOnWorker({
+    agentId: "ops", store, provider, tools: [irreversible("deploy", counts)],
+    governance: { default_action: "defer" }, now: () => 1000,
+  });
+  await pushEvent(store, 1000);
+  const first = (await worker.tickOnce()).outcome;
+  const suspension = await store.loadSuspension("default", first.suspensionId);
+  const valid = hostPlanApproval({ suspension, approved: true, responder: "ops", now_ms: 1000 });
+  const damaged = structuredClone(suspension);
+  const calls = damaged.snapshot.turn_settlement.assistant_turn.tool_calls;
+  calls.push({ ...calls[0], arguments: { text: "not reviewed" } });
+  assert.throws(() => hostPlanApproval({ suspension: damaged, approved: true, responder: "ops", now_ms: 1000 }),
+    /duplicate tool call id/);
+  const save = value => store.commitSuspension({ ...value, lease: null, acked_inbox_ids: [], now_ms: 1000 });
+  await save(damaged);
+  await store.pushInbox({ ...valid, dedupe_key: null });
+  await assert.rejects(worker.tickOnce(), /duplicate tool call id/);
+  await save(suspension);
+  for (const { payload, error, ...patch } of cases) {
+    await store.pushInbox({ ...valid, ...patch, payload_json: { ...valid.payload_json, ...payload }, dedupe_key: null });
+    await assert.rejects(worker.tickOnce(), new RegExp(error));
+  }
+  assert.equal(counts.deploy, 0);
+  assert.equal(provider.calls, 1);
+  Object.assign(valid.payload_json, {
+    reply_to_agent_id: "unrelated", reply_to_suspension_id: "other", reply_to_call_id: "other",
+  });
+  await store.pushInbox(valid);
+  assert.equal((await worker.tickOnce()).outcome.status, "completed");
+  assert.equal(counts.deploy, 1);
+  assert.equal(await store.claimNextWakeup({
+    tenant_id: "default", agent_id: "unrelated", worker_id: "test", lease_ms: LEASE_MS, now_ms: 1000,
+  }), null);
+});
+
+test("expiry between planning and the first checkpoint blocks even a reversible tool", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  const save = store.saveRunCheckpoint.bind(store);
+  let calls = 0;
+  let now = 1000;
+  const worker = new AlwaysOnWorker({
+    agentId: "ops", store, provider: modelFollowing(["edit"]), governance: { default_action: "defer" },
+    tools: [tool({
+      name: "edit", description: "Edit", sideEffect: "write_reversible",
+      execute: async () => { calls++; return "edited"; },
+    })], now: () => now,
+  });
+  await pushEvent(store, now);
+  const first = (await worker.tickOnce()).outcome;
+  const suspension = await store.loadSuspension("default", first.suspensionId);
+  await store.commitSuspension({
+    ...suspension, lease: null, acked_inbox_ids: [], expires_at_ms: now + 1, now_ms: now,
+  });
+  await store.pushInbox(hostPlanApproval({ suspension, approved: true, responder: "ops", now_ms: now }));
+  store.saveRunCheckpoint = async cmd => {
+    now++;
+    await store.pollExpiredSuspensions(now, "default");
+    return save({ ...cmd, now_ms: now });
+  };
+  await assert.rejects(worker.tickOnce(), /stale approval checkpoint/);
+  assert.equal(calls, 0);
+  assert.equal(await store.loadRunCheckpoint("default", first.runId), null);
+  assert.match((await worker.tickOnce()).outcome.output, /suspension timed out/);
+  now += 6000;
+  assert.equal((await worker.tickOnce()).outcome, undefined);
+  assert.equal(calls, 0);
 });

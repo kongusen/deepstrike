@@ -87,6 +87,53 @@ fn first_provider_effect_id(out: &StepOutput) -> EffectId {
 }
 
 #[test]
+fn memory_read_validates_target_and_bounds_before_sdk_dispatch() {
+    for (arguments, expected) in [
+        (json!({"record_id":""}), None),
+        (json!({"query":"  "}), None),
+        (json!({"query":"q","top_k":0}), None),
+        (json!({"query":"q","top_k":21}), None),
+        (json!({"query":"q","top_k":4294967297u64}), None),
+        (json!({"record_id":"","query":"q"}), Some(5)),
+        (json!({"query":"q","top_k":20}), Some(20)),
+    ] {
+        let (mut kernel, first) = RunKernel::start(base_config(), 1).unwrap();
+        let out = kernel
+            .step(
+                KernelInput::ProviderTurn {
+                    effect_id: first_provider_effect_id(&first),
+                    turn: ProviderTurnResult {
+                        content: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "m".into(),
+                            name: "memory_read".into(),
+                            arguments: arguments.clone(),
+                        }],
+                        usage: None,
+                        replay_envelope: None,
+                    },
+                },
+                2,
+            )
+            .unwrap();
+        let read = out.effects.iter().find_map(|e| match &e.effect {
+            KernelEffect::ResourceOp(ResourceOpRequest::ReadMemory {
+                record_id,
+                query,
+                top_k,
+                ..
+            }) => {
+                assert!(record_id.is_none());
+                assert_eq!(query.as_deref(), Some("q"));
+                Some(*top_k)
+            }
+            _ => None,
+        });
+        assert_eq!(read, expected, "{arguments}");
+    }
+}
+
+#[test]
 fn mixed_turn_parallel_effects_commit_in_exact_call_order() {
     let (mut kernel, out1) = RunKernel::start(base_config(), 1_000).unwrap();
     let p1 = first_provider_effect_id(&out1);
@@ -388,6 +435,34 @@ fn approval_deferral_parks_siblings_and_survives_snapshot_restore() {
     // Serialize snapshot, simulate process kill, restore into fresh RunKernel
     let snap_json = serde_json::to_string(&kernel.snapshot()).unwrap();
     let decoded: KernelSnapshot = serde_json::from_str(&snap_json).unwrap();
+    for defect in [
+        "duplicate",
+        "blank",
+        "order",
+        "arguments",
+        "parked",
+        "overlap",
+    ] {
+        let mut damaged = decoded.clone();
+        let turn = damaged.turn_settlement.as_mut().unwrap();
+        let calls = &mut turn.assistant_turn.tool_calls;
+        match defect {
+            "duplicate" => calls.push(calls[0].clone()),
+            "blank" => calls[0].id.clear(),
+            "order" => turn.ordered_call_ids.reverse(),
+            "arguments" => calls[0].arguments = json!({"to":"another@example.com"}),
+            "parked" => turn.parked_calls[0].arguments = json!({"x":"another"}),
+            "overlap" => turn.parked_calls.push(calls[0].clone()),
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(
+                RunKernel::restore(damaged),
+                Err(KernelFault::CorruptSnapshot(_))
+            ),
+            "{defect}"
+        );
+    }
     let mut restored = RunKernel::restore(decoded).unwrap();
     assert_eq!(restored.phase(), RunPhase::Suspended);
 
@@ -1299,7 +1374,7 @@ fn checkpoint_before_dispatch_reissues_the_same_effects_and_continues_identicall
 }
 
 #[test]
-fn outstanding_effects_only_reissues_host_effects() {
+fn live_provider_cannot_be_reissued_without_a_restore() {
     let (mut k, _) = RunKernel::start(base_config(), 1_000).unwrap();
     match k.outstanding_effects() {
         Err(KernelFault::UnexpectedInput { phase, .. }) => assert_eq!(phase, "awaiting_provider"),
@@ -1356,6 +1431,63 @@ fn inv02_bounded_run_rejects_zero_execution_limits() {
         RunKernel::start(cfg, 1_000),
         Err(KernelFault::InvalidConfig(_))
     ));
+}
+
+#[test]
+fn token_limit_checks_final_answers_and_reports_without_clipping_usage() {
+    fn turn(out: &StepOutput, input_tokens: u32, tool_calls: Vec<ToolCall>) -> KernelInput {
+        KernelInput::ProviderTurn {
+            effect_id: first_provider_effect_id(out),
+            turn: ProviderTurnResult {
+                content: "answer".into(),
+                tool_calls,
+                usage: Some(TokenUsage {
+                    input_tokens,
+                    output_tokens: 1,
+                    ..Default::default()
+                }),
+                replay_envelope: None,
+            },
+        }
+    }
+
+    // A tool needs budget to continue. An answer may use the exact remaining balance.
+    for (input, calls, reason) in [
+        (9, vec![], TerminationReason::Completed),
+        (29, vec![], TerminationReason::MaxTokens),
+        (9, vec![search("c1", "x")], TerminationReason::MaxTokens),
+    ] {
+        let mut cfg = base_config();
+        cfg.budget.max_tokens = Some(10);
+        let (mut kernel, out) = RunKernel::start(cfg, 1_000).unwrap();
+        let end = kernel.step(turn(&out, input, calls), 1_010).unwrap();
+        let KernelEffect::Complete(term) = &end.effects[0].effect else {
+            panic!("expected completion without executing tools");
+        };
+        assert_eq!(term.reason, reason);
+        assert_eq!(term.usage.total_tokens, u64::from(input) + 1);
+    }
+
+    // The repeat fuse requests a final report after spending four tokens.
+    let mut cfg = base_config();
+    cfg.budget.max_tokens = Some(10);
+    cfg.repeat_fuse.terminate_after = 1;
+    let (mut kernel, out) = RunKernel::start(cfg, 1_000).unwrap();
+    let report = kernel
+        .step(turn(&out, 3, vec![search("c1", "x")]), 1_010)
+        .unwrap();
+    for (input, reason) in [
+        (5, TerminationReason::NoProgress),
+        (6, TerminationReason::MaxTokens),
+    ] {
+        let mut restored = RunKernel::restore(kernel.snapshot()).unwrap();
+        let end = restored.step(turn(&report, input, vec![]), 1_020).unwrap();
+        let KernelEffect::Complete(term) = &end.effects[0].effect else {
+            panic!("expected final report");
+        };
+        assert_eq!(term.reason, reason);
+        assert_eq!(term.usage.total_tokens, 4 + u64::from(input) + 1);
+    }
 }
 
 fn exec_calls(out: &StepOutput) -> (EffectId, Vec<ToolCall>) {
@@ -1459,4 +1591,40 @@ fn every_tool_call_of_a_run_gets_its_own_id() {
     let (_, calls) = exec_calls(&out);
     let ids: Vec<&str> = calls.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(ids, vec!["ds_t2_0", "fresh"]);
+}
+
+#[test]
+fn restored_provider_reissues_exact_request_without_charging_or_draining_new_notices() {
+    let (mut k, dispatched) = dispatch_mixed_turn();
+    k.step(
+        KernelInput::HostControl(HostControlCommand::InjectNotice {
+            text: "the child finished".into(),
+        }),
+        1_020,
+    )
+    .unwrap();
+    let next = settle_mixed_turn(&mut k, &dispatched);
+    k.step(
+        KernelInput::HostControl(HostControlCommand::InjectNotice {
+            text: "for next turn".into(),
+        }),
+        1_080,
+    )
+    .unwrap();
+    let snapshot = k.snapshot();
+    let mut restored = RunKernel::restore(snapshot.clone()).unwrap();
+    let replay = restored.outstanding_effects().unwrap();
+    assert_eq!(replay.effects, next.effects);
+    assert_eq!(snapshot, restored.snapshot());
+    let mut legacy = serde_json::to_value(snapshot).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("pending_provider_notices");
+    assert!(
+        RunKernel::restore(serde_json::from_value(legacy).unwrap())
+            .unwrap()
+            .outstanding_effects()
+            .is_err()
+    );
 }

@@ -1,0 +1,12 @@
+[
+  { "source": "webhook", "error": "unauthorized suspension" },
+  { "source": "agent", "error": "unauthorized suspension" },
+  { "trigger_trust": "untrusted_external", "error": "unauthorized suspension" },
+  { "payload": { "run_id": "unrelated" }, "error": "suspension identity mismatch" },
+  { "payload": { "approval_digest": "another request" }, "error": "stale approval requests" },
+  { "payload": { "timed_out": true }, "error": "expected one suspension resolution" },
+  { "payload": { "decisions": [] }, "error": "missing approval decision" },
+  { "payload": { "decisions": [{ "call_id": "other", "approved": true, "responder": "ops" }] }, "error": "not pending" },
+  { "payload": { "decisions": [{ "call_id": "other", "approved": true, "responder": " " }] }, "error": "responder" },
+  { "payload": { "abort_turn_on_deny": "false" }, "error": "invalid abort_turn_on_deny" }
+]

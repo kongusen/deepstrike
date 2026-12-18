@@ -81,6 +81,7 @@ export function pendingDecisions(input: DecisionSources): PendingDecision[] {
   // Only approvals wait on a person. External jobs and child runs wait on machines.
   for (const s of input.suspensions ?? []) {
     if (s.kind.kind !== "approval") continue;
+    if (s.expires_at_ms != null && (s.expires_at_ms === 0 || (input.now != null && input.now >= s.expires_at_ms))) continue;
     add(0, "approve_calls", text(s.suspension_id, "suspension"), "approver", {
       ...(s.run_id ? { runId: s.run_id } : {}),
       calls: s.kind.requests.map(r => ({ callId: r.call_id, tool: r.tool_name, reason: r.policy_reason })),
@@ -120,6 +121,8 @@ export async function collectDecisions(input: {
   settleMs: number;
   now?: number;
   levels?: DecisionSources["levels"];
+  /** A goal snapshot the caller already read, so everything derived here belongs to that one version. */
+  head?: Awaited<ReturnType<GoalStore["read"]>>;
 }) {
   const { goal, agentStore } = input;
   const tenantId = input.tenantId ?? goal?.ref.tenantId;
@@ -129,7 +132,7 @@ export async function collectDecisions(input: {
   const suspensionIds = new Set(input.suspensionIds ?? []);
   let head: Awaited<ReturnType<GoalStore["read"]>> | undefined;
   if (goal) {
-    head = await goal.store.read(goal.ref, goal.ownerKey);
+    head = input.head ?? await goal.store.read(goal.ref, goal.ownerKey);
     const parked = head.lease?.parked;
     if (parked) {
       suspensionIds.add(parked.suspensionId);

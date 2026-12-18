@@ -1,6 +1,8 @@
+import { hostPlanSubagent, type AgentStore, type DecisionEvent } from "./native.js";
 import type {
   Attachment,
   LLMProvider,
+  ModelDecision,
   PreparedRequest,
   ProviderCallOptions,
   ProviderDelta,
@@ -17,6 +19,55 @@ import {
   providerTransportError,
   withProviderRetry,
 } from "./provider_error.js";
+
+export function providerModelId(provider: LLMProvider): string {
+  const p = provider as { modelId?: string; model?: string };
+  return p.modelId ?? p.model ?? "";
+}
+
+/** Preserve class method receivers and optional capabilities across adapters. */
+function providerAdapter(provider: LLMProvider): LLMProvider {
+  return {
+    decisionStore: provider.decisionStore,
+    modelId: providerModelId(provider), recoveryMode: provider.recoveryMode,
+    complete: provider.complete.bind(provider), completeKeyed: provider.completeKeyed?.bind(provider),
+    lookup: provider.lookup?.bind(provider), recordModelDecision: provider.recordModelDecision?.bind(provider),
+  };
+}
+
+/** Explicitly choose how to recover calls made by an ordinary, unkeyed provider. */
+export function recoveryProvider(provider: LLMProvider, mode: "resend" | "reconcile", lookup?: LLMProvider["lookup"]): LLMProvider {
+  const wrapped = providerAdapter(provider);
+  return { ...wrapped, recoveryMode: mode, lookup: lookup ?? wrapped.lookup };
+}
+
+/** Opt in to a portable transcript. The sink may receive a turn again after a crash. */
+export function recordingProvider(provider: LLMProvider, record: NonNullable<LLMProvider["recordModelDecision"]>) {
+  return { ...providerAdapter(provider), recordModelDecision: record };
+}
+
+/** Persist each observed decision before the run advances. */
+export function persistentProvider(provider: LLMProvider, store: AgentStore): LLMProvider {
+  if (!store.appendDecision || !store.loadDecisionTrace) throw new Error("decision_store_required");
+  return { ...providerAdapter(provider), decisionStore: store };
+}
+
+/** Verify and return an ordered prefix. Inspect loadDecisionTrace().terminal for completion. */
+export async function replayStoredDecisions(
+  store: AgentStore, tenant_id: string, agent_id: string, run_id: string,
+): Promise<DecisionEvent[]> {
+  if (!store.loadDecisionTrace) throw new Error("decision_store_required");
+  const trace = await store.loadDecisionTrace(tenant_id, agent_id, run_id);
+  if (!trace) throw new Error("decision_trace_not_found");
+  return hostPlanSubagent({ op: "decision_replay", tenant_id, agent_id, run_id, trace });
+}
+
+/** Pure verification and replay of a run's recorded proposals. No tool or model is called. */
+export function replayModelDecisions(tenantId: string, agentId: string, runId: string,
+  decisions: readonly ModelDecision[], expectedTurns: number): ProviderTurnResult[] {
+  return hostPlanSubagent({ op: "model_trace", tenant_id: tenantId, agent_id: agentId, run_id: runId,
+    decisions, expected_turns: expectedTurns });
+}
 
 type ReplayEntry = ProviderTurnResult | ((req: PreparedRequest) => ProviderTurnResult | Promise<ProviderTurnResult>);
 
@@ -340,6 +391,7 @@ export function openAIMaxTokensParam(baseUrl: string): "max_tokens" | "max_compl
 
 /** OpenAI Chat Completions, or any endpoint that speaks it (DeepSeek, Kimi, Qwen, GLM, Ollama, ...). */
 export class OpenAIProvider implements LLMProvider {
+  get modelId() { return this.opts.model; }
   private readonly baseUrl: string;
   private readonly maxTokensParam: "max_tokens" | "max_completion_tokens";
   constructor(
@@ -587,6 +639,7 @@ function anthropicTurn(blocks: Array<Record<string, unknown>>, usage: AnthropicU
 }
 
 export class AnthropicProvider implements LLMProvider {
+  get modelId() { return this.opts.model; }
   private readonly baseUrl: string;
   constructor(
     private readonly opts: HttpProviderOptions & {
@@ -803,6 +856,7 @@ function responsesTurn(data: ResponsesResult): ProviderTurnResult {
  * keeps its chain of thought across tool calls.
  */
 export class OpenAIResponsesProvider implements LLMProvider {
+  get modelId() { return this.opts.model; }
   private readonly baseUrl: string;
   constructor(
     private readonly opts: HttpProviderOptions & {
@@ -1033,6 +1087,7 @@ function geminiTurn(parts: GeminiPart[], data: GeminiResponse, turn: number): Pr
  * sent back verbatim on later turns, as Gemini requires for multi-step tool use.
  */
 export class GeminiProvider implements LLMProvider {
+  get modelId() { return this.opts.model; }
   private readonly baseUrl: string;
   constructor(
     private readonly opts: HttpProviderOptions & {

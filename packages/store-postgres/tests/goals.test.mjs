@@ -124,6 +124,58 @@ test("same host commands and normalized ledger on both SQL engines", async t => 
 });
 
 for (const kind of kinds) {
+  test(kind + " / parked leases fence every earlier generation without charging a new attempt", async t => {
+    let now = begin;
+    const { store, open } = await database(t, kind, () => now);
+    const peer = open();
+    t.after(() => peer.close?.());
+    const owner = goalKey();
+    const deadline = begin + 100;
+    await store.create(ref.tenantId, { ...spec, limits: { budget: 2, deadline } }, owner);
+    const worker = await store.grant(ref, owner, 1, "host", spec.criteria);
+    const run = { runId: "r", suspensionId: "s" };
+    const first = await store.claim(ref, worker, 1, "structure", 100);
+    const parked = await store.park(ref, worker, first, run);
+    assert.notEqual(parked.generation, first.generation);
+    assert.equal(await peer.claim(ref, worker, 1, "coverage", 100), null);
+    await assert.rejects(peer.unpark(ref, worker, { ...first, parked: run }, 100), /stale_lease/);
+    const attempts = await Promise.allSettled([store, peer].map(s => s.unpark(ref, worker, parked, 100)));
+    assert.equal(attempts.filter(a => a.status === "fulfilled").length, 1);
+    assert.match(attempts.find(a => a.status === "rejected").reason.message, /stale_lease/);
+    const { lease: resumed, run: saved } = attempts.find(a => a.status === "fulfilled").value;
+    assert.deepEqual(saved, run);
+    assert.equal(resumed.charge, first.charge);
+    assert.equal(resumed.expiresAt, first.expiresAt);
+    assert.notEqual(resumed.generation, first.generation);
+    assert.notEqual(resumed.generation, parked.generation);
+    await assert.rejects(store.complete(ref, worker, first, "pass", proof), /stale_lease/);
+    await assert.rejects(store.renew(ref, worker, first, 100), /stale_lease/);
+    await assert.rejects(peer.park(ref, worker, first, run), /stale_lease/);
+
+    // Same suspension metadata and same expiry after deadline clamping.
+    now += 5;
+    const again = await peer.park(ref, worker, resumed, run);
+    await assert.rejects(store.unpark(ref, worker, parked, 100), /stale_lease/);
+    const { lease } = await store.unpark(ref, worker, again, 100);
+    assert.equal(lease.expiresAt, resumed.expiresAt);
+    await assert.rejects(peer.check(ref, worker, resumed), /stale_lease/);
+    await assert.rejects(peer.complete(ref, worker, resumed, "pass", proof), /stale_lease/);
+    assert.equal(await peer.complete(ref, worker, lease, "pass", proof), true);
+    assert.equal(await store.complete(ref, worker, lease, "pass", proof), false);
+    assert.equal((await store.read(ref, owner)).projection.used, 1);
+
+    const next = await store.claim(ref, worker, 1, "coverage", 1);
+    const pending = await peer.park(ref, worker, next, run);
+    now += 2;
+    assert.equal(await store.claim(ref, worker, 1, "coverage", 100), null);
+    now = deadline;
+    await assert.rejects(store.unpark(ref, worker, pending, 100), /stale_lease/);
+    assert.equal((await peer.read(ref, owner)).projection.status, "expired");
+    const { ledger, entries } = await store.audit(ref, owner);
+    assert.equal(entries.filter(e => e.kind === "unparked").length, 2);
+    assert.deepEqual(replayGoal(ledger), (await store.read(ref, owner)).projection);
+  });
+
   test(kind + " / eight processes race on one goal; a dead worker can only lose its lease", { timeout: 30000 }, async t => {
     const { store, location } = await database(t, kind);
     const key = goalKey();
@@ -135,16 +187,19 @@ for (const kind of kinds) {
       return { child, ready: once(child, "message"), exit: once(child, "exit") };
     });
     await Promise.all(workers.map(w => w.ready));
+    const duration = 2000;
     const results = await Promise.all(workers.map(async ({ child }) => {
       const response = once(child, "message");
-      child.send({ ref, key: credential, duration: 2000 });
+      child.send({ ref, key: credential, duration });
       return (await response)[0].lease;
     }));
     assert.equal(results.filter(Boolean).length, 1);
     for (const worker of workers) assert.equal((await worker.exit)[0], 0);
     const loser = results.find(Boolean);
     assert.equal((await store.read(ref, key)).projection.used, 1);
-    await new Promise(resolve => setTimeout(resolve, Math.max(0, loser.expiresAt - Date.now()) + 80));
+    // PostgreSQL uses its own wall clock. Wait a whole lease interval after
+    // the winner exits, regardless of the offset between database and host.
+    await new Promise(resolve => setTimeout(resolve, duration + 80));
     const replacement = await store.claim(ref, credential, 1, "structure", 10000);
     assert.equal(replacement.charge, 2);
     assert.notEqual(replacement.generation, loser.generation);
@@ -304,6 +359,134 @@ for (const kind of kinds) {
     assert.equal(await peer.claim(another, token, 1, "coverage", 1000), null);
     assert.equal((await peer.read(another, key)).projection.status, "cancelled");
     await s.audit(another, key);
+  });
+}
+
+for (const kind of kinds) {
+  test(kind + " / metered usage settles apart from the verdict, once per stretch, and outlives the lease", async t => {
+    const { store: s } = await database(t, kind, () => begin);
+    const key = goalKey();
+    const goal = { ...ref, goalId: "meter/" + randomUUID() };
+    await s.create(ref.tenantId, { ...spec, goalId: goal.goalId, limits: { budget: 3 } }, key);
+    const a = await s.grant(goal, key, 1, "A", spec.criteria);
+    const b = await s.grant(goal, key, 1, "B", spec.criteria);
+    const spent = { tokens: 240, toolCalls: 1, durationMs: 7, costMicros: 3_000_000 };
+    const times = n => ({ tokens: 240 * n, toolCalls: n, durationMs: 7 * n, costMicros: 3_000_000 * n });
+    const usage = async () => (await s.read(goal, key)).projection.usage;
+
+    const lease = await s.claim(goal, a, 1, "structure", 100);
+    assert.equal(await s.meter(goal, a, lease, spent), true);
+    // A retry after a lost acknowledgement settles nothing twice; another amount is a conflict.
+    assert.equal(await s.meter(goal, a, lease, spent), false);
+    await assert.rejects(s.meter(goal, a, lease, { ...spent, tokens: 1 }), /usage_conflict/);
+    await assert.rejects(s.meter(goal, b, lease, spent), /unauthorized/);
+    await assert.rejects(s.meter(goal, a, { ...lease, charge: 2, generation: "ahead" }, spent), /invalid_meter/);
+    await assert.rejects(s.meter(goal, a, { ...lease, generation: "neg" }, { ...spent, tokens: -1 }), /invalid_usage/);
+    await assert.rejects(s.meter(goal, a, { ...lease, generation: "extra" }, { ...spent, extra: 1 }), /invalid_usage/);
+    await assert.rejects(s.meter(goal, a, { ...lease, generation: "extra" }, spent), /invalid_meter/);
+    await assert.rejects(s.meter(goal, a, { ...lease, criterion: "coverage" }, spent), /unauthorized/);
+    assert.deepEqual(await usage(), spent);
+    await assert.rejects(s.complete(goal, a, lease, "fail", proof, spent), /usage_conflict/);
+    // A failed verdict keeps what was consumed; the verdict itself adds nothing.
+    await s.complete(goal, a, lease, "fail", proof);
+    assert.deepEqual(await usage(), spent);
+
+    // The owner revokes the host while its run is still going: its last stretch still settles, once.
+    const running = await s.claim(goal, b, 1, "coverage", 100);
+    const seq = (await s.read(goal, key)).grants.find(g => g.host === "B").grantSeq;
+    await s.revoke(goal, key, 1, "B", seq);
+    await assert.rejects(s.complete(goal, b, running, "pass", proof), /unauthorized/);
+    await assert.rejects(s.meter(goal, a, running, spent), /unauthorized/);
+    await assert.rejects(s.meter(goal, b, { ...running, generation: lease.generation }, spent), /unauthorized/);
+    assert.equal(await s.meter(goal, b, running, spent), true);
+    assert.equal(await s.meter(goal, b, running, spent), false);
+    await assert.rejects(s.meter(goal, b, running, { ...spent, tokens: 1 }), /usage_conflict/);
+    await assert.rejects(s.meter(goal, b, { ...running, generation: "again" }, spent), /unauthorized/);
+    assert.deepEqual(await usage(), times(2));
+
+    // A revision while the run is going: recorded under the version it was earned in.
+    const late = await s.claim(goal, a, 1, "structure", 100);
+    await s.revise(goal, key, 1, { draft: "v2" });
+    await assert.rejects(s.meter(goal, a, { ...late, version: 2 }, spent), /unauthorized/);
+    assert.equal(await s.meter(goal, a, late, spent), true);
+    const after = await s.read(goal, key);
+    assert.deepEqual(after.projection.usage, times(3));
+    assert.equal(after.projection.status, "budget_exhausted");
+    // Full replay of the ledger agrees with the incremental checkpoint.
+    const { ledger } = await s.audit(goal, key);
+    assert.deepEqual(ledger.events.filter(e => e.action.type === "metered").map(e => e.version), [1, 1, 1]);
+    assert.deepEqual(replayGoal(ledger).usage, times(3));
+  });
+
+  test(kind + " / a withdrawn grant keeps its own settlement receipt across retries and regrant", async t => {
+    const { store, open } = await database(t, kind, () => begin);
+    const peer = open();
+    t.after(() => peer.close?.());
+    const owner = goalKey();
+    await store.create(ref.tenantId, spec, owner);
+    const first = await store.grant(ref, owner, 1, "A", spec.criteria);
+    const lease = await store.claim(ref, first, 1, "structure", 100);
+    const spent = { tokens: 100, toolCalls: 0, durationMs: 1, costMicros: 0 };
+    const seq = (await store.read(ref, owner)).grants[0].grantSeq;
+    await store.revoke(ref, owner, 1, "A", seq);
+    const replacement = await store.grant(ref, owner, 1, "A", spec.criteria);
+    await assert.rejects(store.meter(ref, replacement, lease, spent), /invalid_meter/);
+    const results = await Promise.all([store, peer].map(s => s.meter(ref, first, lease, spent)));
+    assert.deepEqual(results.sort(), [false, true]);
+    await assert.rejects(peer.meter(ref, replacement, lease, spent), /unauthorized/);
+    await assert.rejects(peer.meter(ref, first, lease, { ...spent, tokens: 99 }), /usage_conflict/);
+    await store.revise(ref, owner, 1, { draft: "v2" });
+    assert.equal(await peer.meter(ref, first, lease, spent), false);
+    assert.deepEqual((await store.read(ref, owner)).projection.usage, spent);
+    assert.equal((await store.audit(ref, owner)).entries.filter(e => e.kind === "metered").length, 1);
+  });
+
+  test(kind + " / late usage belongs only to issued running generations, including before park and after expiry", async t => {
+    let now = begin;
+    const { store } = await database(t, kind, () => now);
+    const owner = goalKey();
+    await store.create(ref.tenantId, spec, owner);
+    const key = await store.grant(ref, owner, 1, "A", spec.criteria);
+    const spent = { tokens: 100, toolCalls: 0, durationMs: 1, costMicros: 0 };
+    const first = await store.claim(ref, key, 1, "structure", 10);
+    const renewed = await store.renew(ref, key, first, 20);
+    const parked = await store.park(ref, key, renewed, { runId: "r", suspensionId: "s" });
+    await assert.rejects(store.meter(ref, key, parked, spent), /invalid_meter/);
+    const { lease } = await store.unpark(ref, key, parked, 10);
+    await assert.rejects(store.meter(ref, key, parked, spent), /invalid_meter/);
+    assert.equal(await store.meter(ref, key, first, spent), true);
+    assert.equal(await store.meter(ref, key, renewed, spent), false);
+    now += 10;
+    const next = await store.claim(ref, key, 1, "coverage", 10);
+    await assert.rejects(store.meter(ref, key, { ...lease, generation: next.generation }, spent), /invalid_meter/);
+    assert.equal(await store.meter(ref, key, lease, spent), true);
+    await store.complete(ref, key, next, "fail", proof);
+    assert.equal(await store.meter(ref, key, next, spent), true);
+    const last = await store.claim(ref, key, 1, "coverage", 10);
+    await store.stop(ref, owner, 1, "cancelled");
+    assert.equal(await store.meter(ref, key, last, spent), true);
+    const { ledger } = await store.audit(ref, owner);
+    assert.equal(replayGoal(ledger).usage.tokens, 400);
+  });
+
+  test(kind + " / only late first reports expire from the bounded settlement window", async t => {
+    const { store } = await database(t, kind, () => begin);
+    const owner = goalKey();
+    await store.create(ref.tenantId, { ...spec, limits: { budget: 20 } }, owner);
+    const key = await store.grant(ref, owner, 1, "A", spec.criteria);
+    const spent = { tokens: 100, toolCalls: 0, durationMs: 1, costMicros: 0 };
+    const leases = [];
+    for (let i = 0; i < 19; i++) {
+      const lease = await store.claim(ref, key, 1, "structure", 100);
+      leases.push(lease);
+      if (i === 0) await store.meter(ref, key, lease, spent);
+      await store.complete(ref, key, lease, "fail", proof, i === 1 ? spent : undefined);
+    }
+    assert.equal(await store.meter(ref, key, leases[0], spent), false);
+    await assert.rejects(store.meter(ref, key, leases[1], spent), /invalid_meter/);
+    await assert.rejects(store.meter(ref, key, leases[2], spent), /invalid_meter/);
+    assert.equal(await store.meter(ref, key, leases[3], spent), true);
+    assert.equal((await store.read(ref, owner)).projection.usage.tokens, 300);
   });
 }
 

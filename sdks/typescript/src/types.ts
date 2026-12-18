@@ -231,6 +231,8 @@ export interface RunConfig {
 export interface ToolExecutionContext {
   runId: string;
   callId: string;
+  /** For irreversible calls, send this key to the external service and retain it with its receipt. */
+  idempotencyKey?: string;
   /** Aborts when the run must stop (for example, the worker lost its lease or cancelled). */
   signal?: AbortSignal;
   /** The run has processed untrusted content. */
@@ -247,6 +249,8 @@ export interface ToolDef {
   schema: ToolSchema;
   trustTier: TrustTier;
   sideEffect: SideEffect;
+  /** Stable, host-defined operation ID for an irreversible write within a tenant. */
+  businessKey?: (args: Record<string, unknown>) => string;
   /**
    * Marks a tool that reads secrets or other sensitive data (credentials, config, PII). In a
    * tainted run the taint guard requires human approval before it executes, like an
@@ -274,6 +278,8 @@ export type ProviderDelta =
   | { type: "tool_call"; index: number; id?: string; name?: string; arguments?: string };
 
 export interface ProviderCallOptions {
+  /** A reconciliation fence must also suppress retries inside HTTP adapters. */
+  disableRetries?: boolean;
   /**
    * Present when someone listens to the run's events. A provider that can stream reports each
    * piece of the reply here as it arrives; it still returns the whole reply.
@@ -283,7 +289,55 @@ export interface ProviderCallOptions {
   signal?: AbortSignal;
 }
 
+/** Portable, sensitive model I/O. Exposed only to a host-provided recorder. */
+export interface ModelDecision {
+  request: PreparedRequest;
+  receipt: {
+    version: number;
+    scope: { tenant_id: string; agent_id: string; run_id: string; effect_id: string };
+    turn: number;
+    model_id: string;
+    recorded_at_ms: number;
+    previous_digest: string | null;
+    request_digest: string;
+    attempt?: ModelAttempt;
+    response: ProviderTurnResult;
+    digest: string;
+  };
+}
+
+/** "resend" charges the estimated input of unresolved earlier sends. */
+export type RecoveryMode = "resend" | "idempotent" | "lookup" | "reconcile";
+export interface ModelAttempt {
+  version: 1;
+  scope: ModelDecision["receipt"]["scope"];
+  turn: number;
+  model_id: string;
+  previous_digest: string | null;
+  request_digest: string;
+  idempotency_key: string;
+  mode: RecoveryMode;
+  state: "prepared" | "sent";
+  attempts: number;
+  estimated_tokens: number;
+  digest: string;
+}
+export type ModelRecovery =
+  | { outcome: "pending" }
+  | { outcome: "missing"; idempotency_key: string }
+  | { outcome: "completed"; idempotency_key: string; response: ProviderTurnResult };
+
 export interface LLMProvider {
+  /** Opt-in store for the full decision chain. May contain private model and tool I/O. */
+  readonly decisionStore?: import("./native.js").AgentStore;
+  readonly modelId?: string;
+  readonly recoveryMode?: RecoveryMode;
+  /** Use attempt.idempotency_key for every transmission to a keyed provider. */
+  completeKeyed?(request: PreparedRequest, attempt: ModelAttempt, options?: ProviderCallOptions): Promise<ProviderTurnResult>;
+  /** Read-only. Missing means the provider definitively never accepted this key. */
+  lookup?(attempt: ModelAttempt, options?: ProviderCallOptions): Promise<ModelRecovery>;
+  /** May run again after a crash. Deduplicate by receipt.scope and verify receipt.digest. */
+  recordModelDecision?(decision: ModelDecision): void | Promise<void>;
   complete(request: PreparedRequest, options?: ProviderCallOptions): Promise<ProviderTurnResult>;
 }
 
@@ -487,7 +541,12 @@ export type ChildApprovalHandler = (
 ) => ApprovalInput | Promise<ApprovalInput>;
 
 export interface DelegationPolicy {
+  /** Reserve at most this many cumulative tokens per child, including standalone calls. */
+  maxTokensPerChild?: number;
+  /** Maximum simultaneous child executions across the delegation tree. */
   maxConcurrent?: number;
+  /** Optional cap on all unfinished children, including parked approvals and waiting parents. */
+  maxUnfinished?: number;
   maxDepth?: number;
   maxTotalRuns?: number;
   maxTotalTokens?: number;
@@ -495,6 +554,12 @@ export interface DelegationPolicy {
   estimateCostUsd?: (usage: Record<string, unknown>) => number;
   allowBackground?: boolean;
   sharedMemoryAgentId?: string;
+  /** Store-backed workers and facades persist children by default. Explicit true also
+   * keeps parked approvals across parent suspension and enables standalone recovery. */
   durableChildRuns?: boolean;
+  /** Leased Workers only. Park the parent, execute child work and resume on separate ticks. */
+  durableChildWaits?: boolean;
+  /** Maximum time to wait for an automatic approval. Default 5 minutes. Zero rejects immediately. */
+  approvalTimeoutMs?: number;
   onChildApproval?: ChildApprovalHandler;
 }
