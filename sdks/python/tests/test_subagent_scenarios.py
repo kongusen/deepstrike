@@ -9,6 +9,7 @@ import asyncio
 import copy
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -143,9 +144,9 @@ async def test_shared_subagent_scenario(sc: dict[str, Any], store_kind: str) -> 
             rounds.setdefault(r["child_run_id"], []).append(r["suspension_id"])
         return _project_result(r)
 
-    async def group() -> dict[str, Any]:
+    async def group(fields: Any = GROUP_FIELDS) -> dict[str, Any]:
         g = await store.get_run_group("default", coord.group_id)
-        return {k: g[k] for k in GROUP_FIELDS}
+        return {k: g[k] for k in fields}
 
     steps: list[list[Any]] = []
     for step in sc["steps"]:
@@ -177,7 +178,10 @@ async def test_shared_subagent_scenario(sc: dict[str, Any], store_kind: str) -> 
                 r = coord.cancel_child(ids[step["cancel"]])
                 steps.append([r["status"], r["error"]] if r.get("error") else [r["status"], bool(r.get("cancelled"))])
             elif "group" in step:
-                steps.append(["group", await group()])
+                steps.append(["group", await group(step["group"] if isinstance(step["group"], list) else GROUP_FIELDS)])
+            elif "cancel_group" in step:
+                await store.cancel_run_group("default", coord.group_id, step["cancel_group"], int(time.time() * 1000))
+                steps.append(["group_cancelled", step["cancel_group"]])
             elif "notices" in step:
                 texts = []
                 for n in coord.drain_notices():
@@ -217,5 +221,5 @@ async def test_shared_subagent_scenario(sc: dict[str, Any], store_kind: str) -> 
     if "tainted" in expect:
         actual["tainted"] = {a: coord.children_tainted([ids[a]]) for a in expect["tainted"]}
     if "group" in expect:
-        actual["group"] = await group()
+        actual["group"] = await group(list(expect["group"]))
     assert actual == expect

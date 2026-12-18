@@ -1625,22 +1625,7 @@ impl SubagentCoordinator {
             }),
             now_ms: (self.now_fn)(),
         };
-        match store.acquire_group_slot(cmd) {
-            Err(RuntimeError::RevisionConflict(msg)) if msg == "delegation_conflict" => {
-                Err(SdkError::Other(msg))
-            }
-            Err(RuntimeError::QuotaExceeded(msg))
-                if matches!(
-                    msg.as_str(),
-                    "max_total_tokens_exceeded"
-                        | "max_unfinished_exceeded"
-                        | "max_concurrent_exceeded"
-                ) =>
-            {
-                Err(SdkError::Other(msg))
-            }
-            other => other.map_err(Into::into),
-        }
+        store.acquire_group_slot(cmd).map_err(Into::into)
     }
 
     fn check_failed_admission(&self, store: &dyn AgentStore, id: &str, error: &SdkError) {
@@ -2033,7 +2018,8 @@ impl SubagentCoordinator {
                         let binding = delegation.as_ref().map(|d| (d.input_digest.as_str(), &d.request));
                         let admission = self.acquire(store.as_ref(), &child_run_id, &spec.id, binding, grant)
                             .inspect_err(|err| {
-                                denied = matches!(err, SdkError::Other(_));
+                                // A refusal created no run, so there is nothing to recover.
+                                denied = sa::admission_rejection(&err.to_string()).is_some();
                                 if !denied {
                                     self.check_failed_admission(store.as_ref(), &child_run_id, err);
                                 }
@@ -2453,17 +2439,33 @@ impl SubagentCoordinator {
                 );
             }
             if !needs_settlement {
-                let error = res.expect_err("unadmitted child cannot be driven");
-                if matches!(&error, SdkError::Other(code) if matches!(code.as_str(), "max_unfinished_exceeded" | "max_concurrent_exceeded"))
-                {
-                    // Capacity rejection created no run. Return the provisional
+                let error = res
+                    .expect_err("unadmitted child cannot be driven")
+                    .to_string();
+                let Some(rejection) = denied.then(|| sa::admission_rejection(&error)).flatten()
+                else {
+                    let status = if denied { "error" } else { "failed" };
+                    return self.local_result(
+                        &child_run_id,
+                        sa::Status::Failed,
+                        json!({"status":status, "error":error}),
+                    );
+                };
+                if rejection.refund_started {
+                    // The refusal created no run. Return the provisional
                     // lifetime admission so a later submission can use it.
                     *self.total_started.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+                }
+                if !rejection.notify {
+                    let mut map = self.children.lock().unwrap_or_else(|e| e.into_inner());
+                    map.get_mut(&child_run_id)
+                        .expect("registered child")
+                        .background = false;
                 }
                 return self.local_result(
                     &child_run_id,
                     sa::Status::Failed,
-                    json!({"status":if denied {"error"} else {"failed"}, "error":error.to_string()}),
+                    json!({"status":"error", "error":rejection.error}),
                 );
             }
 

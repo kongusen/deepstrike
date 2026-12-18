@@ -805,14 +805,20 @@ class SubagentCoordinator:
             self._budget.unfinished += 1
         return plan["error"]
 
-    def _reject_admission(self, record: ChildRunRecord, reason: str) -> dict[str, Any]:
-        if reason in ("max_unfinished_exceeded", "max_concurrent_exceeded"):
-            # A refused capacity request created no run in the group.
+    def _reject_admission(self, record: ChildRunRecord, reason: str) -> dict[str, Any] | None:
+        """Fails a child that was refused before its run existed; None when ``reason`` is no refusal."""
+        rejection = host_plan_subagent({"op": "admission_rejection", "message": reason})["rejection"]
+        if rejection is None:
+            return None
+        if rejection["refund_started"]:
+            # A refused request created no run in the group.
             self._total_started -= 1
-        record.status, record.error = "failed", reason
+        record.status, record.error = "failed", rejection["error"]
+        if not rejection["notify"]:
+            return {"status": "error", "error": record.error}
         if record.background:
-            self._push_notice(record, reason)
-        return {"status": "error", "child_run_id": record.run_id, "agent_id": record.agent_id, "error": reason}
+            self._push_notice(record, record.error)
+        return {"status": "error", "child_run_id": record.run_id, "agent_id": record.agent_id, "error": record.error}
 
     async def _load_child_knowledge(
         self, agent_id: str, plan: dict[str, Any], artifact_refs: list[str], summary: str | None,
@@ -1006,16 +1012,10 @@ class SubagentCoordinator:
                     if rejection is None and self._store is None:
                         rejection = self._reserve_local(record)
                     if rejection:
-                        return self._reject_admission(record, rejection)
+                        return self._reject_admission(record, rejection) or {"status": "error", "error": rejection}
 
                     if self._store is not None:
-                        try:
-                            slot = await self._acquire(record)
-                        except RuntimeError as err:
-                            reason = str(err).removeprefix("quota exceeded: ")
-                            if reason in ("max_total_tokens_exceeded", "max_unfinished_exceeded", "max_concurrent_exceeded"):
-                                return self._reject_admission(record, reason)
-                            raise
+                        slot = await self._acquire(record)
                         if "Busy" in slot:
                             record.status, record.error, record.busy = "failed", "child_busy", True
                             return record.result()
@@ -1290,11 +1290,11 @@ class SubagentCoordinator:
                 reason = record.cancel_reason if cancelled else str(err)
                 if admitted and not lost:
                     return await self._settle_child_run(record, {"status": status, "reason": reason})
-                record.status = status
                 record.pending_claim = None
+                if not admitted and not lost and not cancelled and (refused := self._reject_admission(record, reason)):
+                    return refused
+                record.status = status
                 record.error = reason
-                if not admitted and self.durable and "delegation_conflict" in reason:
-                    return {"status": "error", "error": "delegation_conflict"}
                 if background:
                     self._push_notice(record, reason)
                 return {"status": status, "child_run_id": child_run_id, "agent_id": record.agent_id, "error": reason}

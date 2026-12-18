@@ -1266,17 +1266,16 @@ export class SubagentCoordinator {
         throw err;
       }
       const msg = err instanceof Error ? err.message : String(err);
-      if (!admitted && msg.includes("delegation_conflict")) {
-        this.dropNotice(record);
+      // A store rejected the child before creating its run.
+      const rejection = admitted ? null : hostPlanSubagent({ op: "admission_rejection", message: msg }).rejection;
+      if (rejection) {
+        if (rejection.refund_started) this.totalStarted--;
         record.status = "failed";
-        record.error = "delegation_conflict";
-        return { status: "error", error: record.error };
-      }
-      const quota = msg.match(/max_(?:total_tokens|concurrent|unfinished)_exceeded/)?.[0];
-      if (!admitted && quota) {
-        if (quota !== "max_total_tokens_exceeded") this.totalStarted--;
-        record.status = "failed";
-        record.error = quota;
+        record.error = rejection.error;
+        if (!rejection.notify) {
+          this.dropNotice(record);
+          return { status: "error", error: record.error };
+        }
         if (background) this.pushNotice(record, record.error);
         return { status: "error", child_run_id: childRunId, agent_id: childId, error: record.error };
       }

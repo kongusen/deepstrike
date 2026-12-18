@@ -205,6 +205,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   cumulative usage once. A failed store completion retries the same write once, including when a
   commit acknowledgement was lost. A second failure reports `child_settlement_failed` with the run
   ID.
+- **A refused sub-agent gets the same error in every SDK and store.** `ds-runtime` now
+  classifies admission refusals. A child started in a cancelled or completed run group fails with
+  `group_cancelled` / `group_completed`, a store-side run or depth cap with the coordinator's own
+  wording, and all of these give back the counted run. Before, each SDK matched a few codes by
+  hand and returned the raw store message, which differed between Rust and the bindings. A
+  conflicting delegation no longer sends a background notice from Rust.
 - **Token limits apply to final answers and delegated runs.** The kernel accepts an answer at the
   exact limit and rejects an overrun. A child starts with the remaining token budget and checks
   it again before resuming an approved tool. The coordinator checks concurrent completions against

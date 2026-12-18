@@ -904,5 +904,15 @@
     "name": "RPC rejects regressed database clocks",
     "input": {"op":"rpc_receipt","plan":{"policy":"wakeup"},"result":{"lease":{"expires_at_ms":120}},"replay":{"issued_ms":100,"wall_ms":89999,"created_at_ms":90000}},
     "expected": {"action":"stale_lease"}
-  }
+  },
+  {"name": "A cost refusal from the planner keeps the started count", "input": {"op": "admission_rejection", "message": "max_total_cost_usd_exceeded"}, "expected": {"rejection": {"error": "max_total_cost_usd_exceeded", "refund_started": false, "notify": true}}},
+  {"name": "Admission names a cancelled SQLite group with the coordinator's wording", "input": {"op": "admission_rejection", "message": "runtime error: quota exceeded: run_group 'grp:parent' is 'cancelled'"}, "expected": {"rejection": {"error": "group_cancelled", "refund_started": true, "notify": true}}},
+  {"name": "Admission names a closed PostgreSQL group", "input": {"op": "admission_rejection", "message": "quota exceeded: run_group 'grp:parent' is 'completed'"}, "expected": {"rejection": {"error": "group_completed", "refund_started": true, "notify": true}}},
+  {"name": "A store run cap uses the same wording as the coordinator's own cap", "input": {"op": "admission_rejection", "message": "quota exceeded: total runs 2 reached max_total_runs 2"}, "expected": {"rejection": {"error": "max_total_runs (2) exceeded", "refund_started": true, "notify": true}}},
+  {"name": "A store depth cap is a rejection", "input": {"op": "admission_rejection", "message": "quota exceeded: spawn_depth 4 exceeds max_spawn_depth 3"}, "expected": {"rejection": {"error": "max_spawn_depth_exceeded", "refund_started": true, "notify": true}}},
+  {"name": "Capacity rejections give back the counted run", "input": {"op": "admission_rejection", "message": "quota exceeded: max_unfinished_exceeded"}, "expected": {"rejection": {"error": "max_unfinished_exceeded", "refund_started": true, "notify": true}}},
+  {"name": "Token exhaustion keeps the counted run", "input": {"op": "admission_rejection", "message": "runtime error: quota exceeded: max_total_tokens_exceeded"}, "expected": {"rejection": {"error": "max_total_tokens_exceeded", "refund_started": false, "notify": true}}},
+  {"name": "A conflicting delegation never notifies", "input": {"op": "admission_rejection", "message": "revision conflict: delegation_conflict"}, "expected": {"rejection": {"error": "delegation_conflict", "refund_started": false, "notify": false}}},
+  {"name": "Other store errors are not rejections", "input": {"op": "admission_rejection", "message": "database is locked"}, "expected": {"rejection": null}},
+  {"name": "A malformed group status is not a rejection", "input": {"op": "admission_rejection", "message": "quota exceeded: run_group 'g' is 'Weird Status'"}, "expected": {"rejection": null}}
 ]

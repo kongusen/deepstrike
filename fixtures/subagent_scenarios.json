@@ -437,6 +437,61 @@
         ],
         "tool_log": [],
                  "group": {"runs_started": 1, "runs_active": 0, "tokens_used": 3, "cost_used_usd": 0}}
+    },
+    {
+      "name": "A revoked group cancels a suspended child at approval and charges its usage once",
+      "agents": [{"id": "child", "defer": true,
+                  "tools": [{"name": "first", "side_effect": "write_irreversible", "result": "ok"}],
+                  "replies": [{"call": "first", "id": "op0", "tokens": 3}, {"text": "done", "tokens": 2}]}],
+      "steps": [
+        {"spawn": "child", "prompt": "work", "call": "a", "as": "c1"},
+        {"cancel_group": "revoked"},
+        {"approve": "c1", "approved": true, "responder": "tester"},
+        {"wait": ["c1"]}
+      ],
+      "expect": {
+        "steps": [
+          ["suspended", ["first"]], ["group_cancelled", "revoked"],
+          ["cancelled", "group_cancelled"], ["wait", [["cancelled", "group_cancelled"]]]
+        ],
+        "tool_log": [],
+                 "group": {"status": "cancelled", "runs_active": 0, "tokens_used": 3}}
+    },
+    {
+      "name": "A revoked group stops a running child before its next model call",
+      "agents": [{"id": "child", "tools": [{"name": "slow", "gate": "g1", "result": "ok"}],
+                  "replies": [{"call": "slow", "tokens": 2}, {"text": "done", "tokens": 2}]}],
+      "steps": [
+        {"spawn": "child", "prompt": "work", "call": "a", "as": "c1", "background": true},
+        {"until": "g1"},
+        {"cancel_group": "revoked"},
+        {"release": "g1"},
+        {"wait": ["c1"]},
+        {"notices": true}
+      ],
+      "expect": {
+        "steps": [
+          ["running", null], ["entered", "g1"], ["group_cancelled", "revoked"], ["released", "g1"],
+          ["wait", [["cancelled", "group_cancelled"]]], ["notices", ["cancelled:group_cancelled"]]
+        ],
+        "requests": {"child": [{}]},
+        "group": {"status": "cancelled", "runs_active": 0, "tokens_used": 2}}
+    },
+    {
+      "name": "A revoked group rejects a new child at admission",
+      "agents": [{"id": "child", "replies": [{"text": "done", "tokens": 2}, {"text": "done", "tokens": 2}]}],
+      "steps": [
+        {"spawn": "child", "prompt": "work", "call": "a"},
+        {"cancel_group": "revoked"},
+        {"spawn": "child", "prompt": "work", "call": "b"}
+      ],
+      "expect": {
+        "steps": [
+          ["completed", "done"], ["group_cancelled", "revoked"],
+          ["error", "group_cancelled"]
+        ],
+        "requests": {"child": [{}]},
+        "group": {"status": "cancelled", "runs_started": 1, "runs_active": 0, "tokens_used": 2}}
     }
   ]
 }

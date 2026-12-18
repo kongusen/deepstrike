@@ -1277,6 +1277,70 @@ impl Knowledge {
     }
 }
 
+/// A child was refused before its run existed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Rejection {
+    /// The code returned to the parent, worded as the coordinator's own checks word it.
+    pub error: String,
+    /// Give back the run the coordinator counted locally: no run exists.
+    pub refund_started: bool,
+    /// Tell a background parent. A conflicting delegation never notifies.
+    pub notify: bool,
+}
+
+/// Classify an admission failure from the budget planner or any store, by its
+/// message. `None` means the error is no refusal and the caller fails the run as usual.
+pub fn admission_rejection(message: &str) -> Option<Rejection> {
+    let reject = |error: String, refund_started: bool| {
+        Some(Rejection {
+            notify: error != "delegation_conflict",
+            error,
+            refund_started,
+        })
+    };
+    let between = |start: &str, end: &str| {
+        let rest = &message[message.find(start)? + start.len()..];
+        Some(&rest[..rest.find(end)?])
+    };
+    if message.contains("delegation_conflict") {
+        return reject("delegation_conflict".into(), false);
+    }
+    // Budget refusals keep the started count: the run counted against the budget.
+    for code in ["max_total_tokens_exceeded", "max_total_cost_usd_exceeded"] {
+        if message.contains(code) {
+            return reject(code.into(), false);
+        }
+    }
+    for code in ["max_concurrent_exceeded", "max_unfinished_exceeded"] {
+        if message.contains(code) {
+            return reject(code.into(), true);
+        }
+    }
+    if let Some(status) = message
+        .find("run_group '")
+        .and_then(|_| between("' is '", "'"))
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+    {
+        return reject(format!("group_{status}"), true);
+    }
+    if between("spawn_depth ", " exceeds max_spawn_depth ").is_some() {
+        return reject("max_spawn_depth_exceeded".into(), true);
+    }
+    if let Some(limit) = message
+        .find(" reached max_total_runs ")
+        .map(|i| &message[i + " reached max_total_runs ".len()..])
+        .map(|rest| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap_or("")
+        })
+        .filter(|n| !n.is_empty())
+    {
+        return reject(format!("max_total_runs ({limit}) exceeded"), true);
+    }
+    None
+}
+
 /// Format the same model-visible notice in every SDK. Count Unicode scalar values,
 /// so truncation cannot leave a lone UTF-16 surrogate in a host control command.
 pub fn notice(run_id: &str, agent_id: &str, status: Status, detail: &str) -> String {
@@ -1527,6 +1591,9 @@ enum Request {
         agent_id: String,
         status: Status,
         detail: String,
+    },
+    AdmissionRejection {
+        message: String,
     },
 }
 
@@ -1892,5 +1959,8 @@ pub fn plan_json(input: &str) -> serde_json::Result<String> {
         } => serde_json::to_string(
             &serde_json::json!({"text":notice(&run_id,&agent_id,status,&detail)}),
         ),
+        Request::AdmissionRejection { message } => {
+            serde_json::to_string(&serde_json::json!({"rejection": admission_rejection(&message)}))
+        }
     }
 }

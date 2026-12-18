@@ -18,7 +18,9 @@
 //   approve        the latest suspension of a child, or "round": "first". A rejection is
 //                  ["throws", first snake_case code in the message].
 //   cancel         [status, cancelled] or [status, error].
-//   group, notices ("status:detail"), tool_log, reopen (new coordinator, same store).
+//   group          the four counters, or the fields a step lists: {"group": ["status"]}.
+//   cancel_group   cancel the run group in the store with the given reason.
+//   notices ("status:detail"), tool_log, reopen (new coordinator, same store).
 //   until / release  a tool with "gate": name blocks after it starts. "until" waits for it to
 //                  start and "release" lets it return, so a background child stays running.
 // expect.requests compares only the keys each entry lists. History shows user and assistant
@@ -123,9 +125,9 @@ async function runScenario(sc, storeKind) {
     if (r.status === "suspended") (rounds[r.child_run_id] ??= []).push(r.suspension_id);
     return projectResult(r);
   };
-  const group = async () => {
+  const group = async (fields = GROUP_FIELDS) => {
     const g = await store.getRunGroup("default", coord.groupId);
-    return Object.fromEntries(GROUP_FIELDS.map((k) => [k, Number(g[k])]));
+    return Object.fromEntries(fields.map((k) => [k, typeof g[k] === "string" ? g[k] : Number(g[k])]));
   };
 
   const steps = [];
@@ -155,7 +157,10 @@ async function runScenario(sc, storeKind) {
         const r = coord.cancelChild(ids[step.cancel]);
         steps.push(r.error ? [r.status, r.error] : [r.status, Boolean(r.cancelled)]);
       } else if (step.group) {
-        steps.push(["group", await group()]);
+        steps.push(["group", await group(Array.isArray(step.group) ? step.group : undefined)]);
+      } else if (step.cancel_group) {
+        await store.cancelRunGroup("default", coord.groupId, step.cancel_group, Date.now());
+        steps.push(["group_cancelled", step.cancel_group]);
       } else if (step.notices) {
         steps.push(["notices", coord.drainNotices().map((n) => {
           const [, status, detail] = /status=(\w+)[^\]]*\] ?(.*)$/s.exec(n.text);
@@ -194,7 +199,7 @@ async function runScenario(sc, storeKind) {
   if (expect.tainted) {
     actual.tainted = Object.fromEntries(Object.keys(expect.tainted).map((a) => [a, coord.childrenTainted([ids[a]])]));
   }
-  if (expect.group) actual.group = await group();
+  if (expect.group) actual.group = await group(Object.keys(expect.group));
   assert.deepEqual(actual, expect, `${sc.name} (store=${storeKind})`);
 }
 
