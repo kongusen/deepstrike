@@ -22,6 +22,7 @@ from .native import (
 from .providers import LLMProvider
 from .subagents import SubagentCoordinator, create_subagent_tools, has_saved_delegation, wait_contracts
 from .tools import ToolDef, ToolRegistry, create_always_on_tools
+from .types import GovernancePolicy, RunEvent
 
 if TYPE_CHECKING:
     from .facade import AgentSpec
@@ -91,7 +92,7 @@ class AlwaysOnWorker:
         directives: list[str] | None = None,
         tools: list[ToolDef] | None = None,
         skills: list[dict[str, Any]] | None = None,
-        governance: dict[str, Any] | None = None,
+        governance: GovernancePolicy | None = None,
         outbox_policy: dict[str, Any] | None = None,
         risk_classifier: Callable[[dict[str, Any]], Any] | None = None,
         risk_classifier_timeout_s: float = 5.0,
@@ -100,7 +101,7 @@ class AlwaysOnWorker:
         max_run_wall_s: float | None = None,
         max_turns: int | None = None,
         inline_limit_bytes: int = 8192,
-        on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_event: Callable[[RunEvent], None] | None = None,
         poll_control: Callable[[dict[str, Any]], Any] | None = None,
         on_memory_proposal: Callable[[dict[str, Any]], Any] | None = None,
         subagents: list[AgentSpec] | None = None,
@@ -752,11 +753,11 @@ class DurableFlowContext:
         archive: bool = False,
         directives: list[str] | None = None,
         tools: list[ToolDef] | None = None,
-        governance: dict[str, Any] | None = None,
+        governance: GovernancePolicy | None = None,
         risk_classifier: Callable[[dict[str, Any]], Any] | None = None,
         max_turns: int | None = None,
         on_memory_proposal: Callable[[dict[str, Any]], Any] | None = None,
-        on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_event: Callable[[RunEvent], None] | None = None,
         tainted: bool = False,
     ) -> dict[str, Any]:
         registry = ToolRegistry(tools or [])
@@ -888,7 +889,7 @@ class DurableFlowContext:
         *,
         system_prompt: str = "You are a focused task agent.",
         tools: list[ToolDef] | None = None,
-        governance: dict[str, Any] | None = None,
+        governance: GovernancePolicy | None = None,
         tainted: bool = False,
     ) -> dict[str, Any]:
         res = await self._execute_step(
@@ -910,7 +911,7 @@ class DurableFlowContext:
         prompt: str,
         *,
         tainted: bool = False,
-        on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_event: Callable[[RunEvent], None] | None = None,
     ) -> dict[str, Any]:
         return await self._execute_step(
             step_key=step_key,

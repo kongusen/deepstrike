@@ -7,7 +7,7 @@ import inspect
 import json
 import time
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Iterable, Literal
+from typing import Any, Awaitable, Callable, Iterable, Literal, cast
 
 from .errors import DeepStrikeError
 from .attachments import (
@@ -19,7 +19,7 @@ from .attachments import (
 )
 from .native import AgentStore, BlobStore, RunKernelHandle, host_plan_memory, host_plan_subagent, now_ms
 from .providers import LLMProvider, accepts_on_delta, provider_model_id
-from .types import RunOutcome
+from .types import RunEvent, RunOutcome
 from .tools import ToolDef, ToolRegistry, format_tool_error, format_tool_output_with_blob
 
 
@@ -40,7 +40,7 @@ def _emit(ctx: DriveRunContext, event: dict[str, Any]) -> None:
             if ctx.lineage is not None and "lineage" not in event
             else event
         )
-        ctx.on_event(out)
+        ctx.on_event(cast(RunEvent, out))
     except Exception:
         pass
 
@@ -63,7 +63,7 @@ class DriveRunContext:
     risk_classifier_timeout_s: float = 5.0
     default_tool_timeout_s: float | None = None
     max_run_wall_s: float | None = None
-    on_event: Callable[[dict[str, Any]], None] | None = None
+    on_event: Callable[[RunEvent], None] | None = None
     trigger_trust: str = "trusted"
     tainted: bool = False
     # Taint guard: with "defer" (default), once the run is tainted every write_irreversible or

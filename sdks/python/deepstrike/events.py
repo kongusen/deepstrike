@@ -3,12 +3,14 @@ from __future__ import annotations
 import uuid
 from typing import Any, Callable
 
+from .types import RunEvent
+
 
 def create_otel_event_sink(
     *,
     tracer_name: str = "deepstrike.sdk",
     on_span: Callable[[dict[str, Any]], None] | None = None,
-) -> Callable[[dict[str, Any]], None]:
+) -> Callable[[RunEvent], None]:
     """Zero-dependency OpenTelemetry-compatible span sink consuming RunEvent dicts."""
     run_spans: dict[str, dict[str, Any]] = {}
     tool_starts: dict[str, dict[str, Any]] = {}
@@ -18,7 +20,7 @@ def create_otel_event_sink(
     def _id() -> str:
         return uuid.uuid4().hex
 
-    def _sink(event: dict[str, Any]) -> None:
+    def _sink(event: RunEvent) -> None:
         if on_span is None:
             return
         etype = event.get("type")

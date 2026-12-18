@@ -45,10 +45,10 @@ class _EventFields(TypedDict, total=False):
     estimated_retry_tokens: int
     digest: str
     tool_call_count: int
-    input_tokens: int
-    output_tokens: int
-    cache_read_tokens: int
-    cache_write_tokens: int
+    input_tokens: int | None
+    output_tokens: int | None
+    cache_read_tokens: int | None
+    cache_write_tokens: int | None
     call_id: str
     tool_name: str
     side_effect: str
