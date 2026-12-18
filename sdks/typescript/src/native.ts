@@ -341,7 +341,8 @@ interface DecisionScope { tenant_id: string; agent_id: string; run_id: string }
 /** Observed host facts. Contents may include sensitive requests and tool results. */
 export interface DecisionEvent extends DecisionScope { kind: string; data: unknown }
 interface DecisionEntry {
-  version: 1;
+  /** 2: a model event after the first stores `data.base` (what changed) instead of `data.request`. */
+  version: 1 | 2;
   seq: number;
   key: string;
   previous_digest: string | null;

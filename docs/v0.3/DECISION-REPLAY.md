@@ -16,6 +16,8 @@
 
 ## 存储和回放
 
+第一个模型事件保存完整请求。之后的模型事件（记录版本 2）把 `request` 换成 `base`：`seq` 指向上一个模型事件，`turns` 是沿用的前缀轮数，`same` 列出未变的字段，`request` 只含变化的字段和新增的轮次。链头记录上一个请求各字段和各轮次的摘要，追加时据此计算差异，不必读回旧请求。长 Run 的存档因此随新增内容线性增长，不再随轮数平方增长。回放按序还原完整请求，再核对收据中的请求摘要。0.3.6 写入的链可以继续追加，接续后的第一个模型事件仍存完整请求。0.3.6 及更早版本读不了版本 2 的记录，升级时先升级所有读取方。
+
 SQLite 和 PostgreSQL 对同一作用域串行追加，持久化独立的链头。相同逻辑身份、相同内容允许重试，内容改变或终结后追加会失败。记录器在下一步执行前等待写入确认。模型响应已入检查点但追加失败时，接管者可重写同一条。宿主事实和存储之间可能发生中断，回放保留可验证的前缀，不猜测未记录的外部结果。
 
 离线按序从 Store 读取，由 ds-runtime 校验作用域、序号、前驱、内容摘要、链头、模型轮次和跨事件引用，输出逐步检查结果。复用 `scripts/test-model-replay.sh`，跨语言覆盖中断接管、重复追加、错序、篡改、截尾和终态。
@@ -40,6 +42,6 @@ for (const { seq, digest, event } of trace.events) {
 }
 ```
 
-每条记录为 `{version, seq, key, previous_digest, digest, event}`，其中 `event` 为 `{tenant_id, agent_id, run_id, kind, data}`。自定义 Store 在同一事务内读取链头、末条索引和相同键的旧记录，调用 `decision_append` 规划写入，原子更新 `decision_events` 和 `decision_heads`。读时用同一数据库快照调用 `decision_read`。Rust 直接使用 `model_archive::Append::plan` 和 `Read::verify`。从导出文件验证时使用 `decision_replay` 或 Rust 的 `DecisionTrace::replay`。
+每条记录为 `{version, seq, key, previous_digest, digest, event}`，其中 `event` 为 `{tenant_id, agent_id, run_id, kind, data}`。`loadDecisionTrace` 返回存储原样的记录，版本 2 的模型记录只有差异；需要完整请求时用回放接口。自定义 Store 在同一事务内读取链头、末条索引和相同键的旧记录，调用 `decision_append` 规划写入，原子更新 `decision_events` 和 `decision_heads`。读时用同一数据库快照调用 `decision_read`。Rust 直接使用 `model_archive::Append::plan` 和 `Read::verify`。从导出文件验证时使用 `decision_replay` 或 Rust 的 `DecisionTrace::replay`。
 
 回放可核对已观察的请求、裁决、结果和用量，不重算供应商内部推理、实时控制流或外部系统状态。Mandate 的自动记录由已有的 TypeScript 调度入口提供，保存本次使用的合约版本和有效权限，完整合约、后续验收与签批仍由原账本保存。存档不追溯开启前的历史。检查点、外部调用和决策链之间没有分布式事务，故障可能留下未封闭的前缀。读取整条链会占用与历史长度成比例的内存。独立保护导出的最终摘要，限制明文访问并为记录、链头和关联 Blob 一起设置保留期限。
