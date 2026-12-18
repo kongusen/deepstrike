@@ -8,9 +8,20 @@ from pathlib import Path
 import pytest
 
 from deepstrike import (
-    AlwaysOnWorker, AnthropicProvider, GeminiProvider, OpenAIProvider, OpenAIResponsesProvider,
-    ProviderError, ProviderRetry, RecoveryProvider, ReplayProvider, SqliteAgentStore,
-    host_plan_subagent, read_archive,
+    AnthropicProvider,
+    GeminiProvider,
+    OpenAIProvider,
+    OpenAIResponsesProvider,
+    ProviderError,
+    ProviderRetry,
+    ReplayProvider,
+    SqliteAgentStore,
+    read_archive,
+)
+from deepstrike.advanced import (
+    AlwaysOnWorker,
+    RecoveryProvider,
+    host_plan_subagent,
 )
 
 FIXTURES = Path(__file__).resolve().parents[3] / "fixtures"

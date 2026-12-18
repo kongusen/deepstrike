@@ -7,11 +7,14 @@ use ds_kernel::{
 };
 use ds_runtime::model::Dispatch;
 use ds_runtime::{AgentStore, PushInboxCmd, RuntimeError, StorageCodec};
+use ds_sdk::advanced::{
+    AlwaysOnWorker, AlwaysOnWorkerOptions, ModelAttempt, ModelAttemptState, ModelDecision,
+    ModelRecovery, RecoveryMode,
+};
 use ds_sdk::{
-    AgentSpec, AlwaysOnWorker, AlwaysOnWorkerOptions, ApprovalInput, ArchivedEvent, DeltaSink,
-    LlmProvider, ModelAttempt, ModelAttemptState, ModelDecision, ModelRecovery, RecoveryMode,
-    ReplayProvider, ReplayTurn, RunAgentOptions, RunArchive, RunEvent, RunOutcome, SdkError,
-    SideEffect, TrustTier, approval_resolution, fn_tool, read_archive, resume_agent, run_agent,
+    AgentSpec, ApprovalInput, ArchivedEvent, DeltaSink, LlmProvider, ReplayProvider, ReplayTurn,
+    RunAgentOptions, RunArchive, RunEvent, RunOutcome, SdkError, SideEffect, TrustTier,
+    approval_resolution, fn_tool, read_archive, resume_agent, run_agent,
 };
 use ds_store_sqlite::SqliteAgentStore;
 use serde_json::{Value, json};
@@ -784,7 +787,7 @@ async fn ordinary_model_can_wait_for_read_only_reconciliation() {
             Arc::new(model),
         ))
     };
-    let policy = || ds_sdk::RecoveryProvider::reconcile(plain.clone());
+    let policy = || ds_sdk::advanced::RecoveryProvider::reconcile(plain.clone());
     let err = worker(policy()).tick_once(Some(1000)).await.err().unwrap();
     assert!(err.to_string().contains("lost response"));
     let err = worker(policy())
@@ -793,7 +796,7 @@ async fn ordinary_model_can_wait_for_read_only_reconciliation() {
         .err()
         .unwrap();
     assert!(err.to_string().contains("model_request_pending"));
-    let err = worker(ds_sdk::RecoveryProvider::resend(plain.clone()))
+    let err = worker(ds_sdk::advanced::RecoveryProvider::resend(plain.clone()))
         .tick_once(Some(601000))
         .await
         .err()
@@ -824,6 +827,10 @@ async fn an_archived_agent_needs_a_store() {
     let err = run_agent(&agent, "read", RunAgentOptions::default())
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("decision_store_required: agent 'review'"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("decision_store_required: agent 'review'"),
+        "{err}"
+    );
     assert!(model.recorded_requests().is_empty());
 }

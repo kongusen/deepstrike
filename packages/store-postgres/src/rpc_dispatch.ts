@@ -1,7 +1,13 @@
+import type { AgentStore } from "@deepstrike/sdk";
 import type {
-  AgentStore, ChildRunAuthorityCmd, ClaimOutboxCmd, ListChildRunsCmd, ListToolEffectsCmd, MemorySlot,
-  SaveRunCheckpointCmd, DecisionEvent,
-} from "@deepstrike/sdk";
+  ChildRunAuthorityCmd,
+  ClaimOutboxCmd,
+  ListChildRunsCmd,
+  ListToolEffectsCmd,
+  MemorySlot,
+  SaveRunCheckpointCmd,
+  DecisionEvent,
+} from "@deepstrike/sdk/advanced";
 
 export interface RpcCommand {
   method: string;

@@ -6,7 +6,24 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Retain the result of a live run.** Iterate `streamAgent` or `stream_agent`, then await
+  `outcome()` for the result, including any suspension, or `text()` for the final output.
+  Rust also provides `into_outcome` to take ownership. Existing TypeScript `.next()` callers
+  still receive the generator's return value.
+- **Runtime operations share tenant and storage.** Use `run`, `stream`, `resume` and
+  `readArchive` (`read_archive` in Python and Rust). Mounted handles read by run ID.
+  Pass a suspended outcome directly to resume a bounded run. New snapshots retain the original
+  untrusted trigger independently of taint acquired later. Python also supports per-run budgets.
+
 ### Changed
+
+- **SDK entry points (breaking).** Import low-level workers, kernel drivers, effect reconciliation,
+  provider recovery, custom store plans and coordinator APIs from `@deepstrike/sdk/advanced`,
+  `deepstrike.advanced` or `ds_sdk::advanced`. The application entry points expose agents, tools,
+  providers, risk classifiers, runtimes, archives and their types. TypeScript narrows
+  `RunOutcome` by status and `ArchivedEvent` by kind. Python ships typed results and events.
 
 - **Decision archives are turned on per agent and read in one call (breaking).** Set
   `archive: true` on an agent (`defineAgent`, Python `define_agent(archive=True)`, Rust

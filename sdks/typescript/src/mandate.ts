@@ -360,8 +360,8 @@ export interface DispatchInput {
   options?: Omit<RunAgentOptions, "runId" | "store" | "tenantId" | "budget" | "beforeSuspend">;
 }
 export type DispatchResult =
-  | { status: "parked"; outcome: RunOutcome; lease: GoalLease; usage: GoalUsage }
-  | { status: "settled"; outcome: RunOutcome; verdict: Decision["verdict"]; usage: GoalUsage };
+  | { status: "parked"; outcome: Extract<RunOutcome, { status: "suspended" }>; lease: GoalLease; usage: GoalUsage }
+  | { status: "settled"; outcome: Exclude<RunOutcome, { status: "suspended" }>; verdict: Decision["verdict"]; usage: GoalUsage };
 
 function unwrap(agent: AgentDefinition | AgentSpec): { id: string; spec: AgentSpec } {
   return "spec" in agent && "run" in agent ? { id: agent.id, spec: agent.spec } :
@@ -545,8 +545,8 @@ async function execute(x: DispatchInput, terms: MandateTerms, plan: ReturnType<t
   if (failure) throw failure.error;
   if (abort.signal.aborted || !outcome) fail("lease_lost");
   if (outcome.status === "suspended") {
-    const parked = await store.park(ref, workerKey, lease, { runId, suspensionId: outcome.suspensionId!, usage: total,
-      metered: true, resumeDigest: resumeDigest(outcome.suspensionKind!) });
+    const parked = await store.park(ref, workerKey, lease, { runId, suspensionId: outcome.suspensionId, usage: total,
+      metered: true, resumeDigest: resumeDigest(outcome.suspensionKind) });
     return { status: "parked", outcome, lease: parked, usage: total };
   }
   // Close the run row so a resolved suspension never lingers in the queue.

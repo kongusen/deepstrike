@@ -597,17 +597,19 @@ export interface SubagentPlans {
   reclaim: { action: "replay" | "takeover" | "busy" };
   approval: { resolution: SuspensionResolution | null; error: string | null };
   approval_timeout: { timeout_ms: number };
-  publish: { status: RunOutcome["status"]; reason: string | null; error: string | null };
+  publish:
+    | { status: RunOutcome["status"]; reason: null; error: string | null }
+    | { status: "cancelled"; reason: string; error: null };
   transition: { phase: ChildPhase; error: string | null; cancelled: boolean };
   authority: ChildRunAuthority;
   notice: { text: string };
   admission_rejection: { rejection: { error: string; refund_started: boolean; notify: boolean } | null };
   admission: { started: number; error: string | null };
   budget: { budget: SubagentBudget; max_tokens: number | null; error: string | null };
-  settlement: {
-    budget: SubagentBudget; cost_used_usd: number; status: RunOutcome["status"];
-    reason: string | null; suppress_output: boolean;
-  };
+  settlement: { budget: SubagentBudget; cost_used_usd: number } & (
+    | { status: "failed"; reason: string; suppress_output: true }
+    | { status: RunOutcome["status"]; reason: string | null; suppress_output: false }
+  );
   context: {
     tainted: boolean; can_spawn: boolean; fork_prefix: boolean; inherit_summary: boolean;
     read_own: boolean; shared_id: string | null; memory_writes_enabled: boolean;

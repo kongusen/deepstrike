@@ -4,12 +4,12 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   defineAgent,
-  LocalFsBlobStore,
   ReplayProvider,
   runAgent,
   SqliteAgentStore,
   tool,
 } from "../../../sdks/typescript/dist/index.js";
+import { LocalFsBlobStore } from "../../../sdks/typescript/dist/advanced.js";
 import { checkProtocolConfounders } from "./protocol_check.js";
 
 interface TrackATask {

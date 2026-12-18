@@ -21,6 +21,7 @@ import type {
   RunConfig,
   RunLineage,
   RunOutcome,
+  RunSnapshot,
   SubagentContextMode,
   SuspensionResolution,
   ToolDef,
@@ -636,7 +637,7 @@ export class SubagentCoordinator {
       this.ledger.unfinished--;
     }
     if (plan.suppress_output) {
-      outcome = { runId: record.runId, status: plan.status, reason: plan.reason ?? undefined };
+      outcome = { runId: record.runId, status: plan.status, reason: plan.reason };
     }
     if (outcome.status === "completed") {
       record.history = formatChildHistory(record.startHistory ?? [], record.goal ?? "", lastTurns, outcome.output ?? "");
@@ -885,7 +886,7 @@ export class SubagentCoordinator {
         has_handler: Boolean(this.delegation.onChildApproval),
       }).needs_driver) {
         return this.settleChildRun(record, {
-          runId: record.runId, status: "suspended", snapshot: suspension.snapshot,
+          runId: record.runId, status: "suspended", snapshot: suspension.snapshot as RunSnapshot,
           suspensionId: suspension.suspension_id, suspensionKind: suspension.kind,
         }, [], replay);
       }
@@ -1357,18 +1358,18 @@ export class SubagentCoordinator {
       record.usage = (outcome.snapshot as ChildSnapshot).budget_used;
       if (outcome.suspensionKind?.kind === "approval") {
         record.pendingClaim = {
-          suspension_id: outcome.suspensionId!, requests: structuredClone(outcome.suspensionKind.requests),
+          suspension_id: outcome.suspensionId, requests: structuredClone(outcome.suspensionKind.requests),
         };
       }
       childCtx.cancelSignal?.throwIfAborted();
       if (outcome.suspensionKind?.kind !== "approval" || !this.delegation.onChildApproval) return outcome;
-      const resolution = await this.requestDecision(record, outcome.suspensionId!, childCtx.cancelSignal!);
+      const resolution = await this.requestDecision(record, outcome.suspensionId, childCtx.cancelSignal!);
       mode = {
         mode: "resume",
         snapshot: outcome.snapshot,
         input: {
           type: "suspension_resolved",
-          suspension_id: outcome.suspensionId!,
+          suspension_id: outcome.suspensionId,
           resolution,
         },
       };
@@ -1423,7 +1424,7 @@ export class SubagentCoordinator {
       // A callback failure or local cancellation must not complete another owner's round.
       if (record.pendingClaim) {
         try {
-          await this.checkExecution(record, record.pendingClaim, { cancel: outcome.reason ?? outcome.status });
+          await this.checkExecution(record, record.pendingClaim, { cancel: outcome.reason });
         } catch (err) {
           if (!(err instanceof ChildAuthorityDenied)) throw err;
           outcome = { runId: childRunId, status: err.message === "group_cancelled" ? "cancelled" : "failed", reason: err.message };

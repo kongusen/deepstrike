@@ -11,10 +11,12 @@ use ds_kernel::{
 };
 use ds_runtime::host_plan::{PlanApprovalInput, plan_approval_resolution};
 use ds_runtime::{AgentStore, PushInboxCmd, ToolEffectStatus};
-use ds_sdk::{
-    AlwaysOnWorker, AlwaysOnWorkerOptions, LlmProvider, ResolveToolEffect, RunOutcome, SdkError,
-    SideEffect, ToolDef, ToolError, TrustTier, fn_tool, list_unresolved_tool_effects,
+use ds_sdk::advanced::{
+    AlwaysOnWorker, AlwaysOnWorkerOptions, ResolveToolEffect, list_unresolved_tool_effects,
     resolve_tool_effect,
+};
+use ds_sdk::{
+    LlmProvider, RunOutcome, SdkError, SideEffect, ToolDef, ToolError, TrustTier, fn_tool,
 };
 use ds_store_sqlite::SqliteAgentStore;
 use serde_json::json;
@@ -209,14 +211,16 @@ async fn wakeup_that_failed_before_any_checkpoint_starts_over_on_retry() {
 async fn lease_loss_during_intent_recording_stops_a_root_tool_before_dispatch() {
     let h = Harness::new();
     let charges = Arc::new(AtomicUsize::new(0));
-    let tools = ds_sdk::ToolRegistry::new([irreversible("charge", charges.clone(), None)]);
+    let tools =
+        ds_sdk::advanced::ToolRegistry::new([irreversible("charge", charges.clone(), None)]);
     let config = serde_json::from_value(json!({
         "run_id": "test", "goal": "charge", "tools": tools.schemas()
     }))
     .unwrap();
-    let mut ctx = ds_sdk::DriveRunContext::new("test", ModelFollowing::new(vec!["charge"]), tools);
+    let mut ctx =
+        ds_sdk::advanced::DriveRunContext::new("test", ModelFollowing::new(vec!["charge"]), tools);
     ctx.store = Some(h.store.clone());
-    let guard = ds_sdk::LeaseGuard::new();
+    let guard = ds_sdk::advanced::LeaseGuard::new();
     ctx.lease_guard = Some(guard.clone());
     ctx.on_event = Some(Arc::new(move |event| {
         if matches!(event, ds_sdk::RunEvent::ToolStart { .. }) {
@@ -224,7 +228,7 @@ async fn lease_loss_during_intent_recording_stops_a_root_tool_before_dispatch() 
         }
     }));
     assert!(matches!(
-        ds_sdk::drive_run(&ctx, ds_sdk::DriveMode::Start(config)).await,
+        ds_sdk::advanced::drive_run(&ctx, ds_sdk::advanced::DriveMode::Start(config)).await,
         Err(SdkError::LeaseLost(_))
     ));
     assert_eq!(charges.load(Ordering::SeqCst), 0);

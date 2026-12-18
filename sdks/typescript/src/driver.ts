@@ -32,6 +32,7 @@ import type {
   RunConfig,
   RunLineage,
   RunOutcome,
+  RunSnapshot,
   StepOutput,
   SuspensionSpec,
   ToolDef,
@@ -293,9 +294,12 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
   let previous = startOrResume.mode === "start" ? undefined
     : (startOrResume.snapshot as {config: RunConfig}).config.host_metadata?.model_cursor as string | undefined;
   const takeSnapshot = () => {
-    const snapshot = kernel.snapshot() as { config: RunConfig; budget_used: Record<string, unknown> };
+    const snapshot = kernel.snapshot() as RunSnapshot;
     ctx.coordinator?.saveNoticeCursor(snapshot);
     ctx.onInterruptedUsage?.(snapshot.budget_used);
+    if (ctx.triggerTrust === "untrusted_external") {
+      snapshot.config.host_metadata = { ...snapshot.config.host_metadata, trigger_trust: ctx.triggerTrust };
+    }
     if (previous) snapshot.config.host_metadata = { ...snapshot.config.host_metadata, model_cursor: previous };
     if (archive) snapshot.config.host_metadata = { ...snapshot.config.host_metadata, decision_archive: true };
     return snapshot;

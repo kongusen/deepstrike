@@ -10,11 +10,11 @@ import pytest
 from deepstrike import (
     ReplayProvider,
     SqliteAgentStore,
-    SubagentCoordinator,
     define_agent,
     run_agent,
     tool,
 )
+from deepstrike.advanced import SubagentCoordinator
 
 
 def _answer(text: str, tokens: int = 2) -> dict:

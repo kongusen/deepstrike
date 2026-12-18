@@ -7,15 +7,9 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   approvalResolution,
-  countTokens,
   createOtelEventSink,
   createRuntime,
   defineAgent,
-  durableFlow,
-  FlowSuspendedError,
-  hostComputeStepDigest,
-  hostMergeOutboxPolicy,
-  LocalFsBlobStore,
   ReplayProvider,
   resumeAgent,
   runAgent,
@@ -23,6 +17,14 @@ import {
   streamAgent,
   tool,
 } from "../dist/index.js";
+import {
+  countTokens,
+  durableFlow,
+  FlowSuspendedError,
+  hostComputeStepDigest,
+  hostMergeOutboxPolicy,
+  LocalFsBlobStore,
+} from "../dist/advanced.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixturePath = resolve(here, "../../../fixtures/host_scenario_cases.json");

@@ -20,12 +20,11 @@ from deepstrike import (
     ProviderRetry,
     ReplayProvider,
     ToolError,
-    classify_provider_error,
     define_agent,
-    format_tool_error,
     run_agent,
     tool,
 )
+from deepstrike.advanced import classify_provider_error, format_tool_error
 
 # ── Tool errors ─────────────────────────────────────────────────────────────
 

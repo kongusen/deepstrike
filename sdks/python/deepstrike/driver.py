@@ -18,6 +18,7 @@ from .attachments import (
 )
 from .native import AgentStore, BlobStore, RunKernelHandle, host_plan_memory, host_plan_subagent, now_ms
 from .providers import LLMProvider, accepts_on_delta, provider_model_id
+from .types import RunOutcome
 from .tools import ToolDef, ToolRegistry, format_tool_error, format_tool_output_with_blob
 
 
@@ -134,6 +135,9 @@ def check_archive(store: AgentStore | None, saved: dict[str, Any] | None) -> Non
 def _snapshot(kernel: RunKernelHandle, ctx: DriveRunContext, previous: str | None) -> dict[str, Any]:
     """Persist the delivered notice prefix with the parent state it affected."""
     saved = kernel.snapshot()
+    if ctx.trigger_trust == "untrusted_external":
+        config = saved["config"]
+        config["host_metadata"] = {**(config.get("host_metadata") or {}), "trigger_trust": ctx.trigger_trust}
     if ctx.archive:
         config = saved["config"]
         config["host_metadata"] = {**(config.get("host_metadata") or {}), "decision_archive": True}
@@ -184,7 +188,7 @@ async def drive_run(
     snapshot: dict[str, Any] | None = None,
     resume_input: dict[str, Any] | None = None,
     checkpoint: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+) -> RunOutcome:
     """Drive a run to completion or suspension.
 
     Pass ``config`` to start, ``snapshot`` with ``resume_input`` to resume a suspension, or

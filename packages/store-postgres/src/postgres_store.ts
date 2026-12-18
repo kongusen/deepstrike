@@ -5,6 +5,15 @@
 // this store takes row locks (FOR UPDATE, SKIP LOCKED) or an advisory lock instead.
 import { createHash, randomUUID } from "node:crypto";
 import {
+  type AgentStore,
+  type MemoryIndexEntry,
+  type OutboxMessageRecord,
+  type OutboxPolicy,
+  type SkillMetadata,
+  type SuspensionKind,
+  type WakeupBatch,
+} from "@deepstrike/sdk";
+import {
   hostPlanInbox,
   hostCronNextFireAfter,
   hostDecideOutbox,
@@ -14,7 +23,6 @@ import {
   hostResolveInboxTriggerTrust,
   hostScanMemoryDir,
   hostScanSkillsDir,
-  type AgentStore,
   type BeginToolEffectOutcome,
   type ChildRunAuthority,
   type ChildRunAuthorityCmd,
@@ -28,18 +36,12 @@ import {
   type InboxEventRecord,
   type LeaseToken,
   type ListToolEffectsCmd,
-  type MemoryIndexEntry,
   type MemorySlot,
-  type OutboxMessageRecord,
-  type OutboxPolicy,
   type OutboxPriority,
   type RunCheckpoint,
   type SaveRunCheckpointCmd,
-  type SkillMetadata,
-  type SuspensionKind,
   type ToolEffectRecord,
-  type WakeupBatch,
-} from "@deepstrike/sdk";
+} from "@deepstrike/sdk/advanced";
 import { PassthroughCodec, type StorageCodec } from "./codec.js";
 import { getPgInitSql } from "./migrations.js";
 import { appendEvent, readTrace } from "./decision_archive.js";

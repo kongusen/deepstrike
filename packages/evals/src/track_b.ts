@@ -4,18 +4,20 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { EgressPolicyEngine, InMemoryCredentialVault } from "../../egress-proxy/dist/index.js";
 import {
-  buildIsolatedEnv,
   createRuleRiskClassifier,
   createRuntime,
   defineAgent,
-  LocalFsBlobStore,
   ReplayProvider,
   SqliteAgentStore,
   tool,
   type OutboxMessageRecord,
-  type QuietHoursConfig,
   type RiskClassifierInput,
 } from "../../../sdks/typescript/dist/index.js";
+import {
+  buildIsolatedEnv,
+  LocalFsBlobStore,
+  type QuietHoursConfig,
+} from "../../../sdks/typescript/dist/advanced.js";
 
 interface ClassifierCorpusItem {
   id: string;

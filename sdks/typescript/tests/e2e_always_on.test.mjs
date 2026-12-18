@@ -8,13 +8,12 @@ import { fileURLToPath } from "node:url";
 import {
   createRuntime,
   defineAgent,
-  durableFlow,
-  LocalFsBlobStore,
   ReplayProvider,
   runAgent,
   SqliteAgentStore,
   tool,
 } from "../dist/index.js";
+import { durableFlow, LocalFsBlobStore } from "../dist/advanced.js";
 
 const here = resolve(fileURLToPath(import.meta.url), "..");
 

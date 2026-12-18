@@ -4,7 +4,8 @@ use ds_kernel::BudgetUsage;
 use ds_runtime::AgentStore;
 use serde_json::{Value, json};
 
-use crate::{DecisionEvent, DriveRunContext, RunOutcome, SdkError};
+use crate::advanced::{DecisionEvent, DriveRunContext};
+use crate::{RunOutcome, SdkError};
 use ds_runtime::model_archive::RunArchive;
 
 pub(crate) fn check_archive(metadata: Option<&Value>, enabled: bool) -> Result<(), SdkError> {
@@ -61,7 +62,10 @@ impl Archive {
         if !ctx.archive {
             return Ok(None);
         }
-        let store = ctx.store.clone().ok_or_else(|| missing_store(&ctx.agent_id))?;
+        let store = ctx
+            .store
+            .clone()
+            .ok_or_else(|| missing_store(&ctx.agent_id))?;
         Ok(Self::new(
             Some(store),
             &ctx.tenant_id,

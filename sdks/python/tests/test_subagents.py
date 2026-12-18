@@ -10,19 +10,21 @@ import pytest
 
 from deepstrike import (
     AgentSpec,
-    AlwaysOnWorker,
-    LeaseLostError,
     ReplayProvider,
     SqliteAgentStore,
-    SubagentCoordinator,
     create_otel_event_sink,
     create_runtime,
     define_agent,
+    run_agent,
+    tool,
+)
+from deepstrike.advanced import (
+    AlwaysOnWorker,
+    LeaseLostError,
+    SubagentCoordinator,
     durable_flow,
     host_plan_memory,
     host_plan_subagent,
-    run_agent,
-    tool,
 )
 
 

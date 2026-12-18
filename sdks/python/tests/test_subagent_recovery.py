@@ -9,17 +9,19 @@ from typing import Any
 import pytest
 
 from deepstrike import (
-    AlwaysOnWorker,
-    LeaseLostError,
     ReplayProvider,
     SqliteAgentStore,
-    SubagentCoordinator,
     approval_resolution,
     define_agent,
-    host_plan_approval,
     resume_agent,
     run_agent,
     tool,
+)
+from deepstrike.advanced import (
+    AlwaysOnWorker,
+    LeaseLostError,
+    SubagentCoordinator,
+    host_plan_approval,
 )
 
 

@@ -1,15 +1,16 @@
 """Read a run's archived decision history."""
 from __future__ import annotations
 
-from typing import Any
+from typing import cast
 
 from .driver import archive_store
 from .native import AgentStore, host_plan_subagent
+from .types import RunArchive
 
 
 async def read_archive(
     store: AgentStore, *, agent_id: str, run_id: str, tenant_id: str = "default",
-) -> dict[str, Any] | None:
+) -> RunArchive | None:
     """Return a run's verified decision history, or None if nothing was archived.
 
     The result is ``{"tenant_id", "agent_id", "run_id", "complete", "digest", "events"}``;
@@ -18,10 +19,11 @@ async def read_archive(
     run's terminal event is stored. Turn archiving on with ``AgentSpec(archive=True)`` or
     the worker's ``archive`` option.
     """
-    trace = await archive_store(True, store, agent_id).load_decision_trace(tenant_id, agent_id, run_id)
+    archive_store(True, store, agent_id)
+    trace = await store.load_decision_trace(tenant_id, agent_id, run_id)
     if trace is None:
         return None
-    return host_plan_subagent({
+    return cast(RunArchive, host_plan_subagent({
         "op": "archive_read", "tenant_id": tenant_id, "agent_id": agent_id,
         "run_id": run_id, "trace": trace,
-    })
+    }))

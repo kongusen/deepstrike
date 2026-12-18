@@ -70,14 +70,33 @@ async def screenshot(args: dict):
 
 
 # With an event listener, the provider streams: `provider_delta` carries text as it arrives.
-async for ev in stream_agent(editor, "Write the brief."):
+stream = stream_agent(editor, "Write the brief.")
+async for ev in stream:
     if ev["type"] == "provider_delta" and ev["delta"]["type"] == "text":
         print(ev["delta"]["text"], end="", flush=True)
+result = await stream.outcome()
+if result["status"] == "completed":
+    print(result["usage"]["total_tokens"])
+elif result["status"] == "suspended":
+    print(result["suspension_id"])
 ```
+
+The iterator, `await stream.outcome()` and `await stream.text()` share one run. Events are live.
+Text is the final output, or `None` on suspension. Pass the suspended result and the host resolution
+to `await resume_agent(editor, result, resolution)`. The snapshot preserves trigger trust and taint.
 
 With a blob store, attachment bytes go to the blob store and runs keep only references. The built-in providers are `OpenAIProvider` (Chat Completions and compatible endpoints), `OpenAIResponsesProvider`, `AnthropicProvider` and `GeminiProvider`. All accept `max_tokens`, `extra_body`, `headers` and `retry`. `OpenAIProvider` sends `max_tokens` as `max_completion_tokens` to api.openai.com (`max_tokens_param` overrides it). It also sends a thinking model's `reasoning_content` (DeepSeek, Kimi, GLM, Qwen) back with the turn that produced it. `AnthropicProvider` caches the system prompt and the conversation so far (`prompt_cache=False` turns it off).
 
 ## Capabilities
+
+For bounded runs, `runtime.run(editor, goal, **options)`, `runtime.stream(editor, goal, **options)`
+and `await runtime.resume(editor, result, resolution)` use the runtime's storage and tenant.
+For inbox work use `mounted.resolve_approval`. Set `archive=True` to read a verified history with
+`await mounted.read_archive(run_id)` or `await runtime.read_archive(editor.id, run_id)`. These
+histories can contain sensitive prompts and tool results.
+
+Worker loops, driver functions, store plans and provider recovery now live in
+`deepstrike.advanced`, for example `from deepstrike.advanced import AlwaysOnWorker`.
 
 - **Host `AgentRuntime` & Pluggable Storage**: `storage = open_local_storage("./.deepstrike")` + `runtime = create_runtime(store=storage.store, blob_store=storage.blob_store)` + `mounted = runtime.mount(editor)` cleanly decouples stateless `AgentSpec` definitions from `SqliteAgentStore` / `LocalFsBlobStore` lifecycle, plus `durable_flow(...)`. Outbox `deliver(msg)` callbacks are **at-least-once** and must be idempotent (key external sends on `msg["id"]` or `msg["dedupe_key"]`).
 - **Execution Security Plane**: `build_isolated_env()`, `McpStdioClient`, `create_sandboxed_exec_tool()`, `EgressPolicyEngine`, `InMemoryCredentialVault`, and fail-closed `create_composite_risk_classifier()`.

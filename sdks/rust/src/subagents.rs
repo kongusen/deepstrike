@@ -3026,7 +3026,7 @@ pub fn create_subagent_tools(coordinator: Arc<SubagentCoordinator>) -> Vec<ToolD
                         coordinator.mark_tainted();
                     }
                     return Box::pin(async move {
-                        Ok(crate::child_runs_pending_with_metadata(
+                        Ok(crate::attachments::child_runs_pending_with_metadata(
                             ids,
                             ds_kernel::WaitMode::All,
                             metadata,

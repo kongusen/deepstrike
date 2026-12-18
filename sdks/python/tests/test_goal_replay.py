@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from deepstrike import replay_goal
+from deepstrike.advanced import replay_goal
 
 SUITES = json.loads(
     (Path(__file__).resolve().parents[3] / "fixtures/goal_replay_cases.json").read_text(encoding="utf-8")

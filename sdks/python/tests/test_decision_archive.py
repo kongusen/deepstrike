@@ -6,8 +6,19 @@ from pathlib import Path
 import pytest
 
 from deepstrike import (
-    AlwaysOnWorker, RecoveryProvider, ReplayProvider, SqliteAgentStore,
-    SubagentCoordinator, approval_resolution, define_agent, read_archive, resume_agent, run_agent, tool,
+    ReplayProvider,
+    SqliteAgentStore,
+    approval_resolution,
+    define_agent,
+    read_archive,
+    resume_agent,
+    run_agent,
+    tool,
+)
+from deepstrike.advanced import (
+    AlwaysOnWorker,
+    RecoveryProvider,
+    SubagentCoordinator,
 )
 
 FRAMES = json.loads((Path(__file__).resolve().parents[3] / "fixtures/model_decisions.json").read_text())

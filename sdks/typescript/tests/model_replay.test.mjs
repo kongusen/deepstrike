@@ -2,9 +2,16 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  AlwaysOnWorker, approvalResolution, defineAgent, hostPlanSubagent, readArchive,
-  ReplayProvider, resumeAgent, runAgent, SqliteAgentStore, tool,
+  approvalResolution,
+  defineAgent,
+  readArchive,
+  ReplayProvider,
+  resumeAgent,
+  runAgent,
+  SqliteAgentStore,
+  tool,
 } from "../dist/index.js";
+import { AlwaysOnWorker, hostPlanSubagent } from "../dist/advanced.js";
 
 const frames = JSON.parse(readFileSync(new URL("../../../fixtures/model_decisions.json", import.meta.url)));
 const scope = { tenant_id: "default", agent_id: "review" };

@@ -3,16 +3,18 @@ import { readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 import {
-  AlwaysOnWorker,
-  createAlwaysOnTools,
-  hostPlanDelivery,
   createRuntime,
   defineAgent,
-  LeaseLostError,
   ReplayProvider,
   SqliteAgentStore,
   tool,
 } from "../dist/index.js";
+import {
+  AlwaysOnWorker,
+  createAlwaysOnTools,
+  hostPlanDelivery,
+  LeaseLostError,
+} from "../dist/advanced.js";
 
 test("shared delivery plans through the Node binding", () => {
   const path = new URL("../../../fixtures/delivery_plan_cases.json", import.meta.url);
