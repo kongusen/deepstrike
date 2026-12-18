@@ -77,6 +77,8 @@ const status = await reconcileToolEffect(store, intent, async query => {
 | `lookup` | 先查询。匹配原键的 `completed` 直接返回响应，确认从未受理的 `missing` 才允许重发，`pending` 暂停推进 |
 | `reconcile` | 只接受查实的 `completed`。即使查不到记录也不重发，返回 `model_request_pending`。内置 HTTP 适配器在此模式关闭内部重试 |
 
+恢复策略由提供方声明。这里保留 `advanced` 入口下的适配器，避免在 `AgentSpec` 中重复配置。只有提供方能保证按键去重、查询原请求或关闭内部重试。单独设置一个模式名无法提供这些能力。将来若在 HTTP 客户端上开放声明式配置，必须复用相同的提供方协议，在发送前验证所需能力，并让接管者检查相同的恢复模式。无法查证时仍须保留在途状态。
+
 普通提供方可用 TypeScript 的 `recoveryProvider(provider, "reconcile", lookup)`、Python 的 `RecoveryProvider(provider, mode="reconcile", lookup=lookup)` 或 Rust 的 `RecoveryProvider::reconcile(provider).with_lookup(lookup)`。自定义提供方分别实现 `recoveryMode` 和 `completeKeyed`、`recovery_mode` 和 `complete_keyed`，并按需提供只读的 `lookup`。非默认模式要求稳定且非空的模型标识。适配器应把 `attempt.idempotency_key` 送至远端，由宿主验证响应来源。查证成功返回 `{outcome: "completed", idempotency_key, response}`。见 [跨语言接管](../../scripts/test-request-recovery.sh) 和 [共享分支用例](../../fixtures/model_requests.json)。
 
 请求摘要覆盖冻结的内核请求和附件引用。接管不得更换模型、治理规则、工具声明、上轮摘要或恢复模式。v2 回执保留 `attempt`，`provider_called` 报告本轮尝试数和重发估算。估算只覆盖驱动器能观察到的发送，在最终响应入账时合并一次。未知的输出用量、提供方内部重试和最终账单需要向服务商核实。未收到响应的尝试留在检查点中。对账未决时沿用 Worker 的失败重投和死信机制，宿主需在到达重试上限前处理。

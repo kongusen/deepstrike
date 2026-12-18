@@ -61,7 +61,9 @@ Polling drives the run. Use `outcome().await` or `text().await` to borrow the re
 storage bound. Pass a suspended outcome and a resolution to `runtime.resume(&spec, result, resolution)`.
 For inbox work use `mounted.resolve_approval`. With `spec.with_archive()`, read verified history
 through `runtime.read_archive(agent_id, run_id)?` or `mounted.read_archive(run_id)?`.
-Archives can contain sensitive prompts and tool results.
+Archives can contain sensitive prompts and tool results. To find background runs use
+`mounted.list_archives(None, 20)?`. This returns IDs in ascending order, including unfinished runs.
+On a full page pass `ids.last().map(String::as_str)` in place of `None` to continue.
 
 Use `ds_sdk::advanced` for worker loops, driver functions, provider recovery and custom stores.
 
