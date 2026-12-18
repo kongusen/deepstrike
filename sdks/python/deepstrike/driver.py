@@ -970,6 +970,8 @@ async def _execute_call(
     use_journal = ctx.store is not None and tool_def.side_effect == "write_irreversible"
     idempotency_key = None
     if tool_def.business_key is not None:
+        if tool_def.side_effect != "write_irreversible":
+            raise RuntimeError("business_key_requires_write_irreversible")
         if not use_journal or not callable(getattr(ctx.store, "begin_business_effect", None)):
             raise RuntimeError("business_effect_store_required")
         idempotency_key = host_plan_subagent({

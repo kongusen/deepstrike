@@ -61,3 +61,36 @@ test("concurrent runs never receive duplicate business execution rights", async 
   assert.equal(await refund(store, "four", sent), f.receipt.content);
   assert.equal(sent.length, 1);
 });
+
+test("a failed original replays its failure for the same business key", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  let calls = 0;
+  const failing = async (runId) => {
+    const provider = new ReplayProvider([
+      { content: "", tool_calls: [{ name: "refund", id: runId + "-call", arguments: f.arguments }] },
+      { content: "done", tool_calls: [] },
+    ]);
+    const def = tool({
+      name: "refund", description: "Refund", sideEffect: "write_irreversible", businessKey,
+      execute: () => { calls++; throw new ToolError("card declined", { code: "card_declined" }); },
+    });
+    await runAgent({ model: provider, tools: [def] }, "refund", { tenantId: f.tenant_id, runId, store });
+    return provider.recordedRequests[1].turns.find(m => m.role === "tool");
+  };
+  const first = await failing("a");
+  const second = await failing("b");
+  assert.equal(calls, 1);
+  assert.equal(first.is_error, true);
+  assert.equal(second.is_error, true);
+  assert.equal(second.content, first.content);
+  assert.match(first.content, /card_declined/);
+});
+
+test("a business key requires an irreversible tool", () => {
+  for (const sideEffect of [undefined, "read_only", "write_reversible"]) {
+    assert.throws(
+      () => tool({ name: "refund", description: "Refund", sideEffect, businessKey, execute: () => "ok" }),
+      /business_key_requires_write_irreversible: refund/,
+    );
+  }
+});

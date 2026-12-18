@@ -83,6 +83,10 @@ export function tool(opts: {
     ctx: ToolExecutionContext,
   ) => Promise<unknown> | unknown;
 }): ToolDef {
+  // A business key binds one irreversible operation. Other tools have no journal to bind.
+  if (opts.businessKey && opts.sideEffect !== "write_irreversible") {
+    throw new Error(`business_key_requires_write_irreversible: ${opts.name}`);
+  }
   return {
     schema: {
       name: opts.name,

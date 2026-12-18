@@ -1639,6 +1639,11 @@ async fn execute_authorized_call(
         return Ok(deferred);
     }
     let use_journal = ctx.store.is_some() && def.side_effect == SideEffect::WriteIrreversible;
+    if def.business_key.is_some() && def.side_effect != SideEffect::WriteIrreversible {
+        return Err(SdkError::Other(
+            "business_key_requires_write_irreversible".into(),
+        ));
+    }
     if def.business_key.is_some() && !use_journal {
         return Err(SdkError::Other("business_effect_store_required".into()));
     }

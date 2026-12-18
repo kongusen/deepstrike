@@ -90,6 +90,10 @@ def tool(
     taint_guard_exempt: bool = False,
     business_key: Callable[[dict[str, Any]], str] | None = None,
 ) -> Callable[[Callable[..., Any]], ToolDef]:
+    # A business key binds one irreversible operation. Other tools have no journal to bind.
+    if business_key is not None and side_effect != "write_irreversible":
+        raise ValueError(f"business_key_requires_write_irreversible: {name}")
+
     def decorator(fn: Callable[..., Any]) -> ToolDef:
         async def _invoke(args: dict[str, Any], ctx: dict[str, str]) -> Any:
             sig = inspect.signature(fn)

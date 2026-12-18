@@ -966,6 +966,9 @@ async function executeAuthorizedCall(
   });
 
   const useJournal = Boolean(ctx.store && def.sideEffect === "write_irreversible");
+  if (def.businessKey && def.sideEffect !== "write_irreversible") {
+    throw new Error("business_key_requires_write_irreversible");
+  }
   if (def.businessKey && (!useJournal || !ctx.store?.beginBusinessEffect)) {
     throw new Error("business_effect_store_required");
   }

@@ -136,10 +136,20 @@ pub struct ToolDef {
 
 impl ToolDef {
     /// Bind an irreversible write to one operation across calls and runs in a tenant.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless the tool is [`SideEffect::WriteIrreversible`]: other tools have no journal
+    /// entry for the key to bind.
     pub fn with_business_key(
         mut self,
         key: impl Fn(&Value) -> String + Send + Sync + 'static,
     ) -> Self {
+        assert!(
+            self.side_effect == SideEffect::WriteIrreversible,
+            "business_key_requires_write_irreversible: {}",
+            self.schema.name
+        );
         self.business_key = Some(Arc::new(key));
         self
     }
