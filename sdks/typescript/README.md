@@ -113,12 +113,18 @@ await runtime.stop();
 storage.close();
 ```
 
+TypeScript callers can use `using storage = openLocalStorage("./.deepstrike")` to release
+the handle on scope exit. `SqliteAgentStore` and `SqliteGoalStore` also support `using`.
+Await any work that needs a store before leaving its scope.
+
 For a bounded run, `runtime.run(editor, goal, options)` and `runtime.stream(editor, goal, options)`
 accept the same options as `runAgent` except for tenant and storage. Use `runtime.resume(editor,
 result, decision)` for those runs. For inbox work use `mounted.resolveApproval` so the worker
 consumes the decision. Set `archive: true` on the agent to read the verified history with
 `await mounted.readArchive(runId)` or `await runtime.readArchive(editor.id, runId)`. Archives can
-contain sensitive prompts and tool results.
+contain sensitive prompts and tool results. Discover background run IDs with
+`await mounted.listArchives({ limit: 20 })`. Results include unfinished runs in ascending run ID
+order. On a full page, pass the last ID as `afterRunId` to continue.
 
 Import worker loops, driver functions, custom store plans and provider recovery from
 `@deepstrike/sdk/advanced`, for example `import { AlwaysOnWorker } from "@deepstrike/sdk/advanced"`.

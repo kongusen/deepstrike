@@ -107,7 +107,9 @@ For bounded runs, `runtime.run(editor, goal, **options)`, `runtime.stream(editor
 and `await runtime.resume(editor, result, resolution)` use the runtime's storage and tenant.
 For inbox work use `mounted.resolve_approval`. Set `archive=True` to read a verified history with
 `await mounted.read_archive(run_id)` or `await runtime.read_archive(editor.id, run_id)`. These
-histories can contain sensitive prompts and tool results.
+histories can contain sensitive prompts and tool results. To find background runs, use
+`await mounted.list_archives(limit=20)`. Results include unfinished runs in ascending run ID
+order. On a full page, pass the last ID as `after_run_id` to continue.
 
 Use `with open_local_storage(path) as storage:` or `async with` to close the SQLite handle
 when the block ends. Stop any running scheduler before leaving the block.
