@@ -8,6 +8,146 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Workers persist each model response before applying it.** Lease takeover
+  and durable child recovery reuse the recorded proposal. Recording providers
+  can export a full request and response trace for offline verification.
+  A worker rejects changed governance or a changed referenced tool schema
+  when recovering a tool proposal.
+- **Irreversible tools receive an idempotency key.** The new reconciliation
+  helpers validate external receipts against the original intent. Rust
+  callers constructing `ToolContext` directly must supply `idempotency_key`.
+  Use a business identifier for deduplication across runs.
+- **Keyed database RPCs survive a change of service replica.** SQLite and
+  PostgreSQL commit eligible writes and their receipts together. Upgrade
+  the SDKs, native bindings and service together. Run PostgreSQL `migrate()`
+  to add `rpc_receipts` and `tool_effect_journal.args_version`. SQLite
+  upgrades on open. See [recovery and receipt handling](docs/v0.3/RECOVERY-RECEIPTS.md).
+- **Mandate decisions require the reviewed suspension ID.** Pass
+  `suspensionId` from the original `Mandate.pending` result or parked
+  `outcome` to `Mandate.decide` and `Mandate.resume`. Goal parking and
+  resumption each issue a new lease generation and retain the original charge.
+  A change to effective governance blocks resume. New parked leases also bind
+  the requests and declared tool contract. Restore rejects ambiguous call IDs.
+- **Workers bind approval and recovery to the original event.** New approvals
+  carry a digest of the pending requests. The first checkpoint rechecks that
+  digest and the deadline before dispatch. Expired approvals disappear from
+  the decision queue. Only agent peer requests can set a reply address.
+- **Inbox retries retain the original batch.** Acknowledgements and retries
+  check every event against its current claim. The RPC client reuses a request
+  key across transport retries of inbox mutations and receipts. Upgrade the
+  database service together with the SDKs.
+- **Timer edits and delivery receipts check ownership.** A model can edit its
+  own follow-ups. Workers require a live outbox claim to publish the outcome.
+  External receivers should deduplicate by message ID. Rust custom stores
+  implement `cancel_followup`, `mark_outbox_delivered_fenced` and
+  `mark_outbox_failed_fenced` to support these operations.
+- **Irreversible tool receipts retain the original execution identity.** A
+  failed receipt write leaves the outcome for reconciliation. SQLite and
+  PostgreSQL migrations add `inbox_events.batch_id` and
+  `tool_effect_journal.claim_id`. See the
+  [store and recovery contracts](docs/v0.3/ARCHITECTURE-INVARIANTS.md#inv-07--durable-inbox).
+
+- **Workers can park a parent while its children run.** Enable
+  `delegation.durableChildWaits` in TypeScript or `durable_child_waits` in
+  Python and Rust on every worker serving the agent. Keep durable child runs
+  enabled. Foreground delegation, continuation and blocking `wait_agents` now
+  use separate parent, dispatch and resume ticks. A child batch has its own
+  lease. Zero-time polls, standalone runs and the default inline mode keep
+  their old behavior. See [the protocol and recovery limits](docs/v0.3/CHILD-WAITS.md).
+- **Durable steps claim their memo key before calling the provider.** A
+  concurrent identical step reports `step_in_progress`. Agent, directives,
+  model identity, tool policy, trust and turn limits contribute to the new
+  digest. Old memo entries may miss on first use after upgrade. Rust custom
+  providers can implement `LlmProvider::model_id`.
+- **WorkGraph claims an approval by snapshot revision.** Cancellation blocks
+  further scheduling and suspended nodes retain their execution permits.
+  Replaying an interrupted claim or an old approval without a binding digest
+  requires reconciliation. Check external effects before starting a new graph.
+- **Model memory writes recheck authority at commit.** A stale delegated
+  callback cannot write after cancellation, lease loss or takeover. Models
+  cannot overwrite pinned or system documents. PostgreSQL serializes concurrent
+  creates for the same memory key. Custom stores must check `source_run_id`
+  and `owner_id` in the write transaction. Rust custom stores implement
+  `upsert_memory_fenced` to support durable children. An explicit `persist: true`
+  alongside an external record ID now requests a local copy in Rust too.
+- **Shared memory is labeled separately from local read handles.** New
+  prompts show shared bodies and summaries without a local record ID.
+  Existing snapshots keep their prompt. `memory_read` rejects empty targets
+  and search sizes outside its advertised range of 1 through 20.
+- **Delegated runs share execution permits across the entire tree.**
+  `maxConcurrent` (Python and Rust `max_concurrent`) limits execution.
+  An approval or a blocking wait for a descendant frees a permit. Resuming
+  takes it back before model or tool execution. A busy approval remains
+  pending and can still be cancelled. Both waits retain their token grants.
+- **Use `maxUnfinished` (Python and Rust `max_unfinished`) to bound admitted
+  work that has yet to settle.** This optional limit includes waiting parents
+  and parked children. A limit of 2 allows one parent to delegate to one child
+  with a single execution permit. A limit of 1 rejects that child immediately
+  with `max_unfinished_exceeded`. The default leaves this limit unset.
+  `runs_active` still counts unfinished admissions. `runs_executing` reports
+  occupied permits. A root run with only a group label uses neither quota.
+- Upgrade all workers and stores together. Run PostgreSQL `migrate()` before
+  deploying. SQLite upgrades on open. Custom stores must serialize permit
+  changes and approval claims with group admission. Rust group creation and
+  delegation policy literals gain `max_unfinished`. Ordinary
+  `ChildRunAuthorityCmd` queries use `execution: None`.
+- **A delegation keeps the parent context from submission.** A queued child
+  sees the original prompt, parent turn, summary or prefix, and artifact references.
+  Execution still checks cancellation, authority, trust and available budget.
+- **Delegations in one tool batch split the remaining token budget.** Earlier
+  calls receive any remainder. Set `maxTokensPerChild` (Python and Rust
+  `max_tokens_per_child`) to cap each share and reserve tokens for single
+  calls too. A single uncapped call retains the shared balance. The store
+  checks each reservation at admission, keeps it through approval and takeover,
+  and charges actual usage at settlement. A provider overrun withholds that
+  child's answer. Cost estimates remain retrospective.
+- **Background notifications arrive in submission order.** The parent receives
+  complete batches at a later turn boundary. A pending earlier batch delays
+  later ones. Use `wait_agents` for an explicit set of results in request order.
+  Durable parent snapshots record the last delivered batch.
+- Custom stores must persist `token_grant`, expose `tokens_reserved` for active
+  and suspended runs and check grants atomically with slot acquisition.
+- **A worker retry reuses the original delegation.** Workers and run/resume
+  facades with a Store persist child runs by default. A leased worker checkpoints
+  `spawn_agent` and `send_to_agent` before dispatch. A replacement worker reuses
+  the same child ID, result, conversation and budget slot. A pending provider
+  request may be sent again. An irreversible tool with an unresolved intent
+  returns `EFFECT_OUTCOME_UNKNOWN` for reconciliation.
+- Set `durableChildRuns` (Python and Rust `durable_child_runs`) to true to
+  enable a standalone coordinator or keep parked direct children when the
+  parent suspends. Explicit false disables delegation persistence. Call
+  `restoreChildren()` / `restore_children()` before inspecting a standalone
+  coordinator. For durable children, TypeScript now defaults to the same
+  system prompt as Python and Rust. Set it explicitly to retain a custom prompt.
+- **Recovery requires a coordinated upgrade.** Old child records lack a
+  delegation binding and cannot be reattached automatically. Custom stores
+  need `listChildRuns` / `list_child_runs`, atomic replay or takeover in
+  `acquireGroupSlot` and owner checks on mutations. The new request, history
+  and claimed decision use the snapshot codec. The default codec stores plaintext.
+- **Child approval now requires the original suspension ID.** Call
+  `resumeChildApproval(childRunId, suspensionId, decision)` in TypeScript or
+  `resume_child_approval(child_run_id, suspension_id, decision)` in Python and Rust.
+  Pass the ID returned alongside the requests shown to the approver. Invalid manual
+  decisions leave the same round pending. Hosts authenticate the responder. Automatic
+  approval callbacks have a five-minute deadline, configurable with `approvalTimeoutMs`
+  or `approval_timeout_ms`. Zero expires immediately.
+- **Await coordinator shutdown in all three SDKs.** Rust callers now use
+  `coordinator.cancel_all(reason).await?`. A successful cancellation request returns
+  `cancelling`. A child already in `settling` keeps its pending commit. A zero wait
+  timeout polls once, and an omitted timeout waits for the current drive. Shutdown
+  reports `child_drain_timeout` with outstanding run IDs after five seconds.
+- **Upgrade the SDK, native binding and Store together.** SQLite upgrades on open.
+  Run `migrate()` on PostgreSQL. Custom stores implementing delegated runs need
+  `childRunAuthority` / `child_run_authority` and the [transactional checks](docs/v0.3/ARCHITECTURE-INVARIANTS.md#inv-10--single-consumption-utxo-style-rights).
+  Rust struct literals for `AcquireGroupSlotCmd` gain `parent_lease` and
+  `delegation`. `DelegationPolicy` gains `approval_timeout_ms` and
+  `durable_child_runs`. Use `owner_id: None` on ordinary run and tool writes.
+- **Sub-agent decisions now share one implementation in `ds-runtime`.** TypeScript, Python and
+  Rust apply the same admission, budget, settlement, context, memory and notification rules.
+  Pinned memory bodies share 16 KiB of UTF-8 across namespaces. TypeScript and Python may now
+  inline fewer non-ASCII documents. Completed notices keep the first 600 Unicode scalar values,
+  including whole emoji code points in TypeScript. Rust returns usage on successful child runs
+  and uses kernel wire names such as `max_turns` for delegated termination reasons.
 - **Venture: a world's day is a list of shifts, each its own run with its own tools.** The X
   account posts in a run that never reads mentions and answers mentions in a run that cannot
   post. With a real model, reading mentions first tainted the run and 50 of 58 posts waited for
@@ -16,6 +156,39 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A stale approval cannot authorize a later tool call.** SQLite and PostgreSQL
+  atomically claim the original requests, including their arguments, once. A revoked
+  group or lost worker lease prevents new irreversible intents. The driver rechecks
+  before dispatch. When group cancellation wins a race with completion, the coordinator
+  suppresses output and the Store can account for late usage once.
+- **Repeated `wait_agents` calls keep approval requests and usage.** A late waiter now sees
+  the same result as a caller already waiting when a child suspended or completed. Resuming
+  or cancelling replaces the previous suspension. Timed-out TypeScript responses stay unchanged
+  when the child later finishes.
+- **Sub-agent admission and accounting agree across TypeScript, Python and Rust (INV-11, INV-12).**
+  Follow-ups now consume a run and obey the same background policy as a new task. A child inherits
+  the group's trust flag before loading memory or tools. Cancelling a suspended child charges its
+  cumulative usage once. A failed store completion retries the same write once, including when a
+  commit acknowledgement was lost. A second failure reports `child_settlement_failed` with the run
+  ID.
+- **Token limits apply to final answers and delegated runs.** The kernel accepts an answer at the
+  exact limit and rejects an overrun. A child starts with the remaining token budget and checks
+  it again before resuming an approved tool. The coordinator checks concurrent completions against
+  its cumulative usage. Providers can report more tokens than remained when a request was sent.
+  Such usage is charged in full and the child fails with `max_total_tokens_exceeded`.
+- **`send_to_agent` continues a tainted sub-agent run tainted (INV-11).** The follow-up run took
+  its taint from the coordinator alone, so a background child tainted by an `mcp_external` result,
+  continued before the parent had seen it, replayed that history as trusted and could write
+  memory. The follow-up now inherits the taint of the run it continues (TypeScript, Python; the
+  Rust coordinator already shared the parent's taint cell).
+- **A sub-agent run resumed after approval is settled like any other (INV-12).**
+  `resumeChildApproval` / `resume_child_approval` now runs the child with the same tools
+  (sub-agent tools included), cancellation, concurrency slot and memory guard as its start,
+  completes it in the store (which frees its group slot), accounts its tokens and cost, updates
+  its status on failure and keeps its history for `send_to_agent`. Rust gains
+  `SubagentCoordinator::resume_child_approval`. A child run that throws, or that is still
+  suspended when its parent finishes, also frees its group slot; before, each left
+  `runs_active` raised for good. A suspended child's usage is counted once, when its run ends.
 - **A priced tool at `defer` no longer asks about calls that can never run.** The kernel
   suspended such a call before the mandate could check it, so a call over its `cap` or the
   budget reached the owner and was refused only after approval. The run now gets the tool at

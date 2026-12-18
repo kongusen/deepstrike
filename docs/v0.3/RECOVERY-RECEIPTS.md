@@ -1,0 +1,74 @@
+# 中断恢复与回执
+
+| 中断位置 | 可恢复的事实 | 恢复动作 |
+| --- | --- | --- |
+| 外部工具已发出请求，返回结果丢失 | 本地只有执行意图 | 用原幂等键向外部系统查证，证据不足时保留意图 |
+| 数据库提交成功，RPC 响应丢失 | 事务内已写入操作回执 | 用原键和原请求重试，服务端重新鉴权并检查领取状态 |
+| 模型已返回，Worker 在执行下一步前退出 | 检查点已保存这一轮的响应 | 接管者核验请求和回执，复用模型提议，继续执行当前的控制和审批流程 |
+
+SQLite 在打开数据库时升级。PostgreSQL 部署前先运行 `store.migrate()`，确认已有 `rpc_receipts` 和 `tool_effect_journal.args_version`。同步升级 SDK、原生绑定和数据库服务。旧 Worker 不识别新的模型回执。
+
+## 外部副作用
+
+为 `write_irreversible` 工具配置持久化 Store。首次发送时，把工具上下文中的幂等键交给外部系统，并让外部系统保存可按键查询的最终结果。这个键由租户、Run 和调用 ID 派生，接管和重新投递不会改变它。相同业务操作如果产生了新的 Run 或调用 ID，需要额外传递稳定的业务单号。
+
+| SDK | 发送请求时使用的键 | 无法确认外部结果时返回的错误 |
+| --- | --- | --- |
+| TypeScript | `ctx.idempotencyKey` | `throw new ToolError("lost response", { code: "effect_outcome_unknown" })` |
+| Python | `ctx["idempotency_key"]` | `raise ToolError("lost response", code="effect_outcome_unknown")` |
+| Rust | `ctx.idempotency_key.as_deref()` | `Err(ToolError::new("lost response").with_code("effect_outcome_unknown").into())` |
+
+工具适配器应显式标记结果未知的传输错误。普通工具失败沿用原来的失败处理。用户提供的对账函数只查询可信的外部回执，禁止再次提交业务操作。下面的 `lookupVerified` 由宿主提供，负责鉴别回执来源。原样传回外部系统确认的键，即使它与查询键不同，也不要用查询参数覆盖。
+
+```ts
+const status = await reconcileToolEffect(store, intent, async query => {
+  const receipt = await lookupVerified(query.idempotency_key)
+  if (!receipt?.final) return { outcome: "pending" }
+  return {
+    outcome: receipt.succeeded ? "committed" : "failed",
+    idempotency_key: receipt.key,
+    receipt_id: receipt.id,
+    content: receipt.message,
+  }
+})
+```
+
+从 `listUnresolvedToolEffects` 或 `list_unresolved_tool_effects` 取得原始 `intent`。Python 调用 `await reconcile_tool_effect(store, intent, lookup)`，Rust 调用 `reconcile_tool_effect(store, &intent, lookup, now_ms).await?`，Rust 回调返回 `Result<ExternalReceipt, SdkError>`。三端使用相同的 [回执样例](../../fixtures/reconciliation_cases.json)。
+
+- `pending` 保留原始意图，返回空值。暂时查不到记录也可能意味着请求仍在处理。
+- `committed` 或 `failed` 必须带有匹配的幂等键、非空回执 ID 和内容。Store 在事务内核对原始工具、参数摘要和创建时间。重复提交相同回执可恢复丢失的确认，冲突的结论和迟到的工具写入会被拒绝。
+- 同一个调用再次进入时会读到已确认的结果。对账不会自动重启已完成的 Run。跨系统的一次性业务执行仍依赖外部系统的幂等支持。
+- 老版本根任务可能用语言特有的编码计算参数摘要。迁移后只有历史记录允许匹配旧摘要，用于报告未知结果或复用已有回执。旧摘要不能授权再次发送。自行实现的 Store 需在同一事务内核验回执和意图，Rust 可实现 `begin_tool_effect_with_legacy` 兼容历史摘要。
+
+## 跨实例 RPC 重试
+
+数据库服务各副本使用同一数据库、schema、编解码器和密钥配置。TypeScript 的 `RemoteRpcAgentStore` 为可重试的单次调用复用传输键。要跨客户端重启恢复，在首次发送前持久化操作 ID 和原始请求，重试时用 `idempotencyKey` 或 HTTP `Idempotency-Key` 传回同一个 ID。保留原来的时间戳。相同租户、方法、键下的不同请求返回 `409 idempotency_conflict`。SQLite 的原子接口为 TypeScript `rpcOnce` 和 Python、Rust `rpc_once`。
+
+| 操作 | 重试语义 |
+| --- | --- |
+| 支持回执的普通写入 | 在同一个事务中写业务数据和编码后的返回值。任一步失败整体回滚 |
+| 领取唤醒批次 | 重新核对租约、代次和每个事件的归属，失效时返回 `stale_lease`。宿主只能把同一批次交给一个执行者 |
+| 领取非空发件箱批次 | 重复领取返回 `claim_replayed`，丢失响应时等待领取过期。接收方按消息 ID 去重 |
+| 读取、续租、执行权、工具意图和检查点 | 每次检查当前状态，旧回执不能恢复执行权 |
+
+自动轮询的空结果不占用回执表，业务显式指定的键可固定空结果。回执至少保留到所有客户端都不再重试，删除后同一键可以重新执行。外部 Blob 操作及没有原子接口的第三方 Store 缺少跨实例事务保证。详见 [数据库服务配置和保留策略](../../packages/store-postgres/README.md#rpc-retries-across-instances)。
+
+## 模型决策与离线回放
+
+持有租约的 Worker 和持久化子任务在收到模型完整响应后、调用记录器和应用该响应前保存检查点。接管者从快照重建请求，核对作用域、轮次、请求摘要、上一轮摘要和响应。发现不匹配会停止恢复。若提议包含工具调用，Worker 还会核对接管时的治理规则和对应的工具声明。回放产生 `provider_replayed` 事件，不会再次调用模型或重复累计该轮用量。回执落盘前的中断仍可能导致模型服务重复计费。
+
+检查点只保留当前恢复所需的信息。要在任务结束后审计完整历史，从第一轮起配置记录器。普通前台 Run 也可使用记录器。宿主按 `receipt.scope` 去重，相同作用域只接受相同的 `receipt.digest`。在确认已持久化后再让回调返回，接管后可能重复收到同一轮。
+
+| SDK | 包装原有 provider | 验证并取回提议 |
+| --- | --- | --- |
+| TypeScript | `recordingProvider(provider, record)` | `replayModelDecisions(tenantId, agentId, runId, decisions, expectedTurns)` |
+| Python | `RecordingProvider(provider, record)` | `replay_model_decisions(tenant_id, agent_id, run_id, decisions, expected_turns)` |
+| Rust | `RecordingProvider::new(provider, record)` | `ds_sdk::replay_model_decisions(tenant_id, agent_id, run_id, &decisions, expected_turns)?` |
+
+每条 [记录](../../fixtures/model_decisions.json) 包含内核请求和响应回执。请求保留附件引用，响应包含文本、工具提议、用量及提供方返回的回放信息。用独立保存的预期轮数校验从第一轮开始的连续历史。直接采用待验数组的长度无法发现尾部丢失。
+
+离线验证只返回记录过的模型输出，不调用工具或模型，也无法还原模型内部推理、实时控制指令或宿主审批。摘要可以发现数据变化，无法证明记录来源。完整记录可能含有提示词、记忆和工具数据，宿主需要控制访问和保留期限。需要防止整份历史被替换时，单独保护末轮摘要或对存档签名。
+
+## 跨语言验证
+
+构建原生绑定和 TypeScript 包后，可分别运行 [外部对账](../../scripts/test-effect-recovery.sh)、[RPC 去重](../../scripts/test-rpc-recovery.sh) 和 [模型接管](../../scripts/test-model-replay.sh)。它们依次让 TypeScript、Python 和 Rust 访问同一份 SQLite 数据。完整验证入口为 `scripts/verify-all.sh`，设置 `DEEPSTRIKE_PG_URL` 可同时验证 PostgreSQL。

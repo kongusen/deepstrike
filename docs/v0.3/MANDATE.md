@@ -49,7 +49,7 @@ await Mandate.deliver(goals, { ref, ownerKey, decisions: view.next.decisions, ou
 // 4. 人作出决定后继续；撤销、停止或改版之后，这一步会失败，Run 不会继续。
 const s = await agents.loadSuspension(ref.tenantId, view.next.working!.waitingOn!);
 await Mandate.resume({ store: goals, ref, workerKey, agentStore: agents, agent, verify,
-  resolution: approvalResolution(s!.kind, { approved: true, responder: "Lin" }) });
+  suspensionId: s!.suspension_id, resolution: approvalResolution(s!.kind, { approved: true, responder: "Lin" }) });
 
 // 5. 签收或叫停。
 await goals.approve(ref, ownerKey, 1, signedBytes);
@@ -115,7 +115,9 @@ await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore:
 
 ### 回答停表的审批
 
-`pending(store, { ref, ownerKey, agentStore })` 只读地列出停表 Run 正在等待的审批请求。`decide({ ...dispatchInput, approved, perCall, responder })` 按调用作答，然后继续 Run，相当于“读出挂起、构造审批结果、`resume`”三步合一。账本在停表之后记录了停止、撤销或改版的，`decide` 和 `resume` 一样拒绝继续。
+`pending(store, { ref, ownerKey, agentStore })` 只读地列出停表 Run 正在等待的审批请求。`decide({ ...dispatchInput, suspensionId, approved, perCall, responder })` 按调用作答，然后继续 Run。
+
+`decide` 和 `resume` 都要求传入审批人看到的 `suspensionId`，可从当时的 `pending` 结果或 `dispatch` 返回的 `outcome` 获取。收到迟到的审批时，请保留原编号。缺失或不匹配的编号会被拒绝，即使新一轮复用了同一个工具调用 ID。账本在停表之后记录了停止、撤销或改版的，`decide` 和 `resume` 一样拒绝继续。
 
 ## 解锁阶梯
 
@@ -125,9 +127,15 @@ await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore:
 
 ## 挂起时停表
 
-Run 因审批挂起时，`dispatch` 调用 `GoalStore.park` 把租约停在这个挂起上。停表期间租约不过期，派发次数照常计入，其他宿主不能领取，提交结果和不可逆操作都会被拒绝。撤销、停止、改版和截止仍然会终止它。`resume` 先调用 `unpark`，账本同意后才加载快照继续 Run。所以撤销与审批竞争时，以账本的提交顺序裁决。
+Run 因审批挂起时，`dispatch` 调用 `GoalStore.park` 把租约停在这个挂起上。停表期间租约不过期，派发次数照常计入，其他宿主不能领取，提交结果和不可逆操作都会被拒绝。撤销、停止、改版和截止仍然会终止它。每次 `park` 和 `unpark` 都签发新的租约代次，保留原来的派发计数。即使到期时间相同，旧租约也不能继续工作。
 
-Run 结束时，`dispatch` 关闭它在 AgentStore 中的记录，再调用宿主的 `verify`，由验证器的结论和本次累计用量调用 `complete`。模型输出里的“已完成”不会成为结论（M-08）。Run ID 由目标和派发次数决定，崩溃后重试同一次派发时保持不变，副作用日志因此能识别重复调用。
+`resume` 先读取快照，核对租户、agent、Run、挂起编号和实际待决调用。校验通过后，`unpark` 在事务内检查刚读到的租约代次和截止时间。两位审批人同时提交时，只有首先成功恢复该轮的审批能生效。撤销与审批竞争时，以账本的提交顺序裁决。
+
+恢复时，宿主当前的有效策略必须与快照一致。新挂起记录还保存请求和执行契约的摘要，核对工具参数、工具权限、信任等级以及是否配置了定价与风险分类回调。发生变化时返回 `resume_contract_changed`，原轮次保持挂起。策略已经撤回时应终止该轮。旧记录缺少摘要，只能根据快照校验。回调的实现和外部服务行为无法从声明推断，宿主应自行管理版本。仅已到期的挂起可提交 `timed_out`。
+
+Run 结束时，`dispatch` 关闭它在 AgentStore 中的记录，再调用宿主的 `verify`，由验证器的结论和本次累计用量调用 `complete`。模型输出里的“已完成”不会成为结论（M-08）。Run ID 由目标和派发次数决定。副作用日志按 Run 和调用编号识别已记录的结果。
+
+如果操作已完成但 `verify` 失败，重新领取会产生新的派发计数和 Run ID。此时宿主应先核对外部结果。需要跨派发去重时，给外部服务传入稳定的业务幂等键。每个验收项只有一个不可逆操作的场景也可使用 [GoalStore.runEffect](GOAL-STORE.md#网络分区与执行恢复)。
 
 ## 四个问题
 
