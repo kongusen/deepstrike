@@ -972,8 +972,17 @@ class SubagentCoordinator:
             await event.wait()
             self._request_cancel(record, "parent_cancelled")
 
+        action = (recovered or {}).get("resume")
+        entry = host_plan_subagent({
+            "op": "child_entry", "resume": resume is not None,
+            "recovered": None if recovered is None else {
+                "status": recovered["status"], "execution_yielded": bool(recovered.get("execution_yielded")),
+                "suspended": bool(recovered.get("suspension")),
+                "command": None if not action else "cancel" if "cancel" in action else "resolution",
+            },
+        })
         # A resumed run still holds its original admission. Settle each admission exactly once.
-        admitted = resume is not None or recovered is not None
+        admitted = not entry["admit"]
 
         watchers = []
         for event in (self._parent_cancel_event, self._lease_lost_event):
@@ -986,13 +995,7 @@ class SubagentCoordinator:
         permit = _ExecutionPermit(self._sem, record)
         try:
             try:
-                # Restored children may already own a Store permit needed by
-                # their parent. Reattach them before the parent competes for it.
-                # An already executing sibling owns a Store permit. Give it the
-                # matching local permit before launching any unadmitted calls.
-                executing = (recovered is not None and recovered["status"] == "running"
-                             and recovered.get("execution_yielded") is False)
-                if (not admitted or executing) and not record.cancel_event.is_set():
+                if entry["permit_first"] and not record.cancel_event.is_set():
                     await permit.acquire()
                 if record.cancel_event.is_set():
                     raise asyncio.CancelledError
@@ -1046,17 +1049,17 @@ class SubagentCoordinator:
                     if suspension := recovered.get("suspension"):
                         record.usage = suspension["snapshot"]["budget_used"]
                         record.tainted |= suspension["tainted"]
-                        if recovered["status"] == "suspended":
+                        if entry["source"] == "parked":
                             parked = suspension
                             record.pending_claim = {
                                 "suspension_id": suspension["suspension_id"],
                                 "requests": suspension["kind"]["requests"],
                             }
-                        elif action := recovered.get("resume"):
-                            if "cancel" in action:
-                                return await self._settle_child_run(
-                                    record, {"status": "cancelled", "reason": action["cancel"]},
-                                )
+                        elif entry["source"] == "cancel":
+                            return await self._settle_child_run(
+                                record, {"status": "cancelled", "reason": action["cancel"]},
+                            )
+                        else:
                             resume = {
                                 "snapshot": suspension["snapshot"],
                                 "suspension_id": suspension["suspension_id"], "resolution": action["resolution"],
