@@ -41,3 +41,14 @@ function inspect(event: ArchivedEvent) {
     default: return event satisfies never;
   }
 }
+
+import { tool, type StandardToolSchema } from "@deepstrike/sdk";
+declare const lookup: StandardToolSchema<{ id: number }>;
+tool({
+  name: "lookup", description: "Read one item", parameters: lookup,
+  execute({ id }) {
+    // @ts-expect-error The validated id is a number.
+    id.toUpperCase();
+    return id.toFixed();
+  },
+});

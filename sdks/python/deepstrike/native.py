@@ -6,6 +6,7 @@ import time
 from typing import Any, Literal, Protocol, TypedDict
 
 from . import _native
+from .errors import DeepStrikeError
 
 
 def now_ms() -> int:
@@ -219,7 +220,23 @@ class AgentStore(Protocol):
 
 class SqliteAgentStore:
     def __init__(self, raw: Any) -> None:
-        self._raw = raw
+        self._handle = raw
+
+    @property
+    def _raw(self) -> Any:
+        if self._handle is None:
+            raise DeepStrikeError("store_closed: open a new SQLite store.", code="store_closed")
+        return self._handle
+
+    def close(self) -> None:
+        """Release the native handle. In-flight to_thread calls retain their own reference."""
+        self._handle = None
+
+    def __enter__(self) -> SqliteAgentStore:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     @classmethod
     def open(cls, db_path: str) -> SqliteAgentStore:

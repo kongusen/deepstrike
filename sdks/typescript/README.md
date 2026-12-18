@@ -41,6 +41,22 @@ const outcome = await runAgent(editor, "Use read_release. What shipped and when?
 console.log(outcome.output);
 ```
 
+## Typed tool inputs
+
+Pass a [Standard Schema](https://standardschema.dev/schema) validator as `parameters`.
+The SDK sends the validator's [JSON input schema](https://standardschema.dev/json-schema)
+to the model. If the validator only supports validation, supply the input JSON Schema in
+`jsonSchema`. The SDK awaits validation before calling `execute` with the inferred output type.
+A rejected value yields a tool error with code `invalid_tool_arguments`. Plain JSON Schema
+parameters still work as before.
+
+```ts
+const lookup = tool({
+  name: "lookup", description: "Read an order", parameters: orderSchema,
+  execute: ({ orderId }) => readOrder(orderId),
+});
+```
+
 ## Conversations, Images and Streaming (since 0.3.1)
 
 ```ts
@@ -92,6 +108,9 @@ const runtime = createRuntime({ store: storage.store, blobStore: storage.blobSto
 const mounted = runtime.mount(editor);
 await mounted.inbox.push({ source: "user", payload: { goal: "Weekly release brief" } });
 await runtime.start();
+// At shutdown, finish in-flight work before releasing the local SQLite handle.
+await runtime.stop();
+storage.close();
 ```
 
 For a bounded run, `runtime.run(editor, goal, options)` and `runtime.stream(editor, goal, options)`

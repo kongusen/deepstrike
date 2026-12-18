@@ -68,38 +68,83 @@ export function formatToolError(err: unknown): string {
   return String(err);
 }
 
-export function tool(opts: {
+type Validation<T> = { value: T; issues?: undefined } | { issues: readonly { message: string }[] };
+
+/** Structural subset of Standard Schema v1 and the optional Standard JSON Schema converter. */
+export interface StandardToolSchema<T> {
+  readonly "~standard": {
+    readonly version: 1;
+    readonly vendor: string;
+    readonly types?: { readonly input: unknown; readonly output: T };
+    validate(value: unknown): Validation<T> | Promise<Validation<T>>;
+    jsonSchema?: { input(options: { target: "draft-07" }): Record<string, unknown> };
+  };
+}
+
+interface ToolOptions<T> {
   name: string;
   description: string;
-  parameters?: Record<string, unknown>;
   trustTier?: TrustTier;
   sideEffect?: SideEffect;
   businessKey?: ToolDef["businessKey"];
   sensitive?: boolean;
   taintGuardExempt?: boolean;
   timeoutMs?: number;
-  execute: (
-    args: Record<string, unknown>,
-    ctx: ToolExecutionContext,
-  ) => Promise<unknown> | unknown;
-}): ToolDef {
+  execute: (args: T, ctx: ToolExecutionContext) => unknown;
+}
+
+type RawToolOptions = ToolOptions<Record<string, unknown>> & {
+  parameters?: Record<string, unknown> & { "~standard"?: never };
+};
+type ValidatedToolOptions<T> = ToolOptions<T> & {
+  parameters: StandardToolSchema<T>;
+  /** Input schema sent to the model when the validator has no JSON Schema converter. */
+  jsonSchema?: Record<string, unknown>;
+};
+
+function hasValidator<T>(options: RawToolOptions | ValidatedToolOptions<T>): options is ValidatedToolOptions<T> {
+  return !!options.parameters && "~standard" in options.parameters;
+}
+
+export function tool(opts: RawToolOptions): ToolDef;
+export function tool<T>(opts: ValidatedToolOptions<T>): ToolDef;
+export function tool<T>(opts: RawToolOptions | ValidatedToolOptions<T>): ToolDef {
   // A business key binds one irreversible operation. Other tools have no journal to bind.
   if (opts.businessKey && opts.sideEffect !== "write_irreversible") {
     throw new Error(`business_key_requires_write_irreversible: ${opts.name}`);
   }
+  let parameters: Record<string, unknown>;
+  let execute: ToolDef["execute"];
+  if (hasValidator(opts)) {
+    const validator = opts.parameters["~standard"];
+    if (validator?.version !== 1 || typeof validator.validate !== "function") {
+      throw new TypeError(`Expected a Standard Schema v1 validator for ${opts.name}`);
+    }
+    const input = opts.jsonSchema ?? validator.jsonSchema?.input({ target: "draft-07" });
+    if (!input) throw new TypeError(`Provide jsonSchema for ${opts.name} or use a validator with a JSON Schema converter`);
+    parameters = input;
+    execute = async (args, ctx) => {
+      const result = await validator.validate(args);
+      if (result.issues) {
+        throw new ToolError(result.issues.map(issue => issue.message).join(", ") || "Invalid arguments", {
+          code: "invalid_tool_arguments", hint: "Check the tool's input schema.",
+        });
+      }
+      return opts.execute(result.value, ctx);
+    };
+  } else {
+    parameters = opts.parameters ?? { type: "object", properties: {} };
+    execute = async (args, ctx) => opts.execute(args, ctx);
+  }
   return {
-    schema: {
-      name: opts.name,
-      description: opts.description,
-      parameters: opts.parameters ?? { type: "object", properties: {} },
-    },
+    schema: { name: opts.name, description: opts.description, parameters },
     trustTier: opts.trustTier ?? "host_trusted",
     sideEffect: opts.sideEffect ?? "read_only",
     ...(opts.businessKey && { businessKey: opts.businessKey }),
     ...(opts.sensitive ? { sensitive: true } : {}),
     ...(opts.taintGuardExempt ? { taintGuardExempt: true } : {}),
     timeoutMs: opts.timeoutMs,
-    execute: async (args, ctx) => opts.execute(args, ctx),
+    execute,
   };
 }
 

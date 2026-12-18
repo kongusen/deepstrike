@@ -13,6 +13,7 @@ elif TYPE_CHECKING:
     from typing_extensions import Unpack
 
 from .archive import read_archive
+from .errors import DeepStrikeError, InvalidInput
 from .types import GovernancePolicy, RunArchive, RunBudget, RunEvent, RunOutcome, SuspendedOutcome
 
 from .attachments import child_runs_pending, offload_payload_attachments
@@ -45,6 +46,21 @@ class LocalStorage:
     data_dir: str
     store: SqliteAgentStore
     blob_store: LocalFsBlobStore
+
+    def close(self) -> None:
+        self.store.close()
+
+    def __enter__(self) -> LocalStorage:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    async def __aenter__(self) -> LocalStorage:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.close()
 
 
 def open_local_storage(data_dir: str) -> LocalStorage:
@@ -368,7 +384,7 @@ async def run_agent(
         cfg["governance"] = agent.governance
     limits = dict(budget or {})
     if any(k not in RunBudget.__annotations__ or type(v) is not int or v < 1 for k, v in limits.items()):
-        raise ValueError("invalid_budget: use positive integer limits")
+        raise InvalidInput("invalid_budget: use positive integer limits", code="invalid_budget")
     if agent.max_turns is not None:
         limits["max_turns"] = min(agent.max_turns, limits.get("max_turns", agent.max_turns))
     if limits:
@@ -493,7 +509,7 @@ async def resume_agent(
     if snapshot is None or run_id is None or suspension_id is None or resolution is None:
         raise TypeError("resume_agent requires a suspension and a resolution")
     if snapshot["run_id"] != run_id:
-        raise ValueError("snapshot belongs to another run")
+        raise InvalidInput("snapshot belongs to another run", code="snapshot_run_mismatch")
     metadata = snapshot["config"].get("host_metadata") or {}
     if metadata.get("trigger_trust") == "untrusted_external":
         trigger_trust = "untrusted_external"
@@ -673,10 +689,10 @@ class MountedAgentHandle:
     ) -> dict[str, Any]:
         """Resolve an approval suspension in one step."""
         if not isinstance(responder, str) or not responder.strip():
-            raise ValueError("Approval responder must not be empty")
+            raise InvalidInput("Approval responder must not be empty", code="invalid_responder")
         loaded = await self._store.load_suspension(self.tenant_id, suspension_id)
         if loaded is None:
-            raise RuntimeError(f"No suspended run for '{suspension_id}'")
+            raise DeepStrikeError(f"No suspended run for '{suspension_id}'", code="suspension_not_found")
         try:
             cmd = host_plan_approval({
                 "suspension": loaded,
@@ -779,7 +795,7 @@ class AgentRuntime:
 
     def mount(self, agent: AgentSpec) -> MountedAgentHandle:
         if agent.id in self._mounted or agent.id in self._dispatchers:
-            raise ValueError(f"Agent '{agent.id}' is already mounted on this runtime")
+            raise InvalidInput(f"Agent '{agent.id}' is already mounted on this runtime", code="already_mounted")
         self._agent_descriptions[agent.id] = (
             agent.description or agent.system_prompt[:120] or "Persistent peer agent"
         )

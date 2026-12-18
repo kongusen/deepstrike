@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { defineAgent, SqliteAgentStore, type GovernancePolicy, type LLMProvider, type ToolDef } from "@deepstrike/sdk";
+import { DeepStrikeError, defineAgent, SqliteAgentStore, type GovernancePolicy, type LLMProvider, type ToolDef } from "@deepstrike/sdk";
 import { goalKey, SqliteGoalStore } from "@deepstrike/sdk/goals/store";
 import * as Mandate from "@deepstrike/sdk/mandate";
 import { recorder, type Call } from "./models.js";
@@ -89,9 +89,8 @@ export async function sign(dir: string, world: WorldModule, terms: Mandate.Manda
   const owner: OwnerFile = { key: goalKey(), world: world.id, terms: confirmed.terms, digest };
   writeFileSync(ownerPath(dir), JSON.stringify(owner), { mode: 0o600 });
   chmodSync(ownerPath(dir), 0o600);
-  const store = new SqliteGoalStore(join(dir, "goals.sqlite"));
+  const store = await SqliteGoalStore.open(join(dir, "goals.sqlite"));
   try {
-    await store.migrate();
     await Mandate.issue(store, { tenantId: "demo", mandateId: refFor(world).goalId, target: world.goal,
       terms: confirmed.terms, digest, ownerKey: owner.key });
   } finally { store.close(); }
@@ -105,10 +104,11 @@ export function openVenture<H extends WorldHandle>(dir: string, world: WorldModu
   const handle = world.open(join(dir, "world.json"), opts.seed);
 
   async function withStores<T>(fn: (store: SqliteGoalStore, agents: SqliteAgentStore) => Promise<T>) {
-    const store = new SqliteGoalStore(join(dir, "goals.sqlite"));
+    const store = await SqliteGoalStore.open(join(dir, "goals.sqlite"));
     try {
-      await store.migrate();
-      return await fn(store, SqliteAgentStore.open(join(dir, "agents.sqlite")));
+      const agents = SqliteAgentStore.open(join(dir, "agents.sqlite"));
+      try { return await fn(store, agents); }
+      finally { agents.close(); }
     } finally { store.close(); }
   }
 
@@ -164,15 +164,15 @@ export function openVenture<H extends WorldHandle>(dir: string, world: WorldModu
           }
           report.verdict = result?.status === "settled" ? result.verdict : undefined;
         } catch (error) {
-          const message = (error as Error).message;
+          if (!(error instanceof DeepStrikeError)) throw error;
           // The lease expired under the run: the mandate cancelled it before anything else ran.
           // The attempt is spent; the next shift claims a fresh lease.
-          if (message === "lease_lost" || message === "stale_lease") {
+          if (error.code === "lease_lost" || error.code === "stale_lease") {
             report.lost.push(shift.name);
             continue;
           }
-          if (!message.startsWith("budget_exhausted")) throw error;
-          report.paused = message;
+          if (error.code !== "budget_exhausted") throw error;
+          report.paused = error.message;
           break;
         } finally {
           const given = new Set(tools.map(t => t.schema.name));

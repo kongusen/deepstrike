@@ -5,6 +5,7 @@ import inspect
 import uuid
 from typing import TYPE_CHECKING, Any, Callable
 
+from .errors import DeepStrikeError
 from .driver import DriveRunContext, archive_store, check_archive, drive_run
 from .native import (
     AgentStore,
@@ -46,14 +47,18 @@ def report_background_error(
 DEFAULT_OUTBOX_POLICY: dict[str, Any] = host_merge_outbox_policy(None)
 
 
-class LeaseLostError(RuntimeError):
+class LeaseLostError(DeepStrikeError):
     """The worker could not renew its lease mid-run, so another worker may now own the agent.
 
     The run was stopped before its next effect; the wakeup is retried once the lease is free.
     """
 
+    code = "lease_lost"
 
-class FlowSuspendedError(RuntimeError):
+
+class FlowSuspendedError(DeepStrikeError):
+    code = "suspended"
+
     def __init__(
         self,
         *,

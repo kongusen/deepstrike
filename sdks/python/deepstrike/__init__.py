@@ -1,5 +1,6 @@
 from .archive import read_archive
 from .attachments import attachment, tool_result
+from .errors import DeepStrikeError
 from .events import create_otel_event_sink
 from .facade import (
     AgentRuntime,
@@ -52,6 +53,7 @@ __all__ = [
     "AnthropicProvider",
     "ArchivedEvent",
     "BlobStore",
+    "DeepStrikeError",
     "GeminiProvider",
     "GovernancePolicy",
     "LLMProvider",

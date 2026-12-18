@@ -659,7 +659,7 @@ pub async fn resume_agent(
 ) -> Result<RunOutcome, SdkError> {
     let run_id = run_id.into();
     if snapshot.run_id != run_id {
-        return Err(SdkError::Other("snapshot belongs to another run".into()));
+        return Err(SdkError::SnapshotRunMismatch);
     }
     drive_agent(
         spec,
