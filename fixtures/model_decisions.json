@@ -1,0 +1,268 @@
+[
+  {
+    "request": {
+      "turn": 1,
+      "system_stable": "You are a helpful assistant.",
+      "system_knowledge": "",
+      "turns": [],
+      "state_turn": "[TASK STATE]\ngoal: Read\n",
+      "tools": [
+        {
+          "name": "lookup",
+          "description": "Read",
+          "parameters": {
+            "properties": {},
+            "type": "object"
+          }
+        },
+        {
+          "name": "note",
+          "description": "Keep concise working notes for this task (never compacted).",
+          "parameters": {
+            "properties": {
+              "action": {
+                "enum": [
+                  "upsert",
+                  "delete"
+                ],
+                "type": "string"
+              },
+              "content": {
+                "description": "Required for upsert.",
+                "type": "string"
+              },
+              "derived_from": {
+                "description": "Optional tool call_ids this note derives from.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "id": {
+                "description": "Short stable note identifier.",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "state",
+                  "rule",
+                  "question"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "action",
+              "id"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "name": "update_plan",
+          "description": "Update your task plan and current step.",
+          "parameters": {
+            "properties": {
+              "current_step": {
+                "type": "string"
+              },
+              "plan": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "type": "object"
+          }
+        }
+      ],
+      "fingerprint": {
+        "system_stable_hash": "75357d685f238b6afd7738be9786fdafde641eb6ca9a3be7471939715a68a4de",
+        "system_knowledge_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "turn_unit_hashes": []
+      },
+      "estimated_tokens": 166,
+      "kernel_text_tokens": 8,
+      "allow_tools": true
+    },
+    "receipt": {
+      "version": 1,
+      "scope": {
+        "tenant_id": "default",
+        "agent_id": "review",
+        "run_id": "trace",
+        "effect_id": "eff-1"
+      },
+      "turn": 1,
+      "model_id": "mock-v1",
+      "recorded_at_ms": 1000,
+      "previous_digest": null,
+      "request_digest": "599c7c115ddd324034938f31e530aecd58971b966cb6e564370d97c52da6ed51",
+      "response": {
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "a",
+            "name": "lookup",
+            "arguments": {
+              "label": "报告",
+              "n": 0.125
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 3,
+          "output_tokens": 1,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "replay_envelope": {
+          "opaque": "v1"
+        }
+      },
+      "digest": "462085c1871aebfe578e17e736baa8a852b7f32c52c7b085861fd94f07fb3571"
+    }
+  },
+  {
+    "request": {
+      "turn": 2,
+      "system_stable": "You are a helpful assistant.",
+      "system_knowledge": "",
+      "turns": [
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "a",
+              "name": "lookup",
+              "arguments": {
+                "label": "报告",
+                "n": 0.125
+              }
+            }
+          ],
+          "replay_envelope": {
+            "opaque": "v1"
+          }
+        },
+        {
+          "role": "tool",
+          "call_id": "a",
+          "tool_name": "lookup",
+          "content": "found",
+          "is_error": false
+        }
+      ],
+      "state_turn": "[TASK STATE]\ngoal: Read\n",
+      "tools": [
+        {
+          "name": "lookup",
+          "description": "Read",
+          "parameters": {
+            "properties": {},
+            "type": "object"
+          }
+        },
+        {
+          "name": "note",
+          "description": "Keep concise working notes for this task (never compacted).",
+          "parameters": {
+            "properties": {
+              "action": {
+                "enum": [
+                  "upsert",
+                  "delete"
+                ],
+                "type": "string"
+              },
+              "content": {
+                "description": "Required for upsert.",
+                "type": "string"
+              },
+              "derived_from": {
+                "description": "Optional tool call_ids this note derives from.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "id": {
+                "description": "Short stable note identifier.",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "state",
+                  "rule",
+                  "question"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "action",
+              "id"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "name": "update_plan",
+          "description": "Update your task plan and current step.",
+          "parameters": {
+            "properties": {
+              "current_step": {
+                "type": "string"
+              },
+              "plan": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "type": "object"
+          }
+        }
+      ],
+      "fingerprint": {
+        "system_stable_hash": "75357d685f238b6afd7738be9786fdafde641eb6ca9a3be7471939715a68a4de",
+        "system_knowledge_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "turn_unit_hashes": [
+          "1fa94d251383bde05d642f55f9c0523d9465ad50dadf2d11b92d735d1d74531f"
+        ]
+      },
+      "estimated_tokens": 198,
+      "kernel_text_tokens": 8,
+      "allow_tools": true
+    },
+    "receipt": {
+      "version": 1,
+      "scope": {
+        "tenant_id": "default",
+        "agent_id": "review",
+        "run_id": "trace",
+        "effect_id": "eff-3"
+      },
+      "turn": 2,
+      "model_id": "mock-v1",
+      "recorded_at_ms": 1000,
+      "previous_digest": "462085c1871aebfe578e17e736baa8a852b7f32c52c7b085861fd94f07fb3571",
+      "request_digest": "0a2f998dbeee04c01b2b7ee672a8c6a16d7baa1e91251eed6afe81caaf1c3278",
+      "response": {
+        "content": "done",
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 5,
+          "output_tokens": 2,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "replay_envelope": null
+      },
+      "digest": "cf28a1d66f94cf9a9eb36f943fd2340407cd34be235137e745d1a950916ed0eb"
+    }
+  }
+]

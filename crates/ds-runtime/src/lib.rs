@@ -5,13 +5,22 @@
 //! Concrete SQLite persistence lives separately in `ds-store-sqlite`.
 
 pub mod blob;
+pub mod child_wait;
 pub mod codec;
 pub mod cron;
+pub mod delivery;
 pub mod goals;
 pub mod host_plan;
+pub mod inbox;
 pub mod markdown;
+pub mod memory;
+pub mod model;
 pub mod outbox;
+pub mod reconciliation;
+pub mod resolution;
+pub mod rpc;
 pub mod store;
+pub mod subagent;
 pub mod types;
 
 pub use blob::{BlobPutResult, BlobRangePage, BlobStore, InMemoryBlobStore, LocalFsBlobStore};

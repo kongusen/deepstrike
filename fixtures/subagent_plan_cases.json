@@ -1,0 +1,908 @@
+[
+  {
+    "name": "A matching commit keeps its own reason and output",
+    "input": {"op": "publish", "status": "completed", "stored_status": "completed"},
+    "expected": {"status": "completed", "reason": null, "error": null}
+  },
+  {
+    "name": "Group cancellation can win after local settlement starts",
+    "input": {"op": "publish", "status": "completed", "stored_status": "cancelled"},
+    "expected": {"status": "cancelled", "reason": "group_cancelled", "error": null}
+  },
+  {
+    "name": "An unexpected stored result cannot authorize success",
+    "input": {"op": "publish", "status": "completed", "stored_status": "running"},
+    "expected": {"status": "failed", "reason": null, "error": "unexpected stored status running"}
+  },
+  {
+    "name": "The approval callback defaults to a bounded wait",
+    "input": {"op": "approval_timeout"},
+    "expected": {"timeout_ms": 300000}
+  },
+  {
+    "name": "A zero callback deadline is immediate",
+    "input": {"op": "approval_timeout", "timeout_ms": 0},
+    "expected": {"timeout_ms": 0}
+  },
+  {
+    "name": "Per-call denial overrides a batch approval",
+    "input": {"op": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}], "decision": {"approved": true, "responder": "alice", "per_call": {"x": {"approved": false, "reason": "deny"}}, "abort_turn_on_deny": true}},
+    "expected": {"resolution": {"kind": "approval", "decisions": [{"call_id": "x", "approved": false, "responder": "alice", "reason": "deny"}], "abort_turn_on_deny": true}, "error": null}
+  },
+  {
+    "name": "Unknown overrides cannot consume a suspension",
+    "input": {"op": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}], "decision": {"approved": true, "responder": "alice", "per_call": {"y": true}}},
+    "expected": {"resolution": null, "error": "per_call names a call not pending in this suspension: y"}
+  },
+  {
+    "name": "Anonymous responders cannot consume a suspension",
+    "input": {"op": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}], "decision": {"approved": true, "responder": " "}},
+    "expected": {"resolution": null, "error": "responder must be a non-empty string"}
+  },
+  {
+    "name": "The matching approval resumes once",
+    "input": {"op": "transition", "phase": "suspended", "event": "resume", "suspension_id": "s2", "expected_suspension_id": "s2"},
+    "expected": {"phase": "running", "cancelled": false, "error": null}
+  },
+  {
+    "name": "Replay of a previous round cannot release a new one",
+    "input": {"op": "transition", "phase": "suspended", "event": "resume", "suspension_id": "s2", "expected_suspension_id": "s1"},
+    "expected": {"phase": "suspended", "cancelled": false, "error": "stale_child_approval"}
+  },
+  {
+    "name": "Missing approval IDs cannot match",
+    "input": {"op": "transition", "phase": "suspended", "event": "resume"},
+    "expected": {"phase": "suspended", "cancelled": false, "error": "stale_child_approval"}
+  },
+  {
+    "name": "A concurrent resume must not start a second driver",
+    "input": {"op": "transition", "phase": "running", "event": "resume", "suspension_id": "s2", "expected_suspension_id": "s2"},
+    "expected": {"phase": "running", "cancelled": false, "error": "child_not_suspended"}
+  },
+  {
+    "name": "Cancelling a pending approval elects exactly one settler",
+    "input": {"op": "transition", "phase": "suspended", "event": "cancel"},
+    "expected": {"phase": "settling", "cancelled": true, "error": null}
+  },
+  {
+    "name": "Cancellation is only a request while executing",
+    "input": {"op": "transition", "phase": "running", "event": "cancel"},
+    "expected": {"phase": "cancelling", "cancelled": false, "error": null}
+  },
+  {
+    "name": "Repeated cancellation cannot start another settlement",
+    "input": {"op": "transition", "phase": "cancelling", "event": "cancel"},
+    "expected": {"phase": "cancelling", "cancelled": false, "error": null}
+  },
+  {
+    "name": "Cancellation before suspension settles instead of parking",
+    "input": {"op": "transition", "phase": "cancelling", "event": "suspend"},
+    "expected": {"phase": "settling", "cancelled": true, "error": null}
+  },
+  {
+    "name": "Cancellation before settlement wins",
+    "input": {"op": "transition", "phase": "cancelling", "event": "settle"},
+    "expected": {"phase": "settling", "cancelled": true, "error": null}
+  },
+  {
+    "name": "Settlement wins once the write starts",
+    "input": {"op": "transition", "phase": "settling", "event": "cancel"},
+    "expected": {"phase": "settling", "cancelled": false, "error": null}
+  },
+  {
+    "name": "Completion remains visible to late callers",
+    "input": {"op": "transition", "phase": "completed", "event": "cancel"},
+    "expected": {"phase": "completed", "cancelled": false, "error": null}
+  },
+  {
+    "name": "Double settlement is invalid",
+    "input": {"op": "transition", "phase": "settling", "event": "settle"},
+    "expected": {"phase": "settling", "cancelled": false, "error": "invalid_child_transition"}
+  },
+  {
+    "name": "Atomic claim accepts the exact operation",
+    "input": {"op": "authority", "status": "suspended", "group_active": true, "tainted": true, "suspension_id": "s", "kind": {"kind": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "now_ms": 11, "claim": {"suspension_id": "s", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "expires_at_ms": 12},
+    "expected": {"status": "running", "tainted": true}
+  },
+  {
+    "name": "Changing an argument invalidates approval even with the same IDs",
+    "input": {"op": "authority", "status": "suspended", "group_active": true, "tainted": true, "suspension_id": "s", "kind": {"kind": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "now_ms": 11, "claim": {"suspension_id": "s", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "B"}, "policy_reason": "defer"}]}},
+    "expected": {"status": "stale", "tainted": true}
+  },
+  {
+    "name": "A claimed round cannot be claimed again",
+    "input": {"op": "authority", "status": "running", "group_active": true, "tainted": true, "suspension_id": "s", "kind": {"kind": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "now_ms": 11, "claim": {"suspension_id": "s", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}},
+    "expected": {"status": "stale", "tainted": true}
+  },
+  {
+    "name": "An expired approval cannot be claimed",
+    "input": {"op": "authority", "status": "suspended", "group_active": true, "tainted": true, "suspension_id": "s", "kind": {"kind": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "now_ms": 11, "claim": {"suspension_id": "s", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "expires_at_ms": 11},
+    "expected": {"status": "expired", "tainted": true}
+  },
+  {
+    "name": "Group cancellation blocks an outstanding claim",
+    "input": {"op": "authority", "status": "suspended", "group_active": false, "tainted": true, "suspension_id": "s", "kind": {"kind": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "now_ms": 11, "claim": {"suspension_id": "s", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}},
+    "expected": {"status": "cancelled", "tainted": true}
+  },
+  {
+    "name": "Previously committed results survive group cancellation",
+    "input": {"op": "authority", "status": "completed", "group_active": false, "tainted": true, "suspension_id": "s", "kind": {"kind": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "now_ms": 11, "claim": null},
+    "expected": {"status": "completed", "tainted": true}
+  },
+  {
+    "name": "Depth wins over run count and background policy without consuming a run",
+    "input": {"op": "admission", "depth": 3, "started": 2, "max_total_runs": 2, "background": true, "allow_background": false},
+    "expected": {"started": 2, "error": "max_spawn_depth (3) exceeded"}
+  },
+  {
+    "name": "A permitted background run consumes one admission",
+    "input": {"op": "admission", "depth": 2, "started": 1, "max_total_runs": 2, "background": true},
+    "expected": {"started": 2, "error": null}
+  },
+  {
+    "name": "Resume uses the stricter group cap and does not charge overlapping usage twice",
+    "input": {
+      "op": "budget", "budget": {"max_tokens": 100, "tokens_used": 20, "cost_used_usd": 0.5},
+      "group": {"max_tokens": 80, "tokens_used": 30}, "resume": {"max_tokens": 60, "tokens_used": 49},
+      "max_total_cost_usd": 0.5
+    },
+    "expected": {"budget": {"max_tokens": 80, "tokens_used": 30, "cost_used_usd": 0.5}, "max_tokens": 50, "error": null}
+  },
+  {
+    "name": "A stale group cannot release tokens or loosen the snapshot cap",
+    "input": {
+      "op": "budget", "budget": {"max_tokens": 80, "tokens_used": 30, "cost_used_usd": 0.0},
+      "group": {"max_tokens": 100, "tokens_used": 10}, "resume": {"max_tokens": 40, "tokens_used": 40}
+    },
+    "expected": {"budget": {"max_tokens": 80, "tokens_used": 30, "cost_used_usd": 0.0}, "max_tokens": 40, "error": "max_total_tokens_exceeded"}
+  },
+  {
+    "name": "Suspension leaves the cumulative snapshot uncharged",
+    "input": {"op": "settlement", "budget": {"tokens_used": 2, "cost_used_usd": 0.5}, "tokens_used": 4, "estimate": 1.0, "status": "suspended"},
+    "expected": {
+      "budget": {"max_tokens": null, "tokens_used": 2, "cost_used_usd": 0.5},
+      "cost_used_usd": 0.0, "status": "suspended", "reason": null, "suppress_output": false
+    }
+  },
+  {
+    "name": "An estimator failure suppresses the answer but accounts for actual tokens",
+    "input": {"op": "settlement", "budget": {"tokens_used": 2, "cost_used_usd": 0.0}, "tokens_used": 4, "estimate": null, "status": "completed"},
+    "expected": {
+      "budget": {"max_tokens": null, "tokens_used": 6, "cost_used_usd": 0.0},
+      "cost_used_usd": 0.0, "status": "failed", "reason": "child_cost_estimation_failed", "suppress_output": true
+    }
+  },
+  {
+    "name": "A token overrun takes priority over an estimator error",
+    "input": {"op": "settlement", "budget": {"max_tokens": 5, "tokens_used": 2, "cost_used_usd": 0.0}, "tokens_used": 4, "estimate": null, "status": "completed"},
+    "expected": {
+      "budget": {"max_tokens": 5, "tokens_used": 6, "cost_used_usd": 0.0},
+      "cost_used_usd": 0.0, "status": "failed", "reason": "max_total_tokens_exceeded", "suppress_output": true
+    }
+  },
+  {
+    "name": "The native round trip preserves the subtotal of 0.01 plus 0.23",
+    "input": {"op": "settlement", "budget": {"max_tokens": 6, "tokens_used": 2, "cost_used_usd": 0.24000000000000002}, "tokens_used": 4, "estimate": 0.1, "status": "completed"},
+    "expected": {
+      "budget": {"max_tokens": 6, "tokens_used": 6, "cost_used_usd": 0.34},
+      "cost_used_usd": 0.1, "status": "completed", "reason": null, "suppress_output": false
+    }
+  },
+  {
+    "name": "A new child cannot start at the exact cost cap",
+    "input": {"op": "budget", "budget": {"tokens_used": 6, "cost_used_usd": 0.34}, "max_total_cost_usd": 0.34},
+    "expected": {"budget": {"max_tokens": null, "tokens_used": 6, "cost_used_usd": 0.34}, "max_tokens": null, "error": "max_total_cost_usd_exceeded"}
+  },
+  {
+    "name": "An overflowing subtotal stays representable across the native boundary",
+    "input": {"op": "settlement", "budget": {"tokens_used": 0, "cost_used_usd": 1e308}, "tokens_used": 0, "estimate": 1e308, "status": "cancelled"},
+    "expected": {
+      "budget": {"max_tokens": null, "tokens_used": 0, "cost_used_usd": 1.7976931348623157e308},
+      "cost_used_usd": 1e308, "status": "cancelled", "reason": null, "suppress_output": false
+    }
+  },
+  {
+    "name": "Group taint overrides a grant to write to the child's namespace",
+    "input": {
+      "op": "context", "policy": {"memory_policy": "own_namespace", "context_mode": "fork_prefix", "allow_memory_writes": true},
+      "parent_agent_id": "parent", "shared_memory_agent_id": "shared", "has_store": true,
+      "parent_tainted": false, "history_tainted": false, "group_tainted": true, "depth": 2
+    },
+    "expected": {
+      "tainted": true, "can_spawn": false, "fork_prefix": true, "inherit_summary": false,
+      "read_own": true, "shared_id": "shared", "memory_writes_enabled": false
+    }
+  },
+  {
+    "name": "Follow-up history preserves taint with default pinned inheritance",
+    "input": {
+      "op": "context", "policy": {"context_mode": "inherit_summary", "allow_memory_writes": true},
+      "parent_agent_id": "parent", "has_store": true,
+      "parent_tainted": false, "history_tainted": true, "group_tainted": false, "depth": 0
+    },
+    "expected": {
+      "tainted": true, "can_spawn": true, "fork_prefix": false, "inherit_summary": true,
+      "read_own": false, "shared_id": "parent", "memory_writes_enabled": false
+    }
+  },
+  {
+    "name": "Without a store there is no memory access even with explicit grants",
+    "input": {
+      "op": "context", "policy": {"memory_policy": "own_namespace", "allow_memory_writes": true, "can_spawn_subagents": false},
+      "parent_agent_id": "parent", "shared_memory_agent_id": "shared", "has_store": false,
+      "parent_tainted": false, "history_tainted": false, "group_tainted": false, "depth": 0
+    },
+    "expected": {
+      "tainted": false, "can_spawn": false, "fork_prefix": false, "inherit_summary": false,
+      "read_own": false, "shared_id": null, "memory_writes_enabled": false
+    }
+  },
+  {
+    "name": "Handoff precedes own and shared pins and excludes unpinned shared contents and metadata",
+    "input": {
+      "op": "knowledge", "parent_summary": "summary", "artifact_refs": ["x", "y"], "index_memory": true,
+      "own": [
+        {"id": "1", "name": "a", "slot": "instructions", "pinned": true, "body_markdown": "指令"},
+        {"id": "2", "name": "b", "slot": "note", "summary": "local"}
+      ],
+      "shared": [
+        {"id": "3", "name": "c", "slot": "note", "summary": "hidden"},
+        {"id": "4", "name": "d", "slot": "note", "pinned": true, "body_markdown": "pin"}
+      ]
+    },
+    "expected": {
+      "initial_knowledge": [
+        {"key": "parent_task_summary", "content": "summary", "pinned": false},
+        {"key": "handoff_artifacts", "content": "Referenced parent artifacts / handles:\n- x\n- y", "pinned": false},
+        {"key": "memory:instructions:a", "content": "[MEMORY id=1 name=a kind=instructions]\n指令", "pinned": true},
+        {"key": "shared_memory:note:d", "content": "[SHARED_MEMORY name=d kind=note view=body]\npin", "pinned": true}
+      ],
+      "memory_index": [{"id": "2", "name": "b", "kind": "note", "summary": "local"}]
+    }
+  },
+  {
+    "name": "Shared pins never advertise a colliding local read handle",
+    "input": {
+      "op": "knowledge", "index_memory": true,
+      "own": [{"id": "preferences-style", "name": "style", "slot": "preferences", "summary": "local", "body_markdown": "local private"}],
+      "shared": [
+        {"id": "preferences-style", "name": "style", "slot": "preferences", "pinned": true, "body_markdown": "team rule"},
+        {"id": "preferences-other", "name": "other", "slot": "preferences", "summary": "team private", "body_markdown": "team secret"}
+      ]
+    },
+    "expected": {
+      "initial_knowledge": [{"key": "shared_memory:preferences:style", "content": "[SHARED_MEMORY name=style kind=preferences view=body]\nteam rule", "pinned": true}],
+      "memory_index": [{"id": "preferences-style", "name": "style", "kind": "preferences", "summary": "local"}]
+    }
+  },
+  {
+    "name": "The parent can identify the suspended run from its notice",
+    "input": {"op": "notice", "run_id": "r", "agent_id": "a", "status": "suspended", "detail": "s"},
+    "expected": {"text": "[SUBAGENT_EVENT run_id=r agent_id=a status=suspended suspension_id=s] awaiting approval"}
+  },
+  {
+    "name": "A saved parent call pins one durable identity and its initial summary",
+    "input": {"op": "delegation", "tenant_id": "t", "parent_run_id": "p", "parent_call_id": "c", "agent_id": "w", "goal": "检查", "context_mode": "inherit_summary", "background": false, "summary": "original"},
+    "expected": {"run_id": "sub:4bb4e75664759a42992ddf7d8b5be9755eb67ceef53402b84d7d3d32e4d0b3d0", "input_digest": "a9101d1957dfb4765ec2086a9faa6619ce63b09eeffdfc89493245f8c4c415b1", "request": {"agent_id": "w", "artifact_refs": [], "background": false, "context_mode": "inherit_summary", "contract_digest": "8bbe2dfe3ad3bd0b630e99e23d9df0ed1a26df962f600d6771f9007dd67269af", "goal": "检查", "history": [], "parent_call_id": "c", "previous_run_id": null, "summary": "original"}}
+  },
+  {
+    "name": "Changing a call's prompt changes the digest but retains its conflict key",
+    "input": {"op": "delegation", "tenant_id": "t", "parent_run_id": "p", "parent_call_id": "c", "agent_id": "w", "goal": "different", "context_mode": "inherit_summary", "background": false, "summary": "original"},
+    "expected": {"run_id": "sub:4bb4e75664759a42992ddf7d8b5be9755eb67ceef53402b84d7d3d32e4d0b3d0", "input_digest": "a952014254f1f5758ebc6212800ba7dd6cf9bea7977829ab1896a5088df9808b", "request": {"agent_id": "w", "artifact_refs": [], "background": false, "context_mode": "inherit_summary", "contract_digest": "8bbe2dfe3ad3bd0b630e99e23d9df0ed1a26df962f600d6771f9007dd67269af", "goal": "different", "history": [], "parent_call_id": "c", "previous_run_id": null, "summary": "original"}}
+  },
+  {
+    "name": "The effect journal uses sorted UTF-8 JSON including nested arguments",
+    "input": {"op": "tool_digest", "arguments": {"z": "工具", "a": {"b": false, "a": [1, "é"]}}},
+    "expected": {"digest": "e0b6e4be1180cf830fc5170429f1a25414988132793d51bada2a814acc61b8b9"}
+  },
+  {
+    "name": "Renewal preserves a worker's effect claim",
+    "input": {"op":"effect_claim","tenant_id":"t","lease":{"tenant_id":"t","agent_id":"lead","worker_id":"w","generation":4,"expires_at_ms":200},"receipt":{"claim_id":"95633ed8af9bdba4efa9c42ccf453e15e8863289fdf68771fcfa9c76fc227bcb","claim_generation":4,"call_id":"c"}},
+    "expected": {"Ok":"95633ed8af9bdba4efa9c42ccf453e15e8863289fdf68771fcfa9c76fc227bcb"}
+  },
+  {
+    "name": "A new generation cannot finish another generation's irreversible call",
+    "input": {"op":"effect_claim","tenant_id":"t","lease":{"tenant_id":"t","agent_id":"lead","worker_id":"w","generation":5,"expires_at_ms":200},"receipt":{"claim_id":"95633ed8af9bdba4efa9c42ccf453e15e8863289fdf68771fcfa9c76fc227bcb","claim_generation":4,"call_id":"c"}},
+    "expected": {"Err":{"fenced":"stale tool effect claim"}}
+  },
+  {
+    "name": "Lease generations are scoped to an agent",
+    "input": {"op":"effect_claim","tenant_id":"t","lease":{"tenant_id":"t","agent_id":"other","worker_id":"w","generation":4,"expires_at_ms":200},"receipt":{"claim_id":"95633ed8af9bdba4efa9c42ccf453e15e8863289fdf68771fcfa9c76fc227bcb","claim_generation":4,"call_id":"c"}},
+    "expected": {"Err":{"fenced":"stale tool effect claim"}}
+  },
+  {
+    "name": "Tenant mismatch cannot open an intent",
+    "input": {"op":"effect_claim","tenant_id":"other","lease":{"tenant_id":"t","agent_id":"lead","worker_id":"w","generation":4,"expires_at_ms":100}},
+    "expected": {"Err":{"fenced":"tool effect tenant mismatch"}}
+  },
+  {
+    "name": "Operator reconciliation cannot insert an envelope for the wrong call",
+    "input": {"op":"effect_claim","tenant_id":"t","receipt":{"claim_generation":4,"call_id":"c","result_envelope_json":{"kind":"inline","call_id":"wrong","content":"ok","is_error":false}}},
+    "expected": {"Err":{"invalid":"tool effect result call_id mismatch"}}
+  },
+  {
+    "name": "Operators can reconcile an intent predating claim identities",
+    "input": {"op":"effect_claim","tenant_id":"t","receipt":{"claim_generation":4,"call_id":"c","result_envelope_json":{"kind":"inline","call_id":"c","content":"ok","is_error":false}}},
+    "expected": {"Ok":null}
+  },
+  {
+    "name": "A later live generation takes a running child",
+    "input": {"op": "reclaim", "status": "running", "group_active": true, "same_owner": false, "previous_lease": {"tenant_id": "t", "agent_id": "lead", "worker_id": "a", "generation": 4, "expires_at_ms": 100}, "parent_lease": {"tenant_id": "t", "agent_id": "lead", "worker_id": "b", "generation": 5, "expires_at_ms": 200}},
+    "expected": {"action": "takeover"}
+  },
+  {
+    "name": "An old lease cannot reclaim a new owner's approval",
+    "input": {"op": "reclaim", "status": "suspended", "group_active": true, "same_owner": false, "previous_lease": {"tenant_id": "t", "agent_id": "lead", "worker_id": "b", "generation": 5, "expires_at_ms": 200}, "parent_lease": {"tenant_id": "t", "agent_id": "lead", "worker_id": "a", "generation": 4, "expires_at_ms": 100}},
+    "expected": {"action": "busy"}
+  },
+  {
+    "name": "A live generation never admits two drivers",
+    "input": {"op": "reclaim", "status": "running", "group_active": true, "same_owner": false, "previous_lease": {"tenant_id": "t", "agent_id": "lead", "worker_id": "a", "generation": 4, "expires_at_ms": 100}, "parent_lease": {"tenant_id": "t", "agent_id": "lead", "worker_id": "a", "generation": 4, "expires_at_ms": 100}},
+    "expected": {"action": "busy"}
+  },
+  {
+    "name": "Lease generations cannot cross parent agents",
+    "input": {"op": "reclaim", "status": "running", "group_active": true, "same_owner": false, "previous_lease": {"tenant_id": "t", "agent_id": "lead", "worker_id": "a", "generation": 4, "expires_at_ms": 100}, "parent_lease": {"tenant_id": "t", "agent_id": "other", "worker_id": "b", "generation": 5, "expires_at_ms": 200}},
+    "expected": {"action": "busy"}
+  },
+  {
+    "name": "Lease generations cannot cross tenants",
+    "input": {"op": "reclaim", "status": "running", "group_active": true, "same_owner": false, "previous_lease": {"tenant_id": "t", "agent_id": "lead", "worker_id": "a", "generation": 4, "expires_at_ms": 100}, "parent_lease": {"tenant_id": "elsewhere", "agent_id": "lead", "worker_id": "b", "generation": 5, "expires_at_ms": 200}},
+    "expected": {"action": "busy"}
+  },
+  {
+    "name": "A cancelled group cannot reactivate a child",
+    "input": {"op": "reclaim", "status": "running", "group_active": false, "same_owner": false, "previous_lease": {"tenant_id": "t", "agent_id": "lead", "worker_id": "a", "generation": 4, "expires_at_ms": 100}, "parent_lease": {"tenant_id": "t", "agent_id": "lead", "worker_id": "b", "generation": 5, "expires_at_ms": 200}},
+    "expected": {"action": "busy"}
+  },
+  {
+    "name": "A terminal child remains replayable after group closure",
+    "input": {"op": "reclaim", "status": "completed", "group_active": false, "same_owner": false, "previous_lease": {"tenant_id": "t", "agent_id": "lead", "worker_id": "a", "generation": 4, "expires_at_ms": 100}, "parent_lease": {"tenant_id": "t", "agent_id": "lead", "worker_id": "b", "generation": 5, "expires_at_ms": 200}},
+    "expected": {"action": "replay"}
+  },
+  {
+    "name": "The current owner cannot start another driver",
+    "input": {"op": "reclaim", "status": "running", "group_active": true, "same_owner": true, "previous_lease": {"tenant_id": "t", "agent_id": "lead", "worker_id": "a", "generation": 4, "expires_at_ms": 100}, "parent_lease": {"tenant_id": "t", "agent_id": "lead", "worker_id": "b", "generation": 5, "expires_at_ms": 200}},
+    "expected": {"action": "busy"}
+  },
+  {
+    "name": "An unleased process can transfer an unclaimed approval",
+    "input": {"op": "reclaim", "status": "suspended", "group_active": true, "same_owner": false, "previous_lease": null, "parent_lease": null},
+    "expected": {"action": "takeover"}
+  },
+  {
+    "name": "Running unleased owners cannot be presumed dead",
+    "input": {"op": "reclaim", "status": "running", "group_active": true, "same_owner": false, "previous_lease": null, "parent_lease": null},
+    "expected": {"action": "busy"}
+  },
+  {
+    "name": "A leased child cannot be downgraded to an unleased one",
+    "input": {"op": "reclaim", "status": "suspended", "group_active": true, "same_owner": false, "previous_lease": {"tenant_id": "t", "agent_id": "lead", "worker_id": "a", "generation": 4, "expires_at_ms": 100}, "parent_lease": null},
+    "expected": {"action": "busy"}
+  },
+  {
+    "name": "A consumed approval must leave its decision for takeover",
+    "input": {"op": "authority", "status": "suspended", "group_active": true, "tainted": true, "suspension_id": "s", "kind": {"kind": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "now_ms": 11, "claim": {"suspension_id": "s", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "expires_at_ms": 12, "durable": true},
+    "expected": {"status": "stale", "tainted": true}
+  },
+  {
+    "name": "An unrelated decision cannot be saved with a valid claim",
+    "input": {"op": "authority", "status": "suspended", "group_active": true, "tainted": true, "suspension_id": "s", "kind": {"kind": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "now_ms": 11, "claim": {"suspension_id": "s", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "expires_at_ms": 12, "durable": true, "resume": {"resolution": {"kind": "approval", "decisions": [], "abort_turn_on_deny": false}}},
+    "expected": {"status": "stale", "tainted": true}
+  },
+  {
+    "name": "A consumed approval cannot also request cancellation",
+    "input": {"op": "authority", "status": "suspended", "group_active": true, "tainted": true, "suspension_id": "s", "kind": {"kind": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "now_ms": 11, "claim": {"suspension_id": "s", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "expires_at_ms": 12, "durable": true, "resume": {"resolution": {"kind": "approval", "decisions": [{"call_id": "x", "approved": true, "responder": "alice"}], "abort_turn_on_deny": false}, "cancel": "abort"}},
+    "expected": {"status": "stale", "tainted": true}
+  },
+  {
+    "name": "A durable claim can persist an exact resolution",
+    "input": {"op": "authority", "status": "suspended", "group_active": true, "tainted": true, "suspension_id": "s", "kind": {"kind": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "now_ms": 11, "claim": {"suspension_id": "s", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "expires_at_ms": 12, "durable": true, "resume": {"resolution": {"kind": "approval", "decisions": [{"call_id": "x", "approved": true, "responder": "alice"}], "abort_turn_on_deny": false}}},
+    "expected": {"status": "running", "tainted": true}
+  },
+  {
+    "name": "A durable claim can persist a cancellation",
+    "input": {"op": "authority", "status": "suspended", "group_active": true, "tainted": true, "suspension_id": "s", "kind": {"kind": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "now_ms": 11, "claim": {"suspension_id": "s", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "expires_at_ms": 12, "durable": true, "resume": {"cancel": "stop"}},
+    "expected": {"status": "running", "tainted": true}
+  },
+  {
+    "name": "Recover suspended with approval=true handler=true",
+    "input": {"op": "recovery", "status": "suspended", "approval": true, "has_handler": true},
+    "expected": {"needs_driver": true}
+  },
+  {
+    "name": "Recover suspended with approval=true handler=false",
+    "input": {"op": "recovery", "status": "suspended", "approval": true, "has_handler": false},
+    "expected": {"needs_driver": false}
+  },
+  {
+    "name": "Recover suspended with approval=false handler=true",
+    "input": {"op": "recovery", "status": "suspended", "approval": false, "has_handler": true},
+    "expected": {"needs_driver": false}
+  },
+  {
+    "name": "Recover running with approval=false handler=false",
+    "input": {"op": "recovery", "status": "running", "approval": false, "has_handler": false},
+    "expected": {"needs_driver": true}
+  },
+  {
+    "name": "Recover cancelled with approval=false handler=true",
+    "input": {"op": "recovery", "status": "cancelled", "approval": false, "has_handler": true},
+    "expected": {"needs_driver": false}
+  },
+  {
+    "name": "Save provider requests for owned children",
+    "input": {"op": "checkpoint", "durable_child": true, "leased": false, "durable_delegations": false, "calls": []},
+    "expected": {"save": true}
+  },
+  {
+    "name": "Save an entire parent batch containing a spawn",
+    "input": {"op": "checkpoint", "durable_child": false, "leased": true, "durable_delegations": true, "calls": [["list",false],["spawn_agent",false]]},
+    "expected": {"save": true}
+  },
+  {
+    "name": "Save a leased follow-up before dispatch",
+    "input": {"op": "checkpoint", "durable_child": false, "leased": true, "durable_delegations": true, "calls": [["send_to_agent",false]]},
+    "expected": {"save": true}
+  },
+  {
+    "name": "Persist the exact wait set before a leased parent attempts to park",
+    "input": {"op": "checkpoint", "durable_child": false, "leased": true, "durable_delegations": true, "calls": [["wait_agents",false]]},
+    "expected": {"save": true}
+  },
+  {
+    "name": "Ordinary reads need no parent checkpoint",
+    "input": {"op": "checkpoint", "durable_child": false, "leased": true, "durable_delegations": true, "calls": [["list",false]]},
+    "expected": {"save": false}
+  },
+  {
+    "name": "Unleased parents are not automatically retried",
+    "input": {"op": "checkpoint", "durable_child": false, "leased": false, "durable_delegations": true, "calls": [["spawn_agent",false]]},
+    "expected": {"save": false}
+  },
+  {
+    "name": "Opted-out delegations keep their original dispatch",
+    "input": {"op": "checkpoint", "durable_child": false, "leased": true, "durable_delegations": false, "calls": [["spawn_agent",false]]},
+    "expected": {"save": false}
+  },
+  {
+    "name": "Irreversible tools retain checkpointing without delegation",
+    "input": {"op": "checkpoint", "durable_child": false, "leased": true, "durable_delegations": false, "calls": [["publish",true]]},
+    "expected": {"save": true}
+  },
+  {
+    "name": "An unrelated tool does not dilute the two original grants",
+    "input": {"op": "batch", "calls": [{"id": "z", "name": "spawn_agent"}, {"id": "ignore", "name": "lookup"}, {"id": "a", "name": "send_to_agent"}], "max_tokens": 21, "tokens_used": 8, "tokens_reserved": 4},
+    "expected": {"entries": [{"call_id": "z", "index": 0, "token_grant": 5, "batch_tokens": 9}, {"call_id": "a", "index": 1, "token_grant": 4, "batch_tokens": 9}]}
+  },
+  {
+    "name": "An interrupted batch keeps its original allocation",
+    "input": {"op": "batch", "calls": [{"id": "z", "name": "spawn_agent"}, {"id": "ignore", "name": "lookup"}, {"id": "a", "name": "send_to_agent"}], "max_tokens": 21, "tokens_used": 10, "tokens_reserved": 4, "batch_tokens": 9},
+    "expected": {"entries": [{"call_id": "z", "index": 0, "token_grant": 5, "batch_tokens": 9}, {"call_id": "a", "index": 1, "token_grant": 4, "batch_tokens": 9}]}
+  },
+  {
+    "name": "A per-child cap leaves room for other branches",
+    "input": {"op": "batch", "calls": [{"id": "z", "name": "spawn_agent"}, {"id": "ignore", "name": "lookup"}, {"id": "a", "name": "send_to_agent"}], "max_tokens": 21, "tokens_used": 8, "tokens_reserved": 4, "max_tokens_per_child": 3},
+    "expected": {"entries": [{"call_id": "z", "index": 0, "token_grant": 3, "batch_tokens": 9}, {"call_id": "a", "index": 1, "token_grant": 3, "batch_tokens": 9}]}
+  },
+  {
+    "name": "With fewer tokens than siblings, earlier calls receive the remainder",
+    "input": {"op": "batch", "calls": [{"id": "z", "name": "spawn_agent"}, {"id": "ignore", "name": "lookup"}, {"id": "a", "name": "send_to_agent"}, {"id": "b", "name": "spawn_agent"}], "max_tokens": 14, "tokens_used": 8, "tokens_reserved": 4},
+    "expected": {"entries": [{"call_id": "z", "index": 0, "token_grant": 1, "batch_tokens": 2}, {"call_id": "a", "index": 1, "token_grant": 1, "batch_tokens": 2}, {"call_id": "b", "index": 2, "token_grant": 0, "batch_tokens": 2}]}
+  },
+  {
+    "name": "An uncapped single delegation leaves room for descendants",
+    "input": {"op": "batch", "calls": [{"id": "z", "name": "spawn_agent"}], "max_tokens": 21, "tokens_used": 8, "tokens_reserved": 4},
+    "expected": {"entries": [{"call_id": "z", "index": 0, "token_grant": null, "batch_tokens": 9}]}
+  },
+  {
+    "name": "A standalone grant is bounded by the remaining balance",
+    "input": {"op": "batch", "calls": [{"id": "z", "name": "spawn_agent"}], "max_tokens": 21, "tokens_used": 8, "tokens_reserved": 4, "max_tokens_per_child": 12},
+    "expected": {"entries": [{"call_id": "z", "index": 0, "token_grant": 9, "batch_tokens": 9}]}
+  },
+  {
+    "name": "No limit means no implicit cap",
+    "input": {"op": "batch", "calls": [{"id": "z", "name": "spawn_agent"}, {"id": "ignore", "name": "lookup"}, {"id": "a", "name": "send_to_agent"}], "max_tokens": null, "tokens_used": 8, "tokens_reserved": 4},
+    "expected": {"entries": [{"call_id": "z", "index": 0, "token_grant": null, "batch_tokens": null}, {"call_id": "a", "index": 1, "token_grant": null, "batch_tokens": null}]}
+  },
+  {
+    "name": "A per-child cap also works without a group ceiling",
+    "input": {"op": "batch", "calls": [{"id": "z", "name": "spawn_agent"}, {"id": "ignore", "name": "lookup"}, {"id": "a", "name": "send_to_agent"}], "max_tokens": null, "tokens_used": 8, "tokens_reserved": 4, "max_tokens_per_child": 4},
+    "expected": {"entries": [{"call_id": "z", "index": 0, "token_grant": 4, "batch_tokens": null}, {"call_id": "a", "index": 1, "token_grant": 4, "batch_tokens": null}]}
+  },
+  {
+    "name": "There is nothing to reserve for ordinary tools",
+    "input": {"op": "batch", "calls": [{"id": "ignore", "name": "lookup"}], "max_tokens": 21, "tokens_used": 8, "tokens_reserved": 4},
+    "expected": {"entries": []}
+  },
+  {
+    "name": "Exactly the remaining grant fits",
+    "input": {"op": "reservation", "max_tokens": 10, "tokens_used": 2, "tokens_reserved": 4, "token_grant": 4},
+    "expected": {"token_grant": 4, "error": null}
+  },
+  {
+    "name": "A late admission cannot shrink its grant to fit",
+    "input": {"op": "reservation", "max_tokens": 10, "tokens_used": 2, "tokens_reserved": 4, "token_grant": 5},
+    "expected": {"token_grant": null, "error": "max_total_tokens_exceeded"}
+  },
+  {
+    "name": "Zero shares cannot dispatch",
+    "input": {"op": "reservation", "max_tokens": 10, "tokens_used": 2, "tokens_reserved": 4, "token_grant": 0},
+    "expected": {"token_grant": null, "error": "max_total_tokens_exceeded"}
+  },
+  {
+    "name": "Unlimited legacy calls cannot bypass a fully reserved group",
+    "input": {"op": "reservation", "max_tokens": 10, "tokens_used": 2, "tokens_reserved": 8, "token_grant": null},
+    "expected": {"token_grant": null, "error": "max_total_tokens_exceeded"}
+  },
+  {
+    "name": "Before reservation the legacy admission can still run",
+    "input": {"op": "reservation", "max_tokens": 10, "tokens_used": 2, "tokens_reserved": 4, "token_grant": null},
+    "expected": {"token_grant": null, "error": null}
+  },
+  {
+    "name": "The sum of live grants fits in every SDK",
+    "input": {"op": "reservation", "max_tokens": null, "tokens_used": 2, "tokens_reserved": 9007199254740991, "token_grant": 1},
+    "expected": {"token_grant": null, "error": "max_total_tokens_exceeded"}
+  },
+  {
+    "name": "Approval resume retains its grant despite a sibling overrun",
+    "input": {"op": "budget", "budget": {"max_tokens": 9, "tokens_used": 6, "cost_used_usd": 0.0}, "tokens_reserved": 4, "token_grant": 4, "resume": {"max_tokens": 4, "tokens_used": 2}},
+    "expected": {"budget": {"max_tokens": 9, "tokens_used": 6, "cost_used_usd": 0.0}, "max_tokens": 4, "error": null}
+  },
+  {
+    "name": "An existing grant cannot bypass a tighter host ceiling on resume",
+    "input": {"op": "budget", "budget": {"max_tokens": 3, "tokens_used": 0, "cost_used_usd": 0.0}, "group": {"max_tokens": 9, "tokens_used": 0}, "tokens_reserved": 5, "token_grant": 5, "resume": {"max_tokens": 5, "tokens_used": 3}},
+    "expected": {"budget": {"max_tokens": 3, "tokens_used": 0, "cost_used_usd": 0.0}, "max_tokens": 3, "error": "max_total_tokens_exceeded"}
+  },
+  {
+    "name": "Other admissions cannot spend a parked child's grant",
+    "input": {"op": "budget", "budget": {"max_tokens": 9, "tokens_used": 6, "cost_used_usd": 0.0}, "tokens_reserved": 4},
+    "expected": {"budget": {"max_tokens": 9, "tokens_used": 6, "cost_used_usd": 0.0}, "max_tokens": 0, "error": "max_total_tokens_exceeded"}
+  },
+  {
+    "name": "The later settler keeps its own successful output",
+    "input": {"op": "settlement", "budget": {"max_tokens": 9, "tokens_used": 6, "cost_used_usd": 0.0}, "token_grant": 4, "tokens_used": 4, "estimate": 0, "status": "completed"},
+    "expected": {"budget": {"max_tokens": 9, "tokens_used": 10, "cost_used_usd": 0.0}, "cost_used_usd": 0.0, "status": "completed", "reason": null, "suppress_output": false}
+  },
+  {
+    "name": "The first settler cannot publish a personal overrun",
+    "input": {"op": "settlement", "budget": {"max_tokens": 9, "tokens_used": 0, "cost_used_usd": 0.0}, "token_grant": 4, "tokens_used": 5, "estimate": 0, "status": "completed"},
+    "expected": {"budget": {"max_tokens": 9, "tokens_used": 5, "cost_used_usd": 0.0}, "cost_used_usd": 0.0, "status": "failed", "reason": "max_total_tokens_exceeded", "suppress_output": true}
+  },
+  {
+    "name": "Recover from tied store timestamps in submission order and replay only unseen batches",
+    "input": {"op": "restore_order", "cursor": 1, "slots": [[2,1],[3,0],[1,0],[2,0],[null,null]]},
+    "expected": {"last_batch": 3, "entries": [{"row":4,"replay":false},{"row":2,"replay":false},{"row":3,"replay":true},{"row":0,"replay":true},{"row":1,"replay":true}]}
+  },
+  {
+    "name": "A legacy parent has no replay cursor",
+    "input": {"op": "restore_order", "slots": [[2,1],[1,0],[2,0]]},
+    "expected": {"last_batch": 2, "entries": [{"row":1,"replay":false},{"row":2,"replay":false},{"row":0,"replay":false}]}
+  },
+  {
+    "name": "An incomplete first batch holds back every later sibling",
+    "input": {"op": "ready_prefix", "pending": [{"batch": 1, "ready": true}, {"batch": 1, "ready": false}, {"batch": 2, "ready": true}], "through_batch": 2},
+    "expected": {"count": 0}
+  },
+  {
+    "name": "A complete prefix is deliverable without the next batch",
+    "input": {"op": "ready_prefix", "pending": [{"batch": 1, "ready": true}, {"batch": 1, "ready": true}, {"batch": 2, "ready": false}], "through_batch": 2},
+    "expected": {"count": 2}
+  },
+  {
+    "name": "A batch cannot race into the turn that issued it",
+    "input": {"op": "ready_prefix", "pending": [{"batch": 1, "ready": true}, {"batch": 2, "ready": true}, {"batch": 2, "ready": true}], "through_batch": 1},
+    "expected": {"count": 1}
+  },
+  {
+    "name": "A new parent request opens the next batch",
+    "input": {"op": "ready_prefix", "pending": [{"batch": 1, "ready": true}, {"batch": 2, "ready": true}, {"batch": 2, "ready": true}], "through_batch": 2},
+    "expected": {"count": 3}
+  },
+  {
+    "name": "Wait results preserve requested order even for numeric names",
+    "input": {"op": "ordered_results", "run_ids": ["9", "x", "2", "9"], "results": {"2": {"status": "running"}, "9": {"status": "completed"}, "x": {"error": "unknown", "status": "error"}}},
+    "expected": {"json": "{\"results\":{\"9\":{\"status\":\"completed\"},\"x\":{\"error\":\"unknown\",\"status\":\"error\"},\"2\":{\"status\":\"running\"}}}"}
+  },
+  {
+    "name": "Frozen turn and original batch stay outside the replay identity",
+    "input": {"op": "delegation", "tenant_id": "t", "parent_run_id": "p", "parent_call_id": "c", "agent_id": "w", "goal": "检查", "context_mode": "inherit_summary", "background": false, "summary": "original", "parent_turn": 7, "batch": 2, "index": 1, "batch_tokens": 9},
+    "expected": {"run_id": "sub:4bb4e75664759a42992ddf7d8b5be9755eb67ceef53402b84d7d3d32e4d0b3d0", "input_digest": "a9101d1957dfb4765ec2086a9faa6619ce63b09eeffdfc89493245f8c4c415b1", "request": {"agent_id": "w", "artifact_refs": [], "background": false, "context_mode": "inherit_summary", "contract_digest": "8bbe2dfe3ad3bd0b630e99e23d9df0ed1a26df962f600d6771f9007dd67269af", "goal": "检查", "history": [], "parent_call_id": "c", "previous_run_id": null, "summary": "original", "parent_turn": 7, "batch": 2, "index": 1, "batch_tokens": 9}}
+  },
+  {
+    "name": "A local admission cannot reserve tokens beyond its unfinished cap",
+    "input": {"op":"local_reservation","runs_active":2,"max_unfinished":2,"max_tokens":7,"tokens_used":1,"tokens_reserved":2,"token_grant":4},
+    "expected": {"token_grant":null,"error":"max_unfinished_exceeded"}
+  },
+  {
+    "name": "The final local admission can take the remaining allowance",
+    "input": {"op":"local_reservation","runs_active":1,"max_unfinished":2,"max_tokens":7,"tokens_used":1,"tokens_reserved":2,"token_grant":4},
+    "expected": {"token_grant":4,"error":null}
+  },
+  {
+    "name": "A parked approval leaves the execution permit free",
+    "input": {"op": "capacity", "runs_active": 1, "max_unfinished": 2, "runs_executing": 0, "max_concurrent": 1},
+    "expected": {"error": null}
+  },
+  {
+    "name": "Unfinished limit includes waiting parents and approvals",
+    "input": {"op": "capacity", "runs_active": 2, "max_unfinished": 2, "runs_executing": 0, "max_concurrent": 1},
+    "expected": {"error": "max_unfinished_exceeded"}
+  },
+  {
+    "name": "Zero unfinished capacity denies even the first run",
+    "input": {"op": "capacity", "runs_active": 0, "max_unfinished": 0, "runs_executing": 0, "max_concurrent": 1},
+    "expected": {"error": "max_unfinished_exceeded"}
+  },
+  {
+    "name": "Execution capacity excludes parked runs",
+    "input": {"op": "capacity", "runs_active": 2, "max_unfinished": null, "runs_executing": 1, "max_concurrent": 1},
+    "expected": {"error": "max_concurrent_exceeded"}
+  },
+  {
+    "name": "Omitting the unfinished limit preserves admission with parked work",
+    "input": {"op": "capacity", "runs_active": 8, "runs_executing": 0, "max_concurrent": 1},
+    "expected": {"error": null}
+  },
+  {
+    "name": "Only blocking coordination calls lend an execution permit",
+    "input": {"op": "execution_batch", "calls": [{"name": "spawn_agent"}, {"name": "read"}, {"name": "spawn_agent", "arguments": {"run_in_background": true}}, {"name": "send_to_agent", "arguments": {"run_in_background": true}}, {"name": "wait_agents"}, {"name": "wait_agents", "arguments": {"timeout_ms": 0}}, {"name": "wait_agents", "arguments": {"timeout_ms": 10}}, {"name": "cancel_agent"}]},
+    "expected": {"yield_for": [true, false, false, true, true, false, true, false]}
+  },
+  {
+    "name": "A waiting parent surrenders execution without settling",
+    "input": {"status": "running", "group_active": true, "tainted": true, "now_ms": 10, "capacity": {"runs_active": 2, "max_unfinished": 2, "runs_executing": 1, "max_concurrent": 1}, "execution": "yield", "op": "authority_transition"},
+    "expected": {"authority": {"status": "waiting", "tainted": true}, "yielded": true}
+  },
+  {
+    "name": "Yield is idempotent",
+    "input": {"status": "running", "group_active": true, "tainted": true, "now_ms": 10, "capacity": {"runs_active": 2, "max_unfinished": 2, "runs_executing": 1, "max_concurrent": 1}, "execution": "yield", "yielded": true, "op": "authority_transition"},
+    "expected": {"authority": {"status": "waiting", "tainted": true}, "yielded": true}
+  },
+  {
+    "name": "Waiting is never permission to dispatch an effect",
+    "input": {"status": "running", "group_active": true, "tainted": true, "now_ms": 10, "capacity": {"runs_active": 2, "max_unfinished": 2, "runs_executing": 1, "max_concurrent": 1}, "yielded": true, "op": "authority_transition"},
+    "expected": {"authority": {"status": "waiting", "tainted": true}, "yielded": null}
+  },
+  {
+    "name": "A full group defers reacquisition",
+    "input": {"status": "running", "group_active": true, "tainted": true, "now_ms": 10, "capacity": {"runs_active": 2, "max_unfinished": 2, "runs_executing": 1, "max_concurrent": 1}, "yielded": true, "execution": "acquire", "op": "authority_transition"},
+    "expected": {"authority": {"status": "busy", "tainted": true}, "yielded": null}
+  },
+  {
+    "name": "An existing permit can be observed twice",
+    "input": {"status": "running", "group_active": true, "tainted": true, "now_ms": 10, "capacity": {"runs_active": 2, "max_unfinished": 2, "runs_executing": 1, "max_concurrent": 1}, "execution": "acquire", "op": "authority_transition"},
+    "expected": {"authority": {"status": "running", "tainted": true}, "yielded": null}
+  },
+  {
+    "name": "A waiting parent retains its unfinished admission",
+    "input": {"status": "running", "group_active": true, "tainted": true, "now_ms": 10, "capacity": {"runs_active": 2, "max_unfinished": 2, "runs_executing": 0, "max_concurrent": 1}, "execution": "acquire", "yielded": true, "op": "authority_transition"},
+    "expected": {"authority": {"status": "running", "tainted": true}, "yielded": false}
+  },
+  {
+    "name": "A cancelled group cannot regain a permit",
+    "input": {"status": "running", "group_active": false, "tainted": true, "now_ms": 10, "capacity": {"runs_active": 2, "max_unfinished": 2, "runs_executing": 1, "max_concurrent": 1}, "execution": "acquire", "yielded": true, "op": "authority_transition"},
+    "expected": {"authority": {"status": "cancelled", "tainted": true}, "yielded": null}
+  },
+  {
+    "name": "Acquiring a permit cannot bypass an approval",
+    "input": {"status": "suspended", "group_active": true, "tainted": true, "now_ms": 10, "capacity": {"runs_active": 2, "max_unfinished": 2, "runs_executing": 1, "max_concurrent": 1}, "execution": "acquire", "op": "authority_transition"},
+    "expected": {"authority": {"status": "suspended", "tainted": true}, "yielded": null}
+  },
+  {
+    "name": "A full group cannot consume an approval",
+    "input": {"status": "suspended", "group_active": true, "tainted": true, "now_ms": 11, "capacity": {"runs_active": 2, "max_unfinished": 2, "runs_executing": 1, "max_concurrent": 1}, "op": "authority_transition", "suspension_id": "s", "kind": {"kind": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "claim": {"suspension_id": "s", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "expires_at_ms": 12, "durable": true, "resume": {"resolution": {"kind": "approval", "decisions": [{"call_id": "x", "approved": true, "responder": "alice"}], "abort_turn_on_deny": false}}},
+    "expected": {"authority": {"status": "busy", "tainted": true}, "yielded": null}
+  },
+  {
+    "name": "Approval reentry ignores a full unfinished limit",
+    "input": {"status": "suspended", "group_active": true, "tainted": true, "now_ms": 11, "capacity": {"runs_active": 2, "max_unfinished": 2, "runs_executing": 0, "max_concurrent": 1}, "op": "authority_transition", "suspension_id": "s", "kind": {"kind": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "claim": {"suspension_id": "s", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "expires_at_ms": 12, "durable": true, "resume": {"resolution": {"kind": "approval", "decisions": [{"call_id": "x", "approved": true, "responder": "alice"}], "abort_turn_on_deny": false}}},
+    "expected": {"authority": {"status": "running", "tainted": true}, "yielded": false}
+  },
+  {
+    "name": "Deadline wins before capacity is checked",
+    "input": {"status": "suspended", "group_active": true, "tainted": true, "now_ms": 12, "capacity": {"runs_active": 2, "max_unfinished": 2, "runs_executing": 1, "max_concurrent": 1}, "op": "authority_transition", "suspension_id": "s", "kind": {"kind": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "claim": {"suspension_id": "s", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "expires_at_ms": 12, "durable": true, "resume": {"resolution": {"kind": "approval", "decisions": [{"call_id": "x", "approved": true, "responder": "alice"}], "abort_turn_on_deny": false}}},
+    "expected": {"authority": {"status": "expired", "tainted": true}, "yielded": null}
+  },
+  {
+    "name": "Mismatched claims fail before capacity is checked",
+    "input": {"status": "suspended", "group_active": true, "tainted": true, "now_ms": 11, "capacity": {"runs_active": 2, "max_unfinished": 2, "runs_executing": 1, "max_concurrent": 1}, "op": "authority_transition", "suspension_id": "mismatch", "kind": {"kind": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "claim": {"suspension_id": "s", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "expires_at_ms": 12, "durable": true, "resume": {"resolution": {"kind": "approval", "decisions": [{"call_id": "x", "approved": true, "responder": "alice"}], "abort_turn_on_deny": false}}},
+    "expected": {"authority": {"status": "stale", "tainted": true}, "yielded": null}
+  },
+  {
+    "name": "An approval cannot be consumed together with a yield",
+    "input": {"status": "suspended", "group_active": true, "tainted": true, "now_ms": 11, "capacity": {"runs_active": 2, "max_unfinished": 2, "runs_executing": 1, "max_concurrent": 1}, "op": "authority_transition", "suspension_id": "s", "kind": {"kind": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "claim": {"suspension_id": "s", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "expires_at_ms": 12, "durable": true, "resume": {"resolution": {"kind": "approval", "decisions": [{"call_id": "x", "approved": true, "responder": "alice"}], "abort_turn_on_deny": false}}, "execution": "yield"},
+    "expected": {"authority": {"status": "stale", "tainted": true}, "yielded": null}
+  },
+  {
+    "name": "Cancelling a parked child does not take the last permit",
+    "input": {"status": "suspended", "group_active": true, "tainted": true, "now_ms": 11, "capacity": {"runs_active": 2, "max_unfinished": 2, "runs_executing": 1, "max_concurrent": 1}, "op": "authority_transition", "suspension_id": "s", "kind": {"kind": "approval", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "claim": {"suspension_id": "s", "requests": [{"call_id": "x", "tool_name": "publish", "arguments_json": {"target": "A"}, "policy_reason": "defer"}]}, "expires_at_ms": 12, "durable": true, "resume": {"cancel": "stop"}},
+    "expected": {"authority": {"status": "running", "tainted": true}, "yielded": true}
+  },
+  {
+    "name": "Dispatch and parent leases have distinct addresses",
+    "input": {"op":"wait_lane","tenant_id":"tenant","agent_id":"lead"},
+    "expected": "ds:child:ba25eddc16a5bceb97bec6c6cd466ac12880680370bc2c409107685cf9f3fe54"
+  },
+  {
+    "name": "Foreground spawn binds the exact request and target contract",
+    "input": {"op":"wait_pending","tenant_id":"tenant","run_id":"parent","call_id":"c","contracts":{"child":"known"},"name":"spawn_agent","args":{"agent_id":"child","prompt":"goal"}},
+    "expected": [["sub:53354d4cb55c6d715ff9b0238fa3042ac3b2454c0f7f580a5d65529436179e7e"],{"delegation_wait_v1":"7560af3b1f895ba5a3b244f00c476a2b16a10fd5cf290013b12120a3144ef211"}]
+  },
+  {
+    "name": "Continuation binds the previous conversation",
+    "input": {"op":"wait_pending","tenant_id":"tenant","run_id":"parent","call_id":"c","contracts":{"child":"known"},"name":"send_to_agent","args":{"child_run_id":"prior","message":"more"}},
+    "expected": [["sub:53354d4cb55c6d715ff9b0238fa3042ac3b2454c0f7f580a5d65529436179e7e"],{"delegation_wait_v1":"6df0e2fe8ff19a908aae662e19898bb9144f60ffed34ca539d6810240ab7b3a6"}]
+  },
+  {
+    "name": "Blocking waits preserve first occurrence order",
+    "input": {"op":"wait_pending","tenant_id":"tenant","run_id":"parent","call_id":"c","contracts":{"child":"known"},"name":"wait_agents","args":{"run_ids":["z","a","z"]}},
+    "expected": [["z","a"],{"delegation_wait_v1":"7b29547fc71abecf8b502b0c5e9744f8abf954b1e35e5006ddc9e9697b8877b3"}]
+  },
+  {
+    "name": "A zero timeout is a poll",
+    "input": {"op":"wait_pending","tenant_id":"tenant","run_id":"parent","call_id":"c","contracts":{"child":"known"},"name":"wait_agents","args":{"run_ids":["a"],"timeout_ms":0}},
+    "expected": null
+  },
+  {
+    "name": "Background launch returns immediately",
+    "input": {"op":"wait_pending","tenant_id":"tenant","run_id":"parent","call_id":"c","contracts":{"child":"known"},"name":"spawn_agent","args":{"agent_id":"child","prompt":"goal","run_in_background":true}},
+    "expected": null
+  },
+  {
+    "name": "Malformed calls cannot create a durable job",
+    "input": {"op":"wait_pending","tenant_id":"tenant","run_id":"parent","call_id":"c","contracts":{"child":"known"},"name":"spawn_agent","args":{"agent_id":"child"}},
+    "expected": null
+  },
+  {
+    "name": "Empty waits do not park",
+    "input": {"op":"wait_pending","tenant_id":"tenant","run_id":"parent","call_id":"c","contracts":{"child":"known"},"name":"wait_agents","args":{"run_ids":[]}},
+    "expected": null
+  },
+  {
+    "name": "Peer waits retain their own protocol",
+    "input": {"op":"wait_pending","tenant_id":"tenant","run_id":"parent","call_id":"c","contracts":{"child":"known"},"name":"ask_peer","args":{}},
+    "expected": null
+  },
+  {
+    "name": "A live parent lease blocks lane takeover",
+    "input": {"op":"reclaim","status":"running","group_active":true,"same_owner":false,"previous_lease":{"tenant_id":"tenant","agent_id":"lead","worker_id":"worker","generation":7,"expires_at_ms":1000},"parent_lease":{"tenant_id":"tenant","agent_id":"ds:child:ba25eddc16a5bceb97bec6c6cd466ac12880680370bc2c409107685cf9f3fe54","worker_id":"worker","generation":1,"expires_at_ms":1000}},
+    "expected": {"action":"busy"}
+  },
+  {
+    "name": "A closed parent lease allows its child lane to recover",
+    "input": {"op":"reclaim","status":"running","group_active":true,"same_owner":false,"previous_lease":{"tenant_id":"tenant","agent_id":"lead","worker_id":"worker","generation":7,"expires_at_ms":1000},"parent_lease":{"tenant_id":"tenant","agent_id":"ds:child:ba25eddc16a5bceb97bec6c6cd466ac12880680370bc2c409107685cf9f3fe54","worker_id":"worker","generation":1,"expires_at_ms":1000},"previous_released":true},
+    "expected": {"action":"takeover"}
+  },
+  {
+    "name": "A closed child lane returns authority to the parent",
+    "input": {"op":"reclaim","status":"running","group_active":true,"same_owner":false,"previous_lease":{"tenant_id":"tenant","agent_id":"ds:child:ba25eddc16a5bceb97bec6c6cd466ac12880680370bc2c409107685cf9f3fe54","worker_id":"worker","generation":1,"expires_at_ms":1000},"parent_lease":{"tenant_id":"tenant","agent_id":"lead","worker_id":"worker","generation":7,"expires_at_ms":1000},"previous_released":true},
+    "expected": {"action":"takeover"}
+  },
+  {
+    "name": "A different agent cannot use a closed generation",
+    "input": {"op":"reclaim","status":"running","group_active":true,"same_owner":false,"previous_lease":{"tenant_id":"tenant","agent_id":"lead","worker_id":"worker","generation":7,"expires_at_ms":1000},"parent_lease":{"tenant_id":"tenant","agent_id":"stranger","worker_id":"worker","generation":1,"expires_at_ms":1000},"previous_released":true},
+    "expected": {"action":"busy"}
+  },
+  {
+    "name": "RPC beginToolEffect cannot reuse a prior permission or observation",
+    "input": {"op":"rpc","method":"beginToolEffect","binding":{"tenant_id":"tenant","key":"request","body":{}}},
+    "expected": {"policy":"live"}
+  },
+  {
+    "name": "RPC acquireGroupSlot cannot reuse a prior permission or observation",
+    "input": {"op":"rpc","method":"acquireGroupSlot","binding":{"tenant_id":"tenant","key":"request","body":{}}},
+    "expected": {"policy":"live"}
+  },
+  {
+    "name": "RPC childRunAuthority cannot reuse a prior permission or observation",
+    "input": {"op":"rpc","method":"childRunAuthority","binding":{"tenant_id":"tenant","key":"request","body":{}}},
+    "expected": {"policy":"live"}
+  },
+  {
+    "name": "RPC renewLease cannot reuse a prior permission or observation",
+    "input": {"op":"rpc","method":"renewLease","binding":{"tenant_id":"tenant","key":"request","body":{}}},
+    "expected": {"policy":"live"}
+  },
+  {
+    "name": "RPC saveRunCheckpoint cannot reuse a prior permission or observation",
+    "input": {"op":"rpc","method":"saveRunCheckpoint","binding":{"tenant_id":"tenant","key":"request","body":{}}},
+    "expected": {"policy":"live"}
+  },
+  {
+    "name": "RPC getMemory cannot reuse a prior permission or observation",
+    "input": {"op":"rpc","method":"getMemory","binding":{"tenant_id":"tenant","key":"request","body":{}}},
+    "expected": {"policy":"live"}
+  },
+  {
+    "name": "RPC unknown cannot reuse a prior permission or observation",
+    "input": {"op":"rpc","method":"unknown","binding":{"tenant_id":"tenant","key":"request","body":{}}},
+    "expected": {"policy":"live"}
+  },
+  {
+    "name": "RPC wakeups require a current lease",
+    "input": {"op":"rpc","method":"claimNextWakeup"},
+    "expected": {"policy":"wakeup"}
+  },
+  {
+    "name": "RPC outbox claims never permit a second send",
+    "input": {"op":"rpc","method":"claimDueOutbox"},
+    "expected": {"policy":"outbox"}
+  },
+  {
+    "name": "RPC delivery acknowledgements retain their receipts",
+    "input": {"op":"rpc","method":"markOutboxDelivered"},
+    "expected": {"policy":"receipt"}
+  },
+  {
+    "name": "RPC automatic empty polls omit the receipt",
+    "input": {"op":"rpc","method":"pollDueTimers","binding":{"tenant_id":null,"key":"ds-retry-v1:k","body":{"nowMs":123}}},
+    "expected": {"policy":"receipt","key_hash":"a5636682bf59abe37eb6b3196b8eb4deedb40c2165d25a26d7ee415378efe4e5","request_hash":"e033ad135f5b9fe92b33a555abb73c68ae2acdc2913511ce60a2c4e9e680d208","omit_empty":true}
+  },
+  {
+    "name": "RPC explicit empty polls preserve the original result",
+    "input": {"op":"rpc","method":"pollDueTimers","binding":{"tenant_id":null,"key":"request","body":{"nowMs":123}}},
+    "expected": {"policy":"receipt","key_hash":"42b483fb4d9a59da513fd8832f952640413fd27064153e6e8ff8bb4aec50c739","request_hash":"e033ad135f5b9fe92b33a555abb73c68ae2acdc2913511ce60a2c4e9e680d208"}
+  },
+  {
+    "name": "RPC identity and request hashes include Unicode and nested arguments",
+    "input": {"op":"rpc","method":"appendAudit","binding":{"tenant_id":"tenant","key":"request","body":{"payload_json":{"tool":"发布","args":[1,0.5,false]},"ts_ms":100}}},
+    "expected": {"policy":"receipt","key_hash":"4d6f0e3d4e098b6b1f7bf71ceee889cb61008dd42c57747d6af64c854122eff3","request_hash":"b39c1ae795192987704039e772e79262c09e10042db2a7d527a16e799f029f25"}
+  },
+  {
+    "name": "RPC object field order does not change the request",
+    "input": {"op":"rpc","method":"appendAudit","binding":{"tenant_id":"tenant","key":"request","body":{"ts_ms":100,"payload_json":{"args":[1,0.5,false],"tool":"发布"}}}},
+    "expected": {"policy":"receipt","key_hash":"4d6f0e3d4e098b6b1f7bf71ceee889cb61008dd42c57747d6af64c854122eff3","request_hash":"b39c1ae795192987704039e772e79262c09e10042db2a7d527a16e799f029f25"}
+  },
+  {
+    "name": "RPC reordered arrays conflict with the same operation",
+    "input": {"op":"rpc","method":"appendAudit","binding":{"tenant_id":"tenant","key":"request","body":{"ts_ms":100,"payload_json":{"args":[0.5,1,false],"tool":"发布"}}}},
+    "expected": {"policy":"receipt","key_hash":"4d6f0e3d4e098b6b1f7bf71ceee889cb61008dd42c57747d6af64c854122eff3","request_hash":"8b89a14a043a051f54d1fea567ffc1c0b6978db8a83d4de0b616c6fcce0a2c32"}
+  },
+  {
+    "name": "RPC tenant scopes separate otherwise identical keys",
+    "input": {"op":"rpc","method":"appendAudit","binding":{"tenant_id":"other","key":"request","body":{"payload_json":{"tool":"发布","args":[1,0.5,false]},"ts_ms":100}}},
+    "expected": {"policy":"receipt","key_hash":"19bce0d68408661ceb67e6efbdacf2b81fd19389aa8e507d87d005c77793703a","request_hash":"b39c1ae795192987704039e772e79262c09e10042db2a7d527a16e799f029f25"}
+  },
+  {
+    "name": "RPC refuses an ambiguous tenant before binding",
+    "input": {"op":"rpc","method":"ackWakeup","binding":{"tenant_id":"a","key":"retry","body":{"lease":{"tenant_id":"b"}}}},
+    "expected": {"policy":"receipt"}
+  },
+  {
+    "name": "RPC idle wakeup claims skip automatic receipts",
+    "input": {"op":"rpc_receipt","plan":{"policy":"wakeup","omit_empty":true},"result":null},
+    "expected": {"action":"omit"}
+  },
+  {
+    "name": "RPC explicit empty results keep the original receipt",
+    "input": {"op":"rpc_receipt","plan":{"policy":"wakeup"},"result":null},
+    "expected": {"action":"store"}
+  },
+  {
+    "name": "RPC records only a marker for nonempty delivery claims",
+    "input": {"op":"rpc_receipt","plan":{"policy":"outbox","omit_empty":true},"result":[{"id":"msg"}]},
+    "expected": {"action":"marker"}
+  },
+  {
+    "name": "RPC repeated delivery claims refuse a second send",
+    "input": {"op":"rpc_receipt","plan":{"policy":"outbox"},"result":true,"replay":{"wall_ms":1,"created_at_ms":1}},
+    "expected": {"action":"claim_replayed"}
+  },
+  {
+    "name": "RPC lease checks use elapsed time across host clocks",
+    "input": {"op":"rpc_receipt","plan":{"policy":"wakeup"},"result":{"lease":{"expires_at_ms":120}},"replay":{"issued_ms":100,"wall_ms":90019,"created_at_ms":90000}},
+    "expected": {"action":"verify","now_ms":119}
+  },
+  {
+    "name": "RPC rejects expiry exactly at the original deadline",
+    "input": {"op":"rpc_receipt","plan":{"policy":"wakeup"},"result":{"lease":{"expires_at_ms":120}},"replay":{"issued_ms":100,"wall_ms":90020,"created_at_ms":90000}},
+    "expected": {"action":"stale_lease"}
+  },
+  {
+    "name": "RPC rejects regressed database clocks",
+    "input": {"op":"rpc_receipt","plan":{"policy":"wakeup"},"result":{"lease":{"expires_at_ms":120}},"replay":{"issued_ms":100,"wall_ms":89999,"created_at_ms":90000}},
+    "expected": {"action":"stale_lease"}
+  }
+]

@@ -48,7 +48,7 @@
       "goal": "Charge customer idempotently",
       "tool": { "name": "charge_card", "side_effect": "write_irreversible", "result": "should-not-run" },
       "call_id": "call_replay_1",
-      "arguments": { "amount_cents": 500 },
+      "arguments": { "amount_cents": 500, "metadata": { "__proto__": "included", "reference": "42" } },
       "expected_tool_is_error": false,
       "expected_tool_contains": "receipt:rx_99",
       "final_output": "Replayed receipt:rx_99.",
