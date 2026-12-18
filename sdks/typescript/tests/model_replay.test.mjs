@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   approvalResolution,
   defineAgent,
+  listArchives,
   readArchive,
   ReplayProvider,
   resumeAgent,
@@ -16,6 +17,25 @@ import { AlwaysOnWorker, hostPlanSubagent } from "../dist/advanced.js";
 const frames = JSON.parse(readFileSync(new URL("../../../fixtures/model_decisions.json", import.meta.url)));
 const scope = { tenant_id: "default", agent_id: "review" };
 const kinds = archive => archive.events.map(e => e.kind);
+
+test("archive pages are scoped by tenant and agent and ordered by run ID", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  for (const [tenantId, id, runId] of [
+    ["ops", "a", "a"], ["ops", "a", "行"], ["ops", "a", "Z"],
+    ["ops", "b", "unrelated"], ["other", "a", "unrelated"],
+  ]) {
+    const agent = defineAgent({ id, archive: true, model: new ReplayProvider([{ content: "done" }]) });
+    await runAgent(agent, "Read", { store, tenantId, runId });
+  }
+  const scope = { tenantId: "ops", agentId: "a", limit: 2 };
+  const page = await listArchives(store, scope);
+  assert.deepEqual(page, ["Z", "a"]);
+  assert.deepEqual(await listArchives(store, { ...scope, afterRunId: page.at(-1) }), ["行"]);
+  for (const limit of [0, 1.5, 1001]) {
+    await assert.rejects(listArchives(store, { ...scope, limit }), { code: "invalid_archive_limit" });
+  }
+  await assert.rejects(listArchives({}, scope), { code: "unsupported_store" });
+});
 
 /** Crash right after the checkpoint that holds a model receipt, before any tool runs. */
 function stopAfterReceipt(store) {

@@ -63,6 +63,11 @@ export async function invokeStore(
       if (body.tenant_id !== reqTenant) throw Object.assign(new Error("decision tenant mismatch"), { status: 400 });
       await s.appendDecision(body as unknown as DecisionEvent);
       return null;
+    case "listArchives":
+      if (!s.listArchives) throw new Error("store does not support listing archives");
+      return await s.listArchives(reqTenant, String(body.agentId), {
+        limit: body.limit as number | undefined, afterRunId: body.afterRunId as string | undefined,
+      });
     case "loadDecisionTrace":
       if (!s.loadDecisionTrace) throw new Error("store does not support decision archives");
       return await s.loadDecisionTrace(reqTenant, String(body.agentId), String(body.runId));

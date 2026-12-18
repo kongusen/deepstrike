@@ -804,6 +804,20 @@ impl MountedAgent {
         &self.tenant_id
     }
 
+    pub fn list_archives(
+        &self,
+        after_run_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<String>, SdkError> {
+        crate::list_archives(
+            self.store.as_ref(),
+            &self.tenant_id,
+            &self.agent_id,
+            after_run_id,
+            limit,
+        )
+    }
+
     pub fn read_archive(&self, run_id: &str) -> Result<Option<crate::RunArchive>, SdkError> {
         crate::read_archive(self.store.as_ref(), &self.tenant_id, &self.agent_id, run_id)
     }
@@ -1608,6 +1622,21 @@ impl AgentRuntime {
             self.bind(opts),
         )
         .await
+    }
+
+    pub fn list_archives(
+        &self,
+        agent_id: &str,
+        after_run_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<String>, SdkError> {
+        crate::list_archives(
+            self.store.as_ref(),
+            &self.tenant_id,
+            agent_id,
+            after_run_id,
+            limit,
+        )
     }
 
     pub fn read_archive(

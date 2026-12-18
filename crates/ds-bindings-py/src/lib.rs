@@ -431,6 +431,22 @@ impl NativeRuntimeStore {
             .map_err(to_py_err)
     }
 
+    #[pyo3(signature = (tenant_id, agent_id, limit, after_run_id=None))]
+    fn list_archives(
+        &self,
+        py: Python<'_>,
+        tenant_id: &str,
+        agent_id: &str,
+        limit: u32,
+        after_run_id: Option<&str>,
+    ) -> PyResult<Vec<String>> {
+        py.allow_threads(|| {
+            self.inner
+                .list_archives(tenant_id, agent_id, after_run_id, limit)
+        })
+        .map_err(to_py_err)
+    }
+
     fn load_decision_trace(
         &self,
         py: Python<'_>,

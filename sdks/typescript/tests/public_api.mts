@@ -10,6 +10,10 @@ import { hostPlanSubagent } from "@deepstrike/sdk";
 declare const store: AgentStore;
 const runtime = createRuntime({ store });
 const agent = defineAgent({ archive: true, model: new ReplayProvider([]) });
+const ids: string[] = await runtime.listArchives(agent.id, { limit: 3 });
+const remaining = await runtime.mount(agent).listArchives({ afterRunId: ids.at(-1) });
+// @ts-expect-error The runtime owns the tenant.
+runtime.listArchives(agent.id, { tenantId: "other" });
 const stream: RunStream = runtime.stream(agent, "test", { budget: { max_turns: 2 }, history: [] });
 const outcome: RunOutcome = await stream.outcome();
 if (outcome.status === "suspended") {

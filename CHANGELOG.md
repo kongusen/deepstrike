@@ -8,6 +8,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Find archived runs.** `listArchives` / `list_archives` returns a page of run IDs for one
+  tenant and agent, including incomplete runs. SQLite, PostgreSQL and the store RPC use
+  the same exclusive cursor and binary run ID order.
 - **Typed tools and local storage lifecycle.** TypeScript accepts Standard Schema v1 validators,
   Python infers inputs for bare `@tool`, and Rust adds `ToolBuilder`. Local storage supports
   `close()` in TypeScript and Python, plus Python context managers. Use `await SqliteGoalStore.open(path)`

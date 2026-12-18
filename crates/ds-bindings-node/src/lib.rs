@@ -645,6 +645,21 @@ impl NativeRuntimeStore {
     }
 
     #[napi]
+    pub fn list_archives(
+        &self,
+        tenant_id: String,
+        agent_id: String,
+        limit: u32,
+        after_run_id: Option<String>,
+    ) -> AsyncTask<BlockingTask<Vec<String>>> {
+        self.task(move |store| {
+            store
+                .list_archives(&tenant_id, &agent_id, after_run_id.as_deref(), limit)
+                .map_err(to_napi_err)
+        })
+    }
+
+    #[napi]
     pub fn load_decision_trace(
         &self,
         tenant_id: String,

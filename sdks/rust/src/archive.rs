@@ -13,6 +13,20 @@ pub(crate) fn check_archive(metadata: Option<&Value>, enabled: bool) -> Result<(
         .map_err(|err| SdkError::DecisionArchive(Arc::new(err)))
 }
 
+/// List archived run IDs, including unfinished runs. Use the last ID as the next cursor.
+pub fn list_archives(
+    store: &dyn AgentStore,
+    tenant_id: &str,
+    agent_id: &str,
+    after_run_id: Option<&str>,
+    limit: u32,
+) -> Result<Vec<String>, SdkError> {
+    if !(1..=1000).contains(&limit) {
+        return Err(SdkError::InvalidArchiveLimit);
+    }
+    Ok(store.list_archives(tenant_id, agent_id, after_run_id, limit)?)
+}
+
 /// Read a run's verified decision history, or `None` if nothing was archived.
 /// Model events carry their full request even though stores keep only what
 /// changed. `complete` is false until the run's terminal event is stored.

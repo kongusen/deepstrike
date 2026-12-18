@@ -1,4 +1,4 @@
-from .archive import read_archive
+from .archive import list_archives, read_archive
 from .attachments import attachment, tool_result
 from .errors import DeepStrikeError
 from .events import create_otel_event_sink
@@ -86,6 +86,7 @@ __all__ = [
     "create_rule_risk_classifier",
     "create_runtime",
     "define_agent",
+    "list_archives",
     "open_local_storage",
     "read_archive",
     "resume_agent",

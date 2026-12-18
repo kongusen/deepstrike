@@ -15,7 +15,7 @@ pub mod subagents;
 pub mod tool;
 pub mod worker;
 
-pub use archive::read_archive;
+pub use archive::{list_archives, read_archive};
 pub use attachments::{attachment, tool_result};
 pub use driver::{
     CancelToken, ControlPoller, MemoryProposal, MemoryProposalDecision, MemoryProposalFn,

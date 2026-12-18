@@ -117,6 +117,10 @@ test("decision RPC verifies tenant scope, replays a lost acknowledgement and rej
   assert.equal(await one.loadDecisionTrace("default", "review", "trace"), null);
   await assert.rejects(client(true).appendDecision(first), /lost acknowledgement/);
   await Promise.all([one.appendDecision(first), two.appendDecision(first)]);
+  assert.deepEqual(await two.listArchives("default", "review"), ["trace"]);
+  assert.deepEqual(await two.listArchives("default", "review", { afterRunId: "trace" }), []);
+  assert.deepEqual(await two.listArchives("default", "other"), []);
+  await assert.rejects(one.listArchives("other", "review"), e => e.code === "forbidden_tenant");
   const prefix = await two.loadDecisionTrace("default", "review", "trace");
   assert.equal(prefix.count, 1);
   assert.equal(prefix.terminal, false);

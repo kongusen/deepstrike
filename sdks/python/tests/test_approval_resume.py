@@ -3,6 +3,7 @@ import json
 import pytest
 
 from deepstrike import (
+    DeepStrikeError,
     ReplayProvider,
     SqliteAgentStore,
     approval_resolution,
@@ -194,6 +195,14 @@ async def test_runtime_stream_keeps_suspension_and_archive_scope():
     assert parked["snapshot"]["config"]["budget"]["max_turns"] == 3
     assert parked["snapshot"]["config"]["host_metadata"]["trigger_trust"] == "untrusted_external"
     assert model.recorded_requests[0]["turns"][0]["content"] == "Release 42"
+    assert await mounted.list_archives(limit=1) == ["deployment"]
+    assert await runtime.list_archives(agent.id, after_run_id="deployment") == []
+    assert await create_runtime(store=store).list_archives(agent.id) == []
+    assert await runtime.list_archives("other") == []
+    for limit in [True, 0, 1001]:
+        with pytest.raises(DeepStrikeError) as error:
+            await mounted.list_archives(limit=limit)
+        assert error.value.code == "invalid_archive_limit"
     assert not (await mounted.read_archive("deployment"))["complete"]
     assert await create_runtime(store=store).read_archive(agent.id, "deployment") is None
     resolution = approval_resolution(parked["suspension_kind"], approved=True, responder="ops")

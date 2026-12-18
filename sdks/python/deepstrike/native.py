@@ -331,6 +331,16 @@ class SqliteAgentStore:
         """Append one observed event to a persistent run archive."""
         await asyncio.to_thread(self._raw.append_decision, json.dumps(event, allow_nan=False))
 
+    async def list_archives(
+        self, tenant_id: str, agent_id: str, *, limit: int = 50, after_run_id: str | None = None,
+    ) -> list[str]:
+        """List archived run IDs after the exclusive cursor without loading traces."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise DeepStrikeError("Use an integer archive page size from 1 to 1000.", code="invalid_archive_limit")
+        if after_run_id is not None and not isinstance(after_run_id, str):
+            raise DeepStrikeError("Use the last run ID as the archive cursor.", code="invalid_archive_cursor")
+        return await asyncio.to_thread(self._raw.list_archives, tenant_id, agent_id, limit, after_run_id)
+
     async def load_decision_trace(self, tenant_id: str, agent_id: str, run_id: str) -> dict[str, Any] | None:
         """Read a verified chain. A nonterminal trace is the recorded prefix."""
         r = await asyncio.to_thread(self._raw.load_decision_trace, tenant_id, agent_id, run_id)
