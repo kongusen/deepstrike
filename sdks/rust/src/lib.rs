@@ -1,4 +1,4 @@
-//! DeepStrike v0.3.6 thin Rust SDK over `ds-kernel` + `ds-runtime`.
+//! DeepStrike v0.3.7 thin Rust SDK over `ds-kernel` + `ds-runtime`.
 
 pub mod advanced;
 mod archive;
