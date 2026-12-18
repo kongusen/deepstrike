@@ -8,6 +8,9 @@ export class WorkGraphValidationError extends Error {
 }
 
 export function validateWorkGraph(spec: WorkGraphSpec): void {
+  if (spec.maxConcurrent !== undefined && (!Number.isSafeInteger(spec.maxConcurrent) || spec.maxConcurrent < 1)) {
+    throw new WorkGraphValidationError("maxConcurrent must be a positive integer");
+  }
   const byId = new Map<string, WorkNodeSpec>();
   for (const node of spec.nodes) {
     if (!node.id) throw new WorkGraphValidationError("Node id cannot be empty");
