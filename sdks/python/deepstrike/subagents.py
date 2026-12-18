@@ -1115,7 +1115,8 @@ class SubagentCoordinator:
                 nested_specs = spec.subagents if context["can_spawn"] else []
                 saved = (checkpoint or resume or parked or {}).get("snapshot")
                 check_archive(spec.model, saved)
-                if nested_specs or (self.durable and has_saved_delegation(saved)):
+                # A changed registry must not hide the original parent's live delegations.
+                if nested_specs or has_saved_delegation(saved):
                     nested = SubagentCoordinator(
                         agents=nested_specs,
                         parent_run_id=child_run_id,
