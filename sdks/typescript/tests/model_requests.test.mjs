@@ -99,16 +99,31 @@ for (const recoveryMode of ["resend","idempotent","lookup","reconcile"]) {
   });
 }
 
+test("a durable model turn saves the send and the response, not the preparation", async () => {
+  const {tick,store} = await scenario();
+  const save = store.saveRunCheckpoint.bind(store);
+  const states = [];
+  store.saveRunCheckpoint = async cmd => {
+    const meta = cmd.snapshot.config.host_metadata ?? {};
+    states.push(meta.model_attempt?.state ?? (meta.model_decision ? "response" : "other"));
+    await save(cmd);
+  };
+  const provider = {modelId:f.model_id, complete:async()=>response};
+  assert.equal((await tick(provider)).outcome.output, "done");
+  assert.deepEqual(states, ["sent", "response"]);
+});
+
 test("an interrupted prepared request is safe to send once without a lookup", async () => {
   const {tick,store} = await scenario();
   let calls = 0, fail = true;
   const save = store.saveRunCheckpoint.bind(store);
+  // A prepared request is not saved on its own. Crash before the send is committed.
   store.saveRunCheckpoint = async cmd => {
-    await save(cmd);
-    if (fail && cmd.snapshot.config.host_metadata?.model_attempt?.state === "prepared") {
+    if (fail && cmd.snapshot.config.host_metadata?.model_attempt?.state === "sent") {
       fail = false;
       throw new Error("crash before dispatch");
     }
+    await save(cmd);
   };
   const provider = {
     modelId:f.model_id,recoveryMode:"lookup", lookup:async()=>assert.fail("never sent"),

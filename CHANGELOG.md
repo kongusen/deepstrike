@@ -23,7 +23,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   calls.** The default `resend` policy now charges estimated input tokens
   for unresolved prior sends. A retry can exhaust a previously sufficient
   budget. Choose `reconcile` to block resends or integrate a provider's
-  keyed API with `lookup` or `idempotent`. Upgrade workers and bindings
+  keyed API with `lookup` or `idempotent`. A durable model turn saves two
+  checkpoints, before the send and after the response. Upgrade workers and bindings
   together before accepting v2 receipts. Existing v1 traces remain readable.
   No SQL migration or new store method is needed. Custom stores must preserve
   all checkpoint metadata. Rust `ModelReceipt` literals need `attempt` and
