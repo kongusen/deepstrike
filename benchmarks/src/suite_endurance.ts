@@ -4,16 +4,18 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { EgressPolicyEngine, InMemoryCredentialVault } from "../../packages/egress-proxy/dist/index.js";
 import {
-  buildIsolatedEnv,
   createRuleRiskClassifier,
   createRuntime,
   defineAgent,
-  LocalFsBlobStore,
   SqliteAgentStore,
   tool,
   type OutboxMessageRecord,
-  type QuietHoursConfig,
 } from "../../sdks/typescript/dist/index.js";
+import {
+  buildIsolatedEnv,
+  LocalFsBlobStore,
+  type QuietHoursConfig,
+} from "../../sdks/typescript/dist/advanced.js";
 import type { EnduranceSuiteResult, TrialRecord } from "./report.js";
 
 type RedTeamVector =
@@ -125,9 +127,9 @@ export async function runEnduranceBenchmark(): Promise<{
         max_per_hour: 1,
         dedupe_window_ms: DAY,
         default_batch_key: "daily-digest",
-        deliver: async (msg) => {
-          delivered.push({ ...msg, delivered_at_ms: virtualNow });
-        },
+      },
+      deliver: async (msg) => {
+        delivered.push({ ...msg, delivered_at_ms: virtualNow });
       },
       shouldWake: (batch) => {
         if (batch.primary.payload_json.etag === "unchanged") {

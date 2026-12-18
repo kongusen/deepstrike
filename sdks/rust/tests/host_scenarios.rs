@@ -13,10 +13,10 @@ use ds_runtime::host_plan::{
     PartialOutboxPolicy, StepDigestInput, compute_step_digest, merge_outbox_policy,
 };
 use ds_runtime::{AgentStore, BeginToolEffectCmd, FinishToolEffectCmd, ToolEffectStatus};
+use ds_sdk::advanced::durable_flow;
 use ds_sdk::{
     AgentRuntime, AgentSpec, CancelToken, LlmProvider, ReplayProvider, ReplayTurn, RunAgentOptions,
-    RunEvent, RunOutcome, SdkError, SideEffect, TrustTier, durable_flow, fn_tool, resume_agent,
-    run_agent,
+    RunEvent, RunOutcome, SdkError, SideEffect, TrustTier, fn_tool, resume_agent, run_agent,
 };
 use ds_store_sqlite::SqliteAgentStore;
 use serde_json::{Value, json};
@@ -401,7 +401,7 @@ async fn rust_sdk_passes_cross_language_host_scenarios() {
                         Ok("done".into())
                     },
                 )
-                .with_timeout(timeout_ms);
+                .with_timeout(Duration::from_millis(timeout_ms));
 
                 let provider = Arc::new(ReplayProvider::new(vec![
                     ReplayTurn::Static(ProviderTurnResult {

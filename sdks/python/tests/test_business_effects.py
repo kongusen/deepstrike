@@ -4,8 +4,15 @@ from pathlib import Path
 
 import pytest
 
-from deepstrike import (ReplayProvider, SqliteAgentStore, ToolError, define_agent,
-                        list_unresolved_tool_effects, reconcile_tool_effect, run_agent, tool)
+from deepstrike import (
+    ReplayProvider,
+    SqliteAgentStore,
+    ToolError,
+    define_agent,
+    run_agent,
+    tool,
+)
+from deepstrike.advanced import list_unresolved_tool_effects, reconcile_tool_effect
 
 F = json.loads((Path(__file__).resolve().parents[3] / "fixtures/business_effects.json").read_text())
 

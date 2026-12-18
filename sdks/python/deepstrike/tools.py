@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
+import types
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Literal, Union, get_args, get_origin, get_type_hints, overload
 
+from .errors import InvalidInput
 from .native import AgentStore, BlobStore, host_plan_delivery, host_plan_subagent, now_ms
+from .types import ToolContext
 
 
 class ToolError(Exception):
@@ -70,7 +74,7 @@ class ToolDef:
     schema: dict[str, Any]
     trust_tier: str
     side_effect: str
-    fn: Callable[[dict[str, Any], dict[str, str]], Any]
+    fn: Callable[[dict[str, Any], ToolContext], Any]
     timeout_s: float | None = None
     # Reads secrets or other sensitive data; the taint guard gates it in tainted runs.
     sensitive: bool = False
@@ -79,9 +83,73 @@ class ToolDef:
     business_key: Callable[[dict[str, Any]], str] | None = None
 
 
+def _argument_type(annotation: Any) -> tuple[dict[str, Any], Callable[[Any], bool]]:
+    primitives = {str: "string", int: "integer", bool: "boolean", float: "number", type(None): "null"}
+    if annotation is float:
+        return {"type": "number"}, lambda v: type(v) is int or (type(v) is float and math.isfinite(v))
+    if annotation in primitives:
+        return {"type": primitives[annotation]}, lambda v: type(v) is annotation
+    origin, args = get_origin(annotation), get_args(annotation)
+    if origin is list and args:
+        item, valid = _argument_type(args[0])
+        return {"type": "array", "items": item}, lambda v: isinstance(v, list) and all(map(valid, v))
+    if origin is Literal and all(type(a) in primitives for a in args):
+        return {"enum": list(args)}, lambda v: any(type(v) is type(a) and v == a for a in args)
+    if origin in (types.UnionType, Union):
+        choices = [_argument_type(a) for a in args]
+        return {"anyOf": [s for s, _ in choices]}, lambda v: any(check(v) for _, check in choices)
+    raise TypeError(f"Unsupported tool argument {annotation!r}. Use explicit parameters and an args dictionary.")
+
+
+def _inferred_parameters(fn: Callable[..., Any], sig: inspect.Signature):
+    hints = get_type_hints(fn)
+    properties = {}
+    checks = {}
+    required = []
+    for key, param in sig.parameters.items():
+        if param.kind not in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY):
+            raise TypeError(f"Tool argument {key} must accept a keyword value")
+        if key == "ctx":
+            continue
+        if key not in hints:
+            raise TypeError(f"Missing type annotation for tool argument {key}")
+        properties[key], checks[key] = _argument_type(hints[key])
+        if param.default is inspect.Parameter.empty:
+            required.append(key)
+
+    def validate(values: dict[str, Any]) -> None:
+        for key in required:
+            if key not in values:
+                raise ToolError(f"Missing argument {key}", code="invalid_tool_arguments")
+        for key, value in values.items():
+            if key not in checks or not checks[key](value):
+                raise ToolError(f"Invalid argument {key}", code="invalid_tool_arguments")
+
+    return {"type": "object", "properties": properties, "required": required, "additionalProperties": False}, validate
+
+
+def _takes_args_dict(fn: Callable[..., Any], sig: inspect.Signature) -> bool:
+    """The explicit API passes one ``args`` dictionary, plus an optional ``ctx``."""
+    params = [p for k, p in sig.parameters.items() if k != "ctx"]
+    if len(params) != 1:
+        return False
+    annotation = get_type_hints(fn).get(params[0].name, inspect.Parameter.empty)
+    return (
+        params[0].name == "args"
+        or annotation is inspect.Parameter.empty
+        or annotation is dict
+        or get_origin(annotation) is dict
+    )
+
+
+@overload
+def tool(name: Callable[..., Any]) -> ToolDef: ...
+
+
+@overload
 def tool(
-    name: str,
-    description: str,
+    name: str | None = None,
+    description: str | None = None,
     parameters: dict[str, Any] | None = None,
     trust_tier: str = "host_trusted",
     side_effect: str = "read_only",
@@ -89,27 +157,50 @@ def tool(
     sensitive: bool = False,
     taint_guard_exempt: bool = False,
     business_key: Callable[[dict[str, Any]], str] | None = None,
-) -> Callable[[Callable[..., Any]], ToolDef]:
-    # A business key binds one irreversible operation. Other tools have no journal to bind.
+) -> Callable[[Callable[..., Any]], ToolDef]: ...
+
+
+def tool(
+    name: str | Callable[..., Any] | None = None,
+    description: str | None = None,
+    parameters: dict[str, Any] | None = None,
+    trust_tier: str = "host_trusted",
+    side_effect: str = "read_only",
+    timeout_s: float | None = None,
+    sensitive: bool = False,
+    taint_guard_exempt: bool = False,
+    business_key: Callable[[dict[str, Any]], str] | None = None,
+) -> ToolDef | Callable[[Callable[..., Any]], ToolDef]:
+    """Typed parameters define the schema, with or without a name. Pass ``parameters`` or take a
+    single ``args`` dictionary for the explicit API."""
     if business_key is not None and side_effect != "write_irreversible":
         raise ValueError(f"business_key_requires_write_irreversible: {name}")
 
     def decorator(fn: Callable[..., Any]) -> ToolDef:
-        async def _invoke(args: dict[str, Any], ctx: dict[str, str]) -> Any:
-            sig = inspect.signature(fn)
-            if "ctx" in sig.parameters:
-                res = fn(args, ctx=ctx)
+        sig = inspect.signature(fn)
+        inferred = parameters is None and not _takes_args_dict(fn, sig)
+        if inferred:
+            schema, validate = _inferred_parameters(fn, sig)
+        else:
+            schema = parameters or {"type": "object", "properties": {}}
+        tool_name = name if isinstance(name, str) else fn.__name__
+
+        async def _invoke(args: dict[str, Any], ctx: ToolContext) -> Any:
+            context = {"ctx": ctx} if "ctx" in sig.parameters else {}
+            if inferred:
+                validate(args)
+                res = fn(**args, **context)
             else:
-                res = fn(args)
+                res = fn(args, **context)
             if inspect.isawaitable(res):
                 return await res
             return res
 
         return ToolDef(
             schema={
-                "name": name,
-                "description": description,
-                "parameters": parameters or {"type": "object", "properties": {}},
+                "name": tool_name,
+                "description": description if description is not None else inspect.getdoc(fn) or tool_name,
+                "parameters": schema,
             },
             trust_tier=trust_tier,
             side_effect=side_effect,
@@ -120,7 +211,7 @@ def tool(
             business_key=business_key,
         )
 
-    return decorator
+    return decorator(name) if callable(name) else decorator
 
 
 class ToolRegistry:
@@ -303,7 +394,9 @@ def approval_resolution(
     """Build the resolution for an approval suspension, for :func:`resume_agent`."""
     kind = (suspension_kind or {}).get("kind")
     if kind != "approval":
-        raise ValueError(f"Expected an approval suspension, got '{kind or 'none'}'")
+        raise InvalidInput(
+            f"not_an_approval: expected an approval suspension, got '{kind or 'none'}'", code="not_an_approval"
+        )
     return {
         "kind": "approval",
         "decisions": build_approval_decisions(

@@ -10,12 +10,14 @@ use ds_kernel::{
     ToolCall, TurnMessage,
 };
 use ds_runtime::{AgentStore, InMemoryBlobStore, MemorySlot, OutboxPolicy};
+use ds_sdk::advanced::{
+    build_isolated_env, count_tokens, durable_flow, normalize_provider_turn_json,
+};
 use ds_sdk::{
     AgentRuntime, AgentSpec, HostControlCommand, MemoryProposalDecision, ReplayProvider,
     ReplayTurn, RiskClassification, RiskClassifier, RiskClassifierInput, RuleRiskClassifier,
-    RunAgentOptions, RunEvent, RunOutcome, SideEffect, TrustTier, build_isolated_env, count_tokens,
-    durable_flow, fn_tool, normalize_provider_turn_json, open_local_storage, resume_agent,
-    run_agent,
+    RunAgentOptions, RunEvent, RunOutcome, SideEffect, TrustTier, fn_tool, open_local_storage,
+    resume_agent, run_agent,
 };
 use ds_store_sqlite::SqliteAgentStore;
 use serde_json::{Value, json};
@@ -502,7 +504,8 @@ async fn pre_wake_zero_token_and_durable_flow_step_memo() {
         })
     })]));
 
-    let mut opts = ds_sdk::AlwaysOnWorkerOptions::new("quiet-rs", store.clone(), provider);
+    let mut opts =
+        ds_sdk::advanced::AlwaysOnWorkerOptions::new("quiet-rs", store.clone(), provider);
     opts.should_wake = Some(Arc::new(|batch| {
         batch
             .primary
@@ -511,7 +514,7 @@ async fn pre_wake_zero_token_and_durable_flow_step_memo() {
             .and_then(|v| v.as_str())
             != Some("unchanged")
     }));
-    let worker = ds_sdk::AlwaysOnWorker::new(opts);
+    let worker = ds_sdk::advanced::AlwaysOnWorker::new(opts);
     store
         .push_inbox(ds_runtime::PushInboxCmd {
             tenant_id: "default".into(),
@@ -1141,7 +1144,7 @@ fn enqueue_outbox(store: &Arc<dyn AgentStore>, agent_id: &str, subject: &str, no
 
 #[tokio::test]
 async fn stale_outbox_worker_cannot_settle_after_takeover() {
-    use ds_sdk::{AlwaysOnWorker, AlwaysOnWorkerOptions};
+    use ds_sdk::advanced::{AlwaysOnWorker, AlwaysOnWorkerOptions};
 
     for fail in [false, true] {
         let store: Arc<dyn AgentStore> = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
@@ -1191,7 +1194,8 @@ async fn stale_outbox_worker_cannot_settle_after_takeover() {
 #[tokio::test]
 async fn model_followup_tools_preserve_host_timers() {
     use ds_runtime::{MissedPolicy, TimerKind, UpsertTimerCmd};
-    use ds_sdk::{ToolContext, create_always_on_tools};
+    use ds_sdk::ToolContext;
+    use ds_sdk::advanced::create_always_on_tools;
     let store = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
     store
         .upsert_timer(UpsertTimerCmd {
@@ -1375,13 +1379,13 @@ async fn worker_that_loses_its_lease_stops_the_run_before_the_next_tool() {
         },
     ]));
 
-    let mut opts = ds_sdk::AlwaysOnWorkerOptions::new("ops", store.clone(), provider);
+    let mut opts = ds_sdk::advanced::AlwaysOnWorkerOptions::new("ops", store.clone(), provider);
     opts.tools = vec![inspect, deploy];
-    opts.lease_ms = 30_000;
+    opts.lease_duration = Duration::from_millis(30_000);
     opts.lease_renew_interval = Some(Duration::from_millis(5));
     let clock = now.clone();
     opts.now_fn = Arc::new(move || clock.load(Ordering::SeqCst));
-    let worker = ds_sdk::AlwaysOnWorker::new(opts);
+    let worker = ds_sdk::advanced::AlwaysOnWorker::new(opts);
 
     let start = now.load(Ordering::SeqCst);
     store
@@ -1588,7 +1592,7 @@ async fn the_runtime_scheduler_reports_background_failures_to_on_error() {
             |_msg| Box::pin(async { Err("smtp refused".to_string()) }),
         )),
     );
-    enqueue_outbox(&store, "flaky", "s", ds_sdk::default_now_fn()());
+    enqueue_outbox(&store, "flaky", "s", ds_sdk::advanced::default_now_fn()());
     handle
         .push_inbox("user", "event", json!({ "goal": "hi" }))
         .expect("push");
@@ -1749,8 +1753,11 @@ async fn count_tokens_effect_id_poll_control_and_memory_proposal_hooks() {
         done_turn(),
     ]));
 
-    let mut w_opts =
-        ds_sdk::AlwaysOnWorkerOptions::new("mem-hook-rs", store.clone(), w_provider.clone());
+    let mut w_opts = ds_sdk::advanced::AlwaysOnWorkerOptions::new(
+        "mem-hook-rs",
+        store.clone(),
+        w_provider.clone(),
+    );
     let ev_w = w_events.clone();
     w_opts.on_event = Some(Arc::new(move |ev| ev_w.lock().unwrap().push(ev)));
     let p_log = proposals.clone();
@@ -1767,7 +1774,7 @@ async fn count_tokens_effect_id_poll_control_and_memory_proposal_hooks() {
         })
     }));
 
-    let worker = ds_sdk::AlwaysOnWorker::new(w_opts);
+    let worker = ds_sdk::advanced::AlwaysOnWorker::new(w_opts);
     for idx in 0..2 {
         store
             .push_inbox(ds_runtime::PushInboxCmd {
@@ -1943,12 +1950,12 @@ async fn inbox_retry_validates_the_entire_batch_and_keeps_each_goal() {
     })]));
     let wakes = Arc::new(AtomicUsize::new(0));
     let seen = wakes.clone();
-    let mut opts = ds_sdk::AlwaysOnWorkerOptions::new("ops", store, provider);
+    let mut opts = ds_sdk::advanced::AlwaysOnWorkerOptions::new("ops", store, provider);
     opts.should_wake = Some(Arc::new(move |_| {
         seen.fetch_add(1, Ordering::SeqCst);
         true
     }));
-    let worker = ds_sdk::AlwaysOnWorker::new(opts);
+    let worker = ds_sdk::advanced::AlwaysOnWorker::new(opts);
     let mut foreign = batch.clone();
     foreign.coalesced_items[0].agent_id = "other".into();
     assert!(
@@ -1965,4 +1972,41 @@ async fn inbox_retry_validates_the_entire_batch_and_keeps_each_goal() {
     assert!(worker.tick_once(Some(12)).await.unwrap().woke);
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
     assert!(!worker.tick_once(Some(13)).await.unwrap().woke);
+}
+
+#[tokio::test]
+async fn tool_builder_defaults_and_archive_error_code() {
+    let lookup =
+        ds_sdk::ToolBuilder::new("lookup", "Read").execute(|_, _| async { Ok("found".into()) });
+    assert_eq!(lookup.trust_tier, TrustTier::HostTrusted);
+    assert_eq!(lookup.side_effect, SideEffect::ReadOnly);
+    assert_eq!(
+        lookup.schema.parameters,
+        serde_json::json!({"type":"object","properties":{}})
+    );
+    let spec = AgentSpec::new("test", Arc::new(ReplayProvider::from_results([])))
+        .with_tools([lookup])
+        .with_archive();
+    let error: ds_sdk::DeepStrikeError = spec.run("Read").await.unwrap_err();
+    assert_eq!(error.code(), "decision_store_required");
+}
+
+#[test]
+fn approval_resolution_rejects_other_suspensions_with_a_code() {
+    let kind = ds_kernel::SuspensionKind::ExternalTool {
+        call_id: "c1".into(),
+        tool_name: "ship".into(),
+        external_job_id: "job".into(),
+        summary: "Ship it".into(),
+    };
+    let input = ds_sdk::ApprovalInput {
+        approved: true,
+        responder: "alice".into(),
+        reason: None,
+        per_call: BTreeMap::new(),
+        abort_turn_on_deny: false,
+    };
+    let error = ds_sdk::approval_resolution(&kind, &input).unwrap_err();
+    assert_eq!(error.code(), "not_an_approval");
+    assert!(error.to_string().contains("'external_tool'"));
 }

@@ -24,9 +24,14 @@ function pgStore(schema) {
     await admin.query(`CREATE SCHEMA IF NOT EXISTS ${schema}`);
     await store.migrate();
   })();
+  // The test adapter owns this pool. Match the SQLite handle's idempotent disposal
+  // even if the caller closes it before the schema has finished migrating.
+  let closing;
+  const close = () => (closing ??= ready.then(() => pool.end()));
   // The SQLite store opens synchronously: wait for the schema inside each call instead.
   return new Proxy(store, {
     get(target, prop) {
+      if (prop === "close" || prop === Symbol.dispose) return close;
       const value = target[prop];
       if (typeof value !== "function") return value;
       return async (...args) => {

@@ -2,12 +2,22 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import uuid
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypedDict
+
+if sys.version_info >= (3, 11):
+    from typing import Unpack
+elif TYPE_CHECKING:
+    from typing_extensions import Unpack
+
+from .archive import list_archives, read_archive
+from .errors import DeepStrikeError, InvalidInput
+from .types import CompletedOutcome, GovernancePolicy, RunArchive, RunBudget, RunEvent, RunOutcome, SuspendedOutcome, ToolContext
 
 from .attachments import child_runs_pending, offload_payload_attachments
-from .driver import DriveRunContext, check_archive, drive_run
+from .driver import DriveRunContext, archive_store, check_archive, drive_run
 from .native import (
     AgentStore,
     BlobStore,
@@ -18,7 +28,7 @@ from .native import (
     host_plan_subagent,
     now_ms,
 )
-from .providers import LLMProvider
+from .providers import LLMProvider, RecoveryPolicy
 from .subagents import SubagentCoordinator, create_subagent_tools, has_saved_delegation
 from .tools import (
     ToolDef,
@@ -37,6 +47,21 @@ class LocalStorage:
     store: SqliteAgentStore
     blob_store: LocalFsBlobStore
 
+    def close(self) -> None:
+        self.store.close()
+
+    def __enter__(self) -> LocalStorage:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    async def __aenter__(self) -> LocalStorage:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.close()
+
 
 def open_local_storage(data_dir: str) -> LocalStorage:
     """Explicit convenience factory for local SQLite + LocalFsBlobStore storage outside Agent definitions."""
@@ -48,6 +73,36 @@ def open_local_storage(data_dir: str) -> LocalStorage:
     )
 
 
+class _RuntimeOptions(TypedDict, total=False):
+    ts_ms: int | None
+    cancel_event: asyncio.Event | None
+    default_tool_timeout_s: float | None
+    max_run_wall_s: float | None
+    on_event: Callable[[RunEvent], None] | None
+    trigger_trust: str
+    poll_control: Callable[[dict[str, Any]], Any] | None
+    on_memory_proposal: Callable[[dict[str, Any]], Any] | None
+    lineage: dict[str, Any] | None
+    on_prepared_request: Callable[[dict[str, Any]], Any] | None
+
+
+class RuntimeRunOptions(_RuntimeOptions, total=False):
+    run_id: str | None
+    history: list[dict[str, Any]] | None
+    continue_from: CompletedOutcome | None
+    attachments: list[dict[str, Any]] | None
+    initial_knowledge: list[dict[str, Any]] | None
+    memory_index: list[dict[str, Any]] | None
+    memory_writes_enabled: bool | None
+    budget: RunBudget | None
+
+
+class RunAgentOptions(RuntimeRunOptions, total=False):
+    tenant_id: str
+    store: AgentStore | None
+    blob_store: BlobStore | None
+
+
 class AgentSpec:
     """Pure, stateless Agent specification holding NO store, blob_store, or filesystem paths."""
 
@@ -57,17 +112,19 @@ class AgentSpec:
         id: str | None = None,
         description: str | None = None,
         model: LLMProvider,
+        archive: bool = False,
+        recovery: RecoveryPolicy | None = None,
         system_prompt: str = "You are a helpful assistant.",
         directives: list[str] | None = None,
         tools: list[ToolDef] | None = None,
         skills: list[dict[str, Any]] | None = None,
-        governance: dict[str, Any] | None = None,
+        governance: GovernancePolicy | None = None,
         risk_classifier: Callable[[dict[str, Any]], Any] | None = None,
         risk_classifier_timeout_s: float = 5.0,
         taint_guard: str = "defer",
         default_tool_timeout_s: float | None = None,
         max_run_wall_s: float | None = None,
-        on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_event: Callable[[RunEvent], None] | None = None,
         max_turns: int | None = None,
         inline_limit_bytes: int = 8192,
         schedules: list[dict[str, Any]] | None = None,
@@ -84,6 +141,12 @@ class AgentSpec:
         self.id = id or "default-agent"
         self.description = description
         self.model = model
+        #: Keep every run's decision history (model requests and replies, approvals, tool
+        #: results, children, terminal state) in the run's store. It can hold private prompts
+        #: and outputs. Read it with ``read_archive``. A sub-agent is archived only if its own
+        #: spec says so.
+        self.archive = archive
+        self.recovery = recovery
         self.system_prompt = system_prompt
         self.directives = list(directives or [])
         self.tools = list(tools or [])
@@ -109,45 +172,16 @@ class AgentSpec:
         self.delegation = delegation
         self.estimate_cost_usd = estimate_cost_usd
 
-    async def run(
-        self,
-        goal: str,
-        *,
-        run_id: str | None = None,
-        tenant_id: str = "default",
-        ts_ms: int | None = None,
-        store: AgentStore | None = None,
-        blob_store: BlobStore | None = None,
-        cancel_event: asyncio.Event | None = None,
-        default_tool_timeout_s: float | None = None,
-        max_run_wall_s: float | None = None,
-        on_event: Callable[[dict[str, Any]], None] | None = None,
-        history: list[dict[str, Any]] | None = None,
-        attachments: list[dict[str, Any]] | None = None,
-        poll_control: Callable[[dict[str, Any]], Any] | None = None,
-        on_memory_proposal: Callable[[dict[str, Any]], Any] | None = None,
-    ) -> dict[str, Any]:
-        return await run_agent(
-            self,
-            goal,
-            history=history,
-            attachments=attachments,
-            run_id=run_id,
-            tenant_id=tenant_id,
-            ts_ms=ts_ms,
-            store=store,
-            blob_store=blob_store,
-            cancel_event=cancel_event,
-            default_tool_timeout_s=default_tool_timeout_s,
-            max_run_wall_s=max_run_wall_s,
-            on_event=on_event,
-            poll_control=poll_control,
-            on_memory_proposal=on_memory_proposal,
-        )
+    async def run(self, goal: str, **options: Unpack[RunAgentOptions]) -> RunOutcome:
+        return await run_agent(self, goal, **options)
 
 
-def define_agent(**kwargs: Any) -> AgentSpec:
-    return AgentSpec(**kwargs)
+# Reuse the constructor signature for editor completion without duplicating its options.
+if TYPE_CHECKING:
+    define_agent = AgentSpec
+else:
+    def define_agent(**kwargs: Any) -> AgentSpec:
+        return AgentSpec(**kwargs)
 
 
 def _run_context(
@@ -161,7 +195,7 @@ def _run_context(
     cancel_event: asyncio.Event | None = None,
     default_tool_timeout_s: float | None = None,
     max_run_wall_s: float | None = None,
-    on_event: Callable[[dict[str, Any]], None] | None = None,
+    on_event: Callable[[RunEvent], None] | None = None,
     trigger_trust: str = "trusted",
     poll_control: Callable[[dict[str, Any]], Any] | None = None,
     on_memory_proposal: Callable[[dict[str, Any]], Any] | None = None,
@@ -172,10 +206,10 @@ def _run_context(
     spec_cb = agent.on_event
     opt_cb = on_event
     if spec_cb is not None and opt_cb is not None:
-        def _combined(ev: dict[str, Any]) -> None:
+        def _combined(ev: RunEvent) -> None:
             spec_cb(ev)
             opt_cb(ev)
-        merged_cb: Callable[[dict[str, Any]], None] | None = _combined
+        merged_cb: Callable[[RunEvent], None] | None = _combined
     else:
         merged_cb = opt_cb or spec_cb
 
@@ -184,6 +218,8 @@ def _run_context(
         agent_id=agent.id,
         run_id=run_id,
         provider=agent.model,
+        recovery=agent.recovery,
+        archive=agent.archive,
         tools=registry if registry is not None else agent.registry,
         store=store,
         blob_store=blob_store,
@@ -224,7 +260,7 @@ def _attach_subagents(
         depth=int((base_ctx.lineage or {}).get("depth", 0)),
         tainted=base_ctx.tainted,
         store=base_ctx.store,
-        decision_store=getattr(base_ctx.provider, "decision_store", None),
+        archive=base_ctx.archive,
         blob_store=base_ctx.blob_store,
         on_event=base_ctx.on_event,
         parent_cancel_event=base_ctx.cancel_event,
@@ -266,11 +302,11 @@ def _attach_subagents(
 
 async def _drive_parent(
     ctx: DriveRunContext, coordinator: SubagentCoordinator | None, **mode: Any
-) -> dict[str, Any]:
+) -> RunOutcome:
     outcome = None
     try:
         if coordinator is not None:
-            check_archive(ctx.provider, mode.get("snapshot"))
+            check_archive(archive_store(ctx.archive, ctx.store, ctx.agent_id), mode.get("snapshot"))
             await coordinator.restore_children(mode.get("snapshot"))
         outcome = await drive_run(ctx, **mode)
         return outcome
@@ -292,8 +328,9 @@ async def run_agent(
     cancel_event: asyncio.Event | None = None,
     default_tool_timeout_s: float | None = None,
     max_run_wall_s: float | None = None,
-    on_event: Callable[[dict[str, Any]], None] | None = None,
+    on_event: Callable[[RunEvent], None] | None = None,
     history: list[dict[str, Any]] | None = None,
+    continue_from: CompletedOutcome | None = None,
     attachments: list[dict[str, Any]] | None = None,
     trigger_trust: str = "trusted",
     poll_control: Callable[[dict[str, Any]], Any] | None = None,
@@ -303,17 +340,19 @@ async def run_agent(
     memory_index: list[dict[str, Any]] | None = None,
     memory_writes_enabled: bool | None = None,
     on_prepared_request: Callable[[dict[str, Any]], Any] | None = None,
-) -> dict[str, Any]:
+    budget: RunBudget | None = None,
+) -> RunOutcome:
     """Execute a bounded single run.
 
-    ``history`` is the conversation so far, oldest first; the run continues from it. A ``tool``
+    Pass a completed result to ``continue_from`` to retain visible messages and taint. Turns that
+    context compaction already removed are not carried over; keep them yourself and pass ``history``.
+    Alternatively, supply ``history`` with explicit turns, oldest first. A ``tool``
     message must answer a tool call of the assistant message before it. ``attachments`` are the
     goal's attachments, such as images the user sent with it (see :func:`attachment`).
 
     ``trigger_trust`` says where the goal came from. ``"untrusted_external"`` (a web page, an
     email, another system's message) marks the run tainted: the risk classifier gets
-    ``trigger_trust`` and ``tainted``, and checkpoints record the taint. Pass the same value to
-    :func:`resume_agent`.
+    ``trigger_trust`` and ``tainted``, and the snapshot retains the trigger across resumes.
 
     If the run suspends (for example on an approval), the outcome carries ``snapshot``.
     Without a ``store`` the SDK keeps no copy: persist ``outcome["snapshot"]`` yourself
@@ -338,6 +377,21 @@ async def run_agent(
         on_prepared_request=on_prepared_request,
     )
 
+    if continue_from is not None:
+        if (
+            history is not None
+            or not isinstance(continue_from, dict)
+            or continue_from.get("status") != "completed"
+            or not isinstance(continue_from.get("messages"), list)
+            or not isinstance(continue_from.get("tainted"), bool)
+        ):
+            raise InvalidInput(
+                "Pass a completed result as continue_from or supply history separately.",
+                code="invalid_conversation",
+            )
+        history = continue_from["messages"]
+        base_ctx.tainted |= continue_from["tainted"]
+
     coordinator = _attach_subagents(agent, base_ctx)
     cfg: dict[str, Any] = {
         "run_id": rid,
@@ -354,8 +408,13 @@ async def run_agent(
     }
     if agent.governance is not None:
         cfg["governance"] = agent.governance
-    if agent.max_turns:
-        cfg["budget"] = {"max_turns": agent.max_turns}
+    limits = dict(budget or {})
+    if any(k not in RunBudget.__annotations__ or type(v) is not int or v < 1 for k, v in limits.items()):
+        raise InvalidInput("invalid_budget: use positive integer limits", code="invalid_budget")
+    if agent.max_turns is not None:
+        limits["max_turns"] = min(agent.max_turns, limits.get("max_turns", agent.max_turns))
+    if limits:
+        cfg["budget"] = limits
     if coordinator is not None and coordinator.durable and lineage:
         cfg["host_metadata"] = {
             "delegation_lineage": {"group_id": coordinator.group_id, "depth": coordinator.depth},
@@ -363,76 +422,92 @@ async def run_agent(
     return await _drive_parent(base_ctx, coordinator, config=cfg)
 
 
-async def stream_agent(
-    agent: AgentSpec,
-    goal: str,
-    *,
-    run_id: str | None = None,
-    tenant_id: str = "default",
-    ts_ms: int | None = None,
-    store: AgentStore | None = None,
-    blob_store: BlobStore | None = None,
-    cancel_event: asyncio.Event | None = None,
-    default_tool_timeout_s: float | None = None,
-    max_run_wall_s: float | None = None,
-    on_event: Callable[[dict[str, Any]], None] | None = None,
-    history: list[dict[str, Any]] | None = None,
-    attachments: list[dict[str, Any]] | None = None,
-    trigger_trust: str = "trusted",
-    poll_control: Callable[[dict[str, Any]], Any] | None = None,
-    on_memory_proposal: Callable[[dict[str, Any]], Any] | None = None,
-) -> AsyncIterator[dict[str, Any]]:
-    """Yield live RunEvent dicts from a single agent run (ending with run_finished or suspended)."""
-    queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+class RunStream:
+    """A single, lazy run. Events are live and the result remains available after iteration."""
 
-    def _push(ev: dict[str, Any]) -> None:
-        if on_event is not None:
-            on_event(ev)
-        queue.put_nowait(ev)
+    def __init__(self, agent: AgentSpec, goal: str, options: RunAgentOptions) -> None:
+        self._agent = agent
+        self._goal = goal
+        self._options = options
+        self._task: asyncio.Task[RunOutcome] | None = None
+        self._queue: asyncio.Queue[RunEvent | None] | None = None
+        self._closed = False
 
-    async def _runner() -> None:
+    def _push(self, event: RunEvent) -> None:
+        if self._queue is not None:
+            self._queue.put_nowait(event)
+        callback = self._options.get("on_event")
+        if callback is not None:
+            callback(event)
+
+    def _finish(self, task: asyncio.Task[RunOutcome]) -> None:
+        if not task.cancelled():
+            task.exception()  # A consumer may have left the loop early.
+        if self._queue is not None:
+            self._queue.put_nowait(None)
+
+    def _start(self) -> asyncio.Task[RunOutcome]:
+        if self._task is None:
+            if self._closed:
+                raise DeepStrikeError("stream is closed", code="stream_closed")
+            options = self._options.copy()
+            options["on_event"] = self._push
+            self._task = asyncio.create_task(run_agent(self._agent, self._goal, **options))
+            self._task.add_done_callback(self._finish)
+        return self._task
+
+    def __aiter__(self) -> RunStream:
+        return self
+
+    async def __anext__(self) -> RunEvent:
+        if self._closed:
+            raise StopAsyncIteration
+        if self._queue is None:
+            self._queue = asyncio.Queue()
+            if self._start().done():
+                self._queue.put_nowait(None)
         try:
-            await run_agent(
-                agent,
-                goal,
-                run_id=run_id,
-                tenant_id=tenant_id,
-                ts_ms=ts_ms,
-                store=store,
-                blob_store=blob_store,
-                cancel_event=cancel_event,
-                default_tool_timeout_s=default_tool_timeout_s,
-                max_run_wall_s=max_run_wall_s,
-                on_event=_push,
-                history=history,
-                attachments=attachments,
-                trigger_trust=trigger_trust,
-                poll_control=poll_control,
-                on_memory_proposal=on_memory_proposal,
-            )
-        finally:
-            await queue.put(None)
+            event = await self._queue.get()
+        except asyncio.CancelledError:
+            await self.aclose()
+            raise
+        if event is None:
+            self._closed = True
+            self._queue = None
+            await self.outcome()
+            raise StopAsyncIteration
+        return event
 
-    task = asyncio.create_task(_runner())
-    try:
-        while True:
-            item = await queue.get()
-            if item is None:
-                break
-            yield item
-        await task
-    finally:
-        if not task.done():
-            task.cancel()
+    async def outcome(self) -> RunOutcome:
+        return await self._start()
+
+    async def text(self) -> str | None:
+        result = await self.outcome()
+        return result.get("output") if result["status"] != "suspended" else None
+
+    async def aclose(self) -> None:
+        self._closed = True
+        if self._queue is not None:
+            self._queue.put_nowait(None)
+            self._queue = None
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+
+
+def stream_agent(agent: AgentSpec, goal: str, **options: Unpack[RunAgentOptions]) -> RunStream:
+    """Iterate live events, then await stream.outcome() for the same run."""
+    return RunStream(agent, goal, options)
 
 
 async def resume_agent(
     agent: AgentSpec,
+    suspended: SuspendedOutcome | None = None,
+    resolution: dict[str, Any] | None = None,
     *,
-    run_id: str,
-    snapshot: dict[str, Any],
-    suspension_id: str,
-    resolution: dict[str, Any],
+    run_id: str | None = None,
+    snapshot: dict[str, Any] | None = None,
+    suspension_id: str | None = None,
     tenant_id: str = "default",
     ts_ms: int | None = None,
     store: AgentStore | None = None,
@@ -440,17 +515,30 @@ async def resume_agent(
     cancel_event: asyncio.Event | None = None,
     default_tool_timeout_s: float | None = None,
     max_run_wall_s: float | None = None,
-    on_event: Callable[[dict[str, Any]], None] | None = None,
+    on_event: Callable[[RunEvent], None] | None = None,
     trigger_trust: str = "trusted",
     poll_control: Callable[[dict[str, Any]], Any] | None = None,
     on_memory_proposal: Callable[[dict[str, Any]], Any] | None = None,
     lineage: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+    on_prepared_request: Callable[[dict[str, Any]], Any] | None = None,
+) -> RunOutcome:
     """Continue a run suspended by :func:`run_agent`, from the snapshot its outcome returned.
 
     For approvals, build ``resolution`` with :func:`approval_resolution`.
     """
+    if suspended is not None:
+        if suspended.get("status") != "suspended" or any(v is not None for v in (run_id, snapshot, suspension_id)):
+            raise InvalidInput("provide a suspended outcome or individual snapshot fields", code="invalid_suspension")
+        run_id = suspended["run_id"]
+        snapshot = suspended["snapshot"]
+        suspension_id = suspended["suspension_id"]
+    if snapshot is None or run_id is None or suspension_id is None or resolution is None:
+        raise TypeError("resume_agent requires a suspension and a resolution")
+    if snapshot["run_id"] != run_id:
+        raise InvalidInput("snapshot belongs to another run", code="snapshot_run_mismatch")
     metadata = snapshot["config"].get("host_metadata") or {}
+    if metadata.get("trigger_trust") == "untrusted_external":
+        trigger_trust = "untrusted_external"
     ctx = _run_context(
         agent,
         run_id,
@@ -466,6 +554,7 @@ async def resume_agent(
         poll_control=poll_control,
         on_memory_proposal=on_memory_proposal,
         lineage=metadata.get("delegation_lineage") or lineage,
+        on_prepared_request=on_prepared_request,
     )
     ctx.tainted |= bool((snapshot.get("context") or {}).get("tainted"))
     coordinator = _attach_subagents(agent, ctx, snapshot)
@@ -534,7 +623,7 @@ async def resolve_tool_effect(
     (as an error when the outcome is ``failed``) instead of reporting an unknown outcome.
     A conflicting terminal result is rejected."""
     if outcome not in ("committed", "failed"):
-        raise ValueError(f"outcome must be 'committed' or 'failed', got {outcome!r}")
+        raise InvalidInput(f"outcome must be 'committed' or 'failed', got {outcome!r}", code="invalid_effect_outcome")
     failed = outcome == "failed"
     envelope: dict[str, Any] = {
         "kind": "inline",
@@ -626,10 +715,10 @@ class MountedAgentHandle:
     ) -> dict[str, Any]:
         """Resolve an approval suspension in one step."""
         if not isinstance(responder, str) or not responder.strip():
-            raise ValueError("Approval responder must not be empty")
+            raise InvalidInput("Approval responder must not be empty", code="invalid_responder")
         loaded = await self._store.load_suspension(self.tenant_id, suspension_id)
         if loaded is None:
-            raise RuntimeError(f"No suspended run for '{suspension_id}'")
+            raise DeepStrikeError(f"No suspended run for '{suspension_id}'", code="suspension_not_found")
         try:
             cmd = host_plan_approval({
                 "suspension": loaded,
@@ -640,12 +729,19 @@ class MountedAgentHandle:
             })
         except RuntimeError as exc:
             if "per_call" in str(exc):
-                raise ValueError(str(exc)) from exc
+                raise InvalidInput(str(exc), code="invalid_approval") from exc
             raise
         res = await self._store.push_inbox(cmd)
         if self._on_wake is not None:
             self._on_wake()
         return res
+
+    async def list_archives(self, *, limit: int = 50, after_run_id: str | None = None) -> list[str]:
+        return await list_archives(self._store, tenant_id=self.tenant_id, agent_id=self.agent_id,
+                                   limit=limit, after_run_id=after_run_id)
+
+    async def read_archive(self, run_id: str) -> RunArchive | None:
+        return await read_archive(self._store, tenant_id=self.tenant_id, agent_id=self.agent_id, run_id=run_id)
 
     async def _ensure_schedules(self) -> None:
         if self._schedules_registered or not self._schedules:
@@ -729,7 +825,7 @@ class AgentRuntime:
 
     def mount(self, agent: AgentSpec) -> MountedAgentHandle:
         if agent.id in self._mounted or agent.id in self._dispatchers:
-            raise ValueError(f"Agent '{agent.id}' is already mounted on this runtime")
+            raise InvalidInput(f"Agent '{agent.id}' is already mounted on this runtime", code="already_mounted")
         self._agent_descriptions[agent.id] = (
             agent.description or agent.system_prompt[:120] or "Persistent peer agent"
         )
@@ -747,6 +843,7 @@ class AgentRuntime:
             store=self.store,
             blob_store=self.blob_store,
             provider=agent.model,
+            recovery=agent.recovery,
             system_prompt=agent.system_prompt,
             directives=agent.directives,
             tools=agent.tools,
@@ -791,7 +888,7 @@ class AgentRuntime:
         lane = worker.dispatch_lane
         if lane is not None:
             if lane in self._mounted or lane in self._dispatchers:
-                raise ValueError("Child dispatch address already mounted")
+                raise InvalidInput("Child dispatch address already mounted", code="already_mounted")
             self._dispatchers[lane] = handle
         self._mounted[agent.id] = handle
         return handle
@@ -864,7 +961,7 @@ class AgentRuntime:
             side_effect="write_irreversible",
             taint_guard_exempt=True,
         )
-        async def send_to_peer(args: dict[str, Any], ctx: dict[str, Any]) -> str:
+        async def send_to_peer(args: dict[str, Any], ctx: ToolContext) -> str:
             target_id = str(args["agent_id"])
             effective_tainted = bool(tainted) or bool(ctx.get("tainted"))
             ts = self._now_fn()
@@ -901,7 +998,7 @@ class AgentRuntime:
             },
             side_effect="read_only",
         )
-        async def ask_peer(args: dict[str, Any], ctx: dict[str, str]) -> dict[str, Any]:
+        async def ask_peer(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             target_id = str(args["agent_id"])
             dispatch: dict[str, Any] = {
                 "target_agent_id": target_id,
@@ -929,31 +1026,27 @@ class AgentRuntime:
 
         return [send_to_peer, ask_peer]
 
-    async def run(
-        self,
-        agent: AgentSpec,
-        goal: str,
-        *,
-        run_id: str | None = None,
-        ts_ms: int | None = None,
-        cancel_event: asyncio.Event | None = None,
-        default_tool_timeout_s: float | None = None,
-        max_run_wall_s: float | None = None,
-        on_event: Callable[[dict[str, Any]], None] | None = None,
-    ) -> dict[str, Any]:
-        return await run_agent(
-            agent,
-            goal,
-            run_id=run_id,
-            tenant_id=self.tenant_id,
-            ts_ms=ts_ms,
-            store=self.store,
-            blob_store=self.blob_store,
-            cancel_event=cancel_event,
-            default_tool_timeout_s=default_tool_timeout_s,
-            max_run_wall_s=max_run_wall_s,
-            on_event=on_event,
-        )
+    async def run(self, agent: AgentSpec, goal: str, **options: Unpack[RuntimeRunOptions]) -> RunOutcome:
+        return await run_agent(agent, goal, tenant_id=self.tenant_id, store=self.store,
+                               blob_store=self.blob_store, **options)
+
+    def stream(self, agent: AgentSpec, goal: str, **options: Unpack[RuntimeRunOptions]) -> RunStream:
+        return stream_agent(agent, goal, tenant_id=self.tenant_id, store=self.store,
+                            blob_store=self.blob_store, **options)
+
+    async def resume(
+        self, agent: AgentSpec, suspended: SuspendedOutcome, resolution: dict[str, Any],
+        **options: Unpack[_RuntimeOptions],
+    ) -> RunOutcome:
+        return await resume_agent(agent, suspended, resolution, tenant_id=self.tenant_id,
+                                  store=self.store, blob_store=self.blob_store, **options)
+
+    async def list_archives(self, agent_id: str, *, limit: int = 50, after_run_id: str | None = None) -> list[str]:
+        return await list_archives(self.store, tenant_id=self.tenant_id, agent_id=agent_id,
+                                   limit=limit, after_run_id=after_run_id)
+
+    async def read_archive(self, agent_id: str, run_id: str) -> RunArchive | None:
+        return await read_archive(self.store, tenant_id=self.tenant_id, agent_id=agent_id, run_id=run_id)
 
     async def tick_all(self, now_override: int | None = None) -> dict[str, dict[str, Any]]:
         reports: dict[str, dict[str, Any]] = {}
@@ -1073,5 +1166,8 @@ class AgentRuntime:
             handle.stop()
 
 
-def create_runtime(**kwargs: Any) -> AgentRuntime:
-    return AgentRuntime(**kwargs)
+if TYPE_CHECKING:
+    create_runtime = AgentRuntime
+else:
+    def create_runtime(**kwargs: Any) -> AgentRuntime:
+        return AgentRuntime(**kwargs)

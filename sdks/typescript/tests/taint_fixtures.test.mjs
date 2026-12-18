@@ -6,10 +6,10 @@ import {
   defineAgent,
   ReplayProvider,
   resumeAgent,
-  RunKernelHandle,
   runAgent,
   tool,
 } from "../dist/index.js";
+import { RunKernelHandle } from "../dist/advanced.js";
 
 import { checkKernelCase, runKernelCase, taintFixture as fixture } from "./taint_fixture_helpers.mjs";
 

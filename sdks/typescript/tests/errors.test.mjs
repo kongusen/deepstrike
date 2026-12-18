@@ -4,9 +4,7 @@ import { createServer } from "node:http";
 import test from "node:test";
 import {
   AnthropicProvider,
-  classifyProviderError,
   defineAgent,
-  formatToolError,
   GeminiProvider,
   OpenAIProvider,
   ProviderError,
@@ -15,6 +13,7 @@ import {
   tool,
   ToolError,
 } from "../dist/index.js";
+import { classifyProviderError, formatToolError } from "../dist/advanced.js";
 
 // ── Tool errors ─────────────────────────────────────────────────────────────
 
@@ -271,4 +270,58 @@ test("cancelling during the backoff stops the retry", async () => {
   await assert.rejects(pending, (e) => e.name === "AbortError");
   assert.ok(Date.now() - started < 2_000);
   assert.equal(n, 1);
+});
+
+test("Standard Schema tools expose the input schema and execute only validated values", async () => {
+  const calls = [];
+  const schema = { type: "object", properties: { id: { type: "string" } }, required: ["id"] };
+  const validator = {
+    version: 1, vendor: "test",
+    jsonSchema: { input: ({ target }) => { assert.equal(target, "draft-07"); return schema; } },
+    validate: async ({ id }) => typeof id === "string"
+      ? { value: { id: id.trim() } } : { issues: [{ message: "id must be a string" }] },
+  };
+  const options = {
+    name: "lookup", description: "Read", parameters: { "~standard": validator },
+    execute: args => { calls.push(args.id); return args.id; },
+  };
+  const lookup = tool(options);
+  const model = new ReplayProvider([
+    { content: "", tool_calls: [{ id: "a", name: "lookup", arguments: { id: 0 } }] },
+    { content: "", tool_calls: [{ id: "b", name: "lookup", arguments: { id: " 42 " } }] },
+    { content: "Done" },
+  ]);
+  const outcome = await runAgent({ model, tools: [lookup] }, "Read");
+  assert.equal(outcome.status, "completed");
+  assert.deepEqual(calls, ["42"]);
+  assert.deepEqual(model.recordedRequests[0].tools.find(t => t.name === "lookup").parameters, schema);
+  const invalid = model.recordedRequests[1].turns.find(t => t.role === "tool");
+  assert.equal(JSON.parse(invalid.content).code, "invalid_tool_arguments");
+  const explicit = { ...options, parameters: { "~standard": { ...validator, jsonSchema: undefined } } };
+  assert.throws(() => tool(explicit), /Provide jsonSchema/);
+  assert.deepEqual(tool({ ...explicit, jsonSchema: schema }).schema.parameters, schema);
+});
+
+test("local storage closes once, lets submitted calls finish and surfaces stable error codes", async () => {
+  const { DeepStrikeError, openLocalStorage } = await import("@deepstrike/sdk");
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = await mkdtemp(join(tmpdir(), "ds-close-"));
+  try {
+    const local = openLocalStorage(dir);
+    const submitted = local.store.listTimers("tenant", "agent");
+    local.close();
+    local.close();
+    assert.deepEqual(await submitted, []);
+    await assert.rejects(local.store.listTimers("tenant", "agent"),
+      error => error instanceof DeepStrikeError && error.code === "store_closed");
+    const reopened = openLocalStorage(dir);
+    reopened[Symbol.dispose]();
+    await assert.rejects(reopened.store.listTimers("tenant", "agent"), { code: "store_closed" });
+    await assert.rejects(runAgent({ model: new ReplayProvider([]), archive: true }, "read"),
+      error => error instanceof DeepStrikeError && error.code === "decision_store_required");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

@@ -5,7 +5,8 @@ import inspect
 import uuid
 from typing import TYPE_CHECKING, Any, Callable
 
-from .driver import DriveRunContext, check_archive, drive_run
+from .errors import DeepStrikeError
+from .driver import DriveRunContext, archive_store, check_archive, drive_run
 from .native import (
     AgentStore,
     BlobStore,
@@ -18,9 +19,10 @@ from .native import (
     host_resolve_inbox_trigger_trust,
     now_ms,
 )
-from .providers import LLMProvider
+from .providers import LLMProvider, RecoveryPolicy, resolve_recovery
 from .subagents import SubagentCoordinator, create_subagent_tools, has_saved_delegation, wait_contracts
 from .tools import ToolDef, ToolRegistry, create_always_on_tools
+from .types import GovernancePolicy, RunEvent
 
 if TYPE_CHECKING:
     from .facade import AgentSpec
@@ -46,14 +48,18 @@ def report_background_error(
 DEFAULT_OUTBOX_POLICY: dict[str, Any] = host_merge_outbox_policy(None)
 
 
-class LeaseLostError(RuntimeError):
+class LeaseLostError(DeepStrikeError):
     """The worker could not renew its lease mid-run, so another worker may now own the agent.
 
     The run was stopped before its next effect; the wakeup is retried once the lease is free.
     """
 
+    code = "lease_lost"
 
-class FlowSuspendedError(RuntimeError):
+
+class FlowSuspendedError(DeepStrikeError):
+    code = "suspended"
+
     def __init__(
         self,
         *,
@@ -81,11 +87,13 @@ class AlwaysOnWorker:
         store: AgentStore,
         blob_store: BlobStore | None = None,
         provider: LLMProvider,
+        archive: bool = False,
+        recovery: RecoveryPolicy | None = None,
         system_prompt: str = "You are an always-on assistant.",
         directives: list[str] | None = None,
         tools: list[ToolDef] | None = None,
         skills: list[dict[str, Any]] | None = None,
-        governance: dict[str, Any] | None = None,
+        governance: GovernancePolicy | None = None,
         outbox_policy: dict[str, Any] | None = None,
         risk_classifier: Callable[[dict[str, Any]], Any] | None = None,
         risk_classifier_timeout_s: float = 5.0,
@@ -94,7 +102,7 @@ class AlwaysOnWorker:
         max_run_wall_s: float | None = None,
         max_turns: int | None = None,
         inline_limit_bytes: int = 8192,
-        on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_event: Callable[[RunEvent], None] | None = None,
         poll_control: Callable[[dict[str, Any]], Any] | None = None,
         on_memory_proposal: Callable[[dict[str, Any]], Any] | None = None,
         subagents: list[AgentSpec] | None = None,
@@ -128,7 +136,11 @@ class AlwaysOnWorker:
         self._worker_id = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
         self._store = store
         self._blob_store = blob_store
+        if recovery is not None:
+            resolve_recovery(provider, recovery)  # Reject invalid policy before claiming an inbox event.
         self._provider = provider
+        self._archive = archive
+        self._recovery = recovery
         self._system_prompt = system_prompt
         self._directives = directives or []
         self._tools = tools or []
@@ -478,7 +490,7 @@ class AlwaysOnWorker:
         if not isinstance(payload_obj, dict):
             payload_obj = {}
         saved = (checkpoint or loaded or {}).get("snapshot")
-        check_archive(self._provider, saved)
+        check_archive(archive_store(self._archive, self._store, self._agent_id), saved)
         saved_cfg = (saved or {}).get("config") or {}
         saved_lineage = (saved_cfg.get("host_metadata") or {}).get("delegation_lineage") or {}
         group_id = saved_lineage.get("group_id") or payload_obj.get("group_id") or f"grp:{run_id}"
@@ -508,7 +520,7 @@ class AlwaysOnWorker:
                 depth=depth,
                 tainted=is_tainted,
                 store=self._store,
-                decision_store=getattr(self._provider, "decision_store", None),
+                archive=self._archive,
                 blob_store=self._blob_store,
                 on_event=self._on_event,
                 parent_cancel_event=self._cancel_event,
@@ -647,6 +659,8 @@ class AlwaysOnWorker:
                 agent_id=self._agent_id,
                 run_id=plan["run_id"],
                 provider=self._provider,
+                recovery=self._recovery,
+                archive=self._archive,
                 tools=registry,
                 store=self._store,
                 blob_store=self._blob_store,
@@ -741,13 +755,15 @@ class DurableFlowContext:
         step_agent_id: str,
         provider: LLMProvider,
         system_prompt: str,
+        archive: bool = False,
+        recovery: RecoveryPolicy | None = None,
         directives: list[str] | None = None,
         tools: list[ToolDef] | None = None,
-        governance: dict[str, Any] | None = None,
+        governance: GovernancePolicy | None = None,
         risk_classifier: Callable[[dict[str, Any]], Any] | None = None,
         max_turns: int | None = None,
         on_memory_proposal: Callable[[dict[str, Any]], Any] | None = None,
-        on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_event: Callable[[RunEvent], None] | None = None,
         tainted: bool = False,
     ) -> dict[str, Any]:
         registry = ToolRegistry(tools or [])
@@ -814,6 +830,8 @@ class DurableFlowContext:
                 agent_id=step_agent_id,
                 run_id=run_id,
                 provider=provider,
+                recovery=recovery,
+                archive=archive,
                 tools=registry,
                 store=self._store,
                 blob_store=self._blob_store,
@@ -878,7 +896,7 @@ class DurableFlowContext:
         *,
         system_prompt: str = "You are a focused task agent.",
         tools: list[ToolDef] | None = None,
-        governance: dict[str, Any] | None = None,
+        governance: GovernancePolicy | None = None,
         tainted: bool = False,
     ) -> dict[str, Any]:
         res = await self._execute_step(
@@ -900,13 +918,15 @@ class DurableFlowContext:
         prompt: str,
         *,
         tainted: bool = False,
-        on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_event: Callable[[RunEvent], None] | None = None,
     ) -> dict[str, Any]:
         return await self._execute_step(
             step_key=step_key,
             prompt=prompt,
             step_agent_id=agent.id,
             provider=agent.model or self._provider,
+            recovery=agent.recovery,
+            archive=agent.archive,
             system_prompt=agent.system_prompt,
             directives=agent.directives,
             tools=agent.tools,

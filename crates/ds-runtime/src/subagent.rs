@@ -1479,13 +1479,6 @@ enum Request {
         request: Box<ds_kernel::PreparedRequest>,
         receipt: Box<crate::model::Receipt>,
     },
-    ModelTrace {
-        tenant_id: String,
-        agent_id: String,
-        run_id: String,
-        decisions: Vec<crate::model::Decision>,
-        expected_turns: usize,
-    },
     EffectLookup {
         intent: Box<crate::ToolEffectRecord>,
     },
@@ -1665,7 +1658,7 @@ enum Request {
     },
     DecisionAppend(Box<crate::model_archive::Append>),
     DecisionRead(crate::model_archive::Read),
-    DecisionReplay {
+    ArchiveRead {
         tenant_id: String,
         agent_id: String,
         run_id: String,
@@ -1755,22 +1748,6 @@ pub fn plan_json(input: &str) -> serde_json::Result<String> {
             &receipt
                 .replay(&scope, &request, previous_digest.as_deref())
                 .map_err(serde::de::Error::custom)?,
-        ),
-        Request::ModelTrace {
-            tenant_id,
-            agent_id,
-            run_id,
-            decisions,
-            expected_turns,
-        } => serde_json::to_string(
-            &crate::model::replay_model_decisions(
-                &tenant_id,
-                &agent_id,
-                &run_id,
-                &decisions,
-                expected_turns,
-            )
-            .map_err(serde::de::Error::custom)?,
         ),
         Request::EffectLegacy(check) => serde_json::to_string(&check.allowed()),
         Request::BusinessKey {
@@ -2029,14 +2006,14 @@ pub fn plan_json(input: &str) -> serde_json::Result<String> {
         Request::DecisionRead(input) => {
             serde_json::to_string(&input.verify().map_err(serde::de::Error::custom)?)
         }
-        Request::DecisionReplay {
+        Request::ArchiveRead {
             tenant_id,
             agent_id,
             run_id,
             trace,
         } => serde_json::to_string(
             &trace
-                .replay(&tenant_id, &agent_id, &run_id)
+                .archive(&tenant_id, &agent_id, &run_id)
                 .map_err(serde::de::Error::custom)?,
         ),
         Request::Notice {

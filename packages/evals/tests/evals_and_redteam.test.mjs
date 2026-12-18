@@ -12,15 +12,17 @@ import {
   createCompositeRiskClassifier,
   createLlmRiskClassifier,
   createRuleRiskClassifier,
-  createSandboxedExecTool,
   defineAgent,
-  McpStdioClient,
-  normalizeProviderTurn,
   ReplayProvider,
   runAgent,
   SqliteAgentStore,
   tool,
 } from "../../../sdks/typescript/dist/index.js";
+import {
+  createSandboxedExecTool,
+  McpStdioClient,
+  normalizeProviderTurn,
+} from "../../../sdks/typescript/dist/advanced.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 

@@ -18,12 +18,11 @@
 
 ## Quick Start
 
-Add the workspace crate in `Cargo.toml` and define a stateless `AgentSpec` with `fn_tool`:
+Add the workspace crate to `Cargo.toml`. Use `ToolBuilder` to define a read-only tool and attach it to a stateless `AgentSpec`.
 
 ```rust
 use std::sync::Arc;
-use ds_sdk::{AgentSpec, OpenAiProvider, SideEffect, TrustTier, fn_tool};
-use serde_json::json;
+use ds_sdk::{AgentSpec, OpenAiProvider, ToolBuilder};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -32,14 +31,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("OPENAI_MODEL")?,
     ));
 
-    let read_release = fn_tool(
-        "read_release",
-        "Read the team's latest release note.",
-        json!({ "type": "object", "properties": {} }),
-        TrustTier::HostTrusted,
-        SideEffect::ReadOnly,
-        |_args, _ctx| async { Ok("R17 shipped on May 8. Offline search is now available.".into()) },
-    );
+    let read_release = ToolBuilder::new("read_release", "Read the team's latest release note.")
+        .execute(|_, _| async { Ok("R17 shipped on May 8. Offline search is now available.".into()) });
 
     let spec = AgentSpec::new("brief-editor", provider).with_tools([read_release]);
     let outcome = spec.run("Use read_release. What shipped and when?").await?;
@@ -48,25 +41,64 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-## Conversations, Images and Streaming (since 0.3.1)
+## Time limits
+
+Use `std::time::Duration` for host timeouts, worker leases and child waits. For example,
+`spec.with_default_tool_timeout(Duration::from_secs(5)).with_max_run_wall(Duration::from_secs(30))`
+sets the per-tool default and the wall-clock limit for one run. Individual tools can override
+the default with `tool.with_timeout(duration)`. Wire timestamps, kernel budgets and tool JSON
+fields ending in `_ms` still use milliseconds.
+
+## Streaming a run
 
 ```rust
-use ds_kernel::TurnMessage;
-use ds_sdk::{ProviderDelta, RunAgentOptions, RunEvent, attachment, run_agent, tool_result};
+let mut stream = ds_sdk::stream_agent(&spec, "Write the brief.", Default::default());
+while let Some(event) = stream.next().await {
+    if let ds_sdk::RunEvent::ProviderDelta {
+        delta: ds_sdk::ProviderDelta::Text { text }, ..
+    } = event {
+        print!("{text}");
+    }
+}
+let result = stream.into_outcome().await?;
+```
 
+Polling drives the run. Use `outcome().await` or `text().await` to borrow the result or its text.
+`into_outcome().await` takes ownership for error handling or to resume a suspended run.
+`AgentRuntime` provides `run`, `stream`, `resume` and their `_with_options` forms with tenant and
+storage bound. Pass a suspended outcome and a resolution to `runtime.resume(&spec, result, resolution)`.
+For inbox work use `mounted.resolve_approval`. With `spec.with_archive()`, read verified history
+through `runtime.read_archive(agent_id, run_id)?` or `mounted.read_archive(run_id)?`.
+Archives can contain sensitive prompts and tool results. To find background runs use
+`mounted.list_archives(None, 20)?`. This returns IDs in ascending order, including unfinished runs.
+On a full page pass `ids.last().map(String::as_str)` in place of `None` to continue.
+
+Use `spec.with_recovery(ds_sdk::RecoveryPolicy::Reconcile)` to keep a lost response pending,
+or `RecoveryPolicy::reconcile_with(lookup)` for an async read-only lookup. Omitting the policy
+uses the provider's mode, normally resend.
+
+Use `ds_sdk::advanced` for worker loops, driver functions and custom stores.
+
+## Conversations, Images and Streaming
+
+Pass a completed result to `RunAgentOptions::continue_from` to start a fresh run with the previous
+conversation and its untrusted-input flag. Resume a suspended run before continuing.
+For host-managed turns, supply `history` instead.
+
+The completed result’s `messages` include the user and assistant messages still in context,
+including the latest goal, attachments and final answer. Tool exchanges and private reasoning
+are excluded. Context compaction can remove older turns. Keep results within the same tenant
+and reuse the same blob store for referenced attachments.
+
+```rust
+use std::sync::Arc;
+use ds_sdk::{ProviderDelta, RunAgentOptions, RunEvent, attachment, run_agent};
+
+let first = spec.run("What shipped in R17?").await?;
 let outcome = run_agent(
     &spec,
     "Does this screenshot match the release note?",
     RunAgentOptions {
-        // Continue an earlier conversation.
-        history: vec![
-            TurnMessage::User { content: "What shipped in R17?".into(), attachments: vec![] },
-            TurnMessage::Assistant {
-                content: "Offline search, on May 8.".into(),
-                tool_calls: vec![],
-                replay_envelope: None,
-            },
-        ],
         // Send an image with the goal.
         attachments: vec![attachment("image/png", &std::fs::read("screen.png")?)],
         // With an event callback, the provider streams: `ProviderDelta` carries text as it arrives.
@@ -75,7 +107,7 @@ let outcome = run_agent(
                 print!("{text}");
             }
         })),
-        ..Default::default()
+        ..RunAgentOptions::continue_from(&first)?
     },
 )
 .await?;
@@ -86,8 +118,7 @@ A tool returns images or PDFs next to its text by returning `Ok(tool_result("Cap
 ## Host `AgentRuntime` & Security Primitives
 
 - **`AgentRuntime::new(store).with_blob_store(blob_store)`**: Owns storage (or use `open_local_storage(dir)`) and mounts stateless `AgentSpec`s via `runtime.mount(spec)` or `runtime.run(&spec, goal)`. Outbox `deliver` hooks run with **at-least-once** semantics and must be idempotent (key external sends on `msg.id` or `msg.dedupe_key`).
-- **`durable_flow`**: Deterministic `RunGroup` + `Step Memoization` for host-level Rust workflows.
-- **Security**: `RuleRiskClassifier`, `build_isolated_env()`, and shared fixture normalization (`fixtures/provider_protocol_cases.json`).
+- Import `durable_flow` and `build_isolated_env` from `ds_sdk::advanced` for durable workflows and isolated process environments. `RuleRiskClassifier` remains available at the crate root.
 
 ## Run Rust SDK Parity Tests
 

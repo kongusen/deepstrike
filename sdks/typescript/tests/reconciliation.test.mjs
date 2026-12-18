@@ -4,9 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
-  hostPlanSubagent, listUnresolvedToolEffects, reconcileToolEffect, ReplayProvider, runAgent, SqliteAgentStore,
-  tool, ToolError,
+  ReplayProvider,
+  runAgent,
+  SqliteAgentStore,
+  tool,
+  ToolError,
 } from "../dist/index.js";
+import {
+  hostPlanSubagent,
+  listUnresolvedToolEffects,
+  reconcileToolEffect,
+} from "../dist/advanced.js";
 
 const f = JSON.parse(readFileSync(new URL("../../../fixtures/reconciliation_cases.json", import.meta.url)));
 const { intent, receipt } = f;

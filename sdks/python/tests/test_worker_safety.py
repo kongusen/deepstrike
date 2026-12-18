@@ -5,14 +5,13 @@ from pathlib import Path
 import pytest
 
 from deepstrike import (
-    AlwaysOnWorker,
-    LeaseLostError,
     ReplayProvider,
     SqliteAgentStore,
     create_runtime,
     define_agent,
     tool,
 )
+from deepstrike.advanced import AlwaysOnWorker, LeaseLostError
 
 NO_CAPS = {"dedupe_window_ms": 1, "default_batch_key": "digest"}
 

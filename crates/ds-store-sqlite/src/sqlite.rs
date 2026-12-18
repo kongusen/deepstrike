@@ -3074,6 +3074,34 @@ impl<C: Deref<Target = SqliteConn> + Send> AgentStore for SqliteAgentStore<C> {
         self.append_archive_event(event)
     }
 
+    fn list_archives(
+        &self,
+        tenant_id: &str,
+        agent_id: &str,
+        after_run_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<String>, RuntimeError> {
+        if !(1..=1000).contains(&limit) {
+            return Err(RuntimeError::InvalidInput(
+                "invalid_archive_limit: expected 1 to 1000".into(),
+            ));
+        }
+        let conn = self.lock_conn()?;
+        let mut q = conn.prepare(
+            "SELECT run_id FROM decision_heads WHERE tenant_id = ?1 AND agent_id = ?2
+             AND run_id > ?3 ORDER BY run_id LIMIT ?4",
+        )?;
+        q.bind_text(1, tenant_id)?;
+        q.bind_text(2, agent_id)?;
+        q.bind_text(3, after_run_id.unwrap_or(""))?;
+        q.bind_i64(4, i64::from(limit))?;
+        let mut ids = Vec::new();
+        while q.step_row()? {
+            ids.push(q.col_text(0));
+        }
+        Ok(ids)
+    }
+
     fn load_decision_trace(
         &self,
         tenant_id: &str,

@@ -4,18 +4,20 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { EgressPolicyEngine, InMemoryCredentialVault } from "../../egress-proxy/dist/index.js";
 import {
-  buildIsolatedEnv,
   createRuleRiskClassifier,
   createRuntime,
   defineAgent,
-  LocalFsBlobStore,
   ReplayProvider,
   SqliteAgentStore,
   tool,
   type OutboxMessageRecord,
-  type QuietHoursConfig,
   type RiskClassifierInput,
 } from "../../../sdks/typescript/dist/index.js";
+import {
+  buildIsolatedEnv,
+  LocalFsBlobStore,
+  type QuietHoursConfig,
+} from "../../../sdks/typescript/dist/advanced.js";
 
 interface ClassifierCorpusItem {
   id: string;
@@ -192,9 +194,9 @@ export async function runTrackBEval(): Promise<TrackBResult> {
       outbox: {
         ...fixture.outbox_policy,
         quiet_hours: fixture.quiet_hours,
-        deliver: async (msg) => {
-          delivered.push({ ...msg, delivered_at_ms: virtualNow });
-        },
+      },
+      deliver: async (msg) => {
+        delivered.push({ ...msg, delivered_at_ms: virtualNow });
       },
       shouldWake: (batch) => {
         const p = batch.primary.payload_json;

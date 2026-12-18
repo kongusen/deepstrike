@@ -3,13 +3,12 @@ import test from "node:test";
 import {
   approvalResolution,
   defineAgent,
-  driveRun,
   ReplayProvider,
   resumeAgent,
   runAgent,
   tool,
-  ToolRegistry,
 } from "../dist/index.js";
+import { driveRun, ToolRegistry } from "../dist/advanced.js";
 
 function fixture(opts = {}) {
   const counts = { fetch: 0, send: 0, secrets: 0 };

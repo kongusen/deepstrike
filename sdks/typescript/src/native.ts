@@ -1,9 +1,12 @@
+import { DeepStrikeError } from "./error.js";
 import type { GoalReplay, GoalProjection } from "./goals.js";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
   ApprovalDecision,
+  BudgetUsage,
+  ToolResultEnvelope,
   ApprovalInput,
   ApprovalRequestItem,
   GovernancePolicy,
@@ -68,6 +71,7 @@ interface NativeBinding {
 interface NativeRunKernelRaw {
   takeInitialStepJson(): string | null;
   step(inputJson: string, nowMs: number): string;
+  conversationMessagesJson(): string;
   snapshotJson(): string;
   outstandingEffectsJson(): string;
   phase(): string;
@@ -75,6 +79,7 @@ interface NativeRunKernelRaw {
 }
 
 interface NativeRuntimeStoreRaw {
+  close(): void;
   rpcOnce(inputJson: string): Promise<string>;
   pushInbox(cmdJson: string): Promise<string>;
   claimNextWakeup(cmdJson: string): Promise<string | null>;
@@ -101,6 +106,7 @@ interface NativeRuntimeStoreRaw {
   saveRunCheckpoint(cmdJson: string): Promise<void>;
   loadRunCheckpoint(tenantId: string, runId: string): Promise<string | null>;
   appendDecision(eventJson: string): Promise<void>;
+  listArchives(tenantId: string, agentId: string, limit: number, afterRunId?: string): Promise<string[]>;
   loadDecisionTrace(tenantId: string, agentId: string, runId: string): Promise<string | null>;
   beginToolEffect(cmdJson: string): Promise<string>;
   beginBusinessEffect(cmdJson: string): Promise<string>;
@@ -205,6 +211,10 @@ export class RunKernelHandle {
 
   step(input: unknown, nowMs = Date.now()): StepOutput {
     return JSON.parse(this.raw.step(JSON.stringify(input), nowMs)) as StepOutput;
+  }
+
+  conversationMessages(): import("./types.js").TurnMessage[] {
+    return JSON.parse(this.raw.conversationMessagesJson());
   }
 
   snapshot(): unknown {
@@ -340,6 +350,56 @@ type WaitCommit = Parameters<AgentStore["commitSuspension"]>[0];
 interface DecisionScope { tenant_id: string; agent_id: string; run_id: string }
 /** Observed host facts. Contents may include sensitive requests and tool results. */
 export interface DecisionEvent extends DecisionScope { kind: string; data: unknown }
+/**
+ * One verified step of an archived run. `model` data is `{request, receipt}` with the full
+ * request; other kinds carry the approval, tool results, child admission or settlement,
+ * mandate, or terminal record.
+ */
+export type ArchivedEvent = { seq: number } & (
+  | { kind: "model"; data: ModelDecision }
+  | { kind: "tool_results"; data: { effect_id: string; type: "tool_results"; results: ToolResultEnvelope[] } }
+  | { kind: "resource_result"; data: { effect_id: string; type: "resource_result"; result: ResourceResult } }
+  | { kind: "approval"; data: {
+      suspension_id: string;
+      kind: Extract<SuspensionKind, { kind: "approval" }>;
+      resolution: Extract<SuspensionResolution, { kind: "approval" | "timed_out" }>;
+    } }
+  | { kind: "tool_resolution"; data: {
+      suspension_id: string;
+      kind: Exclude<SuspensionKind, { kind: "approval" }>;
+      resolution: Exclude<SuspensionResolution, { kind: "approval" }>;
+    } }
+  | { kind: "mandate"; data: {
+      mandate_id: string; version: number; terms_digest: string; governance: GovernancePolicy;
+      criterion?: string; charge?: number;
+    } }
+  | { kind: "child_admitted"; data: {
+      child_run_id: string; agent_id: string; parent_call_id: string; token_grant?: number | null;
+    } }
+  | { kind: "child_settled"; data: {
+      child_run_id: string; agent_id: string; status: TerminalStatus; output: string; tokens_used: number;
+    } }
+  | { kind: "terminal"; data: { status: TerminalStatus; output: string; usage: BudgetUsage } }
+);
+
+type TerminalStatus = Exclude<RunOutcome["status"], "suspended">;
+type ResourceResult = { call_id: string } & (
+  | { op: "payload_page"; content: string; total_bytes: number; has_more: boolean }
+  | { op: "skill_body"; skill_name: string; body: string }
+  | { op: "memory_content"; content: string }
+  | { op: "memory_proposed"; record_id: string; accepted: boolean; message: string }
+  | { op: "error"; message: string }
+);
+
+/**
+ * A run's verified decision history. `complete` is false while the run has not ended or its
+ * last write was lost; the events are then a valid prefix. `digest` names the last stored row.
+ */
+export interface RunArchive extends DecisionScope {
+  complete: boolean;
+  digest: string;
+  events: ArchivedEvent[];
+}
 interface DecisionEntry {
   /** 2: a model event after the first stores `data.base` (what changed) instead of `data.request`. */
   version: 1 | 2;
@@ -364,7 +424,7 @@ interface SubagentInputs {
   decision_append: { event: DecisionEvent; head: unknown; tail: { seq: number; digest: string } | null;
     existing: DecisionRow | null };
   decision_read: DecisionScope & { head: unknown; rows: DecisionRow[] };
-  decision_replay: DecisionScope & { trace: DecisionTrace };
+  archive_read: DecisionScope & { trace: DecisionTrace };
   effect_error: {call_id: string; tool_name: string; error: string; code?: string | null};
   model_attempt_check: {metadata?: Record<string, unknown> | null};
   model_prepare: {scope: ModelDecision["receipt"]["scope"]; previous_digest?: string; request: PreparedRequest;
@@ -373,7 +433,6 @@ interface SubagentInputs {
   model_record: {scope: ModelDecision["receipt"]["scope"]; previous_digest?: string; request: PreparedRequest; response: ProviderTurnResult; attempt?: ModelAttempt;
     model_id: string; recorded_at_ms: number};
   model_replay: {scope: ModelDecision["receipt"]["scope"]; previous_digest?: string; request: PreparedRequest; receipt: ModelDecision["receipt"]};
-  model_trace: {tenant_id: string; agent_id: string; run_id: string; decisions: readonly ModelDecision[]; expected_turns: number};
   effect_lookup: {intent: ToolEffectRecord};
   business_key: {tenant_id: string; business_key: string};
   business_check: {
@@ -496,7 +555,7 @@ export interface SubagentPlans {
   decision_key: string;
   decision_append: { entry: DecisionEntry; head: unknown } | null;
   decision_read: DecisionTrace | null;
-  decision_replay: DecisionEvent[];
+  archive_read: RunArchive;
   effect_error: import("./types.js").ToolResultEnvelope | null;
   model_attempt_check: null;
   model_prepare: ModelAttempt;
@@ -504,7 +563,6 @@ export interface SubagentPlans {
     | {action:"recovered"; response:ProviderTurnResult};
   model_record: ModelDecision["receipt"];
   model_replay: ProviderTurnResult;
-  model_trace: ProviderTurnResult[];
   effect_lookup: ToolEffectRecord & {idempotency_key: string};
   business_key: string;
   business_check: {insert_origin: boolean | null; replay: BeginToolEffectOutcome | null};
@@ -547,17 +605,19 @@ export interface SubagentPlans {
   reclaim: { action: "replay" | "takeover" | "busy" };
   approval: { resolution: SuspensionResolution | null; error: string | null };
   approval_timeout: { timeout_ms: number };
-  publish: { status: RunOutcome["status"]; reason: string | null; error: string | null };
+  publish:
+    | { status: RunOutcome["status"]; reason: null; error: string | null }
+    | { status: "cancelled"; reason: string; error: null };
   transition: { phase: ChildPhase; error: string | null; cancelled: boolean };
   authority: ChildRunAuthority;
   notice: { text: string };
   admission_rejection: { rejection: { error: string; refund_started: boolean; notify: boolean } | null };
   admission: { started: number; error: string | null };
   budget: { budget: SubagentBudget; max_tokens: number | null; error: string | null };
-  settlement: {
-    budget: SubagentBudget; cost_used_usd: number; status: RunOutcome["status"];
-    reason: string | null; suppress_output: boolean;
-  };
+  settlement: { budget: SubagentBudget; cost_used_usd: number } & (
+    | { status: "failed"; reason: string; suppress_output: true }
+    | { status: RunOutcome["status"]; reason: string | null; suppress_output: false }
+  );
   context: {
     tainted: boolean; can_spawn: boolean; fork_prefix: boolean; inherit_summary: boolean;
     read_own: boolean; shared_id: string | null; memory_writes_enabled: boolean;
@@ -916,6 +976,23 @@ export interface PushInboxInput {
   now_ms: number;
 }
 
+export interface ArchiveListOptions {
+  /** Page size from 1 to 1000. Defaults to 50. */
+  limit?: number;
+  /** Exclusive cursor in ascending run ID order. */
+  afterRunId?: string;
+}
+
+export function archivePage({ limit = 50, afterRunId }: ArchiveListOptions = {}) {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+    throw new DeepStrikeError("invalid_archive_limit", "Use an integer archive page size from 1 to 1000.");
+  }
+  if (afterRunId !== undefined && typeof afterRunId !== "string") {
+    throw new DeepStrikeError("invalid_archive_cursor", "Use the last run ID as the archive cursor.");
+  }
+  return { limit, afterRunId };
+}
+
 export interface AgentStore {
   pushInbox(cmd: PushInboxInput): Promise<{ event_id: string; deduplicated: boolean }>;
   claimNextWakeup(cmd: {
@@ -1009,6 +1086,7 @@ export interface AgentStore {
   saveRunCheckpoint(cmd: SaveRunCheckpointCmd): Promise<void>;
   loadRunCheckpoint(tenantId: string, runId: string): Promise<RunCheckpoint | null>;
   appendDecision?(event: DecisionEvent): Promise<void>;
+  listArchives?(tenantId: string, agentId: string, opts?: ArchiveListOptions): Promise<string[]>;
   loadDecisionTrace?(tenantId: string, agentId: string, runId: string): Promise<DecisionTrace | null>;
   beginToolEffect(cmd: {
     owner_id?: string;
@@ -1078,10 +1156,20 @@ export interface AgentStore {
 }
 
 export class SqliteAgentStore implements AgentStore {
-  private readonly raw: NativeRuntimeStoreRaw;
-  private constructor(raw: NativeRuntimeStoreRaw) {
-    this.raw = raw;
+  private constructor(private handle: NativeRuntimeStoreRaw | undefined) {}
+  private get raw(): NativeRuntimeStoreRaw {
+    if (!this.handle) throw new DeepStrikeError("store_closed", "store_closed: open a new SQLite store.");
+    return this.handle;
   }
+
+  [Symbol.dispose](): void { this.close(); }
+
+  /** Stop accepting calls. Already submitted operations finish on their own handle. */
+  close(): void {
+    this.handle?.close();
+    this.handle = undefined;
+  }
+
   static open(dbPath: string): SqliteAgentStore {
     return new SqliteAgentStore(loadNative().NativeRuntimeStore.open(dbPath));
   }
@@ -1171,6 +1259,10 @@ export class SqliteAgentStore implements AgentStore {
   }
   async appendDecision(event: DecisionEvent): Promise<void> {
     await this.raw.appendDecision(JSON.stringify(event));
+  }
+  async listArchives(tenantId: string, agentId: string, opts?: ArchiveListOptions): Promise<string[]> {
+    const { limit, afterRunId } = archivePage(opts);
+    return this.raw.listArchives(tenantId, agentId, limit, afterRunId);
   }
   async loadDecisionTrace(tenantId: string, agentId: string, runId: string): Promise<DecisionTrace | null> {
     const r = await this.raw.loadDecisionTrace(tenantId, agentId, runId);

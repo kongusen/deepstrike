@@ -10,7 +10,8 @@ trap 'rm -f "$DS_REQUEST_DB" "$DS_REQUEST_DB-shm" "$DS_REQUEST_DB-wal" "$DS_REQU
 node --input-type=module <<'NODE'
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
-import { AlwaysOnWorker, SqliteAgentStore, tool } from "./sdks/typescript/dist/index.js";
+import { SqliteAgentStore, tool } from "./sdks/typescript/dist/index.js";
+import { AlwaysOnWorker } from "./sdks/typescript/dist/advanced.js";
 const store = SqliteAgentStore.open(process.env.DS_REQUEST_DB);
 await store.pushInbox({tenant_id:"default",agent_id:"review",kind:"event",source:"user",
   now_ms:1000,available_at_ms:1000,payload_json:{goal:"Read"}});
@@ -38,7 +39,8 @@ NODE
 PYTHONPATH="$PWD/sdks/python" "$PY_BIN" <<'PY'
 import asyncio, json, os
 from pathlib import Path
-from deepstrike import AlwaysOnWorker, SqliteAgentStore, tool
+from deepstrike import SqliteAgentStore, tool
+from deepstrike.advanced import AlwaysOnWorker
 
 async def main():
     store = SqliteAgentStore.open(os.environ["DS_REQUEST_DB"])

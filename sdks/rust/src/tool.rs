@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ds_kernel::{Attachment, ExternalHandle, ToolErrorKind, ToolResultEnvelope, ToolSchema};
 use ds_runtime::{
@@ -126,7 +126,7 @@ pub struct ToolDef {
     pub trust_tier: TrustTier,
     pub side_effect: SideEffect,
     pub business_key: Option<BusinessKey>,
-    pub timeout_ms: Option<u64>,
+    pub timeout: Option<Duration>,
     /// Reads secrets or other sensitive data; the taint guard gates it in tainted runs.
     pub sensitive: bool,
     /// Exempt from the taint guard: the tool carries taint forward or only reaches the owner.
@@ -154,8 +154,8 @@ impl ToolDef {
         self
     }
 
-    pub fn with_timeout(mut self, timeout_ms: u64) -> Self {
-        self.timeout_ms = Some(timeout_ms);
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
         self
     }
 
@@ -169,6 +169,57 @@ impl ToolDef {
     pub fn taint_guard_exempt(mut self) -> Self {
         self.taint_guard_exempt = true;
         self
+    }
+}
+
+/// Build a host-trusted, read-only tool. Set the side effect explicitly for writes.
+pub struct ToolBuilder {
+    name: String,
+    description: String,
+    parameters: Value,
+    trust_tier: TrustTier,
+    side_effect: SideEffect,
+}
+
+impl ToolBuilder {
+    pub fn new(name: impl Into<String>, description: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            parameters: json!({"type":"object","properties":{}}),
+            trust_tier: TrustTier::HostTrusted,
+            side_effect: SideEffect::ReadOnly,
+        }
+    }
+
+    pub fn parameters(mut self, parameters: Value) -> Self {
+        self.parameters = parameters;
+        self
+    }
+
+    pub fn trust_tier(mut self, tier: TrustTier) -> Self {
+        self.trust_tier = tier;
+        self
+    }
+
+    pub fn side_effect(mut self, effect: SideEffect) -> Self {
+        self.side_effect = effect;
+        self
+    }
+
+    pub fn execute<F, Fut>(self, func: F) -> ToolDef
+    where
+        F: Fn(Value, ToolContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<String, String>> + Send + 'static,
+    {
+        fn_tool(
+            self.name,
+            self.description,
+            self.parameters,
+            self.trust_tier,
+            self.side_effect,
+            func,
+        )
     }
 }
 
@@ -193,7 +244,7 @@ where
         trust_tier,
         side_effect,
         business_key: None,
-        timeout_ms: None,
+        timeout: None,
         sensitive: false,
         taint_guard_exempt: false,
         exec: Arc::new(move |args, ctx| Box::pin(func(args, ctx))),

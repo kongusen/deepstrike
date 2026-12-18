@@ -8,11 +8,12 @@ use ds_kernel::{
     ToolCall, TurnMessage,
 };
 use ds_runtime::InMemoryBlobStore;
+use ds_sdk::advanced::openai_max_tokens_param;
 use ds_sdk::{
     AgentRuntime, AgentSpec, AnthropicProvider, DeltaSink, GeminiProvider, LlmProvider,
     OpenAiProvider, OpenAiResponsesProvider, ProviderDelta, ReplayProvider, RunAgentOptions,
-    RunEvent, RunOutcome, SdkError, SideEffect, TrustTier, attachment, fn_tool,
-    openai_max_tokens_param, run_agent, tool_result,
+    RunEvent, RunOutcome, SdkError, SideEffect, TrustTier, attachment, fn_tool, run_agent,
+    tool_result,
 };
 use ds_store_sqlite::SqliteAgentStore;
 use serde_json::{Value, json};
@@ -92,6 +93,127 @@ fn deferred_spec(provider: Arc<ReplayProvider>) -> AgentSpec {
             }],
             ..Default::default()
         })
+}
+
+#[tokio::test]
+async fn duration_limits_apply_to_tool_calls_and_the_whole_run() {
+    let slow = ds_sdk::ToolBuilder::new("slow", "Wait indefinitely")
+        .execute(|_, _| std::future::pending());
+    let model = Arc::new(ReplayProvider::from_results([
+        call_turn("a", "slow", json!({})),
+        text_turn("handled"),
+        call_turn("b", "slow", json!({})),
+    ]));
+    let spec = AgentSpec::new("timer", model.clone())
+        .with_tools([slow])
+        .with_default_tool_timeout(Duration::from_millis(5))
+        .with_max_run_wall(Duration::from_secs(2));
+    let outcome = spec.run("First").await.unwrap();
+    assert!(matches!(outcome, RunOutcome::Completed { .. }));
+    assert!(model.recorded_requests()[1].turns.iter().any(|turn| {
+        matches!(turn, TurnMessage::Tool { content, is_error: true, .. } if content.contains("timed out after 5ms"))
+    }));
+    let outcome = run_agent(
+        &spec,
+        "Second",
+        RunAgentOptions {
+            default_tool_timeout: Some(Duration::from_secs(2)),
+            max_run_wall: Some(Duration::from_millis(20)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(outcome, RunOutcome::Cancelled { .. }),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn continue_from_carries_visible_messages_attachments_and_trust() {
+    let mut lookup = call_turn("q", "lookup", json!({}));
+    lookup.content = "private plan".into();
+    let model = Arc::new(ReplayProvider::from_results([
+        lookup,
+        text_turn("42"),
+        text_turn("84"),
+        text_turn("85"),
+    ]));
+    let tool = ds_sdk::ToolBuilder::new("lookup", "Read")
+        .execute(|_, _| async { Ok("private result".to_string()) });
+    let spec = AgentSpec::new("chat", model.clone()).with_tools([tool]);
+    let first = run_agent(
+        &spec,
+        "Read",
+        RunAgentOptions {
+            attachments: vec![attachment("image/png", PNG)],
+            trigger_trust: "untrusted_external".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let RunOutcome::Completed {
+        messages, run_id, ..
+    } = &first
+    else {
+        panic!("{first:?}")
+    };
+    assert_eq!(messages.len(), 2);
+    assert!(
+        matches!(&messages[0], TurnMessage::User {content, attachments}
+        if content == "Read" && attachments == &[attachment("image/png", PNG)])
+    );
+    assert!(
+        matches!(&messages[1], TurnMessage::Assistant {content, tool_calls, replay_envelope: None}
+        if content == "42" && tool_calls.is_empty())
+    );
+    let second = ds_sdk::stream_agent(
+        &spec,
+        "Double",
+        RunAgentOptions::continue_from(&first).unwrap(),
+    )
+    .into_outcome()
+    .await
+    .unwrap();
+    assert_eq!(model.recorded_requests()[2].turns, *messages);
+    let RunOutcome::Completed {
+        messages,
+        run_id: second_id,
+        tainted: true,
+        ..
+    } = &second
+    else {
+        panic!("{second:?}")
+    };
+    assert_ne!(run_id, second_id);
+    let third = run_agent(
+        &spec,
+        "Add one",
+        RunAgentOptions::continue_from(&second).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(model.recorded_requests()[3].turns, *messages);
+    let RunOutcome::Completed {
+        messages,
+        tainted: true,
+        ..
+    } = third
+    else {
+        panic!("{third:?}")
+    };
+    let content: Vec<_> = messages
+        .iter()
+        .map(|m| match m {
+            TurnMessage::User { content, .. } | TurnMessage::Assistant { content, .. } => {
+                content.as_str()
+            }
+            _ => panic!("unexpected internal tool message"),
+        })
+        .collect();
+    assert_eq!(content, ["Read", "42", "Double", "84", "Add one", "85"]);
 }
 
 #[tokio::test]
@@ -1150,4 +1272,141 @@ async fn openai_keeps_reasoning_content_and_sends_it_back() {
     assert_eq!(assistants[0]["reasoning_content"], "need a shot");
     assert_eq!(assistants[0]["tool_calls"][0]["id"], "s1");
     assert!(assistants[1].get("reasoning_content").is_none());
+}
+
+#[tokio::test]
+async fn runtime_stream_keeps_suspension_scope_and_history() {
+    let store = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
+    let runtime = AgentRuntime::new(store.clone()).with_tenant_id("ops");
+    let model = Arc::new(ReplayProvider::from_results([
+        call_turn("a", "deploy", json!({})),
+        text_turn("Deployed."),
+    ]));
+    let spec = deferred_spec(model.clone())
+        .with_archive()
+        .with_max_turns(4);
+    let mounted = runtime.mount(spec.clone());
+    let mut stream = runtime.stream_with_options(
+        &spec,
+        "Deploy",
+        RunAgentOptions {
+            run_id: Some("deployment".into()),
+            history: sample_history(),
+            trigger_trust: "untrusted_external".into(),
+            max_turns: Some(3),
+            ..Default::default()
+        },
+    );
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event);
+    }
+    assert!(matches!(events.last(), Some(RunEvent::Suspended { .. })));
+    assert_eq!(stream.text().await.unwrap(), None);
+    let parked = stream.into_outcome().await.unwrap();
+    let RunOutcome::Suspended {
+        spec: suspension,
+        snapshot,
+        ..
+    } = &parked
+    else {
+        panic!("expected a suspension")
+    };
+    assert!(matches!(
+        RunAgentOptions::continue_from(&parked),
+        Err(SdkError::InvalidConversation)
+    ));
+    assert_eq!(snapshot.config.budget.max_turns, 3);
+    assert_eq!(
+        snapshot.config.host_metadata.as_ref().unwrap()["trigger_trust"],
+        "untrusted_external"
+    );
+    assert_eq!(model.recorded_requests()[0].turns, sample_history());
+    assert_eq!(mounted.list_archives(None, 1).unwrap(), ["deployment"]);
+    assert!(
+        mounted
+            .list_archives(Some("deployment"), 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        runtime.list_archives("media", None, 0).unwrap_err().code(),
+        "invalid_archive_limit"
+    );
+    assert!(runtime.list_archives("other", None, 20).unwrap().is_empty());
+    assert!(
+        !mounted
+            .read_archive("deployment")
+            .unwrap()
+            .unwrap()
+            .complete
+    );
+    assert!(
+        AgentRuntime::new(store)
+            .read_archive("media", "deployment")
+            .unwrap()
+            .is_none()
+    );
+    let resolution =
+        ds_sdk::approval_resolution(&suspension.kind, &ds_sdk::ApprovalInput::new(true, "ops"))
+            .unwrap();
+    let result = runtime.resume(&spec, parked, resolution).await.unwrap();
+    let RunOutcome::Completed {
+        output,
+        messages,
+        tainted,
+        ..
+    } = result
+    else {
+        panic!("expected completion")
+    };
+    assert_eq!(output, "Deployed.");
+    assert!(tainted);
+    let history = sample_history();
+    assert_eq!(messages[..2], [history[0].clone(), history[3].clone()]);
+    assert_eq!(messages.len(), 4);
+    assert!(matches!(&messages[2], TurnMessage::User { content, .. } if content == "Deploy"));
+    assert!(
+        matches!(&messages[3], TurnMessage::Assistant { content, .. } if content == "Deployed.")
+    );
+    let archive = runtime
+        .read_archive("media", "deployment")
+        .unwrap()
+        .unwrap();
+    assert!(archive.complete);
+    assert_eq!(archive.tenant_id, "ops");
+    assert_eq!(model.recorded_requests().len(), 2);
+}
+
+#[tokio::test]
+async fn stream_result_survives_early_exit_direct_await_and_failure() {
+    let model = Arc::new(ReplayProvider::from_results([
+        text_turn("first"),
+        text_turn("second"),
+    ]));
+    let spec = AgentSpec::new("stream", model.clone());
+    let mut first = ds_sdk::stream_agent(&spec, "1", Default::default());
+    assert!(matches!(
+        first.next().await,
+        Some(RunEvent::RunStarted { .. })
+    ));
+    assert_eq!(first.text().await.unwrap(), Some("first"));
+    assert!(matches!(
+        first.outcome().await,
+        Ok(RunOutcome::Completed { .. })
+    ));
+    let mut second = ds_sdk::stream_agent(&spec, "2", Default::default());
+    assert_eq!(second.text().await.unwrap(), Some("second"));
+    let mut failed = ds_sdk::stream_agent(
+        &spec,
+        "3",
+        RunAgentOptions {
+            max_turns: Some(0),
+            ..Default::default()
+        },
+    );
+    assert!(failed.next().await.is_none());
+    assert!(failed.outcome().await.is_err());
+    assert!(failed.into_outcome().await.is_err());
+    assert_eq!(model.recorded_requests().len(), 2);
 }

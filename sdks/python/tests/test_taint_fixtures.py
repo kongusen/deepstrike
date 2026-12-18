@@ -8,13 +8,13 @@ import pytest
 
 from deepstrike import (
     ReplayProvider,
-    RunKernelHandle,
     approval_resolution,
     define_agent,
     resume_agent,
     run_agent,
     tool,
 )
+from deepstrike.advanced import RunKernelHandle
 
 FIXTURE = json.loads(
     (Path(__file__).resolve().parents[3] / "fixtures" / "taint_cases.json").read_text(encoding="utf-8")

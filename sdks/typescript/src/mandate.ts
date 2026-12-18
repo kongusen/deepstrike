@@ -10,6 +10,8 @@
  * M-08: a model only proposes. Acceptance comes from the host's `verify`, sign-off and
  * approvals from people, and every state change from GoalStore's deterministic rules.
  */
+import { DeepStrikeError } from "./error.js";
+import { archiveStore } from "./archive.js";
 import { createHash } from "node:crypto";
 import { collectDecisions, pendingDecisions, type DecisionKind, type DecisionLevel, type PendingDecision } from "./decisions.js";
 import type { RunEvent } from "./events.js";
@@ -83,8 +85,8 @@ const sideEffects: readonly SideEffect[] = ["read_only", "write_reversible", "wr
 const kinds: readonly string[] = ["approve_calls", "reconcile_effect", "sign_off", "unblock", "budget"];
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 
-function fail(code: string): never {
-  throw new Error(code);
+function fail(code: string, detail?: string): never {
+  throw new DeepStrikeError(code, detail === undefined ? code : `${code}:${detail}`);
 }
 
 /** RFC 8785 (JCS) for JSON values: sorted keys, ECMAScript number and string forms. */
@@ -359,8 +361,8 @@ export interface DispatchInput {
   options?: Omit<RunAgentOptions, "runId" | "store" | "tenantId" | "budget" | "beforeSuspend">;
 }
 export type DispatchResult =
-  | { status: "parked"; outcome: RunOutcome; lease: GoalLease; usage: GoalUsage }
-  | { status: "settled"; outcome: RunOutcome; verdict: Decision["verdict"]; usage: GoalUsage };
+  | { status: "parked"; outcome: Extract<RunOutcome, { status: "suspended" }>; lease: GoalLease; usage: GoalUsage }
+  | { status: "settled"; outcome: Exclude<RunOutcome, { status: "suspended" }>; verdict: Decision["verdict"]; usage: GoalUsage };
 
 function unwrap(agent: AgentDefinition | AgentSpec): { id: string; spec: AgentSpec } {
   return "spec" in agent && "run" in agent ? { id: agent.id, spec: agent.spec } :
@@ -409,9 +411,9 @@ async function execute(x: DispatchInput, terms: MandateTerms, plan: ReturnType<t
     if (micros === 0) return 0;
     const cap = terms.authority.spend?.[name]?.cap;
     const limit = terms.budget.costMicros;
-    if (cap === undefined || limit === undefined) fail("unbudgeted_spend:" + name);
-    if (micros > cap) fail("exceeds_spend_cap:" + name);
-    if (before.costMicros + usage.costMicros + reserved + micros > limit) fail("budget_exhausted:costMicros");
+    if (cap === undefined || limit === undefined) fail("unbudgeted_spend", name);
+    if (micros > cap) fail("exceeds_spend_cap", name);
+    if (before.costMicros + usage.costMicros + reserved + micros > limit) fail("budget_exhausted", "costMicros");
     return micros;
   };
   const charge = (name: string, args: Record<string, unknown>) => {
@@ -435,7 +437,7 @@ async function execute(x: DispatchInput, terms: MandateTerms, plan: ReturnType<t
       try {
         await store.check(ref, workerKey, lease);
       } catch (error) {
-        abort.abort(new Error("lease_lost"));
+        abort.abort(new DeepStrikeError("lease_lost"));
         throw error;
       }
       // A refused charge is a tool error the model sees; nothing is spent.
@@ -485,7 +487,7 @@ async function execute(x: DispatchInput, terms: MandateTerms, plan: ReturnType<t
   const signal = x.options?.signal ? AbortSignal.any([x.options.signal, abort.signal]) : abort.signal;
   const timer = setInterval(() => {
     renewing ??= store.renew(ref, workerKey, lease, leaseMs).then(l => { lease = l; })
-      .catch(() => abort.abort(new Error("lease_lost"))).finally(() => { renewing = undefined; });
+      .catch(() => abort.abort(new DeepStrikeError("lease_lost"))).finally(() => { renewing = undefined; });
   }, Math.max(1, Math.floor(leaseMs / 3)));
   const remainingTokens = terms.budget.tokens === undefined ? undefined : terms.budget.tokens - before.tokens;
   // Freeze the amount on the first attempt. A lost reply must retry the same duration too.
@@ -520,8 +522,8 @@ async function execute(x: DispatchInput, terms: MandateTerms, plan: ReturnType<t
   let outcome: RunOutcome | undefined;
   let failure: { error: unknown } | undefined;
   try {
-    if (spec.model.decisionStore) {
-      await spec.model.decisionStore.appendDecision!({
+    if (spec.archive) {
+      await archiveStore(agentStore, id).appendDecision!({
         tenant_id: ref.tenantId, agent_id: id, run_id: runId, kind: "mandate",
         data: { mandate_id: ref.goalId, version: lease.version, terms_digest: draft(terms).digest,
           criterion: lease.criterion, charge: lease.charge, governance: runGovernance },
@@ -544,8 +546,8 @@ async function execute(x: DispatchInput, terms: MandateTerms, plan: ReturnType<t
   if (failure) throw failure.error;
   if (abort.signal.aborted || !outcome) fail("lease_lost");
   if (outcome.status === "suspended") {
-    const parked = await store.park(ref, workerKey, lease, { runId, suspensionId: outcome.suspensionId!, usage: total,
-      metered: true, resumeDigest: resumeDigest(outcome.suspensionKind!) });
+    const parked = await store.park(ref, workerKey, lease, { runId, suspensionId: outcome.suspensionId, usage: total,
+      metered: true, resumeDigest: resumeDigest(outcome.suspensionKind) });
     return { status: "parked", outcome, lease: parked, usage: total };
   }
   // Close the run row so a resolved suspension never lingers in the queue.
@@ -576,7 +578,7 @@ export async function dispatch(x: DispatchInput & { criterion: string; goal: str
   const terms = termsOf(contract);
   if (abandoned) await closeAttempt(x.agentStore, x.ref, abandoned, "abandoned");
   const caps = exhaustedCaps(terms, projection.usage);
-  if (caps.length) fail("budget_exhausted:" + caps.join(","));
+  if (caps.length) fail("budget_exhausted", caps.join(","));
   // Reject before claiming, so a refused configuration spends no attempt.
   const plan = planDispatch(x, terms);
   if (active) return null;
@@ -639,11 +641,25 @@ export async function pending(store: GoalStore, input: {
 
 /**
  * Answer the parked run's approval requests and continue it. `perCall` overrides `approved`
- * for single calls. Like `resume`, it never continues a run the ledger has since stopped.
+ * for single calls. Without a default, every pending call requires an explicit boolean.
  */
-export async function decide(x: ParkedInput & { approved: boolean; perCall?: Record<string, boolean>; responder: string }) {
-  return continueParked(x, kind => approvalResolution(kind,
-    { approved: x.approved, perCall: x.perCall, responder: x.responder }));
+export type ApprovalAnswer = { responder: string } & (
+  | { approved: boolean; perCall?: Record<string, boolean> }
+  | { approved?: never; perCall: Record<string, boolean> }
+);
+
+export async function decide(x: ParkedInput & ApprovalAnswer) {
+  return continueParked(x, kind => {
+    if (x.approved !== undefined && typeof x.approved !== "boolean") fail("invalid_approval");
+    if (x.approved === undefined && kind.kind === "approval") {
+      for (const { call_id } of kind.requests) {
+        if (!x.perCall || !Object.hasOwn(x.perCall, call_id) || typeof x.perCall[call_id] !== "boolean") {
+          fail("incomplete_approval", call_id);
+        }
+      }
+    }
+    return approvalResolution(kind, { approved: x.approved ?? false, perCall: x.perCall, responder: x.responder });
+  });
 }
 
 function runIds(ref: GoalRef, contract: StoredContract, used: number) {
@@ -766,4 +782,52 @@ export async function terminate(store: GoalStore, input: {
       .filter(e => ids.has(e.run_id));
   }
   return { closedRuns: closed, unresolvedEffects: unresolved };
+}
+
+type BoundRun = Omit<DispatchInput, "store" | "agentStore" | "ref">;
+type Review = NonNullable<Awaited<ReturnType<typeof pending>>> & Awaited<ReturnType<typeof deliver>>;
+
+/** Bind storage and owner scope without caching authority, approvals or ledger state. */
+export function openMandate(input: {
+  store: GoalStore; agentStore: AgentStore; ref: GoalRef; ownerKey: string; settleMs?: number;
+}) {
+  const { store, agentStore, ownerKey, settleMs = 60_000 } = input;
+  const ref = { ...input.ref };
+  const owner = { ref, ownerKey, agentStore };
+  const scope = { ref, store, agentStore };
+  const view = (now?: number) => status(store, { ...owner, settleMs, now });
+  return {
+    status: view,
+    pending: () => pending(store, owner),
+    advance: (metrics: Record<string, number>) => advance(store, { ref, ownerKey, metrics }),
+    terminate: (reason: "cancelled" | "blocked" = "cancelled") => terminate(store, { ...owner, reason }),
+    deliver: (options: Omit<Parameters<typeof deliver>[1], "ref" | "ownerKey">) =>
+      deliver(store, { ...options, ref, ownerKey }),
+    decide: (answer: BoundRun & { suspensionId: string } & ApprovalAnswer) => decide({ ...answer, ...scope }),
+    resume: (run: BoundRun & { suspensionId: string; resolution: SuspensionResolution }) => resume({ ...run, ...scope }),
+    /** No review callback means dispatch returns as soon as the run parks. */
+    async dispatch(options: BoundRun & {
+      criterion: string;
+      goal: string;
+      review?: (round: Review) => ApprovalAnswer | Promise<ApprovalAnswer>;
+    }) {
+      const { review, ...run } = options;
+      let result = await dispatch({ ...run, ...scope });
+      while (review && result?.status === "parked" && result.outcome.suspensionKind.kind === "approval") {
+        const { suspensionId } = result.outcome;
+        const waiting = await pending(store, owner);
+        if (waiting?.suspensionId !== suspensionId || waiting.runId !== result.outcome.runId) fail("stale_suspension");
+        const { next } = await view();
+        if (next.working?.waitingOn !== suspensionId) fail("stale_suspension");
+        const notifications = await deliver(store, { ref, ownerKey, decisions: next.decisions });
+        const answer = await review({ ...waiting, ...notifications });
+        // Bind the response to exactly the observed round. decide rechecks the ledger before unpark.
+        const { responder, approved, perCall } = answer;
+        const decision: ApprovalAnswer = approved === undefined
+          ? { responder, perCall: perCall ?? {} } : { responder, approved, perCall };
+        result = await decide({ ...run, ...scope, ...decision, suspensionId });
+      }
+      return result;
+    },
+  };
 }

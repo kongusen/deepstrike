@@ -8,9 +8,19 @@ from pathlib import Path
 import pytest
 
 from deepstrike import (
-    AlwaysOnWorker, AnthropicProvider, GeminiProvider, OpenAIProvider, OpenAIResponsesProvider,
-    ProviderError, ProviderRetry, RecordingProvider, RecoveryProvider, ReplayProvider, SqliteAgentStore,
-    host_plan_subagent, replay_model_decisions,
+    AnthropicProvider,
+    GeminiProvider,
+    OpenAIProvider,
+    OpenAIResponsesProvider,
+    ProviderError,
+    ProviderRetry,
+    ReplayProvider,
+    SqliteAgentStore,
+    read_archive,
+)
+from deepstrike.advanced import (
+    AlwaysOnWorker,
+    host_plan_subagent,
 )
 
 FIXTURES = Path(__file__).resolve().parents[3] / "fixtures"
@@ -96,11 +106,16 @@ async def push(store):
     })
 
 
-def worker(store, provider, tick, events=None):
+def worker(store, provider, tick, events=None, archive=False, recovery=None):
     return AlwaysOnWorker(
-        agent_id="review", store=store, provider=provider, now_fn=lambda: 1000 + tick * 300000,
-        on_event=events.append if events is not None else None,
+        agent_id="review", store=store, provider=provider, archive=archive, recovery=recovery,
+        now_fn=lambda: 1000 + tick * 300000, on_event=events.append if events is not None else None,
     )
+
+
+async def archived_models(store, run_id):
+    archive = await read_archive(store, agent_id="review", run_id=run_id)
+    return [e["data"] for e in (archive or {"events": []})["events"] if e["kind"] == "model"]
 
 
 @pytest.mark.parametrize("mode,outcome,sends", [
@@ -112,25 +127,26 @@ async def test_lost_response_and_cold_takeover_use_the_original_request(tmp_path
     store = SqliteAgentStore.open(path)
     await push(store)
     transport = Gateway(mode, outcome)
-    trace, events = [], []
-    provider = RecordingProvider(transport, trace.append)
+    events = []
+    provider = transport
     with pytest.raises(RuntimeError, match="stream interrupted"):
-        await worker(store, provider, 0, events).tick_once()
+        await worker(store, provider, 0, events, archive=True).tick_once()
     request, sent = transport.calls[0]
     run_id = sent["scope"]["run_id"]
-    assert sent["attempts"] == 1 and sent["state"] == "sent" and not trace
+    assert sent["attempts"] == 1 and sent["state"] == "sent" and not await archived_models(store, run_id)
     cold = SqliteAgentStore.open(path)
     saved = await cold.load_run_checkpoint("default", run_id)
     assert saved["snapshot"]["config"]["host_metadata"]["model_attempt"] == sent
-    result = (await worker(cold, provider, 1, events).tick_once())["outcome"]
+    result = (await worker(cold, provider, 1, events, archive=True).tick_once())["outcome"]
     assert result["output"] == "done" and result["usage"]["total_tokens"] == 7
     assert len(transport.calls) == sends
     assert transport.lookups == ([sent] if outcome else [])
     assert [e["attempts"] for e in events if e["type"] == "provider_called"] == list(range(1, sends + 1))
     assert len([e for e in events if e["type"] == "provider_delta"]) == sends
     assert all(req == request and a["idempotency_key"] == sent["idempotency_key"] for req, a in transport.calls)
-    assert trace[0]["request"] == request
-    assert replay_model_decisions("default", "review", run_id, trace, 1) == [RESPONSE]
+    trace = await archived_models(cold, run_id)
+    assert len(trace) == 1 and trace[0]["request"] == request
+    assert trace[0]["receipt"]["response"] == RESPONSE
     assert await cold.load_run_checkpoint("default", run_id) is None
 
 
@@ -197,11 +213,10 @@ async def test_unsent_request_is_safe_to_send_and_response_replaces_attempt(monk
     monkeypatch.setattr(store, "save_run_checkpoint", interrupt)
     plain = ReplayProvider([RESPONSE])
     plain.model_id = REQUESTS["model_id"]
-    provider = RecoveryProvider(plain)
     with pytest.raises(RuntimeError, match="crash before dispatch"):
-        await worker(store, provider, 0).tick_once()
+        await worker(store, plain, 0, recovery="reconcile").tick_once()
     assert not plain.recorded_requests
-    assert (await worker(store, provider, 1).tick_once())["outcome"]["output"] == "done"
+    assert (await worker(store, plain, 1, recovery="reconcile").tick_once())["outcome"]["output"] == "done"
     assert states == ["sent", "sent", "response"] and len(plain.recorded_requests) == 1
 
 
@@ -211,33 +226,39 @@ async def test_plain_transport_cannot_claim_idempotency_or_lookup():
         await push(store)
         plain = ReplayProvider([RESPONSE])
         plain.model_id = REQUESTS["model_id"]
+        with pytest.raises(RuntimeError, match="Choose resend or reconcile"):
+            await worker(store, plain, 0, recovery=mode).tick_once()
+        plain.recovery_mode = mode
         with pytest.raises(RuntimeError, match="model_keyed_dispatch_required"):
-            await worker(store, RecoveryProvider(plain, mode), 0).tick_once()
+            await worker(store, plain, 0).tick_once()
         assert not plain.recorded_requests
 
 
-async def test_resend_charges_estimated_prompt_once_even_if_the_recorder_loses_its_ack():
+async def test_resend_charges_estimated_prompt_once_even_if_the_archive_loses_its_ack():
     store = SqliteAgentStore.open_in_memory()
     await push(store)
-    events, trace = [], []
+    events = []
 
     def interrupt(_request):
         raise RuntimeError("transport crash")
 
-    def record(frame):
-        trace.append(frame)
-        if len(trace) == 1:
-            raise RuntimeError("recorder crash")
+    append = store.append_decision
 
+    async def lost_ack(event):
+        await append(event)
+        store.append_decision = append
+        raise RuntimeError("archive crash")
+
+    store.append_decision = lost_ack
     transport = ReplayProvider([interrupt, RESPONSE])
-    model = RecoveryProvider(RecordingProvider(transport, record), mode="resend")
-    for tick, why in enumerate(["transport crash", "recorder crash"]):
+    for tick, why in enumerate(["transport crash", "archive crash"]):
         with pytest.raises(RuntimeError, match=why):
-            await worker(store, model, tick, events).tick_once()
-    result = (await worker(store, model, 2, events).tick_once())["outcome"]
+            await worker(store, transport, tick, events, archive=True, recovery="resend").tick_once()
+    result = (await worker(store, transport, 2, events, archive=True, recovery="resend").tick_once())["outcome"]
     estimate = transport.recorded_requests[0]["estimated_tokens"]
     assert result["usage"]["total_tokens"] == 7 + estimate
-    assert trace[0] == trace[1]
+    trace = await archived_models(store, result["run_id"])
+    assert len(trace) == 1 and trace[0]["receipt"]["response"]["usage"]["input_tokens"] == 5 + estimate
     assert [e.get("estimated_retry_tokens", 0) for e in events if e["type"] == "provider_called"] == [0, estimate]
     assert sum(e["type"] == "provider_replayed" for e in events) == 1
 
@@ -255,15 +276,14 @@ async def test_builtin_reconcile_disables_internal_http_retries_without_mutating
     monkeypatch.setattr(adapter, "_attempt", failed)
     policy = ProviderRetry(max_retries=2, base_delay=0)
     transport = adapter(api_key="unused", model=REQUESTS["model_id"], retry=policy)
-    model = RecoveryProvider(RecordingProvider(transport, lambda _: None))
     with pytest.raises(ProviderError, match="lost"):
-        await worker(store, model, 0).tick_once()
+        await worker(store, transport, 0, recovery="reconcile").tick_once()
     with pytest.raises(RuntimeError, match="model_request_pending"):
-        await worker(store, model, 1).tick_once()
+        await worker(store, transport, 1, recovery="reconcile").tick_once()
     assert len(calls) == 1 and transport._retry is policy
 
     async def confirmed(attempt):
         return evidence("completed", attempt["idempotency_key"])
 
-    resolved = await worker(store, RecoveryProvider(transport, lookup=confirmed), 2).tick_once()
+    resolved = await worker(store, transport, 2, recovery={"mode": "reconcile", "lookup": confirmed}).tick_once()
     assert resolved["outcome"]["output"] == "done" and len(calls) == 1

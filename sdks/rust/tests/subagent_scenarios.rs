@@ -9,10 +9,8 @@ use ds_kernel::{
     GovernancePolicy, PermissionAction, PreparedRequest, ProviderTurnResult, TurnMessage,
 };
 use ds_runtime::AgentStore;
-use ds_sdk::{
-    AgentSpec, ApprovalInput, DelegationPolicy, ReplayProvider, SubagentCoordinator,
-    SubagentCoordinatorOptions, SubagentPolicy, default_now_fn, fn_tool,
-};
+use ds_sdk::advanced::{SubagentCoordinator, SubagentCoordinatorOptions, default_now_fn};
+use ds_sdk::{AgentSpec, ApprovalInput, DelegationPolicy, ReplayProvider, SubagentPolicy, fn_tool};
 use ds_store_sqlite::SqliteAgentStore;
 use serde_json::{Value, json};
 
@@ -343,7 +341,12 @@ async fn run_scenario(fixture: &Value, sc: &Value, store_kind: &str) -> Result<(
                 .map(|a| ids[a.as_str().unwrap()].clone())
                 .collect();
             let res = coord
-                .wait_children(&run_ids, step["timeout_ms"].as_u64())
+                .wait_children(
+                    &run_ids,
+                    step["timeout_ms"]
+                        .as_u64()
+                        .map(std::time::Duration::from_millis),
+                )
                 .await;
             let results: Vec<_> = run_ids
                 .iter()

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { defineAgent, ReplayProvider, runAgent, SqliteAgentStore, SubagentCoordinator, tool } from "../dist/index.js";
+import { defineAgent, ReplayProvider, runAgent, SqliteAgentStore, tool } from "../dist/index.js";
+import { SubagentCoordinator } from "../dist/advanced.js";
 
 const answer = (content, tokens = 2) => ({
   content, tool_calls: [], usage: { input_tokens: tokens - 1, output_tokens: 1 },

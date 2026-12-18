@@ -77,7 +77,7 @@ await GoalRuntime.sync(store, ref, owner, cursor, (changes, next) =>
 | --- | --- |
 | TypeScript | `import { replayGoal } from "@deepstrike/sdk/goals"`，调用 `replayGoal(ledger)` |
 | Rust | 从 JSON 解析为 `ds_sdk::GoalReplay`，调用 `ds_sdk::replay_goal(&ledger)`，返回 `Result<GoalProjection, _>` |
-| Python | `from deepstrike import replay_goal`，调用 `replay_goal(ledger)`，返回字典 |
+| Python | `from deepstrike.advanced import replay_goal`，调用 `replay_goal(ledger)`，返回字典 |
 | WASM | `const rt = await loadWasmRuntime(bytes)`，调用 `rt.replayGoal(ledger)`，标准版与轻量版共用接口 |
 
 例如下面的目标已经用完最后一次机器检查，仍能由负责人签收。示例中的摘要是测试值。

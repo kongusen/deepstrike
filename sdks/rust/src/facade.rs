@@ -59,6 +59,11 @@ pub struct AgentSpec {
     pub id: String,
     pub description: Option<String>,
     pub provider: Arc<dyn LlmProvider>,
+    /// Keep every run's decision history in the run's store. It can hold
+    /// private prompts, tool results and outputs. Read it with [`crate::read_archive`].
+    pub archive: bool,
+    /// Defaults to the provider policy.
+    pub recovery: Option<crate::RecoveryPolicy>,
     pub system_prompt: String,
     pub directives: Vec<String>,
     pub tools: Vec<ToolDef>,
@@ -66,8 +71,8 @@ pub struct AgentSpec {
     pub risk_classifier: Option<Arc<dyn RiskClassifier>>,
     pub risk_classifier_timeout: Duration,
     pub taint_guard: TaintGuard,
-    pub default_tool_timeout_ms: Option<u64>,
-    pub max_run_wall_ms: Option<u64>,
+    pub default_tool_timeout: Option<Duration>,
+    pub max_run_wall: Option<Duration>,
     pub max_turns: Option<u32>,
     pub on_event: Option<EventCallback>,
     pub poll_control: Option<ControlPoller>,
@@ -89,6 +94,8 @@ impl AgentSpec {
             id: id.into(),
             description: None,
             provider,
+            archive: false,
+            recovery: None,
             system_prompt: "You are a helpful assistant.".into(),
             directives: Vec::new(),
             tools: Vec::new(),
@@ -96,8 +103,8 @@ impl AgentSpec {
             risk_classifier: None,
             risk_classifier_timeout: Duration::from_secs(5),
             taint_guard: TaintGuard::default(),
-            default_tool_timeout_ms: None,
-            max_run_wall_ms: None,
+            default_tool_timeout: None,
+            max_run_wall: None,
             max_turns: None,
             on_event: None,
             poll_control: None,
@@ -112,6 +119,17 @@ impl AgentSpec {
             deliver: None,
             inline_limit_bytes: 8192,
         }
+    }
+
+    pub fn with_recovery(mut self, policy: crate::RecoveryPolicy) -> Self {
+        self.recovery = Some(policy);
+        self
+    }
+
+    /// See [`AgentSpec::archive`].
+    pub fn with_archive(mut self) -> Self {
+        self.archive = true;
+        self
     }
 
     pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
@@ -145,13 +163,13 @@ impl AgentSpec {
         self
     }
 
-    pub fn with_default_tool_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.default_tool_timeout_ms = Some(timeout_ms);
+    pub fn with_default_tool_timeout(mut self, timeout: Duration) -> Self {
+        self.default_tool_timeout = Some(timeout);
         self
     }
 
-    pub fn with_max_run_wall_ms(mut self, wall_ms: u64) -> Self {
-        self.max_run_wall_ms = Some(wall_ms);
+    pub fn with_max_run_wall(mut self, duration: Duration) -> Self {
+        self.max_run_wall = Some(duration);
         self
     }
 
@@ -246,8 +264,8 @@ pub struct RunAgentOptions {
     pub blob_store: Option<Arc<dyn BlobStore>>,
     pub now_fn: NowFn,
     pub cancel_token: Option<CancelToken>,
-    pub default_tool_timeout_ms: Option<u64>,
-    pub max_run_wall_ms: Option<u64>,
+    pub default_tool_timeout: Option<Duration>,
+    pub max_run_wall: Option<Duration>,
     pub max_turns: Option<u32>,
     pub on_event: Option<EventCallback>,
     pub poll_control: Option<ControlPoller>,
@@ -260,14 +278,35 @@ pub struct RunAgentOptions {
     /// Earlier conversation the run continues from: user, assistant and tool messages, oldest
     /// first. Each tool message must answer a tool call of the assistant message before it.
     pub history: Vec<TurnMessage>,
+    /// A previous run read untrusted input. Preserve it independently of the new goal source.
+    pub history_tainted: bool,
     /// Images or documents that go with the goal (see [`crate::attachment`]). With a
     /// `blob_store`, their bytes are stored there and runs keep only references.
     pub attachments: Vec<Attachment>,
     /// Where the goal came from: `"trusted"` (the default) or `"untrusted_external"` (a web
     /// page, an email, another system's message). An untrusted trigger marks the run tainted:
     /// the risk classifier gets `trigger_trust` and `tainted`, and checkpoints record the taint.
-    /// Pass the same value to [`resume_agent`].
+    /// Suspensions retain an untrusted trigger across resumes.
     pub trigger_trust: String,
+}
+
+impl RunAgentOptions {
+    /// Start a fresh run with the visible history and taint of a completed conversation. Turns
+    /// that context compaction already removed are not carried over; keep them yourself and
+    /// set `history`.
+    pub fn continue_from(previous: &RunOutcome) -> Result<Self, SdkError> {
+        let RunOutcome::Completed {
+            messages, tainted, ..
+        } = previous
+        else {
+            return Err(SdkError::InvalidConversation);
+        };
+        Ok(Self {
+            history: messages.clone(),
+            history_tainted: *tainted,
+            ..Self::default()
+        })
+    }
 }
 
 impl Default for RunAgentOptions {
@@ -279,8 +318,8 @@ impl Default for RunAgentOptions {
             blob_store: None,
             now_fn: default_now_fn(),
             cancel_token: None,
-            default_tool_timeout_ms: None,
-            max_run_wall_ms: None,
+            default_tool_timeout: None,
+            max_run_wall: None,
             max_turns: None,
             on_event: None,
             poll_control: None,
@@ -291,6 +330,7 @@ impl Default for RunAgentOptions {
             memory_writes_enabled: None,
             on_prepared_request: None,
             history: Vec::new(),
+            history_tainted: false,
             attachments: Vec::new(),
             trigger_trust: "trusted".into(),
         }
@@ -308,8 +348,8 @@ pub async fn run_agent(
         .clone()
         .unwrap_or_else(|| format!("run-{}", Uuid::new_v4()));
     let mut budget = ds_kernel::BudgetConfig::default();
-    if let Some(max_turns) = spec.max_turns {
-        budget.max_turns = max_turns;
+    if let Some(limit) = spec.max_turns.into_iter().chain(opts.max_turns).min() {
+        budget.max_turns = limit;
     }
     let cfg = RunConfig {
         goal_attachments: std::mem::take(&mut opts.attachments),
@@ -353,7 +393,19 @@ async fn drive_agent(
         DriveMode::Resume { snapshot, .. } | DriveMode::Checkpoint(snapshot) => Some(snapshot),
         DriveMode::Start(_) => None,
     };
-    let archive = crate::archive::Archive::for_context(&ctx);
+    if let Some(snapshot) = parent_snapshot {
+        ctx.tainted |= snapshot.context.tainted;
+        if snapshot
+            .config
+            .host_metadata
+            .as_ref()
+            .is_some_and(|m| m["trigger_trust"] == "untrusted_external")
+        {
+            ctx.trigger_trust = "untrusted_external".into();
+            ctx.tainted = true;
+        }
+    }
+    let archive = crate::archive::Archive::for_context(&ctx)?;
     crate::archive::check_archive(
         parent_snapshot.and_then(|s| s.config.host_metadata.as_ref()),
         archive.is_some(),
@@ -481,16 +533,16 @@ fn run_context(
         agent_id: spec.id.clone(),
         run_id,
         provider: spec.provider.clone(),
+        archive: spec.archive,
+        recovery: spec.recovery.clone(),
         tools: registry,
         store: opts.store,
         blob_store: opts.blob_store,
         risk_classifier: spec.risk_classifier.clone(),
         risk_classifier_timeout: spec.risk_classifier_timeout,
         taint_guard: spec.taint_guard,
-        default_tool_timeout_ms: opts
-            .default_tool_timeout_ms
-            .or(spec.default_tool_timeout_ms),
-        max_run_wall_ms: opts.max_run_wall_ms.or(spec.max_run_wall_ms),
+        default_tool_timeout: opts.default_tool_timeout.or(spec.default_tool_timeout),
+        max_run_wall: opts.max_run_wall.or(spec.max_run_wall),
         on_event,
         poll_control: opts.poll_control.or_else(|| spec.poll_control.clone()),
         on_memory_proposal: opts
@@ -498,7 +550,7 @@ fn run_context(
             .or_else(|| spec.on_memory_proposal.clone()),
         lineage: opts.lineage,
         on_prepared_request: opts.on_prepared_request,
-        tainted: opts.trigger_trust == "untrusted_external",
+        tainted: opts.history_tainted || opts.trigger_trust == "untrusted_external",
         trigger_trust: opts.trigger_trust,
         lease: None,
         acked_inbox_ids: Vec::new(),
@@ -591,6 +643,13 @@ pub fn build_approval_decisions(
     .map_err(SdkError::Other)
 }
 
+fn suspension_kind_name(kind: &SuspensionKind) -> String {
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|v| v.get("kind")?.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".into())
+}
+
 /// Build the [`SuspensionResolution`] for an approval suspension, for [`resume_agent`].
 pub fn approval_resolution(
     suspension_kind: &SuspensionKind,
@@ -598,11 +657,7 @@ pub fn approval_resolution(
 ) -> Result<SuspensionResolution, SdkError> {
     let requests = match suspension_kind {
         SuspensionKind::Approval { requests } => requests,
-        other => {
-            return Err(SdkError::Other(format!(
-                "Expected an approval suspension, got '{other:?}'"
-            )));
-        }
+        other => return Err(SdkError::NotAnApproval(suspension_kind_name(other))),
     };
     Ok(SuspensionResolution::Approval {
         decisions: build_approval_decisions(requests, input)?,
@@ -636,7 +691,7 @@ pub async fn resume_agent(
 ) -> Result<RunOutcome, SdkError> {
     let run_id = run_id.into();
     if snapshot.run_id != run_id {
-        return Err(SdkError::Other("snapshot belongs to another run".into()));
+        return Err(SdkError::SnapshotRunMismatch);
     }
     drive_agent(
         spec,
@@ -779,6 +834,24 @@ impl MountedAgent {
 
     pub fn tenant_id(&self) -> &str {
         &self.tenant_id
+    }
+
+    pub fn list_archives(
+        &self,
+        after_run_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<String>, SdkError> {
+        crate::list_archives(
+            self.store.as_ref(),
+            &self.tenant_id,
+            &self.agent_id,
+            after_run_id,
+            limit,
+        )
+    }
+
+    pub fn read_archive(&self, run_id: &str) -> Result<Option<crate::RunArchive>, SdkError> {
+        crate::read_archive(self.store.as_ref(), &self.tenant_id, &self.agent_id, run_id)
     }
 
     pub async fn ensure_schedules(&self) -> Result<(), SdkError> {
@@ -1033,6 +1106,8 @@ impl AgentRuntime {
             AlwaysOnWorkerOptions::new(spec.id.clone(), self.store.clone(), spec.provider);
         opts.tenant_id = self.tenant_id.clone();
         opts.blob_store = self.blob_store.clone();
+        opts.archive = spec.archive;
+        opts.recovery = spec.recovery;
         opts.system_prompt = spec.system_prompt;
         opts.directives = spec.directives;
         opts.tools = spec.tools;
@@ -1041,8 +1116,8 @@ impl AgentRuntime {
         opts.risk_classifier = spec.risk_classifier;
         opts.risk_classifier_timeout = spec.risk_classifier_timeout;
         opts.taint_guard = spec.taint_guard;
-        opts.default_tool_timeout_ms = spec.default_tool_timeout_ms;
-        opts.max_run_wall_ms = spec.max_run_wall_ms;
+        opts.default_tool_timeout = spec.default_tool_timeout;
+        opts.max_run_wall = spec.max_run_wall;
         opts.max_turns = spec.max_turns;
         opts.inline_limit_bytes = spec.inline_limit_bytes;
         opts.on_event = spec.on_event;
@@ -1513,18 +1588,96 @@ impl AgentRuntime {
         spec: &AgentSpec,
         goal: impl Into<String>,
     ) -> Result<RunOutcome, SdkError> {
-        run_agent(
+        self.run_with_options(spec, goal, RunAgentOptions::default())
+            .await
+    }
+
+    fn bind(&self, mut opts: RunAgentOptions) -> RunAgentOptions {
+        opts.tenant_id = self.tenant_id.clone();
+        opts.store = Some(self.store.clone());
+        opts.blob_store = self.blob_store.clone();
+        opts.now_fn = self.now_fn.clone();
+        opts
+    }
+
+    pub async fn run_with_options(
+        &self,
+        spec: &AgentSpec,
+        goal: impl Into<String>,
+        opts: RunAgentOptions,
+    ) -> Result<RunOutcome, SdkError> {
+        run_agent(spec, goal, self.bind(opts)).await
+    }
+
+    pub fn stream(&self, spec: &AgentSpec, goal: impl Into<String>) -> crate::RunStream {
+        self.stream_with_options(spec, goal, RunAgentOptions::default())
+    }
+
+    pub fn stream_with_options(
+        &self,
+        spec: &AgentSpec,
+        goal: impl Into<String>,
+        opts: RunAgentOptions,
+    ) -> crate::RunStream {
+        crate::stream_agent(spec, goal, self.bind(opts))
+    }
+
+    pub async fn resume(
+        &self,
+        spec: &AgentSpec,
+        suspended: RunOutcome,
+        resolution: SuspensionResolution,
+    ) -> Result<RunOutcome, SdkError> {
+        self.resume_with_options(spec, suspended, resolution, RunAgentOptions::default())
+            .await
+    }
+
+    pub async fn resume_with_options(
+        &self,
+        spec: &AgentSpec,
+        suspended: RunOutcome,
+        resolution: SuspensionResolution,
+        opts: RunAgentOptions,
+    ) -> Result<RunOutcome, SdkError> {
+        let RunOutcome::Suspended {
+            run_id,
+            snapshot,
+            spec: suspension,
+        } = suspended
+        else {
+            return Err(SdkError::Other("expected a suspended run".into()));
+        };
+        resume_agent(
             spec,
-            goal,
-            RunAgentOptions {
-                tenant_id: self.tenant_id.clone(),
-                run_id: None,
-                store: Some(self.store.clone()),
-                blob_store: self.blob_store.clone(),
-                now_fn: self.now_fn.clone(),
-                ..Default::default()
-            },
+            run_id,
+            *snapshot,
+            suspension.suspension_id,
+            resolution,
+            self.bind(opts),
         )
         .await
+    }
+
+    pub fn list_archives(
+        &self,
+        agent_id: &str,
+        after_run_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<String>, SdkError> {
+        crate::list_archives(
+            self.store.as_ref(),
+            &self.tenant_id,
+            agent_id,
+            after_run_id,
+            limit,
+        )
+    }
+
+    pub fn read_archive(
+        &self,
+        agent_id: &str,
+        run_id: &str,
+    ) -> Result<Option<crate::RunArchive>, SdkError> {
+        crate::read_archive(self.store.as_ref(), &self.tenant_id, agent_id, run_id)
     }
 }

@@ -5,16 +5,18 @@ import uuid
 import pytest
 
 from deepstrike import (
-    AlwaysOnWorker,
-    DriveRunContext,
     SqliteAgentStore,
     ToolError,
+    tool,
+)
+from deepstrike.advanced import (
+    AlwaysOnWorker,
+    DriveRunContext,
     ToolRegistry,
     drive_run,
     host_plan_approval,
     list_unresolved_tool_effects,
     resolve_tool_effect,
-    tool,
 )
 
 LEASE_MS = 30_000

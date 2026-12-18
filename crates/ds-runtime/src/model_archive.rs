@@ -606,6 +606,28 @@ fn expand(
     })
 }
 
+/// One verified step of a run: `model` data is `{request, receipt}`, and the
+/// other kinds carry the approval, tool result, child or terminal record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ArchivedEvent {
+    pub seq: usize,
+    pub kind: String,
+    pub data: Value,
+}
+
+/// A run's verified decision history. `complete` is false for a run that has
+/// not ended or whose last write was lost; such a history is a valid prefix.
+/// `digest` names the last stored row and can be kept apart as an anchor.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RunArchive {
+    pub tenant_id: String,
+    pub agent_id: String,
+    pub run_id: String,
+    pub complete: bool,
+    pub digest: String,
+    pub events: Vec<ArchivedEvent>,
+}
+
 /// Everything rebuilt from the rows alone.
 struct Replayed {
     state: State,
@@ -665,13 +687,31 @@ impl DecisionTrace {
         })
     }
 
-    pub fn replay(
+    /// Verify the stored rows and return the run's history with every model
+    /// request whole. This is what an application reads; rows are for stores.
+    pub fn archive(
         &self,
         tenant_id: &str,
         agent_id: &str,
         run_id: &str,
-    ) -> Result<Vec<DecisionEvent>, RuntimeError> {
-        Ok(self.verify(tenant_id, agent_id, run_id)?.events)
+    ) -> Result<RunArchive, RuntimeError> {
+        let events = self.verify(tenant_id, agent_id, run_id)?.events;
+        Ok(RunArchive {
+            tenant_id: tenant_id.into(),
+            agent_id: agent_id.into(),
+            run_id: run_id.into(),
+            complete: self.terminal,
+            digest: self.digest.clone(),
+            events: events
+                .into_iter()
+                .enumerate()
+                .map(|(i, e)| ArchivedEvent {
+                    seq: i + 1,
+                    kind: e.kind,
+                    data: e.data,
+                })
+                .collect(),
+        })
     }
 }
 

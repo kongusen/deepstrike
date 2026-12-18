@@ -78,6 +78,15 @@ export interface TokenUsage {
   cache_write_tokens?: number;
 }
 
+/** Kernel counts returned at the end of a run. */
+export interface BudgetUsage extends Required<TokenUsage>, Record<string, unknown> {
+  turns_used: number;
+  total_tokens: number;
+  kernel_text_tokens: number;
+  started_at_ms: number;
+  elapsed_ms: number;
+}
+
 export interface ProviderTurnResult {
   content: string;
   tool_calls?: ToolCall[];
@@ -115,7 +124,7 @@ export type KernelEffect =
   | ({ type: "resource_op" } & ResourceOpRequest)
   | ({ type: "suspend" } & SuspensionSpec)
   | { type: "archive_context"; archived_units: number; approx_tokens: number; summary_line: string; messages: TurnMessage[] }
-  | { type: "complete"; reason: string; output: string; usage: Record<string, unknown>; fault?: string };
+  | { type: "complete"; reason: string; output: string; usage: BudgetUsage; fault?: string };
 
 export type ResourceOpRequest =
   | { op: "read_payload_page"; call_id: string; blob_ref: string; offset: number; limit: number }
@@ -327,17 +336,18 @@ export type ModelRecovery =
   | { outcome: "missing"; idempotency_key: string }
   | { outcome: "completed"; idempotency_key: string; response: ProviderTurnResult };
 
+/** Ordinary providers may resend or wait for verified evidence. Keyed modes belong to the provider. */
+export type RecoveryPolicy = "resend" | "reconcile"
+  | { mode: "reconcile"; lookup?: LLMProvider["lookup"] }
+  | { mode: "resend"; lookup?: never };
+
 export interface LLMProvider {
-  /** Opt-in store for the full decision chain. May contain private model and tool I/O. */
-  readonly decisionStore?: import("./native.js").AgentStore;
   readonly modelId?: string;
   readonly recoveryMode?: RecoveryMode;
   /** Use attempt.idempotency_key for every transmission to a keyed provider. */
   completeKeyed?(request: PreparedRequest, attempt: ModelAttempt, options?: ProviderCallOptions): Promise<ProviderTurnResult>;
   /** Read-only. Missing means the provider definitively never accepted this key. */
   lookup?(attempt: ModelAttempt, options?: ProviderCallOptions): Promise<ModelRecovery>;
-  /** May run again after a crash. Deduplicate by receipt.scope and verify receipt.digest. */
-  recordModelDecision?(decision: ModelDecision): void | Promise<void>;
   complete(request: PreparedRequest, options?: ProviderCallOptions): Promise<ProviderTurnResult>;
 }
 
@@ -425,20 +435,37 @@ export interface OutboxMessageRecord {
   attempts: number;
 }
 
-export interface RunOutcome {
-  status: "completed" | "suspended" | "failed" | "cancelled";
-  runId: string;
-  output?: string;
-  reason?: string;
-  suspensionId?: string;
-  suspensionKind?: SuspensionKind;
-  /**
-   * Present when `status === "suspended"`: the kernel snapshot needed to resume the run.
-   * When the run had no `store`, this is the only copy — keep it and pass it to `resumeAgent`.
-   */
-  snapshot?: unknown;
-  usage?: Record<string, unknown>;
+/** Persist the whole snapshot. These are the fields a host typically inspects. */
+export interface RunSnapshot {
+  run_id: string;
+  config: RunConfig;
+  context: { tainted: boolean };
+  budget_used: BudgetUsage;
 }
+
+/** Keep this snapshot to resume a storeless run. */
+export interface SuspendedOutcome {
+  status: "suspended";
+  runId: string;
+  suspensionId: string;
+  suspensionKind: SuspensionKind;
+  snapshot: RunSnapshot;
+  output?: never;
+  usage?: never;
+  reason?: never;
+}
+
+export type RunOutcome = SuspendedOutcome | ({
+  runId: string;
+  suspensionId?: never;
+  suspensionKind?: never;
+  snapshot?: never;
+} & (
+  | { status: "completed"; output: string; usage: BudgetUsage; reason: string; messages: TurnMessage[]; tainted: boolean }
+  | { status: "failed" | "cancelled"; reason: string; output?: string; usage?: BudgetUsage }
+));
+
+export type CompletedOutcome = Extract<RunOutcome, { status: "completed" }>;
 
 /** Control command fed into `RunKernel` between turns (see `RunAgentOptions.pollControl`). */
 export type HostControlCommand =

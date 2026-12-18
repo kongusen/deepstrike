@@ -122,6 +122,10 @@ pub struct AlwaysOnWorkerOptions {
     pub store: Arc<dyn AgentStore>,
     pub blob_store: Option<Arc<dyn BlobStore>>,
     pub provider: Arc<dyn LlmProvider>,
+    /// Keep every run's decision history in `store`; see [`crate::AgentSpec::archive`].
+    pub archive: bool,
+    /// Defaults to the provider policy.
+    pub recovery: Option<crate::RecoveryPolicy>,
     pub system_prompt: String,
     pub directives: Vec<String>,
     pub tools: Vec<ToolDef>,
@@ -131,8 +135,8 @@ pub struct AlwaysOnWorkerOptions {
     pub risk_classifier: Option<Arc<dyn RiskClassifier>>,
     pub risk_classifier_timeout: Duration,
     pub taint_guard: TaintGuard,
-    pub default_tool_timeout_ms: Option<u64>,
-    pub max_run_wall_ms: Option<u64>,
+    pub default_tool_timeout: Option<Duration>,
+    pub max_run_wall: Option<Duration>,
     pub max_turns: Option<u32>,
     pub inline_limit_bytes: usize,
     pub on_event: Option<EventCallback>,
@@ -150,8 +154,8 @@ pub struct AlwaysOnWorkerOptions {
     pub max_coalesced_events: Option<usize>,
     pub max_coalesced_bytes: Option<usize>,
     pub max_coalesced_tokens: Option<usize>,
-    pub lease_ms: u64,
-    /// How often a running wakeup renews its lease. `None`: a third of `lease_ms`, at least 1 s.
+    pub lease_duration: Duration,
+    /// How often a running wakeup renews its lease. `None`: a third of `lease_duration`, at least 1 s.
     pub lease_renew_interval: Option<Duration>,
     pub approval_channel: String,
     pub now_fn: NowFn,
@@ -161,6 +165,15 @@ pub struct AlwaysOnWorkerOptions {
 }
 
 impl AlwaysOnWorkerOptions {
+    // The store protocol uses milliseconds. Round up so a positive lease never becomes zero.
+    fn lease_ms(&self) -> Result<u64, SdkError> {
+        self.lease_duration
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .try_into()
+            .map_err(|_| SdkError::Other("lease_duration exceeds store range".into()))
+    }
+
     pub fn new(
         agent_id: impl Into<String>,
         store: Arc<dyn AgentStore>,
@@ -173,6 +186,8 @@ impl AlwaysOnWorkerOptions {
             store,
             blob_store: None,
             provider,
+            archive: false,
+            recovery: None,
             system_prompt: "You are an always-on assistant.".into(),
             directives: Vec::new(),
             tools: Vec::new(),
@@ -182,8 +197,8 @@ impl AlwaysOnWorkerOptions {
             risk_classifier: None,
             risk_classifier_timeout: Duration::from_secs(5),
             taint_guard: TaintGuard::default(),
-            default_tool_timeout_ms: None,
-            max_run_wall_ms: None,
+            default_tool_timeout: None,
+            max_run_wall: None,
             max_turns: None,
             inline_limit_bytes: 8192,
             on_event: None,
@@ -201,7 +216,7 @@ impl AlwaysOnWorkerOptions {
             max_coalesced_events: None,
             max_coalesced_bytes: None,
             max_coalesced_tokens: None,
-            lease_ms: 30_000,
+            lease_duration: Duration::from_secs(30),
             lease_renew_interval: None,
             approval_channel: "approval_ui".into(),
             now_fn: default_now_fn(),
@@ -278,6 +293,7 @@ impl AlwaysOnWorker {
     }
 
     pub async fn tick_once(&self, now_override: Option<u64>) -> Result<TickReport, SdkError> {
+        crate::RecoveryPolicy::resolve(self.opts.recovery.as_ref(), self.opts.provider.as_ref())?;
         let clock: NowFn = match now_override {
             Some(fixed) => Arc::new(move || fixed),
             None => self.opts.now_fn.clone(),
@@ -301,7 +317,7 @@ impl AlwaysOnWorker {
                 tenant_id: self.opts.tenant_id.clone(),
                 agent_id: agent_id.clone(),
                 worker_id: self.opts.worker_id.clone(),
-                lease_ms: self.opts.lease_ms,
+                lease_ms: self.opts.lease_ms()?,
                 now_ms: now,
                 max_coalesced_events: self.opts.max_coalesced_events,
                 max_coalesced_bytes: self.opts.max_coalesced_bytes,
@@ -347,13 +363,14 @@ impl AlwaysOnWorker {
         ) {
             return Err(SdkError::Other("wakeup_lease_mismatch".into()));
         }
+        let lease_ms = self.opts.lease_ms()?;
         // The scheduler may have held this batch past its lease expiry.
         let lease = self
             .opts
             .store
             .renew_lease(RenewLeaseCmd {
                 lease: batch.lease.clone(),
-                extend_ms: self.opts.lease_ms,
+                extend_ms: lease_ms,
                 now_ms: clock(),
             })
             .map_err(|err| SdkError::LeaseLost(err.to_string()))?;
@@ -361,10 +378,10 @@ impl AlwaysOnWorker {
         let _renewal = LeaseRenewal::spawn(
             self.opts.store.clone(),
             lease.clone(),
-            self.opts.lease_ms,
+            lease_ms,
             self.opts
                 .lease_renew_interval
-                .unwrap_or_else(|| Duration::from_millis((self.opts.lease_ms / 3).max(1_000))),
+                .unwrap_or_else(|| (self.opts.lease_duration / 3).max(Duration::from_secs(1))),
             clock.clone(),
             lease_guard.clone(),
         );
@@ -460,6 +477,7 @@ impl AlwaysOnWorker {
                                 run_id,
                                 output,
                                 usage,
+                                ..
                             } => {
                                 let cost_used_usd = self
                                     .opts
@@ -732,7 +750,7 @@ impl AlwaysOnWorker {
             .map(|c| &c.snapshot)
             .or_else(|| loaded.as_ref().map(|s| &s.snapshot));
         let archive = crate::archive::Archive::new(
-            self.opts.provider.as_ref(),
+            self.opts.archive.then(|| self.opts.store.clone()),
             tenant_id,
             &self.opts.agent_id,
             &run_id,
@@ -942,14 +960,16 @@ impl AlwaysOnWorker {
             agent_id: self.opts.agent_id.clone(),
             run_id: plan_run_id,
             provider: self.opts.provider.clone(),
+            archive: self.opts.archive,
+            recovery: self.opts.recovery.clone(),
             tools: registry,
             store: Some(store.clone()),
             blob_store: self.opts.blob_store.clone(),
             risk_classifier: self.opts.risk_classifier.clone(),
             risk_classifier_timeout: self.opts.risk_classifier_timeout,
             taint_guard: self.opts.taint_guard,
-            default_tool_timeout_ms: self.opts.default_tool_timeout_ms,
-            max_run_wall_ms: self.opts.max_run_wall_ms,
+            default_tool_timeout: self.opts.default_tool_timeout,
+            max_run_wall: self.opts.max_run_wall,
             on_event: self.opts.on_event.clone(),
             poll_control: merged_poll,
             on_memory_proposal: self.opts.on_memory_proposal.clone(),
@@ -1021,6 +1041,8 @@ impl DurableFlowContext {
         prompt: &str,
         step_agent_id: &str,
         provider: Arc<dyn LlmProvider>,
+        archive: bool,
+        recovery: Option<crate::RecoveryPolicy>,
         system_prompt: &str,
         directives: Vec<String>,
         tools: Vec<ToolDef>,
@@ -1125,14 +1147,16 @@ impl DurableFlowContext {
                     agent_id: step_agent_id.to_string(),
                     run_id: run_id.clone(),
                     provider,
+                    archive,
+                    recovery,
                     tools: registry,
                     store: Some(self.store.clone()),
                     blob_store: self.blob_store.clone(),
                     risk_classifier,
                     risk_classifier_timeout: Duration::from_secs(5),
                     taint_guard: TaintGuard::default(),
-                    default_tool_timeout_ms: None,
-                    max_run_wall_ms: None,
+                    default_tool_timeout: None,
+                    max_run_wall: None,
                     on_event,
                     poll_control: None,
                     on_memory_proposal,
@@ -1250,6 +1274,8 @@ impl DurableFlowContext {
             prompt,
             &self.agent_id,
             self.provider.clone(),
+            false,
+            None,
             "You are a focused task agent.",
             Vec::new(),
             tools,
@@ -1276,6 +1302,8 @@ impl DurableFlowContext {
             prompt,
             &spec.id,
             spec.provider.clone(),
+            spec.archive,
+            spec.recovery.clone(),
             &spec.system_prompt,
             spec.directives.clone(),
             spec.tools.clone(),

@@ -10,21 +10,23 @@ from typing import Any
 import pytest
 
 from deepstrike import (
-    FlowSuspendedError,
     ReplayProvider,
     SqliteAgentStore,
     approval_resolution,
-    count_tokens,
     create_otel_event_sink,
     create_runtime,
     define_agent,
-    durable_flow,
-    host_compute_step_digest,
-    host_merge_outbox_policy,
     resume_agent,
     run_agent,
     stream_agent,
     tool,
+)
+from deepstrike.advanced import (
+    FlowSuspendedError,
+    count_tokens,
+    durable_flow,
+    host_compute_step_digest,
+    host_merge_outbox_policy,
 )
 
 FIXTURE_PATH = Path(__file__).resolve().parents[3] / "fixtures" / "host_scenario_cases.json"
