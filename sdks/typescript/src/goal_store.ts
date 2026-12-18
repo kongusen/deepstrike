@@ -1065,5 +1065,6 @@ export class SqliteGoalStore extends GoalStore {
     }, options.blobs);
     this.handle = handle;
   }
+  [Symbol.dispose]() { this.close(); }
   close() { this.handle.close(); }
 }

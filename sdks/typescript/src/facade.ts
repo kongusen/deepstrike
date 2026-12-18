@@ -507,6 +507,7 @@ export interface LocalStorageBundle {
   readonly store: SqliteAgentStore;
   readonly blobStore: LocalFsBlobStore;
   close(): void;
+  [Symbol.dispose](): void;
 }
 
 /** Explicit convenience factory for local SQLite + LocalFsBlobStore storage outside Agent definitions. */
@@ -514,7 +515,8 @@ export function openLocalStorage(dataDir: string): LocalStorageBundle {
   mkdirSync(dataDir, { recursive: true });
   const blobStore = new LocalFsBlobStore(join(dataDir, "blobs"));
   const store = SqliteAgentStore.open(join(dataDir, "agent.db"));
-  return { dataDir, store, blobStore, close: () => store.close() };
+  const close = () => store.close();
+  return { dataDir, store, blobStore, close, [Symbol.dispose]: close };
 }
 
 export type TickReport = {

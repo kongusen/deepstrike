@@ -135,6 +135,30 @@ test("authority narrows: unlisted and over-cap tools are denied, a looser host p
 });
 
 for (const kind of kinds) {
+  test(kind + " / a bound mandate keeps an incomplete review parked for the original round", async t => {
+    const { goals, agents } = await stores(t, kind);
+    const { ref, ownerKey, workerKey } = await issued(goals);
+    const mandate = Mandate.openMandate({ store: goals, agentStore: agents, ref, ownerKey });
+    const w = world();
+    const run = { agent: defineAgent({ model: script(), tools: w.tools }), workerKey, verify: w.verify };
+    let suspensionId;
+    await assert.rejects(mandate.dispatch({
+      ...run, criterion: "reported", goal: "check",
+      review(round) {
+        suspensionId = round.suspensionId;
+        assert.equal(round.requests[0].call_id, "c_issue");
+        return { responder: "Lin", perCall: {} };
+      },
+    }), err => err.code === "incomplete_approval");
+    assert.equal((await mandate.pending()).suspensionId, suspensionId);
+    assert.equal((await mandate.status()).next.working.waitingOn, suspensionId);
+    assert.deepEqual(w.ran, ["read_page"]);
+    const result = await mandate.decide({ ...run, suspensionId, responder: "Lin", perCall: { c_issue: true } });
+    assert.equal(result.verdict, "pass");
+    assert.deepEqual(w.ran, ["read_page", "open_issue"]);
+    assert.equal(await mandate.pending(), null);
+  });
+
   test(kind + " / persistent replay binds the effective mandate once across approval and settlement", async t => {
     const { goals, agents } = await stores(t, kind);
     const { ref, workerKey } = await issued(goals);

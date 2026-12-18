@@ -641,11 +641,25 @@ export async function pending(store: GoalStore, input: {
 
 /**
  * Answer the parked run's approval requests and continue it. `perCall` overrides `approved`
- * for single calls. Like `resume`, it never continues a run the ledger has since stopped.
+ * for single calls. Without a default, every pending call requires an explicit boolean.
  */
-export async function decide(x: ParkedInput & { approved: boolean; perCall?: Record<string, boolean>; responder: string }) {
-  return continueParked(x, kind => approvalResolution(kind,
-    { approved: x.approved, perCall: x.perCall, responder: x.responder }));
+export type ApprovalAnswer = { responder: string } & (
+  | { approved: boolean; perCall?: Record<string, boolean> }
+  | { approved?: never; perCall: Record<string, boolean> }
+);
+
+export async function decide(x: ParkedInput & ApprovalAnswer) {
+  return continueParked(x, kind => {
+    if (x.approved !== undefined && typeof x.approved !== "boolean") fail("invalid_approval");
+    if (x.approved === undefined && kind.kind === "approval") {
+      for (const { call_id } of kind.requests) {
+        if (!x.perCall || !Object.hasOwn(x.perCall, call_id) || typeof x.perCall[call_id] !== "boolean") {
+          fail("incomplete_approval", call_id);
+        }
+      }
+    }
+    return approvalResolution(kind, { approved: x.approved ?? false, perCall: x.perCall, responder: x.responder });
+  });
 }
 
 function runIds(ref: GoalRef, contract: StoredContract, used: number) {
@@ -768,4 +782,52 @@ export async function terminate(store: GoalStore, input: {
       .filter(e => ids.has(e.run_id));
   }
   return { closedRuns: closed, unresolvedEffects: unresolved };
+}
+
+type BoundRun = Omit<DispatchInput, "store" | "agentStore" | "ref">;
+type Review = NonNullable<Awaited<ReturnType<typeof pending>>> & Awaited<ReturnType<typeof deliver>>;
+
+/** Bind storage and owner scope without caching authority, approvals or ledger state. */
+export function openMandate(input: {
+  store: GoalStore; agentStore: AgentStore; ref: GoalRef; ownerKey: string; settleMs?: number;
+}) {
+  const { store, agentStore, ownerKey, settleMs = 60_000 } = input;
+  const ref = { ...input.ref };
+  const owner = { ref, ownerKey, agentStore };
+  const scope = { ref, store, agentStore };
+  const view = (now?: number) => status(store, { ...owner, settleMs, now });
+  return {
+    status: view,
+    pending: () => pending(store, owner),
+    advance: (metrics: Record<string, number>) => advance(store, { ref, ownerKey, metrics }),
+    terminate: (reason: "cancelled" | "blocked" = "cancelled") => terminate(store, { ...owner, reason }),
+    deliver: (options: Omit<Parameters<typeof deliver>[1], "ref" | "ownerKey">) =>
+      deliver(store, { ...options, ref, ownerKey }),
+    decide: (answer: BoundRun & { suspensionId: string } & ApprovalAnswer) => decide({ ...answer, ...scope }),
+    resume: (run: BoundRun & { suspensionId: string; resolution: SuspensionResolution }) => resume({ ...run, ...scope }),
+    /** No review callback means dispatch returns as soon as the run parks. */
+    async dispatch(options: BoundRun & {
+      criterion: string;
+      goal: string;
+      review?: (round: Review) => ApprovalAnswer | Promise<ApprovalAnswer>;
+    }) {
+      const { review, ...run } = options;
+      let result = await dispatch({ ...run, ...scope });
+      while (review && result?.status === "parked" && result.outcome.suspensionKind.kind === "approval") {
+        const { suspensionId } = result.outcome;
+        const waiting = await pending(store, owner);
+        if (waiting?.suspensionId !== suspensionId || waiting.runId !== result.outcome.runId) fail("stale_suspension");
+        const { next } = await view();
+        if (next.working?.waitingOn !== suspensionId) fail("stale_suspension");
+        const notifications = await deliver(store, { ref, ownerKey, decisions: next.decisions });
+        const answer = await review({ ...waiting, ...notifications });
+        // Bind the response to exactly the observed round. decide rechecks the ledger before unpark.
+        const { responder, approved, perCall } = answer;
+        const decision: ApprovalAnswer = approved === undefined
+          ? { responder, perCall: perCall ?? {} } : { responder, approved, perCall };
+        result = await decide({ ...run, ...scope, ...decision, suspensionId });
+      }
+      return result;
+    },
+  };
 }
