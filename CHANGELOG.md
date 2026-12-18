@@ -190,6 +190,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Mandate usage is settled apart from the verdict.** The goal ledger gains a
+  `metered` event and `GoalStore.meter`. `Mandate.dispatch` and `resume` settle a run's
+  usage before parking, before the host's `verify`, and before reporting a failed run or
+  a lost lease. Cancelling a parked run, a throwing checker, or revoking the host mid-run
+  no longer erases tokens or spend already shown. A run parked by v0.3.3–v0.3.5 keeps
+  its usage when resumed or dropped. `terminate` closes the run a previous interrupted
+  call left suspended, and the run row records its real usage. `Mandate.status` reads one
+  snapshot, so its version and limits cannot come from different revisions. `checked`
+  events written by `Mandate` no longer carry `usage`. `GoalStore.stop` also returns
+  `run`. Upgrade every host and binding that reads the ledger before writing `metered`
+  events: older replays reject them.
 - **A stale approval cannot authorize a later tool call.** SQLite and PostgreSQL
   atomically claim the original requests, including their arguments, once. A revoked
   group or lost worker lease prevents new irreversible intents. The driver rechecks

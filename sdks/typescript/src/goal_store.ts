@@ -22,7 +22,9 @@ export type StoredContract = GoalContract<unknown, string, Limits & { interrupts
 export interface ParkedRun {
   runId: string;
   suspensionId: string;
+  /** The run's usage so far. With `metered`, already settled in the ledger and shown only for the run's total. */
   usage?: GoalUsage;
+  metered?: boolean;
   /** Optional host binding for the exact requests and execution contract. */
   resumeDigest?: string;
 }
@@ -38,6 +40,8 @@ export interface GoalLease {
 export type AttentionLevel = "interrupt" | "digest";
 type Grant = { grantSeq: number; host: string; digest: string; criteria: string[] };
 type Transfer = { to: string; fromSeq: number };
+type Retired = { host: string; digest: string; charge: number };
+const maxRetired = 16;
 type Head = {
   schema: 1;
   ownerDigest: string;
@@ -47,6 +51,13 @@ type Head = {
   lease?: GoalLease;
   frozen?: Transfer;
   attention?: { interrupts: number; digests: number };
+  /**
+   * Hosts whose grant was withdrawn while their lease was running. Each may still settle
+   * what that one charge consumed, once. Bounded: the oldest are forgotten.
+   */
+  retired?: Retired[];
+  /** The parked run a stop dropped, so a retried stop can still close it. */
+  stopped?: ParkedRun;
   at: number;
   seq: number;
   hash: string;
@@ -158,6 +169,22 @@ function view(h: Head) {
   return { contract, projection, seq, lease, frozen, attention,
     grants: h.grants.map(({ host, criteria, grantSeq }) => ({ host, criteria, grantSeq })) };
 }
+/** Before a grant goes: its running lease may still settle what it consumed. */
+function retire(h: Head, host?: string) {
+  const l = h.lease;
+  if (!l || l.parked || (host !== undefined && l.host !== host)) return;
+  const grant = h.grants.find(g => g.host === l.host);
+  if (!grant) return;
+  const retired = h.retired ??= [];
+  retired.push({ host: l.host, digest: grant.digest, charge: l.charge });
+  retired.splice(0, Math.max(0, retired.length - maxRetired));
+}
+const usageFields = ["tokens", "toolCalls", "durationMs", "costMicros"] as const;
+function meterable(usage: GoalUsage): GoalUsage {
+  if (usage === null || typeof usage !== "object" || Object.keys(usage).length !== usageFields.length ||
+      usageFields.some(k => !Number.isSafeInteger(usage[k]) || usage[k] < 0)) throw new Error("invalid_usage");
+  return { tokens: usage.tokens, toolCalls: usage.toolCalls, durationMs: usage.durationMs, costMicros: usage.costMicros };
+}
 /** A lease that can still be lost to expiry. A parked lease waits for a decision instead. */
 const expired = (l: GoalLease | undefined, now: number) => !!l && !l.parked && now >= l.expiresAt;
 function expiry(h: Head, now: number, duration: number) {
@@ -211,9 +238,10 @@ class Change {
   constructor(readonly db: GoalConnection, readonly ref: GoalRef, readonly head: Head, readonly now: number) {
     this.entry = { kind: "", at: now, events: [] };
   }
-  emit(action: GoalAction) {
+  /** `version` is the contract version the fact belongs to; only the fold decides whether an earlier one is admitted. */
+  emit(action: GoalAction, version = this.head.contract.version) {
     const h = this.head;
-    const event: GoalEvent = { goalId: this.ref.goalId, version: h.contract.version, at: this.now,
+    const event: GoalEvent = { goalId: this.ref.goalId, version, at: this.now,
       id: (h.seq + 1) + "/" + this.entry.events.length, action };
     h.projection = project(this.db, input(h.contract, [event]), h.projection);
     this.entry.events.push(event);
@@ -222,6 +250,16 @@ class Change {
     const l = this.head.lease;
     if (!l) return;
     this.emit({ type: "abandoned", criterion: l.criterion, charge: l.charge });
+    this.drop();
+  }
+  /**
+   * Remove the lease. A run parked by a host that predates metering carries its usage on the
+   * lease alone: settle it first, so dropping the lease never drops what the run consumed.
+   */
+  drop() {
+    const l = this.head.lease;
+    const run = l?.parked;
+    if (l && run?.usage && !run.metered) this.emit({ type: "metered", charge: l.charge, usage: run.usage }, l.version);
     delete this.head.lease;
   }
   async commit() {
@@ -289,7 +327,7 @@ export class GoalStore {
       if (!h.frozen && ["waiting", "awaiting_approval", "blocked", "budget_exhausted"].includes(h.projection.status)) {
         if (c.now >= (h.contract.limits?.deadline ?? Infinity)) {
           c.emit({ type: "tick" });
-          delete h.lease;
+          c.drop();
           c.entry.kind = "expired";
         } else if (expired(h.lease, c.now)) {
           c.abandon();
@@ -323,11 +361,12 @@ export class GoalStore {
       current(h, version);
       // An old revoke command must not revoke a later grant to the same host.
       if (!h.grants.some(g => g.host === host && g.grantSeq === grantSeq)) return false;
+      retire(h, host);
       h.grants = h.grants.filter(g => g.host !== host);
       if (h.lease?.host === host) {
         if (c.now >= (h.contract.limits?.deadline ?? Infinity)) {
           c.emit({ type: "tick" });
-          delete h.lease;
+          c.drop();
         } else c.abandon();
       }
       Object.assign(c.entry, { kind: "revoked", host, grantSeq });
@@ -392,7 +431,7 @@ export class GoalStore {
   async park(ref: GoalRef, key: string, lease: GoalLease, run: ParkedRun) {
     const parked = copy({ runId: name(run.runId), suspensionId: name(run.suspensionId),
       ...(run.resumeDigest !== undefined ? { resumeDigest: name(run.resumeDigest) } : {}),
-      ...(run.usage ? { usage: run.usage } : {}) });
+      ...(run.usage ? { usage: run.usage } : {}), ...(run.metered ? { metered: true } : {}) });
     return this.change(ref, c => {
       const grant = fence(c.head, key, lease, c.now);
       c.head.lease = { ...c.head.lease!, generation: randomUUID(), parked };
@@ -484,6 +523,43 @@ export class GoalStore {
     return recorded.result_envelope_json;
   }
 
+
+  /**
+   * Settle what one stretch of an attempt consumed, apart from its verdict. Call it before
+   * anything that may fail or wait: parking, checking evidence, reporting a lost lease. It is
+   * admitted after the lease is gone (expiry, stop, revision, or revocation of the host that ran
+   * it), because consumption happened either way. Idempotent per lease generation; another
+   * amount for the same generation is a conflict. Returns false for a repeat.
+   */
+  async meter(ref: GoalRef, key: string, lease: GoalLease, usage: GoalUsage) {
+    usage = meterable(copy(usage));
+    ref = copy(ref);
+    const { version, charge, generation, host } = copy(lease);
+    const receipt = sha(JSON.stringify(["metered", version, charge, generation]));
+    return this.change(ref, async c => {
+      const h = c.head;
+      if (h.frozen) throw new Error("goal_moved");
+      const hash = digest(key);
+      const grant = h.grants.find(g => g.digest === hash);
+      const retired = h.retired?.findIndex(r => r.digest === hash && r.host === host && r.charge === charge) ?? -1;
+      if (grant ? grant.host !== host : retired < 0) throw new Error("unauthorized");
+      if (!Number.isSafeInteger(charge) || charge < 1 || charge > h.projection.used ||
+          !Number.isSafeInteger(version) || version < 1 || version > h.contract.version) throw new Error("invalid_meter");
+      const [old] = await c.db.rows<Row>("SELECT body FROM ds_goal_log_v1 WHERE tenant=? AND goal=? AND receipt=?",
+        [...ids(c.ref), receipt]);
+      if (old) {
+        const action = (JSON.parse(old.body) as Entry).events[0]?.action;
+        if (action?.type !== "metered" || !isDeepStrictEqual(action.usage, usage)) throw new Error("usage_conflict");
+        return false;
+      }
+      // A withdrawn host settles its last stretch once.
+      if (!grant) h.retired!.splice(retired, 1);
+      // Recorded under the version it was earned in, which may precede a revision.
+      c.emit({ type: "metered", charge, usage }, version);
+      Object.assign(c.entry, { kind: "metered", host, receipt });
+      return true;
+    });
+  }
 
   /** The trusted host verifies the domain-specific observation before calling this method. */
   async complete(ref: GoalRef, key: string, lease: GoalLease, verdict: Decision["verdict"], evidence: Uint8Array | Evidence, usage?: GoalUsage) {
@@ -584,8 +660,9 @@ export class GoalStore {
         ? { type: "revised", actor: h.contract.owner, policy: policy(contract) }
         : { type: "observed", actor: h.contract.owner, newRound: kind === "round" });
       h.contract = contract;
+      retire(h);
       h.grants = [];
-      delete h.lease;
+      c.drop();
       c.entry.kind = kind;
       c.entry.contract = h.contract;
     });
@@ -597,13 +674,17 @@ export class GoalStore {
       owner(h, key);
       current(h, version);
       if (reason !== "blocked" && reason !== "cancelled") throw new Error("invalid_stop");
-      if (h.projection.status === reason) return { dropped: undefined };
+      // A repeated stop still reports the parked run the first one dropped: closing it may not have finished.
+      if (h.projection.status === reason) return { dropped: undefined, run: h.stopped };
       const dropped = h.lease;
       c.emit({ type: reason });
-      delete h.lease;
+      c.drop();
+      if (dropped?.parked) h.stopped = dropped.parked;
+      else delete h.stopped;
       c.entry.kind = reason;
+      if (dropped?.parked) c.entry.run = dropped.parked;
       // The caller closes whatever ran under this lease (for example a parked run).
-      return { dropped };
+      return { dropped, run: dropped?.parked };
     });
   }
 
@@ -712,7 +793,7 @@ export class GoalStore {
         throw new Error("destination_exists");
       if (c.now >= (h.contract.limits?.deadline ?? Infinity)) {
         c.emit({ type: "tick" });
-        delete h.lease;
+        c.drop();
       } else c.abandon();
       h.frozen = transfer;
       h.grants = [];

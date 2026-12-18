@@ -63,9 +63,10 @@ try {
 | `revise(..., target, { terms, limits, requireApproval })` | 管理方 | 改版时可同时替换条款、额度和签收方式，`revised` 事件携带新的 policy，累计开销保留 |
 | `contractFor(ref, key)` | 执行方 | 读取当前契约、进度和累计用量，不含授权列表、注意力计数和证据 |
 | `check(ref, key, lease)` | 执行方 | 只校验租约是否仍有效且未停表，不写入 |
-| `park(ref, key, lease, run)` / `unpark(ref, key, lease, ms)` | 执行方 | Run 挂起时停表，恢复时重新计时。停表的租约不过期，也不接受结果或不可逆操作 |
+| `meter(ref, key, lease, usage)` | 执行方 | 写入一条 `metered`，结算这段租约代次的消耗，与结论分开。按租约代次幂等，同一代次换了金额报 `usage_conflict`。租约过期、目标停止或改版后仍可提交；执行方在运行中被撤销授权或遇到改版时，仍可为当时那笔额度结算一次 |
+| `park(ref, key, lease, run)` / `unpark(ref, key, lease, ms)` | 执行方 | Run 挂起时停表，恢复时重新计时。停表的租约不过期，也不接受结果或不可逆操作。`run.metered` 表示 `run.usage` 已经结算，只作 Run 总量展示；不带该标记的旧停表租约被撤销、停止、改版或截止丢弃时，库先把它的用量记为 `metered` |
 | `attend(ref, key, decisionId, level)` | 管理方 | 记录一次决定投递，按决定 ID 幂等，超出 `limits.interrupts` 的打断记为摘要 |
-| `stop(...)` | 管理方 | 返回 `{ dropped }`，即被丢弃的租约，供调用方关闭停表的 Run |
+| `stop(...)` | 管理方 | 返回 `{ dropped, run }`：被丢弃的租约，以及停在其上的 Run。重复停止返回第一次丢弃的 `run`，调用方可以重试关闭 |
 
 `read` 和 `view` 新增 `attention` 计数，租约可能带 `parked`。分页回放从每页开始时生效的契约继续，而不是总用第一份契约，所以改版调整预算后，迁移和回放的校验仍然一致。
 
