@@ -11,14 +11,19 @@ cd "$(dirname "$0")/.."
 
 node --test packages/store-postgres/tests/conformance.test.mjs packages/store-postgres/tests/goals.test.mjs packages/store-postgres/tests/decisions.test.mjs packages/store-postgres/tests/mandate.test.mjs
 
-NODE_OPTIONS="--import=$PWD/packages/store-postgres/tests/pg_swap.mjs" node --test \
+# Each file opens multiple schema-scoped pools. Keep concurrency bounded on stock PostgreSQL.
+NODE_OPTIONS="--import=$PWD/packages/store-postgres/tests/pg_swap.mjs" node --test --test-concurrency=3 \
   sdks/typescript/tests/e2e_always_on.test.mjs \
   sdks/typescript/tests/approval_resume.test.mjs \
   sdks/typescript/tests/worker_safety.test.mjs \
+  sdks/typescript/tests/model_replay.test.mjs \
+  sdks/typescript/tests/reconciliation.test.mjs \
   sdks/typescript/tests/crash_recovery.test.mjs \
   sdks/typescript/tests/host_scenarios.test.mjs \
   sdks/typescript/tests/conversation_media.test.mjs \
   sdks/typescript/tests/subagents.test.mjs \
+  sdks/typescript/tests/subagent_concurrency.test.mjs \
+  sdks/typescript/tests/subagent_wait.test.mjs \
   packages/evals/tests/evals_and_redteam.test.mjs \
   packages/store-postgres/tests/store_postgres.test.mjs \
   packages/workgraph/tests/workgraph.test.mjs \
