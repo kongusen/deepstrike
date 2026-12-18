@@ -1381,7 +1381,7 @@ async fn worker_that_loses_its_lease_stops_the_run_before_the_next_tool() {
 
     let mut opts = ds_sdk::advanced::AlwaysOnWorkerOptions::new("ops", store.clone(), provider);
     opts.tools = vec![inspect, deploy];
-    opts.lease_ms = 30_000;
+    opts.lease_duration = Duration::from_millis(30_000);
     opts.lease_renew_interval = Some(Duration::from_millis(5));
     let clock = now.clone();
     opts.now_fn = Arc::new(move || clock.load(Ordering::SeqCst));

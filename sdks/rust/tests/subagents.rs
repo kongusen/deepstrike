@@ -1920,7 +1920,9 @@ async fn child_approval_is_bound_to_one_round_and_wait_follows_its_original_driv
         "stale_child_approval"
     );
     assert_eq!(
-        coord.wait_children(&[id.to_owned()], Some(0)).await["results"][id],
+        coord
+            .wait_children(&[id.to_owned()], Some(Duration::from_millis(0)))
+            .await["results"][id],
         second
     );
     assert_eq!(count.load(Ordering::SeqCst), 1);
@@ -1939,7 +1941,9 @@ async fn child_approval_is_bound_to_one_round_and_wait_follows_its_original_driv
     assert_eq!(accepted["cancelled"], true);
     assert_eq!(coord.cancel_child(slow_id)["cancelled"], false);
     assert_eq!(
-        coord.wait_children(&[slow_id.to_owned()], Some(0)).await["results"][slow_id],
+        coord
+            .wait_children(&[slow_id.to_owned()], Some(Duration::from_millis(0)))
+            .await["results"][slow_id],
         json!({"status":"cancelling","child_run_id":slow_id})
     );
     let waited = wait.await;
@@ -2117,7 +2121,9 @@ async fn settlement_rejects_late_cancellation_and_survives_a_drain_timeout() {
     assert_eq!(late["cancelled"], false);
     let ids = [id.to_owned()];
     assert_eq!(
-        coord.wait_children(&ids, Some(0)).await["results"][id],
+        coord
+            .wait_children(&ids, Some(Duration::from_millis(0)))
+            .await["results"][id],
         json!({"status":"settling","child_run_id":id})
     );
     let error = coord
@@ -2158,7 +2164,7 @@ async fn approval_timeout_and_invalid_callback_fail_before_tool_execution() {
             "approval-timeout",
             Some(store.clone()),
             Some(DelegationPolicy {
-                approval_timeout_ms: Some(timeout_ms),
+                approval_timeout: Some(Duration::from_millis(timeout_ms)),
                 on_child_approval: Some(Arc::new(move |_| {
                     invocations.fetch_add(1, Ordering::SeqCst);
                     if timeout_ms == 5 {
@@ -2750,7 +2756,7 @@ async fn child_memory_authority_is_verified_after_the_async_decision() {
         ]));
         let mut opts = ds_sdk::advanced::AlwaysOnWorkerOptions::new("lead", store.clone(), parent);
         opts.now_fn = Arc::new(move || clock.load(Ordering::SeqCst));
-        opts.lease_ms = 1000;
+        opts.lease_duration = Duration::from_millis(1000);
         opts.lease_renew_interval = Some(Duration::from_secs(60));
         opts.subagents = vec![child];
         let tick = ds_sdk::advanced::AlwaysOnWorker::new(opts)
@@ -2798,7 +2804,7 @@ async fn durable_worker_takes_over_running_and_completed_delegations_after_lease
                       parent: Arc<ReplayProvider>,
                       child: Arc<ReplayProvider>| {
             let mut opts = ds_sdk::advanced::AlwaysOnWorkerOptions::new("lead", store, parent);
-            opts.lease_ms = 1000;
+            opts.lease_duration = Duration::from_millis(1000);
             opts.lease_renew_interval = Some(Duration::from_secs(60));
             opts.subagents = vec![
                 AgentSpec::new("worker", child).with_tools(approval_worker(writes.clone()).tools),
@@ -3133,7 +3139,7 @@ async fn durable_worker_preserves_a_consumed_approval_until_the_next_checkpoint(
             let provider = Arc::new(ReplayProvider::from_results(turns));
             let mut opts =
                 ds_sdk::advanced::AlwaysOnWorkerOptions::new("lead", store.clone(), provider);
-            opts.lease_ms = 1000;
+            opts.lease_duration = Duration::from_millis(1000);
             opts.lease_renew_interval = Some(Duration::from_secs(60));
             let clock = now.clone();
             opts.now_fn = Arc::new(move || clock.load(Ordering::SeqCst));
@@ -3352,7 +3358,7 @@ async fn durable_worker_restores_parent_prefix_if_lease_is_lost_before_child_adm
             SideEffect::ReadOnly,
             |_, _| async { Ok("restored prefix".to_owned()) },
         )];
-        opts.lease_ms = 1000;
+        opts.lease_duration = Duration::from_millis(1000);
         let clock = now.clone();
         opts.now_fn = Arc::new(move || clock.load(Ordering::SeqCst));
         if !retry {
@@ -3571,7 +3577,9 @@ async fn queued_children_freeze_the_parent_turn_but_recheck_taint() {
         coord.record_parent_request(&frame);
         coord.mark_tainted();
         release.notify_one();
-        let answers = coord.wait_children(&ids, Some(3_000)).await;
+        let answers = coord
+            .wait_children(&ids, Some(Duration::from_millis(3_000)))
+            .await;
         for id in ids {
             assert_eq!(answers["results"][id]["status"], "completed", "{answers}");
         }
@@ -3880,7 +3888,10 @@ async fn parent_cursor_only_replays_background_results_after_the_last_delivery()
     let late = other.spawn("worker", "new", "new", true, None, &[]).await;
     let id = late["child_run_id"].as_str().unwrap().to_owned();
     let result = other
-        .wait_children(std::slice::from_ref(&id), Some(3_000))
+        .wait_children(
+            std::slice::from_ref(&id),
+            Some(Duration::from_millis(3_000)),
+        )
         .await;
     assert_eq!(result["results"][id]["status"], "completed", "{result}");
     let resolution =
@@ -3937,7 +3948,10 @@ async fn standalone_grants_cannot_spend_the_same_balance_twice() {
         }
         release.notify_one();
         let done = coord
-            .wait_children(std::slice::from_ref(&id), Some(3_000))
+            .wait_children(
+                std::slice::from_ref(&id),
+                Some(Duration::from_millis(3_000)),
+            )
             .await;
         assert_eq!(done["results"][id]["output"], "first");
         let rest = coord.spawn("worker", "next", "c", false, None, &[]).await;
@@ -3987,7 +4001,10 @@ async fn parked_grants_survive_until_terminal_settlement_then_release_unused_tok
         assert_eq!(denied["error"], "max_total_tokens_exceeded");
         assert_eq!(coord.cancel_child(&id)["cancelled"], true);
         let result = coord
-            .wait_children(std::slice::from_ref(&id), Some(3_000))
+            .wait_children(
+                std::slice::from_ref(&id),
+                Some(Duration::from_millis(3_000)),
+            )
             .await;
         assert_eq!(result["results"][id]["status"], "cancelled", "{result}");
         let done = coord.spawn("fast", "go", "next", false, None, &[]).await;
@@ -4080,7 +4097,9 @@ async fn parked_approvals_keep_their_grants_and_only_count_against_unfinished_ca
         }
         let id = first["child_run_id"].as_str().unwrap();
         assert_eq!(coord.cancel_child(id)["cancelled"], true);
-        let done = coord.wait_children(&[id.into()], Some(3000)).await;
+        let done = coord
+            .wait_children(&[id.into()], Some(Duration::from_millis(3000)))
+            .await;
         assert_eq!(done["results"][id]["status"], "cancelled");
         let third = coord.spawn("worker", "c", "retry", false, None, &[]).await;
         assert_eq!(third["output"], "third", "{third}");
@@ -4169,7 +4188,9 @@ async fn automatic_approval_yields_the_only_execution_permit_then_reacquires_it(
             .await
             .unwrap();
         assert_eq!(
-            coord.wait_children(std::slice::from_ref(&a), Some(0)).await["results"][&a]["status"],
+            coord
+                .wait_children(std::slice::from_ref(&a), Some(Duration::from_millis(0)))
+                .await["results"][&a]["status"],
             "running"
         );
         if persistent {
@@ -4178,7 +4199,7 @@ async fn automatic_approval_yields_the_only_execution_permit_then_reacquires_it(
         }
         release.notify_one();
         let done = coord
-            .wait_children(&[a.clone(), b.clone()], Some(3000))
+            .wait_children(&[a.clone(), b.clone()], Some(Duration::from_millis(3000)))
             .await;
         assert_eq!(done["results"][a]["output"], "approved", "{done}");
         assert_eq!(done["results"][b]["output"], "reader", "{done}");
@@ -4250,7 +4271,7 @@ async fn queued_resume_can_cancel_without_consuming_execution_or_running_approve
         release.notify_one();
         let b = b["child_run_id"].as_str().unwrap().to_owned();
         let done = sibling
-            .wait_children(std::slice::from_ref(&b), Some(3000))
+            .wait_children(std::slice::from_ref(&b), Some(Duration::from_millis(3000)))
             .await;
         assert_eq!(done["results"][b]["output"], "reader", "{done}");
     }
@@ -4404,7 +4425,7 @@ async fn lease_takeover_restores_the_leaf_holding_execution_before_its_waiting_p
     let release = Arc::new(tokio::sync::Notify::new());
     let make = |parent: Arc<ReplayProvider>, branch: Arc<ReplayProvider>, leaf: ReplayProvider| {
         let mut opts = ds_sdk::advanced::AlwaysOnWorkerOptions::new("lead", store.clone(), parent);
-        opts.lease_ms = 1000;
+        opts.lease_duration = Duration::from_millis(1000);
         opts.lease_renew_interval = Some(Duration::from_secs(60));
         opts.subagents = vec![
             AgentSpec::new("worker", branch)
@@ -4509,7 +4530,7 @@ fn child_wait_worker(
 ) -> ds_sdk::advanced::AlwaysOnWorker {
     let mut opts =
         ds_sdk::advanced::AlwaysOnWorkerOptions::new("lead", store.clone(), parent.clone());
-    opts.lease_ms = 1_000;
+    opts.lease_duration = Duration::from_millis(1_000);
     opts.lease_renew_interval = Some(Duration::from_secs(60));
     opts.subagents = subagents;
     opts.delegation = Some(DelegationPolicy {
@@ -4836,7 +4857,7 @@ async fn durable_wait_ready_retry_uses_the_checkpoint_after_the_resolution_was_c
         max_concurrent: 1,
         ..Default::default()
     });
-    opts.lease_ms = 1_000;
+    opts.lease_duration = Duration::from_millis(1_000);
     let now = clock.clone();
     opts.now_fn = Arc::new(move || now.load(Ordering::SeqCst));
     opts.on_event = Some(Arc::new(move |event| {

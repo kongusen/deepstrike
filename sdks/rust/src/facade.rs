@@ -69,8 +69,8 @@ pub struct AgentSpec {
     pub risk_classifier: Option<Arc<dyn RiskClassifier>>,
     pub risk_classifier_timeout: Duration,
     pub taint_guard: TaintGuard,
-    pub default_tool_timeout_ms: Option<u64>,
-    pub max_run_wall_ms: Option<u64>,
+    pub default_tool_timeout: Option<Duration>,
+    pub max_run_wall: Option<Duration>,
     pub max_turns: Option<u32>,
     pub on_event: Option<EventCallback>,
     pub poll_control: Option<ControlPoller>,
@@ -100,8 +100,8 @@ impl AgentSpec {
             risk_classifier: None,
             risk_classifier_timeout: Duration::from_secs(5),
             taint_guard: TaintGuard::default(),
-            default_tool_timeout_ms: None,
-            max_run_wall_ms: None,
+            default_tool_timeout: None,
+            max_run_wall: None,
             max_turns: None,
             on_event: None,
             poll_control: None,
@@ -155,13 +155,13 @@ impl AgentSpec {
         self
     }
 
-    pub fn with_default_tool_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.default_tool_timeout_ms = Some(timeout_ms);
+    pub fn with_default_tool_timeout(mut self, timeout: Duration) -> Self {
+        self.default_tool_timeout = Some(timeout);
         self
     }
 
-    pub fn with_max_run_wall_ms(mut self, wall_ms: u64) -> Self {
-        self.max_run_wall_ms = Some(wall_ms);
+    pub fn with_max_run_wall(mut self, duration: Duration) -> Self {
+        self.max_run_wall = Some(duration);
         self
     }
 
@@ -256,8 +256,8 @@ pub struct RunAgentOptions {
     pub blob_store: Option<Arc<dyn BlobStore>>,
     pub now_fn: NowFn,
     pub cancel_token: Option<CancelToken>,
-    pub default_tool_timeout_ms: Option<u64>,
-    pub max_run_wall_ms: Option<u64>,
+    pub default_tool_timeout: Option<Duration>,
+    pub max_run_wall: Option<Duration>,
     pub max_turns: Option<u32>,
     pub on_event: Option<EventCallback>,
     pub poll_control: Option<ControlPoller>,
@@ -289,8 +289,8 @@ impl Default for RunAgentOptions {
             blob_store: None,
             now_fn: default_now_fn(),
             cancel_token: None,
-            default_tool_timeout_ms: None,
-            max_run_wall_ms: None,
+            default_tool_timeout: None,
+            max_run_wall: None,
             max_turns: None,
             on_event: None,
             poll_control: None,
@@ -510,10 +510,8 @@ fn run_context(
         risk_classifier: spec.risk_classifier.clone(),
         risk_classifier_timeout: spec.risk_classifier_timeout,
         taint_guard: spec.taint_guard,
-        default_tool_timeout_ms: opts
-            .default_tool_timeout_ms
-            .or(spec.default_tool_timeout_ms),
-        max_run_wall_ms: opts.max_run_wall_ms.or(spec.max_run_wall_ms),
+        default_tool_timeout: opts.default_tool_timeout.or(spec.default_tool_timeout),
+        max_run_wall: opts.max_run_wall.or(spec.max_run_wall),
         on_event,
         poll_control: opts.poll_control.or_else(|| spec.poll_control.clone()),
         on_memory_proposal: opts
@@ -1082,8 +1080,8 @@ impl AgentRuntime {
         opts.risk_classifier = spec.risk_classifier;
         opts.risk_classifier_timeout = spec.risk_classifier_timeout;
         opts.taint_guard = spec.taint_guard;
-        opts.default_tool_timeout_ms = spec.default_tool_timeout_ms;
-        opts.max_run_wall_ms = spec.max_run_wall_ms;
+        opts.default_tool_timeout = spec.default_tool_timeout;
+        opts.max_run_wall = spec.max_run_wall;
         opts.max_turns = spec.max_turns;
         opts.inline_limit_bytes = spec.inline_limit_bytes;
         opts.on_event = spec.on_event;

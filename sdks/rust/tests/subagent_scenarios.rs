@@ -341,7 +341,12 @@ async fn run_scenario(fixture: &Value, sc: &Value, store_kind: &str) -> Result<(
                 .map(|a| ids[a.as_str().unwrap()].clone())
                 .collect();
             let res = coord
-                .wait_children(&run_ids, step["timeout_ms"].as_u64())
+                .wait_children(
+                    &run_ids,
+                    step["timeout_ms"]
+                        .as_u64()
+                        .map(std::time::Duration::from_millis),
+                )
                 .await;
             let results: Vec<_> = run_ids
                 .iter()

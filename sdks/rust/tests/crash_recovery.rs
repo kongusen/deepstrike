@@ -138,7 +138,7 @@ impl Harness {
         opts.worker_id = worker_id.into();
         opts.tools = tools;
         opts.governance = governance;
-        opts.lease_ms = LEASE_MS;
+        opts.lease_duration = Duration::from_millis(LEASE_MS);
         let clock = self.now.clone();
         opts.now_fn = Arc::new(move || clock.load(Ordering::SeqCst));
         Arc::new(AlwaysOnWorker::new(opts))
