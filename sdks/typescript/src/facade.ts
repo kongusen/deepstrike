@@ -3,12 +3,12 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { childRunsPending, offloadPayloadAttachments } from "./attachments.js";
-import { readArchive } from "./archive.js";
+import { listArchives, readArchive } from "./archive.js";
 import { driveRun } from "./driver.js";
 import type { DriveRunContext } from "./driver.js";
 import type { RunEvent } from "./events.js";
 import { hostPlanApproval, hostPlanSubagent, hostMergeOutboxPolicy, LocalFsBlobStore, SqliteAgentStore } from "./native.js";
-import type { AgentStore, BlobStore, RunArchive, ToolEffectRecord } from "./native.js";
+import type { AgentStore, ArchiveListOptions, BlobStore, RunArchive, ToolEffectRecord } from "./native.js";
 import { createSubagentTools, hasDelegations, SubagentCoordinator } from "./subagents.js";
 import { approvalResolution, buildApprovalDecisions, childRunsResolution, tool, ToolRegistry } from "./tools.js";
 import type {
@@ -546,6 +546,7 @@ export interface AgentRuntimeOptions {
 export type RuntimeRunOptions = Omit<RunAgentOptions, "tenantId" | "store" | "blobStore">;
 
 export interface MountedAgentHandle {
+  listArchives(opts?: ArchiveListOptions): Promise<string[]>;
   readArchive(runId: string): Promise<RunArchive | null>;
   readonly id: string;
   readonly tenantId: string;
@@ -713,6 +714,7 @@ export class AgentRuntime {
       tenantId: this.tenantId,
       worker,
       ensureSchedules,
+      listArchives: (opts) => this.listArchives(id, opts),
       readArchive: (runId) => this.readArchive(id, runId),
       inbox: {
         push: async (ev) => {
@@ -924,6 +926,10 @@ export class AgentRuntime {
       return resumeAgent(agent, args[0], this.bind(args[1]));
     }
     return resumeAgent(agent, args[0], args[1], this.bind(args[2]));
+  }
+
+  listArchives(agentId: string, opts?: ArchiveListOptions): Promise<string[]> {
+    return listArchives(this.store, { ...opts, tenantId: this.tenantId, agentId });
   }
 
   readArchive(agentId: string, runId: string): Promise<RunArchive | null> {

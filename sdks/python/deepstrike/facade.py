@@ -12,7 +12,7 @@ if sys.version_info >= (3, 11):
 elif TYPE_CHECKING:
     from typing_extensions import Unpack
 
-from .archive import read_archive
+from .archive import list_archives, read_archive
 from .errors import DeepStrikeError, InvalidInput
 from .types import GovernancePolicy, RunArchive, RunBudget, RunEvent, RunOutcome, SuspendedOutcome
 
@@ -710,6 +710,10 @@ class MountedAgentHandle:
             self._on_wake()
         return res
 
+    async def list_archives(self, *, limit: int = 50, after_run_id: str | None = None) -> list[str]:
+        return await list_archives(self._store, tenant_id=self.tenant_id, agent_id=self.agent_id,
+                                   limit=limit, after_run_id=after_run_id)
+
     async def read_archive(self, run_id: str) -> RunArchive | None:
         return await read_archive(self._store, tenant_id=self.tenant_id, agent_id=self.agent_id, run_id=run_id)
 
@@ -1009,6 +1013,10 @@ class AgentRuntime:
     ) -> RunOutcome:
         return await resume_agent(agent, suspended, resolution, tenant_id=self.tenant_id,
                                   store=self.store, blob_store=self.blob_store, **options)
+
+    async def list_archives(self, agent_id: str, *, limit: int = 50, after_run_id: str | None = None) -> list[str]:
+        return await list_archives(self.store, tenant_id=self.tenant_id, agent_id=agent_id,
+                                   limit=limit, after_run_id=after_run_id)
 
     async def read_archive(self, agent_id: str, run_id: str) -> RunArchive | None:
         return await read_archive(self.store, tenant_id=self.tenant_id, agent_id=agent_id, run_id=run_id)

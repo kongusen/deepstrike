@@ -105,6 +105,7 @@ interface NativeRuntimeStoreRaw {
   saveRunCheckpoint(cmdJson: string): Promise<void>;
   loadRunCheckpoint(tenantId: string, runId: string): Promise<string | null>;
   appendDecision(eventJson: string): Promise<void>;
+  listArchives(tenantId: string, agentId: string, limit: number, afterRunId?: string): Promise<string[]>;
   loadDecisionTrace(tenantId: string, agentId: string, runId: string): Promise<string | null>;
   beginToolEffect(cmdJson: string): Promise<string>;
   beginBusinessEffect(cmdJson: string): Promise<string>;
@@ -970,6 +971,23 @@ export interface PushInboxInput {
   now_ms: number;
 }
 
+export interface ArchiveListOptions {
+  /** Page size from 1 to 1000. Defaults to 50. */
+  limit?: number;
+  /** Exclusive cursor in ascending run ID order. */
+  afterRunId?: string;
+}
+
+export function archivePage({ limit = 50, afterRunId }: ArchiveListOptions = {}) {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+    throw new DeepStrikeError("invalid_archive_limit", "Use an integer archive page size from 1 to 1000.");
+  }
+  if (afterRunId !== undefined && typeof afterRunId !== "string") {
+    throw new DeepStrikeError("invalid_archive_cursor", "Use the last run ID as the archive cursor.");
+  }
+  return { limit, afterRunId };
+}
+
 export interface AgentStore {
   pushInbox(cmd: PushInboxInput): Promise<{ event_id: string; deduplicated: boolean }>;
   claimNextWakeup(cmd: {
@@ -1063,6 +1081,7 @@ export interface AgentStore {
   saveRunCheckpoint(cmd: SaveRunCheckpointCmd): Promise<void>;
   loadRunCheckpoint(tenantId: string, runId: string): Promise<RunCheckpoint | null>;
   appendDecision?(event: DecisionEvent): Promise<void>;
+  listArchives?(tenantId: string, agentId: string, opts?: ArchiveListOptions): Promise<string[]>;
   loadDecisionTrace?(tenantId: string, agentId: string, runId: string): Promise<DecisionTrace | null>;
   beginToolEffect(cmd: {
     owner_id?: string;
@@ -1233,6 +1252,10 @@ export class SqliteAgentStore implements AgentStore {
   }
   async appendDecision(event: DecisionEvent): Promise<void> {
     await this.raw.appendDecision(JSON.stringify(event));
+  }
+  async listArchives(tenantId: string, agentId: string, opts?: ArchiveListOptions): Promise<string[]> {
+    const { limit, afterRunId } = archivePage(opts);
+    return this.raw.listArchives(tenantId, agentId, limit, afterRunId);
   }
   async loadDecisionTrace(tenantId: string, agentId: string, runId: string): Promise<DecisionTrace | null> {
     const r = await this.raw.loadDecisionTrace(tenantId, agentId, runId);

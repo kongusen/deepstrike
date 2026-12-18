@@ -17,6 +17,20 @@
 - **子 agent**：每个子 agent 由自己的 `archive` 决定是否存档。父 Run 的存档只记录直接子任务的准入和结算；要查看子 agent 的模型输入输出，需要在子 agent 上也开启。
 - **Mandate**：`Mandate.dispatch` 调度的 agent 开启存档后，第一条事件是 `mandate`，记录本次使用的合约版本、摘要和有效权限。完整合约、验收和签批仍以目标账本为准。
 
+## 查找后台运行
+
+忘记记录 Run ID 时，可以按租户和 agent 分页查询。列表只返回已有存档头的 Run ID，包含仍在运行或挂起的记录。它不读取模型内容，也不校验事件链。需要完整性和终态信息时再调用 `readArchive`。
+
+| SDK | 查询第一页 | 获取下一页 |
+| --- | --- | --- |
+| TypeScript | `await runtime.listArchives(agentId, { limit: 20 })` | `await mounted.listArchives({ limit: 20, afterRunId: ids.at(-1) })` |
+| Python | `await runtime.list_archives(agent_id, limit=20)` | `await mounted.list_archives(limit=20, after_run_id=ids[-1])` |
+| Rust | `runtime.list_archives(agent_id, None, 20)?` | `mounted.list_archives(ids.last().map(String::as_str), 20)?` |
+
+Run ID 按 UTF-8 字节升序排列，无法据此推断执行时间。每页 1 到 1000 条，TypeScript 和 Python 默认 50 条。仅在上一页已满时继续查询，游标不包含该 ID。每页独立读取，翻页期间新增且排在游标之前的 ID 要从头查询才能看到。
+
+也可以直接使用 `listArchives(store, { tenantId, agentId, limit })`、`list_archives(store, tenant_id=..., agent_id=..., limit=...)` 或 `list_archives(store.as_ref(), tenant_id, agent_id, None, limit)?`。自定义存储可以单独实现列表能力，已有的按 ID 读写接口保持不变。
+
 ## 读取
 
 | SDK | 读取一个 Run 的存档 |

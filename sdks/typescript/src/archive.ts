@@ -1,5 +1,5 @@
 import { DeepStrikeError } from "./error.js";
-import { hostPlanSubagent, type AgentStore, type RunArchive } from "./native.js";
+import { hostPlanSubagent, type ArchiveListOptions, type AgentStore, type RunArchive } from "./native.js";
 
 /** A failed archive write must also interrupt any parent awaiting this run. */
 export class DecisionArchiveError extends DeepStrikeError {
@@ -17,6 +17,14 @@ export function archiveStore(store: AgentStore | undefined, agentId: string): Ag
     );
   }
   return store;
+}
+
+/** List archived run IDs in ascending order, including unfinished runs. */
+export async function listArchives(
+  store: AgentStore, { tenantId = "default", agentId, ...opts }: ArchiveListOptions & { tenantId?: string; agentId: string },
+): Promise<string[]> {
+  if (!store.listArchives) throw new DeepStrikeError("unsupported_store", "This AgentStore does not implement listArchives.");
+  return store.listArchives(tenantId, agentId, opts);
 }
 
 /**

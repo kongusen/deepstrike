@@ -6,6 +6,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   type AgentStore,
+  type ArchiveListOptions,
   type MemoryIndexEntry,
   type OutboxMessageRecord,
   type OutboxPolicy,
@@ -14,6 +15,7 @@ import {
   type WakeupBatch,
 } from "@deepstrike/sdk";
 import {
+  archivePage,
   hostPlanInbox,
   hostCronNextFireAfter,
   hostDecideOutbox,
@@ -1839,6 +1841,16 @@ export class PostgresAgentStore implements AgentStore {
   async appendDecision(event: DecisionEvent): Promise<void> {
     const frozen: DecisionEvent = JSON.parse(JSON.stringify(event));
     await this.withTx(client => appendEvent(client, this.codec, frozen));
+  }
+
+  async listArchives(tenantId: string, agentId: string, opts?: ArchiveListOptions): Promise<string[]> {
+    const { limit, afterRunId } = archivePage(opts);
+    const { rows } = await this.pool.query<{ run_id: string }>(
+      `SELECT run_id FROM decision_heads WHERE tenant_id = $1 AND agent_id = $2
+       AND run_id COLLATE "C" > $3 ORDER BY run_id COLLATE "C" LIMIT $4`,
+      [tenantId, agentId, afterRunId ?? "", limit],
+    );
+    return rows.map(row => row.run_id);
   }
 
   async loadDecisionTrace(tenantId: string, agentId: string, runId: string): Promise<DecisionTrace | null> {

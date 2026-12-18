@@ -1197,6 +1197,18 @@ async fn runtime_stream_keeps_suspension_scope_and_history() {
         "untrusted_external"
     );
     assert_eq!(model.recorded_requests()[0].turns, sample_history());
+    assert_eq!(mounted.list_archives(None, 1).unwrap(), ["deployment"]);
+    assert!(
+        mounted
+            .list_archives(Some("deployment"), 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        runtime.list_archives("media", None, 0).unwrap_err().code(),
+        "invalid_archive_limit"
+    );
+    assert!(runtime.list_archives("other", None, 20).unwrap().is_empty());
     assert!(
         !mounted
             .read_archive("deployment")
