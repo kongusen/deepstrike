@@ -1929,12 +1929,25 @@ impl SubagentCoordinator {
         // Tokio orders semaphore waiters by first poll. Join that queue now,
         // before scheduling the task, so later submissions cannot jump ahead.
         // A pending waiter installs the spawned task's waker on its next poll.
-        // Restore an already held Store permit before admitting queued
-        // siblings. A yielded parent must still restore its descendants first.
-        let held = recovered
-            .as_ref()
-            .is_none_or(|row| row.status == "running" && !row.execution_yielded);
-        let permit_waiter = (resume.is_none() && held).then(|| {
+        let entry = sa::child_entry(
+            resume.is_some(),
+            recovered
+                .as_ref()
+                .map(|row| sa::StoredEntry {
+                    status: row.status.clone(),
+                    execution_yielded: row.execution_yielded,
+                    suspended: row.suspension.is_some(),
+                    command: row.resume.as_ref().map(|command| {
+                        if command.get("cancel").is_some() {
+                            sa::EntryCommand::Cancel
+                        } else {
+                            sa::EntryCommand::Resolution
+                        }
+                    }),
+                })
+                .as_ref(),
+        );
+        let permit_waiter = entry.permit_first.then(|| {
             let mut acquire = Box::pin(self.sem.clone().acquire_owned());
             let queued = acquire
                 .as_mut()
@@ -1949,7 +1962,7 @@ impl SubagentCoordinator {
         Box::pin(async move {
             // Resumed and recovered runs already own an admission.
             let (mut resume, mut pending_claim) = resume.unzip();
-            let mut needs_settlement = resume.is_some() || recovered.is_some();
+            let mut needs_settlement = !entry.admit;
             let mut usage_on_failure = resume.as_ref().map(|r| r.snapshot.budget_used);
             if let Some(row) = recovered.as_ref()
                 && let Some(suspension) = row.suspension.as_ref()
@@ -2065,15 +2078,16 @@ impl SubagentCoordinator {
                         group_tainted |= loaded.tainted;
                         usage_on_failure = Some(loaded.snapshot.budget_used);
                         let suspension_id = SuspensionId(loaded.suspension_id);
-                        if let Some(command) = row.resume {
-                            if let Some(reason) = command["cancel"].as_str() {
-                                return Ok(ChildDispatch::Outcome(RunOutcome::Cancelled {
-                                    run_id: child_run_id.clone(),
-                                    output: String::new(),
-                                    reason: reason.into(),
-                                    usage: loaded.snapshot.budget_used,
-                                }));
-                            }
+                        let command = row.resume.unwrap_or_default();
+                        if entry.source == sa::EntrySource::Cancel {
+                            return Ok(ChildDispatch::Outcome(RunOutcome::Cancelled {
+                                run_id: child_run_id.clone(),
+                                output: String::new(),
+                                reason: command["cancel"].as_str().unwrap_or_default().into(),
+                                usage: loaded.snapshot.budget_used,
+                            }));
+                        }
+                        if entry.source == sa::EntrySource::Resume {
                             // A consumed approval carries its exact decision.
                             // It must never call the handler or claim again.
                             resume = Some(ChildResume {

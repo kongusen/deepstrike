@@ -996,17 +996,21 @@ export class SubagentCoordinator {
       ...(this.opts.leaseSignal ? [this.opts.leaseSignal] : []),
     ]);
 
-    // A resume keeps the original admission. Every admitted run needs exactly one settlement.
     const { recovered } = params;
-    let admitted = Boolean(resume || recovered);
+    const entry = hostPlanSubagent({
+      op: "child_entry", resume: Boolean(resume),
+      recovered: recovered ? {
+        status: recovered.status, execution_yielded: Boolean(recovered.execution_yielded),
+        suspended: Boolean(recovered.suspension),
+        command: !recovered.resume ? null : "cancel" in recovered.resume ? "cancel" : "resolution",
+      } : null,
+    });
+    // A resume keeps the original admission. Every admitted run needs exactly one settlement.
+    let admitted = !entry.admit;
     const permit = new ExecutionPermit(this.pool);
 
     try {
-      // Recovery must launch any already-admitted descendants before trying
-      // to reclaim a parent's yielded permit. Parked approvals also start free.
-      // A running row that never yielded still owns a Store permit. Reserve
-      // its local counterpart before a queued sibling can attempt admission.
-      if (!admitted || recovered?.status === "running" && !recovered.execution_yielded) await permit.acquire(signal);
+      if (entry.permit_first) await permit.acquire(signal);
       this.opts.leaseSignal?.throwIfAborted();
       this.checkContract(record);
       const parentTainted = this.tainted;
@@ -1016,13 +1020,15 @@ export class SubagentCoordinator {
       let remainingTokens: number | undefined;
       // An admitted, interrupted child retains its slot and checkpoint. A
       // process can also exit between admission and its very first checkpoint.
-      const checkpoint = recovered && !recovered.suspension
+      const checkpoint = entry.source === "stored"
         ? await this.opts.store!.loadRunCheckpoint(this.tenantId, childRunId) : null;
+      // A stored run without a checkpoint starts again from its request.
+      const fresh = entry.source === "start" || entry.source === "stored" && !checkpoint;
       if (checkpoint) {
         record.usage = (checkpoint.snapshot as ChildSnapshot).budget_used;
         groupTainted = checkpoint.tainted;
       }
-      if (!resume && !checkpoint && !recovered?.suspension) {
+      if (fresh) {
         signal.throwIfAborted();
         const plan = await this.planBudget(record);
         signal.throwIfAborted();
@@ -1035,7 +1041,7 @@ export class SubagentCoordinator {
         }) : undefined;
         const rejection = plan.error ?? reservation?.error;
         if (rejection) {
-          if (recovered) throw new Error(rejection);
+          if (!entry.admit) throw new Error(rejection);
           if (rejection === "max_unfinished_exceeded") this.totalStarted--;
           record.status = "failed";
           record.error = rejection;
@@ -1049,7 +1055,7 @@ export class SubagentCoordinator {
           this.ledger.reserved += reservation.token_grant ?? 0;
           this.ledger.unfinished++;
         }
-        if (this.opts.store && !recovered) {
+        if (this.opts.store && entry.admit) {
           const slot = await this.acquire(record);
           if (slot.Recovered) throw new RecoveredChild(slot.Recovered.child);
           if (slot.Busy) {
@@ -1087,7 +1093,7 @@ export class SubagentCoordinator {
       signal.throwIfAborted();
       let startHistory: TurnMessage[];
       let knowledge: SubagentPlans["knowledge"] | undefined;
-      if (resume || checkpoint || recovered?.suspension) {
+      if (!fresh) {
         startHistory = record.startHistory ?? [];
       } else {
         startHistory = params.priorHistory ?? [];
@@ -1206,7 +1212,8 @@ export class SubagentCoordinator {
         mode = { mode: "checkpoint", snapshot: checkpoint.snapshot };
       } else if (recovered?.suspension) {
         const suspension = recovered.suspension;
-        const resolution = recovered.resume?.resolution ?? await this.requestDecision(record, suspension.suspension_id, signal);
+        const resolution = entry.source === "resume" ? recovered.resume!.resolution
+          : await this.requestDecision(record, suspension.suspension_id, signal);
         mode = { mode: "resume", snapshot: suspension.snapshot, input: {
           type: "suspension_resolved", suspension_id: suspension.suspension_id, resolution,
         } };
@@ -1242,7 +1249,8 @@ export class SubagentCoordinator {
       try {
         if (mode.mode !== "start") nestedCoordinator?.restoreParentContext(mode.snapshot);
         await nestedCoordinator?.restoreChildren();
-        if (recovered && (mode.mode !== "resume" || recovered.resume)) {
+        // A parked approval is decided before it needs execution authority.
+        if (recovered && entry.source !== "parked") {
           if (await this.reenter(record, permit, signal)) childCtx.tainted = true;
         }
         outcome = await this.driveWithChildApprovals(childCtx, mode, record, Boolean(recovered?.resume), permit);

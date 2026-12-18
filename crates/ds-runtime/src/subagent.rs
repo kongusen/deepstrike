@@ -199,6 +199,85 @@ pub fn needs_driver(status: &str, approval: bool, has_handler: bool) -> bool {
     status == "running" || (status == "suspended" && approval && has_handler)
 }
 
+/// What a stored child row says about where its run stopped.
+#[derive(Debug, Clone, Deserialize)]
+pub struct StoredEntry {
+    pub status: String,
+    #[serde(default)]
+    pub execution_yielded: bool,
+    /// The row holds a suspension snapshot.
+    #[serde(default)]
+    pub suspended: bool,
+    /// A consumed decision for that suspension.
+    #[serde(default)]
+    pub command: Option<EntryCommand>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryCommand {
+    Resolution,
+    Cancel,
+}
+
+/// Where a child's drive starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntrySource {
+    /// A fresh run from its request.
+    Start,
+    /// Load the run checkpoint. Without one the process stopped between
+    /// admission and the first checkpoint: start again with a fresh budget plan.
+    Stored,
+    /// Continue a suspension with a decision already made.
+    Resume,
+    /// An approval waits for a decision. It needs no execution authority yet.
+    Parked,
+    /// A consumed cancellation: settle without driving.
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Entry {
+    /// Take a local execution permit before anything else.
+    pub permit_first: bool,
+    /// Plan the budget and claim a group slot: the run does not exist yet.
+    pub admit: bool,
+    pub source: EntrySource,
+}
+
+/// Decide how a child enters its drive, the same way in every SDK.
+/// `resume` is a decision for a suspension of this process's own run.
+pub fn child_entry(resume: bool, recovered: Option<&StoredEntry>) -> Entry {
+    let Some(row) = recovered else {
+        return Entry {
+            // A live resume reacquires execution when it drives.
+            permit_first: !resume,
+            admit: !resume,
+            source: if resume {
+                EntrySource::Resume
+            } else {
+                EntrySource::Start
+            },
+        };
+    };
+    // A running row that never yielded still owns a Store permit. Reserve its
+    // local counterpart before a queued sibling can attempt admission. Yielded
+    // and parked rows start free, so their descendants can launch first.
+    let permit_first = !resume && row.status == "running" && !row.execution_yielded;
+    let source = match (resume, row.suspended, row.command) {
+        (true, _, _) | (false, true, Some(EntryCommand::Resolution)) => EntrySource::Resume,
+        (false, true, Some(EntryCommand::Cancel)) => EntrySource::Cancel,
+        (false, true, None) => EntrySource::Parked,
+        (false, false, _) => EntrySource::Stored,
+    };
+    Entry {
+        permit_first,
+        admit: false,
+        source,
+    }
+}
+
 /// Compare executable privileges across SDKs, normalizing omitted defaults
 /// and tool registration order. A changed contract requires a fresh decision.
 pub fn contract_digest(contract: &Value) -> String {
@@ -1547,6 +1626,12 @@ enum Request {
         approval: bool,
         has_handler: bool,
     },
+    ChildEntry {
+        #[serde(default)]
+        resume: bool,
+        #[serde(default)]
+        recovered: Option<StoredEntry>,
+    },
     Contract {
         contract: Value,
     },
@@ -1896,6 +1981,9 @@ pub fn plan_json(input: &str) -> serde_json::Result<String> {
         } => serde_json::to_string(
             &json!({"needs_driver": needs_driver(&status, approval, has_handler)}),
         ),
+        Request::ChildEntry { resume, recovered } => {
+            serde_json::to_string(&child_entry(resume, recovered.as_ref()))
+        }
         Request::Contract { contract } => {
             serde_json::to_string(&json!({"digest":contract_digest(&contract)}))
         }

@@ -914,5 +914,12 @@
   {"name": "Token exhaustion keeps the counted run", "input": {"op": "admission_rejection", "message": "runtime error: quota exceeded: max_total_tokens_exceeded"}, "expected": {"rejection": {"error": "max_total_tokens_exceeded", "refund_started": false, "notify": true}}},
   {"name": "A conflicting delegation never notifies", "input": {"op": "admission_rejection", "message": "revision conflict: delegation_conflict"}, "expected": {"rejection": {"error": "delegation_conflict", "refund_started": false, "notify": false}}},
   {"name": "Other store errors are not rejections", "input": {"op": "admission_rejection", "message": "database is locked"}, "expected": {"rejection": null}},
-  {"name": "A malformed group status is not a rejection", "input": {"op": "admission_rejection", "message": "quota exceeded: run_group 'g' is 'Weird Status'"}, "expected": {"rejection": null}}
+  {"name": "A malformed group status is not a rejection", "input": {"op": "admission_rejection", "message": "quota exceeded: run_group 'g' is 'Weird Status'"}, "expected": {"rejection": null}},
+  {"name": "A new child takes a permit first and is admitted", "input": {"op": "child_entry"}, "expected": {"permit_first": true, "admit": true, "source": "start"}},
+  {"name": "A live resume keeps its admission and reacquires execution later", "input": {"op": "child_entry", "resume": true}, "expected": {"permit_first": false, "admit": false, "source": "resume"}},
+  {"name": "A recovered running child that never yielded reserves its permit first", "input": {"op": "child_entry", "recovered": {"status": "running", "execution_yielded": false}}, "expected": {"permit_first": true, "admit": false, "source": "stored"}},
+  {"name": "A recovered child that yielded starts free so its descendants launch first", "input": {"op": "child_entry", "recovered": {"status": "running", "execution_yielded": true}}, "expected": {"permit_first": false, "admit": false, "source": "stored"}},
+  {"name": "A recovered approval without a decision is parked", "input": {"op": "child_entry", "recovered": {"status": "suspended", "suspended": true}}, "expected": {"permit_first": false, "admit": false, "source": "parked"}},
+  {"name": "A recovered approval with a consumed decision resumes, holding the execution it reacquired", "input": {"op": "child_entry", "recovered": {"status": "running", "suspended": true, "command": "resolution"}}, "expected": {"permit_first": true, "admit": false, "source": "resume"}},
+  {"name": "A recovered approval with a consumed cancellation settles without driving", "input": {"op": "child_entry", "recovered": {"status": "running", "suspended": true, "command": "cancel"}}, "expected": {"permit_first": true, "admit": false, "source": "cancel"}}
 ]

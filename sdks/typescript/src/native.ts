@@ -433,6 +433,10 @@ interface SubagentInputs {
     durable_child: boolean; leased: boolean; durable_delegations: boolean; calls: [string, boolean][];
   };
   recovery: { status: string; approval: boolean; has_handler: boolean };
+  child_entry: {
+    resume: boolean;
+    recovered: { status: string; execution_yielded: boolean; suspended: boolean; command: "resolution" | "cancel" | null } | null;
+  };
   reclaim: {
     status: string; group_active: boolean; same_owner: boolean;
     previous_released?: boolean; previous_lease?: LeaseToken | null; parent_lease?: LeaseToken | null;
@@ -538,6 +542,7 @@ export interface SubagentPlans {
   parent_context: { turns: import("./types.js").TurnMessage[]; state_turn: string };
   checkpoint: { save: boolean };
   recovery: { needs_driver: boolean };
+  child_entry: { permit_first: boolean; admit: boolean; source: "start" | "stored" | "resume" | "parked" | "cancel" };
   reclaim: { action: "replay" | "takeover" | "busy" };
   approval: { resolution: SuspensionResolution | null; error: string | null };
   approval_timeout: { timeout_ms: number };
