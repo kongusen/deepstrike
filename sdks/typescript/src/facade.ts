@@ -116,6 +116,8 @@ export interface RunAgentOptions {
   memoryIndex?: MemoryIndexEntry[];
   memoryWritesEnabled?: boolean;
   onPreparedRequest?: (req: PreparedRequest) => void;
+  /** Called before persisting a suspension. A rejected promise prevents the write. */
+  beforeSuspend?: () => Promise<void>;
   /** Caps for this run. Each limit can only tighten the agent's own (`maxTurns`). */
   budget?: RunConfig["budget"];
 }
@@ -187,6 +189,7 @@ function runContext(
     onMemoryProposal: opts?.onMemoryProposal ?? spec.onMemoryProposal,
     lineage: opts?.lineage,
     onPreparedRequest: opts?.onPreparedRequest,
+    beforeLeaseRelease: opts?.beforeSuspend,
     now: nowMs !== undefined ? () => nowMs : Date.now,
   };
 }
