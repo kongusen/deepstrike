@@ -6,6 +6,19 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-19
+
+The developer API is reorganized around what an application does. Turn on `archive` for an
+agent and read a run's verified history with `readArchive`, or page run IDs with
+`listArchives`. The application entry points keep agents, tools, providers, runtimes and
+archives; workers, drivers and custom-store plans move to `advanced`. A streamed run keeps its
+result, a suspended result resumes directly, a completed result continues the conversation,
+and recovery is declared on the agent instead of wrapping the provider. TypeScript, Python and
+Rust gain typed tools, typed outcomes and coded `DeepStrikeError`s, and `openMandate` binds a
+mandate's stores and owner. Breaking: the archive, recovery, entry point, TypeScript outbox and
+Rust duration changes below need code updates, archives written by 0.3.6 are not read, and
+PostgreSQL stores should run `migrate()` to add the archive listing index.
+
 ### Added
 
 - **Follow-up conversations.** Pass a completed result to `continueFrom` in TypeScript,
