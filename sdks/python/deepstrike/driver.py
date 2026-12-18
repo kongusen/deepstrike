@@ -54,6 +54,8 @@ class DriveRunContext:
     provider: LLMProvider
     tools: ToolRegistry
     store: AgentStore | None = None
+    #: Keep this run's decision history in ``store``; see ``AgentSpec.archive``.
+    archive: bool = False
     blob_store: BlobStore | None = None
     risk_classifier: Callable[[dict[str, Any]], Any] | None = None
     risk_classifier_timeout_s: float = 5.0
@@ -105,10 +107,20 @@ class DecisionArchiveError(RuntimeError):
     """A failed archive write must never become a child tool result."""
 
 
-def check_archive(provider: LLMProvider, saved: dict[str, Any] | None) -> None:
-    store = getattr(provider, "decision_store", None)
-    if store is not None and not callable(getattr(store, "append_decision", None)):
-        raise DecisionArchiveError("decision_store_required")
+def archive_store(enabled: bool, store: AgentStore | None, agent_id: str) -> AgentStore | None:
+    """The store an archived run writes to, or None when the run is not archived."""
+    if not enabled:
+        return None
+    if not all(callable(getattr(store, name, None)) for name in ("append_decision", "load_decision_trace")):
+        raise DecisionArchiveError(
+            f"decision_store_required: agent '{agent_id}' needs a store with append_decision and "
+            "load_decision_trace. Pass store= to run_agent or use create_runtime(store=...)."
+        )
+    return store
+
+
+def check_archive(store: AgentStore | None, saved: dict[str, Any] | None) -> None:
+    """A run saved with an archive must be continued with one."""
     if saved is not None:
         try:
             host_plan_subagent({
@@ -122,7 +134,7 @@ def check_archive(provider: LLMProvider, saved: dict[str, Any] | None) -> None:
 def _snapshot(kernel: RunKernelHandle, ctx: DriveRunContext, previous: str | None) -> dict[str, Any]:
     """Persist the delivered notice prefix with the parent state it affected."""
     saved = kernel.snapshot()
-    if getattr(ctx.provider, "decision_store", None) is not None:
+    if ctx.archive:
         config = saved["config"]
         config["host_metadata"] = {**(config.get("host_metadata") or {}), "decision_archive": True}
     if previous:
@@ -193,9 +205,8 @@ async def drive_run(
     previous = ((checkpoint or snapshot or {}).get("config", {}).get("host_metadata") or {}).get("model_cursor")
     replay = None
     pending = None
-    recorder = getattr(ctx.provider, "record_model_decision", None)
-    archive = getattr(ctx.provider, "decision_store", None)
-    check_archive(ctx.provider, checkpoint or snapshot)
+    archive = archive_store(ctx.archive, ctx.store, ctx.agent_id)
+    check_archive(archive, checkpoint or snapshot)
 
     async def record(kind: str, data: dict[str, Any]) -> None:
         if ctx.ensure_active is not None:
@@ -428,7 +439,7 @@ async def drive_run(
                 request = {k: v for k, v in call["effect"].items() if k != "type"}
                 scope = {"tenant_id": ctx.tenant_id, "agent_id": ctx.agent_id, "run_id": ctx.run_id,
                          "effect_id": call["effect_id"]}
-                if durable or replay is not None or recorder or archive is not None:
+                if durable or replay is not None or archive is not None:
                     capture = copy.deepcopy(request)
                 mode = getattr(ctx.provider, "recovery_mode", "resend")
                 prepared = None
@@ -482,12 +493,6 @@ async def drive_run(
                     ctx.ensure_active()
                 if archive is not None:
                     await record("model", {"request": capture, "receipt": receipt})
-                if recorder:
-                    recorded = recorder(copy.deepcopy({"request": capture, "receipt": receipt}))
-                    if inspect.isawaitable(recorded):
-                        await recorded
-                    if ctx.ensure_active is not None:
-                        ctx.ensure_active()
                 previous = receipt["digest"]
                 turn = inputs[0]["turn"] = receipt["response"]
             event = {"run_id": ctx.run_id, "turn": kernel.turn(), "effect_id": call["effect_id"], "ts_ms": ctx.now_fn()}

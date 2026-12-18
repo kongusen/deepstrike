@@ -139,8 +139,8 @@ fn decision_replay_checks_the_whole_history_and_its_independent_head() {
             .unwrap()
             .is_none()
     );
-    assert!(trace.replay("other", "review", "trace").is_err());
-    let check = |t: &DecisionTrace| t.replay("default", "review", "trace");
+    assert!(trace.archive("other", "review", "trace").is_err());
+    let check = |t: &DecisionTrace| t.archive("default", "review", "trace").map(|a| a.events);
     let events = check(&trace).unwrap();
     assert_eq!(events.len(), 8);
     assert_eq!(events.last().unwrap().data["usage"]["elapsed_ms"], 0);
@@ -235,7 +235,7 @@ fn external_resolution_binds_job_and_call_before_deferring_for_approval() {
     store.append_decision(approval(true)).unwrap();
     store.append_decision(tools("eff-5")).unwrap();
     let trace = load(&store).unwrap().unwrap();
-    let events = trace.replay("default", "review", "trace").unwrap();
+    let events = trace.archive("default", "review", "trace").unwrap().events;
     assert_eq!(events.len(), 5);
     assert_eq!(events[2].kind, "tool_resolution");
     assert_eq!(

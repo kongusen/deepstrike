@@ -59,6 +59,9 @@ pub struct AgentSpec {
     pub id: String,
     pub description: Option<String>,
     pub provider: Arc<dyn LlmProvider>,
+    /// Keep every run's decision history in the run's store. It can hold
+    /// private prompts, tool results and outputs. Read it with [`crate::read_archive`].
+    pub archive: bool,
     pub system_prompt: String,
     pub directives: Vec<String>,
     pub tools: Vec<ToolDef>,
@@ -89,6 +92,7 @@ impl AgentSpec {
             id: id.into(),
             description: None,
             provider,
+            archive: false,
             system_prompt: "You are a helpful assistant.".into(),
             directives: Vec::new(),
             tools: Vec::new(),
@@ -112,6 +116,12 @@ impl AgentSpec {
             deliver: None,
             inline_limit_bytes: 8192,
         }
+    }
+
+    /// See [`AgentSpec::archive`].
+    pub fn with_archive(mut self) -> Self {
+        self.archive = true;
+        self
     }
 
     pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
@@ -353,7 +363,7 @@ async fn drive_agent(
         DriveMode::Resume { snapshot, .. } | DriveMode::Checkpoint(snapshot) => Some(snapshot),
         DriveMode::Start(_) => None,
     };
-    let archive = crate::archive::Archive::for_context(&ctx);
+    let archive = crate::archive::Archive::for_context(&ctx)?;
     crate::archive::check_archive(
         parent_snapshot.and_then(|s| s.config.host_metadata.as_ref()),
         archive.is_some(),
@@ -481,6 +491,7 @@ fn run_context(
         agent_id: spec.id.clone(),
         run_id,
         provider: spec.provider.clone(),
+        archive: spec.archive,
         tools: registry,
         store: opts.store,
         blob_store: opts.blob_store,

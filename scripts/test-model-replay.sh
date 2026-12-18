@@ -4,42 +4,48 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 PY_BIN="${DEEPSTRIKE_PYTHON:-$(command -v python3.12 || command -v python3)}"
 sandbox=$(mktemp -d)
-export DS_MODEL_DB="$sandbox/models.sqlite" DS_MODEL_TRACE="$sandbox/trace.json"
-trap 'rm -f "$DS_MODEL_DB" "$DS_MODEL_DB-wal" "$DS_MODEL_DB-shm" "$DS_MODEL_TRACE"; rmdir "$sandbox"' EXIT
+export DS_MODEL_DB="$sandbox/models.sqlite" DS_MODEL_RUN="$sandbox/run.txt"
+trap 'rm -f "$DS_MODEL_DB" "$DS_MODEL_DB-wal" "$DS_MODEL_DB-shm" "$DS_MODEL_RUN"; rmdir "$sandbox"' EXIT
 
+# TypeScript archives the first response, then loses the acknowledgement.
 node --input-type=module <<'NODE'
 import { readFileSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { AlwaysOnWorker, persistentProvider, recordingProvider, ReplayProvider, replayStoredDecisions, SqliteAgentStore, tool } from "./sdks/typescript/dist/index.js";
+import { AlwaysOnWorker, readArchive, ReplayProvider, SqliteAgentStore, tool } from "./sdks/typescript/dist/index.js";
 const frames = JSON.parse(readFileSync("fixtures/model_decisions.json"));
 const store = SqliteAgentStore.open(process.env.DS_MODEL_DB);
-await store.pushInbox({tenant_id:"default",agent_id:"review",kind:"event",source:"user",
+const { event_id } = await store.pushInbox({tenant_id:"default",agent_id:"review",kind:"event",source:"user",
   now_ms:1000, available_at_ms:1000, payload_json:{goal:"Read"}});
-const provider = recordingProvider(persistentProvider(new ReplayProvider([frames[0].receipt.response]), store), d => {
-  writeFileSync(process.env.DS_MODEL_TRACE, JSON.stringify([d]));
-  throw new Error("first interruption");
-});
-const worker = new AlwaysOnWorker({agentId:"review",store,provider,now:()=>1000,
+const runId = `run:inbox:${event_id}`;
+writeFileSync(process.env.DS_MODEL_RUN, runId);
+const append = store.appendDecision.bind(store);
+store.appendDecision = async event => {
+  await append(event);
+  if (event.kind === "model") throw new Error("first interruption");
+};
+const worker = new AlwaysOnWorker({agentId:"review",store,archive:true,now:()=>1000,
+  provider:new ReplayProvider([frames[0].receipt.response]),
   tools:[tool({name:"lookup",description:"Read",execute:async()=>assert.fail("premature call")})]});
 await assert.rejects(worker.tickOnce(),/first interruption/);
-const runId = JSON.parse(readFileSync(process.env.DS_MODEL_TRACE))[0].receipt.scope.run_id;
-const trace = await store.loadDecisionTrace("default", "review", runId);
-assert.equal(trace.terminal, false);
-assert.deepEqual((await replayStoredDecisions(store, "default", "review", runId)).map(e => e.kind), ["model"]);
+const archive = await readArchive(store, { agentId: "review", runId });
+assert.equal(archive.complete, false);
+assert.deepEqual(archive.events.map(e => e.kind), ["model"]);
+assert.deepEqual(archive.events[0].data.receipt.response, frames[0].receipt.response);
 NODE
 
+# Python takes over, runs the tool, archives the second response and loses that acknowledgement.
 PYTHONPATH="$PWD/sdks/python" "$PY_BIN" <<'PY'
 import asyncio
 import json
 import os
 from pathlib import Path
-from deepstrike import AlwaysOnWorker, RecordingProvider, ReplayProvider, SqliteAgentStore, replay_model_decisions, replay_stored_decisions, tool
+from deepstrike import AlwaysOnWorker, ReplayProvider, SqliteAgentStore, read_archive, tool
 
 async def main():
-    trace_path = Path(os.environ["DS_MODEL_TRACE"])
-    trace = json.loads(trace_path.read_text())
+    run_id = Path(os.environ["DS_MODEL_RUN"]).read_text().strip()
     store = SqliteAgentStore.open(os.environ["DS_MODEL_DB"])
     frames = json.loads(Path("fixtures/model_decisions.json").read_text())
+    first = (await read_archive(store, agent_id="review", run_id=run_id))["events"]
     calls = []
 
     @tool("lookup", "Read")
@@ -47,29 +53,31 @@ async def main():
         calls.append(args)
         return "found"
 
-    def record(d):
-        if d["receipt"]["turn"] == 1:
-            assert trace == [d]
-            return
-        trace.append(d)
-        trace_path.write_text(json.dumps(trace))
-        raise RuntimeError("second interruption")
+    append = store.append_decision
 
+    async def interrupted(event):
+        await append(event)
+        if event["kind"] == "model" and event["data"]["receipt"]["turn"] == 2:
+            raise RuntimeError("second interruption")
+
+    store.append_decision = interrupted
     model = ReplayProvider([frames[1]["receipt"]["response"]])
-    worker = AlwaysOnWorker(agent_id="review", store=store, now_fn=lambda:301000,
-                            provider=RecordingProvider.persistent(RecordingProvider(model,record),store),tools=[lookup])
+    worker = AlwaysOnWorker(agent_id="review", store=store, now_fn=lambda: 301000, archive=True,
+                            provider=model, tools=[lookup])
     try:
         await worker.tick_once()
         raise AssertionError("missing second interruption")
     except RuntimeError as exc:
         assert "second interruption" in str(exc), exc
-    assert len(model.recorded_requests) == 1 and calls == [{"label":"报告","n":0.125}]
-    assert replay_model_decisions("default","review",trace[0]["receipt"]["scope"]["run_id"],trace,2)[1]["content"] == "done"
-    scope = ("default", "review", trace[0]["receipt"]["scope"]["run_id"])
-    assert not (await store.load_decision_trace(*scope))["terminal"]
-    prefix = await replay_stored_decisions(store, *scope)
-    assert [e["kind"] for e in prefix] == ["model", "tool_results", "model"]
-    assert [e["data"] for e in prefix if e["kind"] == "model"] == trace
+    assert len(model.recorded_requests) == 1 and calls == [{"label": "报告", "n": 0.125}]
+    archive = await read_archive(store, agent_id="review", run_id=run_id)
+    assert not archive["complete"]
+    events = archive["events"]
+    assert [e["kind"] for e in events] == ["model", "tool_results", "model"]
+    assert events[0] == first[0]
+    assert [e["data"]["receipt"]["response"] for e in events if e["kind"] == "model"] == [
+        d["receipt"]["response"] for d in frames
+    ]
 
 asyncio.run(main())
 PY
@@ -81,7 +89,7 @@ cargo test --offline -p deepstrike-sdk --test model_replay cross_sdk_model_repla
 node --input-type=module <<'NODE'
 import assert from "node:assert/strict";
 import {
-  approvalResolution, defineAgent, persistentProvider, ReplayProvider, replayStoredDecisions,
+  approvalResolution, defineAgent, readArchive, ReplayProvider,
   resumeAgent, runAgent, SqliteAgentStore, tool,
 } from "./sdks/typescript/dist/index.js";
 
@@ -101,8 +109,8 @@ const parent = new ReplayProvider([
   { content: "review complete", tool_calls: [], usage },
 ]);
 const agent = defineAgent({
-  id: agentId, model: persistentProvider(parent, store),
-  subagents: [defineAgent({ id: "reviewer", model: persistentProvider(reviewer, store) })],
+  id: agentId, model: parent, archive: true,
+  subagents: [defineAgent({ id: "reviewer", model: reviewer, archive: true })],
   delegation: { maxTotalTokens: 20, maxTokensPerChild: 12 },
   governance: { rules: [{ tool_pattern: "publish", action: "defer" }] },
   tools: [tool({
@@ -114,16 +122,16 @@ const parked = await runAgent(agent, "Publish one report and verify it", { tenan
 assert.equal(parked.status, "suspended");
 assert.equal(parked.suspensionKind.kind, "approval");
 assert.deepEqual(writes, []);
-const prefix = await store.loadDecisionTrace(tenantId, agentId, runId);
-assert.equal(prefix.terminal, false);
-assert.deepEqual(prefix.events.map(row => row.event.kind), ["model"]);
+const prefix = await readArchive(store, { tenantId, agentId, runId });
+assert.equal(prefix.complete, false);
+assert.deepEqual(prefix.events.map(e => e.kind), ["model"]);
 const finished = await resumeAgent(agent, {
   runId, suspensionId: parked.suspensionId, snapshot: parked.snapshot,
   resolution: approvalResolution(parked.suspensionKind, { approved: false, perCall: { keep: true }, responder: "Lin" }),
 }, { tenantId, store });
 assert.equal(finished.status, "completed");
 assert.equal(finished.output, "review complete");
-const events = await replayStoredDecisions(store, tenantId, agentId, runId);
+const { events } = await readArchive(store, { tenantId, agentId, runId });
 assert.deepEqual(events.map(e => e.kind), [
   "model", "approval", "tool_results", "model", "child_admitted", "child_settled", "tool_results", "model", "terminal",
 ]);
@@ -138,26 +146,28 @@ import asyncio
 import copy
 import json
 import os
-from deepstrike import SqliteAgentStore, host_plan_subagent, replay_stored_decisions
+from deepstrike import SqliteAgentStore, host_plan_subagent, read_archive
 
 async def main():
     store = SqliteAgentStore.open(os.environ["DS_MODEL_DB"])
     scope = ("archives", "lead", "review-workflow")
+    archive = await read_archive(store, tenant_id=scope[0], agent_id=scope[1], run_id=scope[2])
+    assert archive["complete"] and len(archive["events"]) == 9
+    events = archive["events"]
+    # The store keeps model requests after the first as what changed; the
+    # archive returns them whole, bound by the same receipt.
     trace = await store.load_decision_trace(*scope)
-    assert trace["terminal"] and trace["count"] == 9
-    events = await replay_stored_decisions(store, *scope)
-    # Model requests after the first are stored as what changed; replay
-    # returns them whole, bound by the same receipt.
+    assert trace["digest"] == archive["digest"]
     compact = 0
     for entry, event in zip(trace["events"], events, strict=True):
         raw = entry["event"]
+        assert (entry["seq"], raw["kind"]) == (event["seq"], event["kind"])
         if "base" in raw["data"]:
             compact += 1
             assert entry["version"] == 2 and "request" not in raw["data"]
             assert raw["data"]["receipt"] == event["data"]["receipt"]
-            assert {**raw, "data": None} == {**event, "data": None}
         else:
-            assert raw == event
+            assert raw["data"] == event["data"]
     assert compact == 2
     assert [e["kind"] for e in events] == [
         "model", "approval", "tool_results", "model", "child_admitted", "child_settled",
@@ -179,7 +189,7 @@ async def main():
     assert (settled["status"], settled["output"]) == ("completed", "verified")
     child_id = admitted["child_run_id"]
     assert child_id == settled["child_run_id"] == json.loads(reply["results"][0]["content"])["child_run_id"]
-    child = await replay_stored_decisions(store, scope[0], "reviewer", child_id)
+    child = (await read_archive(store, tenant_id=scope[0], agent_id="reviewer", run_id=child_id))["events"]
     assert [e["kind"] for e in child] == ["model", "terminal"]
     assert child[-1]["data"]["output"] == settled["output"]
     assert terminal["output"] == answer["receipt"]["response"]["content"] == "review complete"
@@ -187,8 +197,10 @@ async def main():
 
     # A repeated acknowledgement is harmless. A contradictory decision and
     # a modified offline export must both be rejected, even after completion.
-    await store.append_decision(events[1])
-    changed = copy.deepcopy(events[1])
+    as_append = lambda e: {"tenant_id": scope[0], "agent_id": scope[1], "run_id": scope[2],
+                           "kind": e["kind"], "data": e["data"]}
+    await store.append_decision(as_append(events[1]))
+    changed = copy.deepcopy(as_append(events[1]))
     changed["data"]["resolution"]["decisions"][0]["approved"] = False
     try:
         await store.append_decision(changed)
@@ -198,7 +210,7 @@ async def main():
     altered = copy.deepcopy(trace)
     altered["events"][5]["event"]["data"]["output"] = "forged"
     try:
-        host_plan_subagent(dict(op="decision_replay", tenant_id=scope[0], agent_id=scope[1], run_id=scope[2], trace=altered))
+        host_plan_subagent(dict(op="archive_read", tenant_id=scope[0], agent_id=scope[1], run_id=scope[2], trace=altered))
         raise AssertionError("tampered settlement was accepted")
     except RuntimeError as exc:
         assert "decision_trace_mismatch" in str(exc), exc

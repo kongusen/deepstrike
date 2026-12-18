@@ -4,25 +4,34 @@ use ds_kernel::BudgetUsage;
 use ds_runtime::AgentStore;
 use serde_json::{Value, json};
 
-use crate::{DecisionEvent, DriveRunContext, LlmProvider, RunOutcome, SdkError};
+use crate::{DecisionEvent, DriveRunContext, RunOutcome, SdkError};
+use ds_runtime::model_archive::RunArchive;
 
 pub(crate) fn check_archive(metadata: Option<&Value>, enabled: bool) -> Result<(), SdkError> {
     ds_runtime::model_archive::check_archive(metadata, enabled)
         .map_err(|err| SdkError::DecisionArchive(Arc::new(err)))
 }
 
-/// Verify and return the stored decision prefix without invoking models or tools.
-/// Use `AgentStore::load_decision_trace` to inspect its terminal flag.
-pub fn replay_stored_decisions(
+/// Read a run's verified decision history, or `None` if nothing was archived.
+/// Model events carry their full request even though stores keep only what
+/// changed. `complete` is false until the run's terminal event is stored.
+pub fn read_archive(
     store: &dyn AgentStore,
     tenant_id: &str,
     agent_id: &str,
     run_id: &str,
-) -> Result<Vec<DecisionEvent>, SdkError> {
-    let trace = store
+) -> Result<Option<RunArchive>, SdkError> {
+    store
         .load_decision_trace(tenant_id, agent_id, run_id)?
-        .ok_or_else(|| SdkError::Other("decision_trace_not_found".into()))?;
-    Ok(trace.replay(tenant_id, agent_id, run_id)?)
+        .map(|trace| trace.archive(tenant_id, agent_id, run_id))
+        .transpose()
+        .map_err(|err| SdkError::DecisionArchive(Arc::new(err)))
+}
+
+pub(crate) fn missing_store(agent_id: &str) -> SdkError {
+    SdkError::DecisionArchive(Arc::new(ds_runtime::RuntimeError::InvalidInput(format!(
+        "decision_store_required: agent '{agent_id}' needs an archive store. Set RunAgentOptions.store or use AgentRuntime::new(store)."
+    ))))
 }
 
 pub(crate) struct Archive {
@@ -34,26 +43,31 @@ pub(crate) struct Archive {
 
 impl Archive {
     pub(crate) fn new(
-        provider: &dyn LlmProvider,
+        store: Option<Arc<dyn AgentStore>>,
         tenant_id: &str,
         agent_id: &str,
         run_id: &str,
     ) -> Option<Self> {
         Some(Self {
-            store: provider.decision_store()?,
+            store: store?,
             tenant_id: tenant_id.into(),
             agent_id: agent_id.into(),
             run_id: run_id.into(),
         })
     }
 
-    pub(crate) fn for_context(ctx: &DriveRunContext) -> Option<Self> {
-        Self::new(
-            ctx.provider.as_ref(),
+    /// An archived run must have a store to write to.
+    pub(crate) fn for_context(ctx: &DriveRunContext) -> Result<Option<Self>, SdkError> {
+        if !ctx.archive {
+            return Ok(None);
+        }
+        let store = ctx.store.clone().ok_or_else(|| missing_store(&ctx.agent_id))?;
+        Ok(Self::new(
+            Some(store),
             &ctx.tenant_id,
             &ctx.agent_id,
             &ctx.run_id,
-        )
+        ))
     }
 
     pub(crate) fn append(&self, kind: &str, data: Value) -> Result<(), SdkError> {
@@ -87,7 +101,7 @@ pub(crate) fn finish(
     out: Result<RunOutcome, SdkError>,
 ) -> Result<RunOutcome, SdkError> {
     let outcome = out?;
-    if let Some(log) = Archive::for_context(ctx) {
+    if let Some(log) = Archive::for_context(ctx)? {
         let (status, output, usage) = match &outcome {
             RunOutcome::Completed { output, usage, .. } => ("completed", output, usage),
             RunOutcome::Cancelled { output, usage, .. } => ("cancelled", output, usage),

@@ -86,6 +86,8 @@ export interface AlwaysOnWorkerOptions {
   store: AgentStore;
   blobStore?: BlobStore;
   provider: LLMProvider;
+  /** Keep every run's decision history in `store`; see `AgentSpec.archive`. */
+  archive?: boolean;
   systemPrompt?: string;
   directives?: string[];
   tools?: ToolDef[];
@@ -372,7 +374,7 @@ export class AlwaysOnWorker {
     };
     const lineage = snapshot.config.host_metadata?.delegation_lineage;
     const coordinator = new SubagentCoordinator({
-      decisionStore: this.opts.provider.decisionStore,
+      archive: this.opts.archive,
       agents, parentRunId: loaded.run_id, parentAgentId: this.opts.agentId, tenantId: this.tenantId,
       depth: lineage?.depth, groupId: lineage?.group_id, tainted: loaded.tainted,
       parentSignal: this.opts.cancelSignal, leaseSignal: guard.signal, parentLease: batch.lease,
@@ -471,7 +473,7 @@ export class AlwaysOnWorker {
         (ev) => hostResolveInboxTriggerTrust(ev.source, ev.trigger_trust ?? null) === "untrusted_external",
       );
       coordinator = new SubagentCoordinator({
-        decisionStore: this.opts.provider.decisionStore,
+        archive: this.opts.archive,
         agents: this.opts.subagents ?? [],
         parentRunId: runId,
         parentAgentId: this.opts.agentId,
@@ -558,6 +560,7 @@ export class AlwaysOnWorker {
           agentId: this.opts.agentId,
           runId: plan.run_id,
           provider: this.opts.provider,
+          archive: this.opts.archive,
           tools: registry,
           store: this.opts.store,
           blobStore: this.opts.blobStore,
@@ -712,6 +715,7 @@ export async function durableFlow<R>(
     prompt: string;
     stepAgentId: string;
     provider: LLMProvider;
+    archive?: boolean;
     systemPrompt: string;
     directives?: string[];
     tools: ToolDef[];
@@ -773,6 +777,7 @@ export async function durableFlow<R>(
           agentId: params.stepAgentId,
           runId,
           provider: params.provider,
+          archive: params.archive,
           tools: registry,
           store: opts.store,
           blobStore: opts.blobStore,
@@ -859,6 +864,7 @@ export async function durableFlow<R>(
         prompt,
         stepAgentId,
         provider: spec.model ?? opts.provider,
+        archive: spec.archive,
         systemPrompt: spec.systemPrompt ?? "You are a focused task agent.",
         directives: spec.directives,
         tools: spec.tools ?? [],

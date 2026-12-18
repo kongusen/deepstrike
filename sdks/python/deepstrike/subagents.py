@@ -9,7 +9,14 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypeVar
 
 from .attachments import child_runs_pending
-from .driver import ChildExecutionAction, DecisionArchiveError, DriveRunContext, check_archive, drive_run
+from .driver import (
+    ChildExecutionAction,
+    DecisionArchiveError,
+    DriveRunContext,
+    archive_store,
+    check_archive,
+    drive_run,
+)
 from .native import AgentStore, BlobStore, host_plan_subagent, now_ms
 from .tools import ToolDef, ToolRegistry, tool
 
@@ -216,7 +223,7 @@ class SubagentCoordinator:
         depth: int = 0,
         tainted: bool = False,
         store: AgentStore | None = None,
-        decision_store: AgentStore | None = None,
+        archive: bool = False,
         blob_store: BlobStore | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         parent_cancel_event: asyncio.Event | None = None,
@@ -235,7 +242,7 @@ class SubagentCoordinator:
         self.depth = depth
         self.tainted = bool(tainted)
         self._store = store
-        self._decision_store = decision_store
+        self._decision_store = archive_store(archive, store, parent_agent_id)
         self._archive_failure: DecisionArchiveError | None = None
         self._blob_store = blob_store
         self._on_event = on_event
@@ -474,11 +481,11 @@ class SubagentCoordinator:
                 seen.add(rid)
                 spec = self._check_contract(agents.get(row["agent_id"]), row["request"], rid)
                 if suspension := row.get("suspension"):
-                    check_archive(spec.model, suspension["snapshot"])
-                elif getattr(spec.model, "decision_store", None) is None:
+                    check_archive(archive_store(spec.archive, self._store, spec.id), suspension["snapshot"])
+                elif not spec.archive:
                     checkpoint = await self._store.load_run_checkpoint(self.tenant_id, rid)
                     if checkpoint:
-                        check_archive(spec.model, checkpoint["snapshot"])
+                        check_archive(None, checkpoint["snapshot"])
                 pending.append((rid, {a.id: a for a in spec.subagents}))
         return direct
 
@@ -1114,7 +1121,7 @@ class SubagentCoordinator:
                 child_tools = list(spec.tools)
                 nested_specs = spec.subagents if context["can_spawn"] else []
                 saved = (checkpoint or resume or parked or {}).get("snapshot")
-                check_archive(spec.model, saved)
+                check_archive(archive_store(spec.archive, self._store, spec.id), saved)
                 # A changed registry must not hide the original parent's live delegations.
                 if nested_specs or has_saved_delegation(saved):
                     nested = SubagentCoordinator(
@@ -1126,7 +1133,7 @@ class SubagentCoordinator:
                         depth=child_depth,
                         tainted=child_tainted,
                         store=self._store,
-                        decision_store=getattr(spec.model, "decision_store", None),
+                        archive=spec.archive,
                         blob_store=self._blob_store,
                         on_event=self._on_event,
                         parent_cancel_event=record.cancel_event,
@@ -1205,6 +1212,7 @@ class SubagentCoordinator:
                     agent_id=spec.id,
                     run_id=child_run_id,
                     provider=spec.model,
+                    archive=spec.archive,
                     tools=registry,
                     store=self._store,
                     blob_store=self._blob_store,

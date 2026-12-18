@@ -10,6 +10,7 @@
  * M-08: a model only proposes. Acceptance comes from the host's `verify`, sign-off and
  * approvals from people, and every state change from GoalStore's deterministic rules.
  */
+import { archiveStore } from "./archive.js";
 import { createHash } from "node:crypto";
 import { collectDecisions, pendingDecisions, type DecisionKind, type DecisionLevel, type PendingDecision } from "./decisions.js";
 import type { RunEvent } from "./events.js";
@@ -520,8 +521,8 @@ async function execute(x: DispatchInput, terms: MandateTerms, plan: ReturnType<t
   let outcome: RunOutcome | undefined;
   let failure: { error: unknown } | undefined;
   try {
-    if (spec.model.decisionStore) {
-      await spec.model.decisionStore.appendDecision!({
+    if (spec.archive) {
+      await archiveStore(agentStore, id).appendDecision!({
         tenant_id: ref.tenantId, agent_id: id, run_id: runId, kind: "mandate",
         data: { mandate_id: ref.goalId, version: lease.version, terms_digest: draft(terms).digest,
           criterion: lease.criterion, charge: lease.charge, governance: runGovernance },

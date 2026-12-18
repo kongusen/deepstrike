@@ -5,7 +5,6 @@ use crate::{RuntimeError, subagent::digest};
 use ds_kernel::{GovernancePolicy, PreparedRequest, ProviderTurnResult, RunConfig, ToolSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeSet;
 
 mod attempt;
 pub use attempt::{
@@ -218,38 +217,4 @@ impl Receipt {
         }
         Ok(self.response.clone())
     }
-}
-
-/// Verify a complete run or a contiguous prefix. An explicit length lets the
-/// auditor distinguish a valid prefix from a truncated export.
-pub fn replay_model_decisions(
-    tenant_id: &str,
-    agent_id: &str,
-    run_id: &str,
-    decisions: &[Decision],
-    expected_turns: usize,
-) -> Result<Vec<ProviderTurnResult>, RuntimeError> {
-    if decisions.is_empty() || decisions.len() != expected_turns {
-        return Err(invalid());
-    }
-    let mut seen = BTreeSet::new();
-    decisions
-        .iter()
-        .enumerate()
-        .map(|(i, d)| {
-            let scope = &d.receipt.scope;
-            if scope.tenant_id != tenant_id
-                || scope.agent_id != agent_id
-                || scope.run_id != run_id
-                || d.request.turn as usize != i + 1
-                || !seen.insert(&scope.effect_id)
-            {
-                return Err(invalid());
-            }
-            let previous = i
-                .checked_sub(1)
-                .map(|j| decisions[j].receipt.digest.as_str());
-            d.receipt.replay(scope, &d.request, previous)
-        })
-        .collect()
 }

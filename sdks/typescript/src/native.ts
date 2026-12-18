@@ -4,6 +4,8 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
   ApprovalDecision,
+  BudgetUsage,
+  ToolResultEnvelope,
   ApprovalInput,
   ApprovalRequestItem,
   GovernancePolicy,
@@ -340,6 +342,56 @@ type WaitCommit = Parameters<AgentStore["commitSuspension"]>[0];
 interface DecisionScope { tenant_id: string; agent_id: string; run_id: string }
 /** Observed host facts. Contents may include sensitive requests and tool results. */
 export interface DecisionEvent extends DecisionScope { kind: string; data: unknown }
+/**
+ * One verified step of an archived run. `model` data is `{request, receipt}` with the full
+ * request; other kinds carry the approval, tool results, child admission or settlement,
+ * mandate, or terminal record.
+ */
+export type ArchivedEvent = { seq: number } & (
+  | { kind: "model"; data: ModelDecision }
+  | { kind: "tool_results"; data: { effect_id: string; type: "tool_results"; results: ToolResultEnvelope[] } }
+  | { kind: "resource_result"; data: { effect_id: string; type: "resource_result"; result: ResourceResult } }
+  | { kind: "approval"; data: {
+      suspension_id: string;
+      kind: Extract<SuspensionKind, { kind: "approval" }>;
+      resolution: Extract<SuspensionResolution, { kind: "approval" | "timed_out" }>;
+    } }
+  | { kind: "tool_resolution"; data: {
+      suspension_id: string;
+      kind: Exclude<SuspensionKind, { kind: "approval" }>;
+      resolution: Exclude<SuspensionResolution, { kind: "approval" }>;
+    } }
+  | { kind: "mandate"; data: {
+      mandate_id: string; version: number; terms_digest: string; governance: GovernancePolicy;
+      criterion?: string; charge?: number;
+    } }
+  | { kind: "child_admitted"; data: {
+      child_run_id: string; agent_id: string; parent_call_id: string; token_grant?: number | null;
+    } }
+  | { kind: "child_settled"; data: {
+      child_run_id: string; agent_id: string; status: TerminalStatus; output: string; tokens_used: number;
+    } }
+  | { kind: "terminal"; data: { status: TerminalStatus; output: string; usage: BudgetUsage } }
+);
+
+type TerminalStatus = Exclude<RunOutcome["status"], "suspended">;
+type ResourceResult = { call_id: string } & (
+  | { op: "payload_page"; content: string; total_bytes: number; has_more: boolean }
+  | { op: "skill_body"; skill_name: string; body: string }
+  | { op: "memory_content"; content: string }
+  | { op: "memory_proposed"; record_id: string; accepted: boolean; message: string }
+  | { op: "error"; message: string }
+);
+
+/**
+ * A run's verified decision history. `complete` is false while the run has not ended or its
+ * last write was lost; the events are then a valid prefix. `digest` names the last stored row.
+ */
+export interface RunArchive extends DecisionScope {
+  complete: boolean;
+  digest: string;
+  events: ArchivedEvent[];
+}
 interface DecisionEntry {
   /** 2: a model event after the first stores `data.base` (what changed) instead of `data.request`. */
   version: 1 | 2;
@@ -364,7 +416,7 @@ interface SubagentInputs {
   decision_append: { event: DecisionEvent; head: unknown; tail: { seq: number; digest: string } | null;
     existing: DecisionRow | null };
   decision_read: DecisionScope & { head: unknown; rows: DecisionRow[] };
-  decision_replay: DecisionScope & { trace: DecisionTrace };
+  archive_read: DecisionScope & { trace: DecisionTrace };
   effect_error: {call_id: string; tool_name: string; error: string; code?: string | null};
   model_attempt_check: {metadata?: Record<string, unknown> | null};
   model_prepare: {scope: ModelDecision["receipt"]["scope"]; previous_digest?: string; request: PreparedRequest;
@@ -373,7 +425,6 @@ interface SubagentInputs {
   model_record: {scope: ModelDecision["receipt"]["scope"]; previous_digest?: string; request: PreparedRequest; response: ProviderTurnResult; attempt?: ModelAttempt;
     model_id: string; recorded_at_ms: number};
   model_replay: {scope: ModelDecision["receipt"]["scope"]; previous_digest?: string; request: PreparedRequest; receipt: ModelDecision["receipt"]};
-  model_trace: {tenant_id: string; agent_id: string; run_id: string; decisions: readonly ModelDecision[]; expected_turns: number};
   effect_lookup: {intent: ToolEffectRecord};
   business_key: {tenant_id: string; business_key: string};
   business_check: {
@@ -496,7 +547,7 @@ export interface SubagentPlans {
   decision_key: string;
   decision_append: { entry: DecisionEntry; head: unknown } | null;
   decision_read: DecisionTrace | null;
-  decision_replay: DecisionEvent[];
+  archive_read: RunArchive;
   effect_error: import("./types.js").ToolResultEnvelope | null;
   model_attempt_check: null;
   model_prepare: ModelAttempt;
@@ -504,7 +555,6 @@ export interface SubagentPlans {
     | {action:"recovered"; response:ProviderTurnResult};
   model_record: ModelDecision["receipt"];
   model_replay: ProviderTurnResult;
-  model_trace: ProviderTurnResult[];
   effect_lookup: ToolEffectRecord & {idempotency_key: string};
   business_key: string;
   business_check: {insert_origin: boolean | null; replay: BeginToolEffectOutcome | null};

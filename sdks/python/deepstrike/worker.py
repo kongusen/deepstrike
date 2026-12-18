@@ -5,7 +5,7 @@ import inspect
 import uuid
 from typing import TYPE_CHECKING, Any, Callable
 
-from .driver import DriveRunContext, check_archive, drive_run
+from .driver import DriveRunContext, archive_store, check_archive, drive_run
 from .native import (
     AgentStore,
     BlobStore,
@@ -81,6 +81,7 @@ class AlwaysOnWorker:
         store: AgentStore,
         blob_store: BlobStore | None = None,
         provider: LLMProvider,
+        archive: bool = False,
         system_prompt: str = "You are an always-on assistant.",
         directives: list[str] | None = None,
         tools: list[ToolDef] | None = None,
@@ -129,6 +130,7 @@ class AlwaysOnWorker:
         self._store = store
         self._blob_store = blob_store
         self._provider = provider
+        self._archive = archive
         self._system_prompt = system_prompt
         self._directives = directives or []
         self._tools = tools or []
@@ -478,7 +480,7 @@ class AlwaysOnWorker:
         if not isinstance(payload_obj, dict):
             payload_obj = {}
         saved = (checkpoint or loaded or {}).get("snapshot")
-        check_archive(self._provider, saved)
+        check_archive(archive_store(self._archive, self._store, self._agent_id), saved)
         saved_cfg = (saved or {}).get("config") or {}
         saved_lineage = (saved_cfg.get("host_metadata") or {}).get("delegation_lineage") or {}
         group_id = saved_lineage.get("group_id") or payload_obj.get("group_id") or f"grp:{run_id}"
@@ -508,7 +510,7 @@ class AlwaysOnWorker:
                 depth=depth,
                 tainted=is_tainted,
                 store=self._store,
-                decision_store=getattr(self._provider, "decision_store", None),
+                archive=self._archive,
                 blob_store=self._blob_store,
                 on_event=self._on_event,
                 parent_cancel_event=self._cancel_event,
@@ -647,6 +649,7 @@ class AlwaysOnWorker:
                 agent_id=self._agent_id,
                 run_id=plan["run_id"],
                 provider=self._provider,
+                archive=self._archive,
                 tools=registry,
                 store=self._store,
                 blob_store=self._blob_store,
@@ -741,6 +744,7 @@ class DurableFlowContext:
         step_agent_id: str,
         provider: LLMProvider,
         system_prompt: str,
+        archive: bool = False,
         directives: list[str] | None = None,
         tools: list[ToolDef] | None = None,
         governance: dict[str, Any] | None = None,
@@ -814,6 +818,7 @@ class DurableFlowContext:
                 agent_id=step_agent_id,
                 run_id=run_id,
                 provider=provider,
+                archive=archive,
                 tools=registry,
                 store=self._store,
                 blob_store=self._blob_store,
@@ -907,6 +912,7 @@ class DurableFlowContext:
             prompt=prompt,
             step_agent_id=agent.id,
             provider=agent.model or self._provider,
+            archive=agent.archive,
             system_prompt=agent.system_prompt,
             directives=agent.directives,
             tools=agent.tools,

@@ -13,7 +13,7 @@ pub mod subagents;
 pub mod tool;
 pub mod worker;
 
-pub use archive::replay_stored_decisions;
+pub use archive::read_archive;
 pub use attachments::{
     CHILD_RUNS_PENDING_BRAND, TOOL_RESULT_BRAND, attachment, child_runs_pending,
     child_runs_pending_with_metadata, tool_result,
@@ -32,9 +32,9 @@ pub use ds_runtime::goals::{
 };
 pub use ds_runtime::model::{
     Attempt as ModelAttempt, AttemptState as ModelAttemptState, Decision as ModelDecision,
-    Receipt as ModelReceipt, Recovery as ModelRecovery, RecoveryMode, replay_model_decisions,
+    Receipt as ModelReceipt, Recovery as ModelRecovery, RecoveryMode,
 };
-pub use ds_runtime::model_archive::{DecisionEvent, DecisionTrace};
+pub use ds_runtime::model_archive::{ArchivedEvent, DecisionEvent, DecisionTrace, RunArchive};
 pub use ds_runtime::reconciliation::{EffectLookup, ExternalReceipt};
 #[cfg(feature = "sqlite")]
 pub use ds_store_sqlite;
@@ -48,12 +48,12 @@ pub use facade::{
 };
 #[cfg(feature = "sqlite")]
 pub use facade::{LocalStorage, open_local_storage};
+pub use provider::RecoveryProvider;
 pub use provider::{
     AnthropicProvider, DeltaSink, GEMINI_CALL_PREFIX, GeminiProvider, LlmProvider, OpenAiProvider,
     OpenAiResponsesProvider, ProviderDelta, ReplayProvider, ReplayTurn, normalize_provider_turn,
     normalize_provider_turn_json, openai_max_tokens_param,
 };
-pub use provider::{DecisionRecorder, RecordingProvider, RecoveryProvider};
 pub use provider_error::{ProviderError, ProviderErrorKind, ProviderRetry};
 pub use security::{
     RiskClassification, RiskClassifier, RiskClassifierInput, RuleRiskClassifier, build_isolated_env,

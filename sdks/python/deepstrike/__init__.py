@@ -1,3 +1,4 @@
+from .archive import read_archive
 from .attachments import attachment, child_runs_pending, tool_result
 from .driver import DriveRunContext, drive_run
 from .events import create_otel_event_sink
@@ -48,11 +49,8 @@ from .providers import (
     LLMProvider,
     OpenAIProvider,
     OpenAIResponsesProvider,
-    RecordingProvider,
     RecoveryProvider,
     ReplayProvider,
-    replay_model_decisions,
-    replay_stored_decisions,
 )
 from .security import (
     EgressCredentialBinding,
@@ -108,11 +106,9 @@ __all__ = [
     "ProviderError",
     "ProviderErrorKind",
     "ProviderRetry",
-    "RecordingProvider",
     "RecoveryProvider",
     "ReplayProvider",
-    "replay_model_decisions",
-    "replay_stored_decisions",
+    "read_archive",
     "RunKernelHandle",
     "SqliteAgentStore",
     "ToolDef",
