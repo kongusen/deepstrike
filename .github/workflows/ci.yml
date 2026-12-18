@@ -79,5 +79,5 @@ jobs:
         run: npm run test:pg
       - name: Goals network partition and worker recovery
         run: |
-          docker pull node:22-bookworm-slim
+          docker pull node:22-trixie-slim
           bash scripts/test-goals-postgres.sh --network
