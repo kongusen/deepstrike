@@ -223,13 +223,13 @@ def create_always_on_tools(
         ok = await store.cancel_followup(tenant_id, agent_id, str(args["name"]), now_fn())
         return json.dumps({"cancelled": ok})
 
-    @tool(name="list_followups", description="List active timers.", side_effect="read_only")
+    @tool(name="list_followups", description="List active follow-up and scheduled timers.", side_effect="read_only")
     async def list_followups(_: dict[str, Any]) -> str:
         return json.dumps(await store.list_timers(tenant_id, agent_id))
 
     @tool(
         name="notify_user",
-        description="Queue an outbound notification via the Outbox (Quiet Hours, dedupe, and rate caps).",
+        description="Queue an outbound notification via the Outbox (subject to Quiet Hours, dedupe, and rate caps).",
         parameters={
             "type": "object",
             "properties": {

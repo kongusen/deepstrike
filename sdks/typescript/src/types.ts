@@ -278,6 +278,8 @@ export type ProviderDelta =
   | { type: "tool_call"; index: number; id?: string; name?: string; arguments?: string };
 
 export interface ProviderCallOptions {
+  /** A reconciliation fence must also suppress retries inside HTTP adapters. */
+  disableRetries?: boolean;
   /**
    * Present when someone listens to the run's events. A provider that can stream reports each
    * piece of the reply here as it arrives; it still returns the whole reply.
@@ -298,12 +300,40 @@ export interface ModelDecision {
     recorded_at_ms: number;
     previous_digest: string | null;
     request_digest: string;
+    attempt?: ModelAttempt;
     response: ProviderTurnResult;
     digest: string;
   };
 }
 
+/** "resend" charges the estimated input of unresolved earlier sends. */
+export type RecoveryMode = "resend" | "idempotent" | "lookup" | "reconcile";
+export interface ModelAttempt {
+  version: 1;
+  scope: ModelDecision["receipt"]["scope"];
+  turn: number;
+  model_id: string;
+  previous_digest: string | null;
+  request_digest: string;
+  idempotency_key: string;
+  mode: RecoveryMode;
+  state: "prepared" | "sent";
+  attempts: number;
+  estimated_tokens: number;
+  digest: string;
+}
+export type ModelRecovery =
+  | { outcome: "pending" }
+  | { outcome: "missing"; idempotency_key: string }
+  | { outcome: "completed"; idempotency_key: string; response: ProviderTurnResult };
+
 export interface LLMProvider {
+  readonly modelId?: string;
+  readonly recoveryMode?: RecoveryMode;
+  /** Use attempt.idempotency_key for every transmission to a keyed provider. */
+  completeKeyed?(request: PreparedRequest, attempt: ModelAttempt, options?: ProviderCallOptions): Promise<ProviderTurnResult>;
+  /** Read-only. Missing means the provider definitively never accepted this key. */
+  lookup?(attempt: ModelAttempt, options?: ProviderCallOptions): Promise<ModelRecovery>;
   /** May run again after a crash. Deduplicate by receipt.scope and verify receipt.digest. */
   recordModelDecision?(decision: ModelDecision): void | Promise<void>;
   complete(request: PreparedRequest, options?: ProviderCallOptions): Promise<ProviderTurnResult>;

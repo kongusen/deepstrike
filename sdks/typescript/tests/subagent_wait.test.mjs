@@ -207,7 +207,7 @@ test("A stale dispatch cannot overwrite the takeover or deliver another wake", {
   assert.equal(results(parent.recordedRequests[1])[0].output, "new");
   assert.equal((await tick()).woke, false);
   const group = await store.getRunGroup("default", "grp:" + parked.runId);
-  assert.deepEqual([group.runs_started, group.runs_active, group.tokens_used], [1, 0, 2]);
+  assert.deepEqual([group.runs_started, group.runs_active, group.tokens_used], [1, 0, 2 + child.recordedRequests[0].estimated_tokens]);
 });
 
 test("Only original authorized calls can dispatch, no ordinary result can resolve a managed wait", async () => {

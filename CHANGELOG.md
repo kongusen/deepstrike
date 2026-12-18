@@ -8,6 +8,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Worker takeover distinguishes prepared, in-flight and answered model
+  calls.** The default `resend` policy now charges estimated input tokens
+  for unresolved prior sends. A retry can exhaust a previously sufficient
+  budget. Choose `reconcile` to block resends or integrate a provider's
+  keyed API with `lookup` or `idempotent`. Upgrade workers and bindings
+  together before accepting v2 receipts. Existing v1 traces remain readable.
+  No SQL migration or new store method is needed. Custom stores must preserve
+  all checkpoint metadata. Rust `ModelReceipt` literals need `attempt` and
+  `ProviderCalled` needs `attempts` and `estimated_retry_tokens`.
 - **Irreversible tools can share a business key across runs.** A tenant's
   original journal entry owns execution and reconciliation. Other calls
   reuse its receipt or report an unknown outcome. A different tool or

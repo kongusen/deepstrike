@@ -4,7 +4,8 @@ import type { ProviderDelta, RunLineage, RunOutcome, SideEffect } from "./types.
 export type RunEventBody =
   | { type: "run_started"; tenantId: string; agentId: string; runId: string; tsMs: number }
   | { type: "provider_replayed"; runId: string; turn: number; effectId: string; digest: string; tsMs: number }
-  | { type: "provider_called"; runId: string; turn: number; effectId?: string; tsMs: number }
+  | { type: "provider_called"; runId: string; turn: number; effectId?: string; tsMs: number;
+      attempts?: number; estimatedRetryTokens?: number }
   | {
       type: "provider_result";
       runId: string;

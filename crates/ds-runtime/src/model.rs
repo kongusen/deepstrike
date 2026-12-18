@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
 
+mod attempt;
+pub use attempt::{
+    ATTEMPT, Attempt, AttemptState, Dispatch, Recovery, RecoveryMode, check_attempt,
+};
+
 pub const RECEIPT: &str = "model_decision";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -26,6 +31,10 @@ pub struct Receipt {
     pub recorded_at_ms: u64,
     pub previous_digest: Option<String>,
     pub request_digest: String,
+    /// Present on v2 receipts. Retain the key, send count and original
+    /// estimate so the billed response can be audited after checkpoint GC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<Attempt>,
     pub response: ProviderTurnResult,
     pub digest: String,
 }
@@ -62,6 +71,22 @@ pub(crate) fn check_worker_contract(
     governance: &GovernancePolicy,
     tools: &[ToolSchema],
 ) -> Result<(), RuntimeError> {
+    check_attempt(saved.host_metadata.as_ref())?;
+    if saved
+        .host_metadata
+        .as_ref()
+        .is_some_and(|m| m.get(ATTEMPT).is_some())
+    {
+        // A pending response can still propose any of the declared tools.
+        let schemas = |tools: &[ToolSchema]| {
+            let mut ordered = tools.iter().collect::<Vec<_>>();
+            ordered.sort_by_key(|t| &t.name);
+            digest(json!(ordered))
+        };
+        if &saved.governance != governance || schemas(&saved.tools) != schemas(tools) {
+            return Err(RuntimeError::InvalidInput("model_contract_changed".into()));
+        }
+    }
     let Some(value) = saved.host_metadata.as_ref().and_then(|m| m.get(RECEIPT)) else {
         return Ok(());
     };
@@ -82,7 +107,7 @@ pub(crate) fn check_worker_contract(
 
 impl Receipt {
     fn checksum(&self) -> String {
-        digest(json!([
+        let original = digest(json!([
             "model-decision-v1",
             self.scope,
             self.turn,
@@ -91,7 +116,11 @@ impl Receipt {
             self.previous_digest,
             self.request_digest,
             self.response
-        ]))
+        ]));
+        match &self.attempt {
+            None => original,
+            Some(attempt) => digest(json!(["model-decision-v2", original, attempt])),
+        }
     }
 
     pub fn record(
@@ -102,11 +131,43 @@ impl Receipt {
         recorded_at_ms: u64,
         previous_digest: Option<String>,
     ) -> Result<Self, RuntimeError> {
+        Self::record_attempt(
+            scope,
+            request,
+            response,
+            model_id,
+            recorded_at_ms,
+            previous_digest,
+            None,
+        )
+    }
+
+    /// Seal the adjusted usage together with the recorded response. A replay
+    /// returns that exact response, without charging retries a second time.
+    pub fn record_attempt(
+        scope: Scope,
+        request: &PreparedRequest,
+        mut response: ProviderTurnResult,
+        model_id: String,
+        recorded_at_ms: u64,
+        previous_digest: Option<String>,
+        attempt: Option<&Attempt>,
+    ) -> Result<Self, RuntimeError> {
         if request.turn == 0 || !scope.valid() {
             return Err(invalid());
         }
+        if let Some(attempt) = attempt {
+            attempt.account(
+                &scope,
+                request,
+                &model_id,
+                previous_digest.as_deref(),
+                &mut response,
+            )?;
+        }
         let mut receipt = Self {
-            version: 1,
+            version: if attempt.is_some() { 2 } else { 1 },
+            attempt: attempt.cloned(),
             scope,
             turn: request.turn,
             model_id,
@@ -128,7 +189,7 @@ impl Receipt {
         request: &PreparedRequest,
         previous_digest: Option<&str>,
     ) -> Result<ProviderTurnResult, RuntimeError> {
-        if self.version != 1
+        if self.version != (if self.attempt.is_some() { 2 } else { 1 })
             || request.turn == 0
             || !scope.valid()
             || self.previous_digest.as_deref() != previous_digest
@@ -138,6 +199,22 @@ impl Receipt {
             || self.digest != self.checksum()
         {
             return Err(invalid());
+        }
+        if let Some(attempt) = &self.attempt {
+            Attempt::prepare(
+                scope.clone(),
+                request,
+                self.model_id.clone(),
+                self.previous_digest.clone(),
+                attempt.mode,
+                Some(attempt),
+            )?;
+            if attempt.state != AttemptState::Sent
+                || self.response.usage.as_ref().map_or(0, |u| u.input_tokens)
+                    < attempt.retry_tokens()?
+            {
+                return Err(invalid());
+            }
         }
         Ok(self.response.clone())
     }

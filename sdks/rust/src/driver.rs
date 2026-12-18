@@ -10,7 +10,7 @@ use ds_kernel::{
     ResourceOpResult, RunConfig, RunKernel, RunPhase, StepOutput, SuspensionKind, SuspensionSpec,
     TerminationReason, ToolResultEnvelope,
 };
-use ds_runtime::model::{self, Receipt};
+use ds_runtime::model::{self, Attempt, Dispatch, Receipt, RecoveryMode};
 use ds_runtime::{
     AgentStore, AuditEventInput, BeginToolEffectCmd, BeginToolEffectOutcome, BlobStore,
     CommitSuspensionCmd, FinishToolEffectCmd, LeaseToken, MemorySlot, SaveRunCheckpointCmd,
@@ -565,6 +565,9 @@ impl DriveScope<'_> {
 
 pub(crate) type RunCleanup<'a> = Pin<Box<dyn Future<Output = Result<(), SdkError>> + Send + 'a>>;
 
+type EffectFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(KernelInput, Option<Attempt>), SdkError>> + Send + 'a>>;
+
 /// A leased worker must finish its child settlements while it still owns the lease.
 /// Other hosts use the public driver without a cleanup hook.
 pub(crate) async fn drive_run_with_cleanup(
@@ -598,6 +601,7 @@ pub(crate) async fn drive_run_with_cleanup(
         DriveMode::Start(_) => None,
     };
     let mut replay: Option<Receipt> = None;
+    let mut pending: Option<Attempt> = None;
     let durable_model = ctx.store.is_some() && (ctx.lease.is_some() || scope.child_owner.is_some());
     let recorder = ctx.provider.decision_recorder();
     let mut claim_approval = ctx.lease.is_some()
@@ -620,14 +624,21 @@ pub(crate) async fn drive_run_with_cleanup(
             (k, s)
         }
         DriveMode::Checkpoint(mut snapshot) => {
-            if let Some(receipt) = snapshot
+            model::check_attempt(snapshot.config.host_metadata.as_ref())?;
+            if let Some(metadata) = snapshot
                 .config
                 .host_metadata
                 .as_mut()
                 .and_then(Value::as_object_mut)
-                .and_then(|m| m.remove(model::RECEIPT))
             {
-                replay = Some(serde_json::from_value(receipt)?);
+                replay = metadata
+                    .remove(model::RECEIPT)
+                    .map(serde_json::from_value)
+                    .transpose()?;
+                pending = metadata
+                    .remove(model::ATTEMPT)
+                    .map(serde_json::from_value)
+                    .transpose()?;
             }
             if snapshot.context.tainted {
                 live_tainted.store(true, Ordering::SeqCst);
@@ -822,18 +833,14 @@ pub(crate) async fn drive_run_with_cleanup(
             }
         }
 
-        if replay.is_some()
-            && !matches!(
-                step.effects.as_slice(),
-                [EffectEnvelope {
-                    effect: KernelEffect::CallProvider(_),
-                    ..
-                }]
-            )
-        {
+        let provider_step = step
+            .effects
+            .iter()
+            .any(|env| matches!(env.effect, KernelEffect::CallProvider(_)));
+        if (replay.is_some() || pending.is_some()) && !provider_step {
             return Err(SdkError::Other("model_decision_mismatch".into()));
         }
-        if replay.is_none() && (claim_approval || needs_checkpoint(ctx, &step.effects, scope)) {
+        if !provider_step && (claim_approval || needs_checkpoint(ctx, &step.effects, scope)) {
             claim_approval = false;
             save_checkpoint(
                 ctx,
@@ -846,9 +853,7 @@ pub(crate) async fn drive_run_with_cleanup(
         }
 
         let mut captured = None;
-        let mut futs: Vec<
-            std::pin::Pin<Box<dyn Future<Output = Result<KernelInput, SdkError>> + Send + '_>>,
-        > = Vec::new();
+        let mut futs: Vec<EffectFuture<'_>> = Vec::new();
 
         for env in step.effects {
             match env.effect {
@@ -873,18 +878,35 @@ pub(crate) async fn drive_run_with_cleanup(
                         .as_ref()
                         .map(|r| r.replay(&binding, &req, previous.as_deref()))
                         .transpose()?;
-                    if replayed.is_none() {
-                        emit_event(
-                            ctx,
-                            RunEvent::ProviderCalled {
-                                run_id: ctx.run_id.clone(),
-                                turn: turn_num,
-                                effect_id: Some(eid_str.clone()),
-                                ts_ms: (ctx.now_fn)(),
-                            },
-                        );
-                    }
-                    if durable_model || recorder.is_some() || replayed.is_some() {
+                    let mode = prov.recovery_mode();
+                    let attempt = if replayed.is_none()
+                        && (durable_model || mode != RecoveryMode::Resend || pending.is_some())
+                    {
+                        let saved = pending.take();
+                        let prepared = Attempt::prepare(
+                            binding.clone(),
+                            &req,
+                            prov.model_id().to_owned(),
+                            previous.clone(),
+                            mode,
+                            saved.as_ref(),
+                        )?;
+                        if durable_model && saved.is_none() {
+                            claim_approval = false;
+                            save_checkpoint(
+                                ctx,
+                                &kernel,
+                                scope,
+                                &live_tainted,
+                                previous.as_deref(),
+                                Some((model::ATTEMPT, serde_json::to_value(&prepared)?)),
+                            )?;
+                        }
+                        Some(prepared)
+                    } else {
+                        None
+                    };
+                    if attempt.is_some() || recorder.is_some() || replayed.is_some() {
                         captured = Some((binding, req.clone()));
                     }
                     let blob_store = ctx.blob_store.clone();
@@ -894,53 +916,130 @@ pub(crate) async fn drive_run_with_cleanup(
                     let on_prepared = ctx.on_prepared_request.clone();
                     let lineage = ctx.lineage.clone();
                     let lt = &live_tainted;
+                    let kernel_ref = &kernel;
                     futs.push(Box::pin(async move {
-                        if let Some(turn) = replayed {
+                        let mut sent = None;
+                        let mut estimated_retry_tokens = 0;
+                        let mut recovered = replayed;
+                        if let Some(attempt) = attempt {
+                            let (limit, used) =
+                                if attempt.attempts > 0 && attempt.mode == RecoveryMode::Resend {
+                                    let snapshot = kernel_ref.snapshot();
+                                    (
+                                        snapshot.config.budget.max_tokens,
+                                        snapshot.budget_used.total_tokens,
+                                    )
+                                } else {
+                                    (None, 0)
+                                };
+                            let mut dispatch = attempt.dispatch(limit, used, None)?;
+                            if matches!(dispatch, Dispatch::Lookup) {
+                                check_child_dispatch(ctx, lt, scope.child_owner, false)?;
+                                ensure_lease_held(ctx)?;
+                                let evidence = prov.lookup(&attempt).await?;
+                                ensure_lease_held(ctx)?;
+                                dispatch = attempt.dispatch(limit, used, Some(evidence))?;
+                            }
+                            match dispatch {
+                                Dispatch::Recovered { response } => {
+                                    recovered = Some(response);
+                                    sent = Some(attempt);
+                                }
+                                Dispatch::Send {
+                                    attempt,
+                                    estimated_retry_tokens: tokens,
+                                } => {
+                                    estimated_retry_tokens = tokens;
+                                    sent = Some(attempt);
+                                }
+                                Dispatch::Lookup => {
+                                    return Err(SdkError::Other("model_request_pending".into()));
+                                }
+                            }
+                        }
+                        if let Some(turn) = recovered {
                             check_child_dispatch(ctx, lt, scope.child_owner, false)?;
                             if let Some(ref hook) = on_prepared {
                                 hook(&req);
                             }
-                            return Ok(KernelInput::ProviderTurn {
-                                effect_id: eid,
-                                turn,
-                            });
+                            return Ok((
+                                KernelInput::ProviderTurn {
+                                    effect_id: eid,
+                                    turn,
+                                },
+                                sent,
+                            ));
                         }
                         let req = hydrate_request_attachments(req, blob_store.as_deref())?;
                         if let Some(ref hook) = on_prepared {
                             hook(&req);
                         }
                         check_child_dispatch(ctx, lt, scope.child_owner, false)?;
-                        let turn = match on_event {
-                            Some(cb) => {
-                                let run_id_cb = run_id.clone();
-                                let now_fn_cb = now_fn.clone();
-                                let eid_cb = eid_str.clone();
-                                let cb_ref = cb.clone();
-                                let lin_cb = lineage.clone();
-                                let sink: DeltaSink = Arc::new(move |delta| {
-                                    let ev = RunEvent::ProviderDelta {
-                                        run_id: run_id_cb.clone(),
-                                        turn: turn_num,
-                                        effect_id: Some(eid_cb.clone()),
-                                        delta,
-                                        ts_ms: now_fn_cb(),
-                                    };
-                                    cb_ref(match lin_cb {
-                                        Some(ref lin) => RunEvent::ChildEvent {
-                                            lineage: lin.clone(),
-                                            event: Box::new(ev),
-                                        },
-                                        None => ev,
-                                    })
-                                });
-                                prov.complete_streaming(req, sink).await?
+                        let sink = on_event.map(|cb| {
+                            let run_id_cb = run_id.clone();
+                            let now_fn_cb = now_fn.clone();
+                            let eid_cb = eid_str.clone();
+                            let cb_ref = cb.clone();
+                            let lin_cb = lineage.clone();
+                            let sink: DeltaSink = Arc::new(move |delta| {
+                                let ev = RunEvent::ProviderDelta {
+                                    run_id: run_id_cb.clone(),
+                                    turn: turn_num,
+                                    effect_id: Some(eid_cb.clone()),
+                                    delta,
+                                    ts_ms: now_fn_cb(),
+                                };
+                                cb_ref(match lin_cb {
+                                    Some(ref lin) => RunEvent::ChildEvent {
+                                        lineage: lin.clone(),
+                                        event: Box::new(ev),
+                                    },
+                                    None => ev,
+                                })
+                            });
+                            sink
+                        });
+                        ensure_lease_held(ctx)?;
+                        if durable_model && let Some(attempt) = &sent {
+                            save_checkpoint(
+                                ctx,
+                                kernel_ref,
+                                scope,
+                                lt,
+                                attempt.previous_digest.as_deref(),
+                                Some((model::ATTEMPT, serde_json::to_value(attempt)?)),
+                            )?;
+                        }
+                        emit_event(
+                            ctx,
+                            RunEvent::ProviderCalled {
+                                run_id: ctx.run_id.clone(),
+                                turn: turn_num,
+                                effect_id: Some(eid_str),
+                                attempts: sent.as_ref().map(|attempt| attempt.attempts),
+                                estimated_retry_tokens: (estimated_retry_tokens > 0)
+                                    .then_some(estimated_retry_tokens),
+                                ts_ms: (ctx.now_fn)(),
+                            },
+                        );
+                        ensure_lease_held(ctx)?;
+                        check_child_dispatch(ctx, lt, scope.child_owner, false)?;
+                        let turn = match &sent {
+                            Some(attempt) if attempt.mode != RecoveryMode::Resend => {
+                                prov.complete_keyed(req, attempt, sink).await?
                             }
-                            None => prov.complete(req).await?,
+                            _ => match sink {
+                                Some(sink) => prov.complete_streaming(req, sink).await?,
+                                None => prov.complete(req).await?,
+                            },
                         };
-                        Ok(KernelInput::ProviderTurn {
-                            effect_id: eid,
-                            turn,
-                        })
+                        Ok((
+                            KernelInput::ProviderTurn {
+                                effect_id: eid,
+                                turn,
+                            },
+                            sent,
+                        ))
                     }));
                 }
                 KernelEffect::ExecuteTools { calls } => {
@@ -1023,10 +1122,13 @@ pub(crate) async fn drive_run_with_cleanup(
                             results.sort_unstable_by_key(|(index, _)| *index);
                         }
                         let results = results.into_iter().map(|(_, result)| result).collect();
-                        Ok(KernelInput::ToolResults {
-                            effect_id: eid,
-                            results,
-                        })
+                        Ok((
+                            KernelInput::ToolResults {
+                                effect_id: eid,
+                                results,
+                            },
+                            None,
+                        ))
                     }));
                 }
                 KernelEffect::ResourceOp(op) => {
@@ -1082,10 +1184,13 @@ pub(crate) async fn drive_run_with_cleanup(
                                 None => ev,
                             });
                         }
-                        Ok(KernelInput::ResourceResult {
-                            effect_id: eid,
-                            result,
-                        })
+                        Ok((
+                            KernelInput::ResourceResult {
+                                effect_id: eid,
+                                result,
+                            },
+                            None,
+                        ))
                     }));
                 }
                 KernelEffect::Suspend(_) | KernelEffect::Complete(_) => {}
@@ -1094,10 +1199,13 @@ pub(crate) async fn drive_run_with_cleanup(
 
         let run_effects = async {
             let mut next_inputs = Vec::with_capacity(futs.len());
+            let mut sent = None;
             for f in futs {
-                next_inputs.push(f.await?);
+                let (input, attempt) = f.await?;
+                next_inputs.push(input);
+                sent = sent.or(attempt);
             }
-            Ok::<Vec<KernelInput>, SdkError>(next_inputs)
+            Ok::<_, SdkError>((next_inputs, sent))
         };
 
         let cancel_fut = async {
@@ -1114,7 +1222,7 @@ pub(crate) async fn drive_run_with_cleanup(
             }
         };
 
-        let next_inputs = tokio::select! {
+        let (mut next_inputs, sent) = tokio::select! {
             err = LeaseGuard::lost(ctx.lease_guard.as_ref()), if delegated_lineage(ctx).is_some() => return Err(err),
             res = run_effects => match res {
                 Err(SdkError::ChildGroupCancelled) => return Ok(cancelled_child(ctx, &kernel, "group_cancelled")),
@@ -1134,18 +1242,19 @@ pub(crate) async fn drive_run_with_cleanup(
         };
         ensure_lease_held(ctx)?;
 
-        if let [KernelInput::ProviderTurn { effect_id, turn }] = next_inputs.as_slice() {
+        if let [KernelInput::ProviderTurn { effect_id, turn }] = next_inputs.as_mut_slice() {
             let was_replayed = replay.is_some();
             if let Some((binding, request)) = captured {
                 let receipt = match replay.take() {
                     Some(saved) => saved,
-                    None => Receipt::record(
+                    None => Receipt::record_attempt(
                         binding,
                         &request,
                         turn.clone(),
                         ctx.provider.model_id().to_owned(),
                         (ctx.now_fn)(),
                         previous.clone(),
+                        sent.as_ref(),
                     )?,
                 };
                 if durable_model && !was_replayed {
@@ -1155,10 +1264,11 @@ pub(crate) async fn drive_run_with_cleanup(
                         scope,
                         &live_tainted,
                         previous.as_deref(),
-                        Some(&receipt),
+                        Some((model::RECEIPT, serde_json::to_value(&receipt)?)),
                     )?;
                 }
                 ensure_lease_held(ctx)?;
+                *turn = receipt.response.clone();
                 let digest = receipt.digest.clone();
                 previous = Some(digest.clone());
                 if let Some(record) = recorder {
@@ -1222,18 +1332,18 @@ fn save_checkpoint(
     scope: DriveScope<'_>,
     live_tainted: &AtomicBool,
     previous: Option<&str>,
-    receipt: Option<&Receipt>,
+    marker: Option<(&str, Value)>,
 ) -> Result<(), SdkError> {
     if let Some(ref store) = ctx.store {
         let mut snapshot = scope.snapshot(kernel, true, previous);
-        if let Some(receipt) = receipt {
+        if let Some((name, value)) = marker {
             let metadata = snapshot
                 .config
                 .host_metadata
                 .get_or_insert_with(|| json!({}))
                 .as_object_mut()
                 .ok_or_else(|| SdkError::Other("invalid host_metadata".into()))?;
-            metadata.insert(model::RECEIPT.into(), serde_json::to_value(receipt)?);
+            metadata.insert(name.into(), value);
         }
         store.save_run_checkpoint(SaveRunCheckpointCmd {
             owner_id: scope.child_owner.map(str::to_owned),

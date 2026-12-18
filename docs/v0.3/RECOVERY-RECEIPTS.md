@@ -4,6 +4,7 @@
 | --- | --- | --- |
 | 外部工具已发出请求，返回结果丢失 | 本地只有执行意图 | 用原幂等键向外部系统查证，证据不足时保留意图 |
 | 数据库提交成功，RPC 响应丢失 | 事务内已写入操作回执 | 用原键和原请求重试，服务端重新鉴权并检查领取状态 |
+| 模型请求中断 | 请求摘要、发送状态、尝试次数和恢复策略 | 未发送时直接发出，在途时按原策略查询或重发 |
 | 模型已返回，Worker 在执行下一步前退出 | 检查点已保存这一轮的响应 | 接管者核验请求和回执，复用模型提议，继续执行当前的控制和审批流程 |
 
 SQLite 在打开数据库时升级。PostgreSQL 部署前先运行 `store.migrate()`，确认已有 `rpc_receipts` 和 `tool_effect_journal.args_version`。同步升级 SDK、原生绑定和数据库服务。旧 Worker 不识别新的模型回执。
@@ -64,6 +65,21 @@ const status = await reconcileToolEffect(store, intent, async query => {
 | 读取、续租、执行权、工具意图和检查点 | 每次检查当前状态，旧回执不能恢复执行权 |
 
 自动轮询的空结果不占用回执表，业务显式指定的键可固定空结果。回执至少保留到所有客户端都不再重试，删除后同一键可以重新执行。外部 Blob 操作及没有原子接口的第三方 Store 缺少跨实例事务保证。详见 [数据库服务配置和保留策略](../../packages/store-postgres/README.md#rpc-retries-across-instances)。
+
+## 在途模型请求
+
+持有租约的 Worker 和持久化子任务先提交 `prepared` 检查点，此时尝试数为 0。调用模型前先把尝试数递增，提交 `sent`，成功后才交给提供方。收到完整响应时用 `model_decision` 替换意图。第二次提交和网络发送之间的崩溃也按在途处理。本地数据库无法证明外部服务是否已受理。
+
+| 策略 | 在途接管 |
+| --- | --- |
+| `resend`（默认） | 重新发送。此前每次结果未知的发送按请求的 `estimated_tokens` 估算输入，计入最终响应的输入和总用量。若已有用量加上历史估算和本次预计输入超出上限，拒绝重发 |
+| `idempotent` | 适配器每次都发送同一幂等键，只能用于明确承诺按键去重的服务 |
+| `lookup` | 先查询。匹配原键的 `completed` 直接返回响应，确认从未受理的 `missing` 才允许重发，`pending` 暂停推进 |
+| `reconcile` | 只接受查实的 `completed`。即使查不到记录也不重发，返回 `model_request_pending`。内置 HTTP 适配器在此模式关闭内部重试 |
+
+普通提供方可用 TypeScript 的 `recoveryProvider(provider, "reconcile", lookup)`、Python 的 `RecoveryProvider(provider, mode="reconcile", lookup=lookup)` 或 Rust 的 `RecoveryProvider::reconcile(provider).with_lookup(lookup)`。自定义提供方分别实现 `recoveryMode` 和 `completeKeyed`、`recovery_mode` 和 `complete_keyed`，并按需提供只读的 `lookup`。非默认模式要求稳定且非空的模型标识。适配器应把 `attempt.idempotency_key` 送至远端，由宿主验证响应来源。查证成功返回 `{outcome: "completed", idempotency_key, response}`。见 [跨语言接管](../../scripts/test-request-recovery.sh) 和 [共享分支用例](../../fixtures/model_requests.json)。
+
+请求摘要覆盖冻结的内核请求和附件引用。接管不得更换模型、治理规则、工具声明、上轮摘要或恢复模式。v2 回执保留 `attempt`，`provider_called` 报告本轮尝试数和重发估算。估算只覆盖驱动器能观察到的发送，在最终响应入账时合并一次。未知的输出用量、提供方内部重试和最终账单需要向服务商核实。未收到响应的尝试留在检查点中。对账未决时沿用 Worker 的失败重投和死信机制，宿主需在到达重试上限前处理。
 
 ## 模型决策与离线回放
 
