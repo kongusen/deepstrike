@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -89,12 +89,50 @@ test("Postgres DDL contains every table and index", () => {
     "idx_tool_business_origin",
     "run_checkpoints",
     "rpc_receipts",
+    "decision_heads",
+    "decision_events",
     "idx_runs_memo",
     "idx_delegated_children",
     "idx_executing_runs",
   ]) {
     assert.ok(ddl.includes(tbl), `missing DDL object: ${tbl}`);
   }
+});
+
+test("decision RPC verifies tenant scope, replays a lost acknowledgement and rejects forks", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  let authorized = true;
+  const client = (dropReply = false) => {
+    const service = new DatabaseServiceHandler({
+      store, authorizeTenant: (_, tenant) => authorized && tenant === "default",
+    });
+    return new RemoteRpcAgentStore({ maxRetries: 0, transport: async request => {
+      const response = await service.handleRpc(request);
+      if (dropReply && response.status === 200) throw new Error("lost acknowledgement");
+      return response;
+    } });
+  };
+  const frames = JSON.parse(readFileSync(new URL("../../../fixtures/model_decisions.json", import.meta.url)));
+  const first = { tenant_id: "default", agent_id: "review", run_id: "trace", kind: "model", data: frames[0] };
+  const one = client(), two = client();
+  assert.equal(await one.loadDecisionTrace("default", "review", "trace"), null);
+  await assert.rejects(client(true).appendDecision(first), /lost acknowledgement/);
+  await Promise.all([one.appendDecision(first), two.appendDecision(first)]);
+  const prefix = await two.loadDecisionTrace("default", "review", "trace");
+  assert.equal(prefix.count, 1);
+  assert.equal(prefix.terminal, false);
+  assert.deepEqual(prefix.events[0].event, first);
+  await assert.rejects(one.appendDecision({ ...first, tenant_id: "other" }), e => e.code === "forbidden_tenant");
+  await assert.rejects(one.loadDecisionTrace("other", "review", "trace"), e => e.code === "forbidden_tenant");
+  await assert.rejects(one.appendDecision({ ...first, agent_id: "impostor" }), /decision_event_invalid/);
+  const changed = structuredClone(first);
+  changed.data.receipt.response.content = "changed";
+  await assert.rejects(two.appendDecision(changed), /decision_event_conflict/);
+  authorized = false;
+  await assert.rejects(two.appendDecision(first), e => e.code === "forbidden_tenant");
+  await assert.rejects(two.loadDecisionTrace("default", "review", "trace"), e => e.code === "forbidden_tenant");
+  authorized = true;
+  assert.deepEqual(await client().loadDecisionTrace("default", "review", "trace"), prefix);
 });
 
 test("RPC separates execution from unfinished counts without reusing stale authorizations", async () => {

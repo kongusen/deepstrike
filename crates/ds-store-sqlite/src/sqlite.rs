@@ -1,6 +1,7 @@
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
+mod archive;
 mod rpc;
 
 use ds_kernel::{KernelSnapshot, MemoryIndexEntry, SkillMetadata, SuspensionKind};
@@ -3064,6 +3065,22 @@ impl<C: Deref<Target = SqliteConn> + Send> AgentStore for SqliteAgentStore<C> {
             snapshot,
             saved_at_ms: q.col_i64(3) as u64,
         }))
+    }
+
+    fn append_decision(
+        &self,
+        event: ds_runtime::model_archive::DecisionEvent,
+    ) -> Result<(), RuntimeError> {
+        self.append_archive_event(event)
+    }
+
+    fn load_decision_trace(
+        &self,
+        tenant_id: &str,
+        agent_id: &str,
+        run_id: &str,
+    ) -> Result<Option<ds_runtime::model_archive::DecisionTrace>, RuntimeError> {
+        self.read_archive(tenant_id, agent_id, run_id)
     }
 
     fn enqueue_outbox(&self, cmd: EnqueueOutboxCmd) -> Result<OutboxEnqueueResult, RuntimeError> {

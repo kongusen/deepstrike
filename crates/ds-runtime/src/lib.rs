@@ -16,6 +16,7 @@ pub mod inbox;
 pub mod markdown;
 pub mod memory;
 pub mod model;
+pub mod model_archive;
 pub mod outbox;
 pub mod reconciliation;
 pub mod resolution;

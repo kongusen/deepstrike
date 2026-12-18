@@ -486,6 +486,13 @@ async function execute(x: DispatchInput, terms: MandateTerms, plan: ReturnType<t
   const remainingTokens = terms.budget.tokens === undefined ? undefined : terms.budget.tokens - before.tokens;
   let outcome: RunOutcome;
   try {
+    if (spec.model.decisionStore) {
+      await spec.model.decisionStore.appendDecision!({
+        tenant_id: ref.tenantId, agent_id: id, run_id: runId, kind: "mandate",
+        data: { mandate_id: ref.goalId, version: lease.version, terms_digest: draft(terms).digest,
+          criterion: lease.criterion, charge: lease.charge, governance: runGovernance },
+      });
+    }
     outcome = await run({ ...spec, id, tools: fenced, governance: runGovernance, riskClassifier }, {
       ...x.options, runId, tenantId: ref.tenantId, store: agentStore, onEvent, signal,
       ...(remainingTokens !== undefined ? { budget: { max_tokens: Math.max(1, remainingTokens) } } : {}),

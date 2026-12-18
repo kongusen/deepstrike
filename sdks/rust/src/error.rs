@@ -9,6 +9,9 @@ pub enum SdkError {
     #[error("runtime error: {0}")]
     Runtime(#[from] ds_runtime::RuntimeError),
 
+    #[error("decision archive error: {0}")]
+    DecisionArchive(#[source] std::sync::Arc<ds_runtime::RuntimeError>),
+
     #[error("child_settlement_failed: {run_id}: {source}")]
     ChildSettlement {
         run_id: String,

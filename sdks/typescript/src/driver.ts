@@ -37,6 +37,13 @@ import type {
   ToolResultEnvelope,
 } from "./types.js";
 
+/** A failed archive write must also interrupt any parent awaiting this run. */
+export class DecisionArchiveError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+  }
+}
+
 export interface DriveRunContext {
   tenantId: string;
   agentId: string;
@@ -269,6 +276,23 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
   let replay: ModelDecision["receipt"] | undefined;
   let pending: ModelAttempt | undefined;
   const durable = Boolean(ctx.store && (ctx.lease || ctx.childOwnerId));
+  const archive = ctx.provider.decisionStore;
+  if (archive && !archive.appendDecision) throw new Error("decision_store_required");
+  const append = async (kind: string, data: unknown) => {
+    ctx.signal?.throwIfAborted();
+    try {
+      await archive!.appendDecision!({
+        tenant_id: ctx.tenantId, agent_id: ctx.agentId, run_id: ctx.runId, kind, data,
+      });
+    } catch (err) {
+      throw new DecisionArchiveError(err);
+    }
+    ctx.signal?.throwIfAborted();
+  };
+  if (startOrResume.mode !== "start") {
+    const { config } = startOrResume.snapshot as { config: RunConfig };
+    hostPlanSubagent({ op: "archive_check", metadata: config.host_metadata, enabled: Boolean(archive) });
+  }
   let previous = startOrResume.mode === "start" ? undefined
     : (startOrResume.snapshot as {config: RunConfig}).config.host_metadata?.model_cursor as string | undefined;
   const takeSnapshot = () => {
@@ -276,6 +300,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     ctx.coordinator?.saveNoticeCursor(snapshot);
     ctx.onInterruptedUsage?.(snapshot.budget_used);
     if (previous) snapshot.config.host_metadata = { ...snapshot.config.host_metadata, model_cursor: previous };
+    if (archive) snapshot.config.host_metadata = { ...snapshot.config.host_metadata, decision_archive: true };
     return snapshot;
   };
   const saveCheckpoint = async (receipt?: ModelDecision["receipt"], attempt?: ModelAttempt) => {
@@ -319,6 +344,14 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     await restoreTaint(ctx, startOrResume.input);
     syncKernelTaint();
     step = withTaintObservations(kernel.step(startOrResume.input, nowFn()));
+    if (archive) {
+      const saved = startOrResume.snapshot as {turn_settlement?: {active_suspension?: SuspensionSpec}};
+      const suspension = saved.turn_settlement?.active_suspension;
+      const input = startOrResume.input as {suspension_id: string; resolution: unknown};
+      if (suspension) await append(suspension.kind.kind === "approval" ? "approval" : "tool_resolution", {
+        suspension_id: input.suspension_id, kind: suspension.kind, resolution: input.resolution,
+      });
+    }
   } else {
     // Never forward a consumed receipt into a later checkpoint or suspension.
     const stored = startOrResume.snapshot as { config: RunConfig };
@@ -398,6 +431,12 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
           : term.reason === "cancelled"
             ? "cancelled"
             : "failed";
+      if (archive) {
+        await ctx.coordinator?.cancelAll("parent_finished");
+        ctx.coordinator?.checkArchive();
+        ctx.signal?.throwIfAborted();
+        await append("terminal", { status, output: term.output, usage: term.usage });
+      }
       emit(ctx, {
         type: "run_finished",
         runId: ctx.runId,
@@ -496,7 +535,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     if ((replay || pending) && !call) throw new Error("model_decision_mismatch");
     // Keep the request before hydration and before any provider or user callback can mutate it.
     const mode = ctx.provider.recoveryMode ?? "resend";
-    const capture = call && (durable || replay || pending || mode !== "resend" || ctx.provider.recordModelDecision)
+    const capture = call && (durable || archive || replay || pending || mode !== "resend" || ctx.provider.recordModelDecision)
       ? structuredClone(call.effect as PreparedRequest & { type?: string }) : undefined;
     if (capture) delete capture.type;
     let attempt: ModelAttempt | undefined;
@@ -554,6 +593,8 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
         });
         if (durable && !replay) await saveCheckpoint(receipt);
         ctx.signal?.throwIfAborted();
+        if (archive) await append("model", structuredClone({ request: capture, receipt }));
+        ctx.signal?.throwIfAborted();
         if (ctx.provider.recordModelDecision) await ctx.provider.recordModelDecision(structuredClone({ request: capture, receipt }));
         ctx.signal?.throwIfAborted();
         previous = receipt.digest;
@@ -575,6 +616,14 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
       }
     }
 
+    if (archive) {
+      ctx.coordinator?.checkArchive();
+      for (const input of raced.inputs) {
+        const { type } = input as { type: string };
+        if (type === "tool_results" || type === "resource_result") await append(type, input);
+      }
+      ctx.signal?.throwIfAborted();
+    }
     if (ctx.pollControl) {
       const cmds = await ctx.pollControl({ runId: ctx.runId, turn: kernel.turn() });
       for (const rawCmd of cmds ?? []) {
@@ -1106,7 +1155,7 @@ async function executeAuthorizedCall(
   } catch (err) {
     // A successful external call may still fail to serialize or persist its
     // receipt. Keep the original intent for reconciliation, never write failed.
-    if (ctx.signal?.aborted || (useJournal && toolReturned)) {
+    if (err instanceof DecisionArchiveError || ctx.signal?.aborted || (useJournal && toolReturned)) {
       throw err;
     }
     if (timedOut) {

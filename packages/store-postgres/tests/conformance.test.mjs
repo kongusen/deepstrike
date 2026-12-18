@@ -4,7 +4,7 @@
 // Each test works in its own schema.
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -37,6 +37,51 @@ async function pgStore(opts = {}) {
   await store.migrate();
   return { store, pool, schema };
 }
+
+test("PostgreSQL persists one encoded decision chain across replicas and detects truncation", { skip }, async () => {
+  const codec = new AesGcmEnvelopeCodec({ keyId: "trace", key: randomBytes(32) });
+  const { pool, store } = await pgStore({ codec });
+  const second = new PostgresAgentStore(pool, { codec });
+  const frames = JSON.parse(readFileSync(new URL("../../../fixtures/model_decisions.json", import.meta.url)));
+  const scope = { tenant_id: "default", agent_id: "review", run_id: "trace" };
+  const event = { ...scope, kind: "model", data: frames[0] };
+  const load = () => second.loadDecisionTrace("default", "review", "trace");
+  assert.equal(await load(), null);
+  const broken = new PostgresAgentStore(pool, {
+    codec: {
+      name: "fault", decode: input => codec.decode(input),
+      encode(input) {
+        if (JSON.parse(input).state) throw new Error("head failed");
+        return codec.encode(input);
+      },
+    },
+  });
+  await assert.rejects(broken.appendDecision(event), /head failed/);
+  assert.equal(await load(), null);
+  await Promise.all([store.appendDecision(event), second.appendDecision(event)]);
+  await second.migrate();
+  const res = await pool.query("SELECT event_blob FROM decision_events");
+  assert.equal(res.rowCount, 1);
+  assert.equal(res.rows[0].event_blob.includes("system_stable"), false);
+  const result = content => ({ ...scope, kind: "tool_results", data: {
+    effect_id: "eff-2", results: [{ kind: "inline", call_id: "a", content, is_error: false }],
+  } });
+  const race = await Promise.allSettled([store.appendDecision(result("found")), second.appendDecision(result("other"))]);
+  assert.equal(race.filter(r => r.status === "fulfilled").length, 1);
+  assert.match(race.find(r => r.status === "rejected").reason.message, /decision_event_conflict/);
+  await store.appendDecision({ ...scope, kind: "model", data: frames[1] });
+  await second.appendDecision(event);
+  const trace = await load();
+  assert.equal(trace.count, 3);
+  assert.deepEqual(trace.events.map(e => e.event.kind), ["model", "tool_results", "model"]);
+  assert.equal(trace.digest, trace.events.at(-1).digest);
+  assert.equal(await second.loadDecisionTrace("default", "other", "trace"), null);
+  await pool.query("DELETE FROM decision_events WHERE seq=3");
+  await assert.rejects(load(), /decision_trace_mismatch/);
+  await assert.rejects(store.appendDecision(event), /decision_trace_mismatch/);
+  await pool.query("DELETE FROM decision_heads");
+  await assert.rejects(load(), /decision_trace_mismatch/);
+});
 
 test("parallel model followups share one admission limit and preserve host timers", { skip }, async () => {
   const { store } = await pgStore({ timerLimits: { max_active_followups: 1, min_followup_delay_ms: 1 } });
@@ -614,6 +659,8 @@ test("migrate is repeatable and upgrades a schema created before 0.3.1", { skip 
   const store = new PostgresAgentStore(pool, { notifyOnPush: false });
   await store.migrate();
   await store.migrate();
+  assert.equal(await store.loadDecisionTrace("default", "a", "run:inbox:a"), null);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM tool_business_calls")).rows[0].n, 0);
   const legacy = await store.getRunGroup("default", "legacy");
   assert.deepEqual([legacy.max_unfinished, legacy.runs_active, legacy.runs_executing], [undefined, 2, 1]);
   const upgraded = await pool.query("SELECT suspension_timed_out, cancel_usage_pending FROM runs_and_suspensions ORDER BY run_id");

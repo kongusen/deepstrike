@@ -1507,6 +1507,21 @@ enum Request {
     Publish(Publish),
     Context(Context),
     Knowledge(Knowledge),
+    ArchiveCheck {
+        metadata: Option<Value>,
+        enabled: bool,
+    },
+    DecisionKey {
+        event: crate::model_archive::DecisionEvent,
+    },
+    DecisionAppend(Box<crate::model_archive::Append>),
+    DecisionRead(crate::model_archive::Read),
+    DecisionReplay {
+        tenant_id: String,
+        agent_id: String,
+        run_id: String,
+        trace: crate::model_archive::DecisionTrace,
+    },
     Notice {
         run_id: String,
         agent_id: String,
@@ -1845,6 +1860,30 @@ pub fn plan_json(input: &str) -> serde_json::Result<String> {
         Request::Publish(request) => serde_json::to_string(&request.plan()),
         Request::Context(request) => serde_json::to_string(&request.plan()),
         Request::Knowledge(request) => serde_json::to_string(&request.plan()),
+        Request::ArchiveCheck { metadata, enabled } => {
+            crate::model_archive::check_archive(metadata.as_ref(), enabled)
+                .map_err(serde::de::Error::custom)?;
+            serde_json::to_string(&())
+        }
+        Request::DecisionKey { event } => {
+            serde_json::to_string(&event.key().map_err(serde::de::Error::custom)?)
+        }
+        Request::DecisionAppend(input) => {
+            serde_json::to_string(&input.plan().map_err(serde::de::Error::custom)?)
+        }
+        Request::DecisionRead(input) => {
+            serde_json::to_string(&input.verify().map_err(serde::de::Error::custom)?)
+        }
+        Request::DecisionReplay {
+            tenant_id,
+            agent_id,
+            run_id,
+            trace,
+        } => serde_json::to_string(
+            &trace
+                .replay(&tenant_id, &agent_id, &run_id)
+                .map_err(serde::de::Error::custom)?,
+        ),
         Request::Notice {
             run_id,
             agent_id,

@@ -100,6 +100,8 @@ interface NativeRuntimeStoreRaw {
   completeRun(cmdJson: string): Promise<void>;
   saveRunCheckpoint(cmdJson: string): Promise<void>;
   loadRunCheckpoint(tenantId: string, runId: string): Promise<string | null>;
+  appendDecision(eventJson: string): Promise<void>;
+  loadDecisionTrace(tenantId: string, agentId: string, runId: string): Promise<string | null>;
   beginToolEffect(cmdJson: string): Promise<string>;
   beginBusinessEffect(cmdJson: string): Promise<string>;
   finishToolEffect(cmdJson: string): Promise<void>;
@@ -334,7 +336,34 @@ export interface ChildRunAuthority {
 
 type WaitSuspension = NonNullable<Awaited<ReturnType<AgentStore["loadSuspension"]>>>;
 type WaitCommit = Parameters<AgentStore["commitSuspension"]>[0];
+
+interface DecisionScope { tenant_id: string; agent_id: string; run_id: string }
+/** Observed host facts. Contents may include sensitive requests and tool results. */
+export interface DecisionEvent extends DecisionScope { kind: string; data: unknown }
+interface DecisionEntry {
+  version: 1;
+  seq: number;
+  key: string;
+  previous_digest: string | null;
+  digest: string;
+  event: DecisionEvent;
+}
+/** A verified prefix remains nonterminal until the run's terminal event commits. */
+export interface DecisionTrace extends DecisionScope {
+  count: number;
+  digest: string;
+  terminal: boolean;
+  events: DecisionEntry[];
+}
+type DecisionRow = { seq: number; key: string; digest: string; entry: DecisionEntry };
+
 interface SubagentInputs {
+  archive_check: { metadata?: unknown; enabled: boolean };
+  decision_key: { event: DecisionEvent };
+  decision_append: { event: DecisionEvent; head: unknown; tail: { seq: number; digest: string } | null;
+    existing: DecisionRow | null };
+  decision_read: DecisionScope & { head: unknown; rows: DecisionRow[] };
+  decision_replay: DecisionScope & { trace: DecisionTrace };
   effect_error: {call_id: string; tool_name: string; error: string; code?: string | null};
   model_attempt_check: {metadata?: Record<string, unknown> | null};
   model_prepare: {scope: ModelDecision["receipt"]["scope"]; previous_digest?: string; request: PreparedRequest;
@@ -457,6 +486,11 @@ interface SubagentInputs {
 }
 
 export interface SubagentPlans {
+  archive_check: null;
+  decision_key: string;
+  decision_append: { entry: DecisionEntry; head: unknown } | null;
+  decision_read: DecisionTrace | null;
+  decision_replay: DecisionEvent[];
   effect_error: import("./types.js").ToolResultEnvelope | null;
   model_attempt_check: null;
   model_prepare: ModelAttempt;
@@ -966,6 +1000,8 @@ export interface AgentStore {
    */
   saveRunCheckpoint(cmd: SaveRunCheckpointCmd): Promise<void>;
   loadRunCheckpoint(tenantId: string, runId: string): Promise<RunCheckpoint | null>;
+  appendDecision?(event: DecisionEvent): Promise<void>;
+  loadDecisionTrace?(tenantId: string, agentId: string, runId: string): Promise<DecisionTrace | null>;
   beginToolEffect(cmd: {
     owner_id?: string;
     tenant_id: string;
@@ -1124,6 +1160,13 @@ export class SqliteAgentStore implements AgentStore {
   async loadRunCheckpoint(tenantId: string, runId: string): Promise<RunCheckpoint | null> {
     const r = await this.raw.loadRunCheckpoint(tenantId, runId);
     return r ? (JSON.parse(r) as RunCheckpoint) : null;
+  }
+  async appendDecision(event: DecisionEvent): Promise<void> {
+    await this.raw.appendDecision(JSON.stringify(event));
+  }
+  async loadDecisionTrace(tenantId: string, agentId: string, runId: string): Promise<DecisionTrace | null> {
+    const r = await this.raw.loadDecisionTrace(tenantId, agentId, runId);
+    return r ? JSON.parse(r) : null;
   }
   async completeRun(cmd: Parameters<AgentStore["completeRun"]>[0]) {
     await this.raw.completeRun(JSON.stringify(cmd));

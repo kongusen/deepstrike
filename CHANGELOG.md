@@ -8,6 +8,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Opt-in decision archives survive Run completion.** Wrap a provider with
+  `persistentProvider`, `RecordingProvider.persistent` or
+  `RecordingProvider::persistent` to retain model I/O, approvals, mandate
+  authority, tool results, child admission and settlement, and final usage.
+  See [offline replay](docs/v0.3/DECISION-REPLAY.md) before enabling sensitive
+  data retention. Upgrade the SDKs, native bindings and database service
+  together. PostgreSQL `migrate()` adds `decision_events` and `decision_heads`.
+  SQLite upgrades on open. Custom stores supporting archives need atomic
+  `appendDecision` and verified `loadDecisionTrace` (Python and Rust use
+  `append_decision` and `load_decision_trace`). Python's `AgentStore` protocol
+  includes both new methods. Recovery must keep recording enabled.
 - **Worker takeover distinguishes prepared, in-flight and answered model
   calls.** The default `resend` policy now charges estimated input tokens
   for unresolved prior sends. A retry can exhaust a previously sufficient

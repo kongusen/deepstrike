@@ -14,6 +14,26 @@ CREATE TABLE IF NOT EXISTS rpc_receipts (
 );
 CREATE INDEX IF NOT EXISTS idx_rpc_receipts_created ON rpc_receipts(created_at_ms);
 
+CREATE TABLE IF NOT EXISTS decision_heads (
+    tenant_id  TEXT NOT NULL,
+    agent_id   TEXT NOT NULL,
+    run_id     TEXT NOT NULL,
+    head_blob  BLOB NOT NULL,
+    PRIMARY KEY (tenant_id, agent_id, run_id)
+);
+
+CREATE TABLE IF NOT EXISTS decision_events (
+    tenant_id   TEXT NOT NULL,
+    agent_id    TEXT NOT NULL,
+    run_id      TEXT NOT NULL,
+    seq         INTEGER NOT NULL CHECK(seq > 0),
+    event_key   TEXT NOT NULL,
+    digest      TEXT NOT NULL,
+    event_blob  BLOB NOT NULL,
+    PRIMARY KEY (tenant_id, agent_id, run_id, seq),
+    UNIQUE (tenant_id, agent_id, run_id, event_key)
+);
+
 CREATE TABLE IF NOT EXISTS agent_leases (
     tenant_id        TEXT NOT NULL DEFAULT 'default',
     agent_id         TEXT NOT NULL,

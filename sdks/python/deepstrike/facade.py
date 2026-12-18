@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable
 
 from .attachments import child_runs_pending, offload_payload_attachments
-from .driver import DriveRunContext, drive_run
+from .driver import DriveRunContext, check_archive, drive_run
 from .native import (
     AgentStore,
     BlobStore,
@@ -224,6 +224,7 @@ def _attach_subagents(
         depth=int((base_ctx.lineage or {}).get("depth", 0)),
         tainted=base_ctx.tainted,
         store=base_ctx.store,
+        decision_store=getattr(base_ctx.provider, "decision_store", None),
         blob_store=base_ctx.blob_store,
         on_event=base_ctx.on_event,
         parent_cancel_event=base_ctx.cancel_event,
@@ -232,6 +233,8 @@ def _attach_subagents(
         now_fn=base_ctx.now_fn,
     )
     base_ctx.durable_child_runs = coordinator.durable
+    base_ctx.before_archive_terminal = lambda: coordinator.cancel_all("parent_finished")
+    base_ctx.check_child_archive = coordinator.check_archive
     base_ctx.prepare_batch = coordinator.prepare_batch
     base_ctx.delegation_cursor = coordinator.delegation_cursor
     if agent.subagents:
@@ -267,6 +270,7 @@ async def _drive_parent(
     outcome = None
     try:
         if coordinator is not None:
+            check_archive(ctx.provider, mode.get("snapshot"))
             await coordinator.restore_children(mode.get("snapshot"))
         outcome = await drive_run(ctx, **mode)
         return outcome

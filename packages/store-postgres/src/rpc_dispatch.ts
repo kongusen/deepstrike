@@ -1,6 +1,6 @@
 import type {
   AgentStore, ChildRunAuthorityCmd, ClaimOutboxCmd, ListChildRunsCmd, ListToolEffectsCmd, MemorySlot,
-  SaveRunCheckpointCmd,
+  SaveRunCheckpointCmd, DecisionEvent,
 } from "@deepstrike/sdk";
 
 export interface RpcCommand {
@@ -52,6 +52,14 @@ export async function invokeStore(
     case "completeRun": await s.completeRun(body as Parameters<AgentStore["completeRun"]>[0]); return null;
     case "saveRunCheckpoint": await s.saveRunCheckpoint(body as unknown as SaveRunCheckpointCmd); return null;
     case "loadRunCheckpoint": return await s.loadRunCheckpoint(reqTenant, String(body.runId));
+    case "appendDecision":
+      if (!s.appendDecision) throw new Error("store does not support decision archives");
+      if (body.tenant_id !== reqTenant) throw Object.assign(new Error("decision tenant mismatch"), { status: 400 });
+      await s.appendDecision(body as unknown as DecisionEvent);
+      return null;
+    case "loadDecisionTrace":
+      if (!s.loadDecisionTrace) throw new Error("store does not support decision archives");
+      return await s.loadDecisionTrace(reqTenant, String(body.agentId), String(body.runId));
     case "beginToolEffect": return await s.beginToolEffect(body as Parameters<AgentStore["beginToolEffect"]>[0]);
     case "beginBusinessEffect":
       if (!s.beginBusinessEffect) throw new Error("business_effect_store_required");
