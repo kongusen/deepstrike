@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import json
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, AsyncIterator, Callable, Literal, Protocol
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Literal, Protocol
+
+if TYPE_CHECKING:
+    from .native import AgentStore
 
 from .provider_error import (
     ProviderError,
@@ -29,15 +33,21 @@ class LLMProvider(Protocol):
     to the run's events, and the provider reports each piece of the reply as it arrives
     (``{"type": "text" | "reasoning", "text"}`` or
     ``{"type": "tool_call", "index", "id"?, "name"?, "arguments"?}``).
+
+    Custom providers may declare a stable ``model_id`` and ``recovery_mode``.
+    ``idempotent`` and ``lookup`` require ``complete_keyed(request, attempt, on_delta=...)``
+    to propagate ``attempt["idempotency_key"]`` on every transport submission.
+    ``lookup`` and ``reconcile`` can provide an async ``lookup(attempt)``. A missing
+    callback leaves interrupted requests pending. The default is ``resend``.
     """
 
     async def complete(self, request: dict[str, Any]) -> dict[str, Any]: ...
 
 
-def accepts_on_delta(provider: Any) -> bool:
-    """Whether ``provider.complete`` takes an ``on_delta`` keyword."""
+def accepts_on_delta(complete: Callable[..., Any]) -> bool:
+    """Whether the selected dispatch method takes an ``on_delta`` keyword."""
     try:
-        params = inspect.signature(provider.complete).parameters
+        params = inspect.signature(complete).parameters
     except (TypeError, ValueError):
         return False
     return "on_delta" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -76,6 +86,92 @@ def normalize_provider_turn(turn: dict[str, Any]) -> dict[str, Any]:
         "usage": turn.get("usage"),
         "replay_envelope": turn.get("replay_envelope"),
     }
+
+
+def provider_model_id(provider: LLMProvider) -> str:
+    return getattr(provider, "model_id", None) or getattr(provider, "model", None) or ""
+
+
+class RecordingProvider:
+    """Opt in to sensitive model I/O. Deduplicate repeated records by scope and digest."""
+
+    def __init__(self, provider: LLMProvider, record: Callable[[dict[str, Any]], Any] | None) -> None:
+        self._provider = provider
+        self.model_id = provider_model_id(provider)
+        self.complete = provider.complete
+        self.recovery_mode = getattr(provider, "recovery_mode", "resend")
+        self.complete_keyed = getattr(provider, "complete_keyed", None)
+        self.lookup = getattr(provider, "lookup", None)
+        self.record_model_decision = record
+        self.decision_store: AgentStore | None = getattr(provider, "decision_store", None)
+
+    @classmethod
+    def persistent(cls, provider: LLMProvider, store: AgentStore) -> RecordingProvider:
+        """Opt this provider's runs into durable recording of sensitive decisions."""
+        if not all(callable(getattr(store, name, None)) for name in ("append_decision", "load_decision_trace")):
+            raise ValueError("decision_store_required")
+        wrapped = cls(provider, getattr(provider, "record_model_decision", None))
+        wrapped.decision_store = store
+        return wrapped
+
+
+class RecoveryProvider:
+    """Configure how a durable driver handles interrupted model requests.
+
+    In reconcile mode the built-in HTTP providers perform one send. A custom
+    adapter is responsible for disabling its own retries. An async ``lookup`` may
+    return ``{"outcome": "pending"}`` or a verified ``completed`` result containing
+    ``idempotency_key`` and ``response``. Only lookup mode permits another send
+    after a confirmed ``missing`` result with the matching key.
+    """
+
+    def __init__(
+        self,
+        provider: LLMProvider,
+        mode: Literal["resend", "reconcile", "lookup", "idempotent"] = "reconcile",
+        lookup: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    ) -> None:
+        self.model_id = provider_model_id(provider)
+        self.recovery_mode = mode
+        self.record_model_decision = getattr(provider, "record_model_decision", None)
+        self.decision_store = getattr(provider, "decision_store", None)
+        self.lookup = lookup if lookup is not None else getattr(provider, "lookup", None)
+        self.complete_keyed = getattr(provider, "complete_keyed", None)
+        while isinstance(provider, RecordingProvider):
+            provider = provider._provider
+        if mode == "reconcile" and isinstance(provider, (OpenAIProvider, OpenAIResponsesProvider, AnthropicProvider, GeminiProvider)):
+            provider = copy.copy(provider)
+            provider._retry = False
+        self.complete = provider.complete
+
+
+async def replay_stored_decisions(
+    store: AgentStore, tenant_id: str, agent_id: str, run_id: str,
+) -> list[dict[str, Any]]:
+    """Verify and read a recorded run or its available prefix without executing it."""
+    from .native import host_plan_subagent
+
+    if not callable(getattr(store, "load_decision_trace", None)):
+        raise ValueError("decision_store_required")
+    trace = await store.load_decision_trace(tenant_id, agent_id, run_id)
+    if trace is None:
+        raise ValueError("decision_trace_not_found")
+    return host_plan_subagent({
+        "op": "decision_replay", "tenant_id": tenant_id, "agent_id": agent_id,
+        "run_id": run_id, "trace": trace,
+    })
+
+
+def replay_model_decisions(
+    tenant_id: str, agent_id: str, run_id: str, decisions: list[dict[str, Any]], expected_turns: int,
+) -> list[dict[str, Any]]:
+    """Verify and replay model proposals without running a provider or a tool."""
+    from .native import host_plan_subagent
+
+    return host_plan_subagent({
+        "op": "model_trace", "tenant_id": tenant_id, "agent_id": agent_id, "run_id": run_id,
+        "decisions": decisions, "expected_turns": expected_turns,
+    })
 
 
 class ReplayProvider:
@@ -378,7 +474,7 @@ class OpenAIProvider:
         retry: ProviderRetry | Literal[False] | None = None,
     ) -> None:
         self._api_key = api_key
-        self._model = model
+        self.model_id = self._model = model
         self._base_url = base_url.rstrip("/")
         self._max_tokens = max_tokens
         self._max_tokens_param = max_tokens_param or openai_max_tokens_param(self._base_url)
@@ -583,7 +679,7 @@ class AnthropicProvider:
     ) -> None:
         self._prompt_cache = prompt_cache
         self._api_key = api_key
-        self._model = model
+        self.model_id = self._model = model
         self._max_tokens = max_tokens
         self._base_url = base_url.rstrip("/")
         self._extra_body = dict(extra_body or {})
@@ -854,7 +950,7 @@ class OpenAIResponsesProvider:
         retry: ProviderRetry | Literal[False] | None = None,
     ) -> None:
         self._api_key = api_key
-        self._model = model
+        self.model_id = self._model = model
         self._base_url = base_url.rstrip("/")
         self._max_tokens = max_tokens
         self._reasoning = reasoning
@@ -1083,7 +1179,7 @@ class GeminiProvider:
         retry: ProviderRetry | Literal[False] | None = None,
     ) -> None:
         self._api_key = api_key
-        self._model = model
+        self.model_id = self._model = model
         self._base_url = base_url.rstrip("/")
         self._max_tokens = max_tokens
         self._thinking = thinking

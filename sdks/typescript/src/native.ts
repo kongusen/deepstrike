@@ -4,11 +4,22 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
   ApprovalDecision,
+  ApprovalInput,
+  ApprovalRequestItem,
   GovernancePolicy,
   InboxEventRecord,
+  InitialKnowledgeItem,
+  RunOutcome,
+  SubagentContextMode,
+  SubagentMemoryPolicy,
   LeaseToken,
   MemoryIndexEntry,
   MemorySlot,
+  ModelAttempt,
+  ModelDecision,
+  ModelRecovery,
+  PreparedRequest,
+  ProviderTurnResult,
   OutboxMessageRecord,
   OutboxPolicy,
   OutboxPriority,
@@ -16,6 +27,7 @@ import type {
   SkillMetadata,
   StepOutput,
   SuspensionKind,
+  SuspensionResolution,
   ToolSchema,
   WakeupBatch,
 } from "./types.js";
@@ -37,6 +49,10 @@ interface NativeBinding {
   hostDeriveWakeupRunId(batchJson: string): string;
   advanceGoal(logJson: string, stateJson: string): string;
   replayGoal(inputJson: string): string;
+  hostPlanSubagent(inputJson: string): string;
+  hostPlanMemory(inputJson: string): string;
+  hostPlanDelivery(inputJson: string): string;
+  hostPlanInbox(inputJson: string): number;
   hostPlanWakeup(inputJson: string): string;
   hostPlanApproval(inputJson: string): string;
   hostMergeOutboxPolicy(partialJson: string | null): string;
@@ -59,6 +75,7 @@ interface NativeRunKernelRaw {
 }
 
 interface NativeRuntimeStoreRaw {
+  rpcOnce(inputJson: string): Promise<string>;
   pushInbox(cmdJson: string): Promise<string>;
   claimNextWakeup(cmdJson: string): Promise<string | null>;
   claimNextReadyWakeup(cmdJson: string): Promise<string | null>;
@@ -67,12 +84,15 @@ interface NativeRuntimeStoreRaw {
   nackWakeup(cmdJson: string): Promise<void>;
   upsertTimer(cmdJson: string): Promise<string>;
   cancelTimer(tenantId: string, agentId: string, name: string, nowMs: number): Promise<boolean>;
+  cancelFollowup(tenantId: string, agentId: string, name: string, nowMs: number): Promise<boolean>;
   listTimers(tenantId: string, agentId: string): Promise<string>;
   pollDueTimers(nowMs: number, tenantId?: string): Promise<string>;
   createRunGroup(cmdJson: string): Promise<string>;
   getRunGroup(tenantId: string, groupId: string): Promise<string | null>;
   acquireGroupSlot(cmdJson: string): Promise<string>;
   cancelRunGroup(tenantId: string, groupId: string, reason: string, nowMs: number): Promise<number>;
+  listChildRuns(cmdJson: string): Promise<string>;
+  childRunAuthority(cmdJson: string): Promise<string>;
   createRun(cmdJson: string): Promise<void>;
   commitSuspension(cmdJson: string): Promise<void>;
   loadSuspension(tenantId: string, suspensionId: string): Promise<string | null>;
@@ -80,7 +100,10 @@ interface NativeRuntimeStoreRaw {
   completeRun(cmdJson: string): Promise<void>;
   saveRunCheckpoint(cmdJson: string): Promise<void>;
   loadRunCheckpoint(tenantId: string, runId: string): Promise<string | null>;
+  appendDecision(eventJson: string): Promise<void>;
+  loadDecisionTrace(tenantId: string, agentId: string, runId: string): Promise<string | null>;
   beginToolEffect(cmdJson: string): Promise<string>;
+  beginBusinessEffect(cmdJson: string): Promise<string>;
   finishToolEffect(cmdJson: string): Promise<void>;
   listToolEffects(cmdJson: string): Promise<string>;
   enqueueOutbox(cmdJson: string): Promise<string>;
@@ -247,6 +270,361 @@ export function replayGoal<C extends string>(ledger: GoalReplay<C>): GoalProject
   })));
 }
 
+interface TokenBalance {
+  max_tokens?: number | null;
+  tokens_used: number;
+}
+
+export interface SubagentBudget extends TokenBalance {
+  cost_used_usd: number;
+}
+
+export type ChildPhase = RunOutcome["status"] | "running" | "cancelling" | "settling";
+
+export interface ChildApprovalClaim {
+  suspension_id: string;
+  requests: ApprovalRequestItem[];
+}
+
+export interface ListChildRunsCmd {
+  tenant_id: string;
+  group_id: string;
+  parent_run_id: string;
+}
+
+export interface DelegationBinding {
+  owner_id: string;
+  request: Record<string, unknown>;
+}
+
+export interface StoredChild {
+  execution_yielded?: boolean;
+  token_grant?: number;
+  run_id: string;
+  agent_id: string;
+  input_digest: string;
+  request: Record<string, unknown>;
+  status: string;
+  tainted: boolean;
+  output_json: unknown;
+  suspension: Awaited<ReturnType<AgentStore["loadSuspension"]>>;
+  resume: Record<string, unknown> | null;
+}
+
+export interface GroupSlotOutcome {
+  MemoHit?: { output_json: unknown };
+  Admitted?: { tainted: boolean; token_grant?: number };
+  Recovered?: { child: StoredChild };
+  Busy?: Record<string, never>;
+}
+
+export interface ChildRunAuthorityCmd {
+  execution?: "yield" | "acquire";
+  owner_id?: string;
+  resume?: Record<string, unknown>;
+  tenant_id: string;
+  group_id: string;
+  run_id: string;
+  now_ms: number;
+  claim?: ChildApprovalClaim | null;
+}
+
+export interface ChildRunAuthority {
+  status: string;
+  tainted: boolean;
+}
+
+type WaitSuspension = NonNullable<Awaited<ReturnType<AgentStore["loadSuspension"]>>>;
+type WaitCommit = Parameters<AgentStore["commitSuspension"]>[0];
+
+interface DecisionScope { tenant_id: string; agent_id: string; run_id: string }
+/** Observed host facts. Contents may include sensitive requests and tool results. */
+export interface DecisionEvent extends DecisionScope { kind: string; data: unknown }
+interface DecisionEntry {
+  version: 1;
+  seq: number;
+  key: string;
+  previous_digest: string | null;
+  digest: string;
+  event: DecisionEvent;
+}
+/** A verified prefix remains nonterminal until the run's terminal event commits. */
+export interface DecisionTrace extends DecisionScope {
+  count: number;
+  digest: string;
+  terminal: boolean;
+  events: DecisionEntry[];
+}
+type DecisionRow = { seq: number; key: string; digest: string; entry: DecisionEntry };
+
+interface SubagentInputs {
+  archive_check: { metadata?: unknown; enabled: boolean };
+  decision_key: { event: DecisionEvent };
+  decision_append: { event: DecisionEvent; head: unknown; tail: { seq: number; digest: string } | null;
+    existing: DecisionRow | null };
+  decision_read: DecisionScope & { head: unknown; rows: DecisionRow[] };
+  decision_replay: DecisionScope & { trace: DecisionTrace };
+  effect_error: {call_id: string; tool_name: string; error: string; code?: string | null};
+  model_attempt_check: {metadata?: Record<string, unknown> | null};
+  model_prepare: {scope: ModelDecision["receipt"]["scope"]; previous_digest?: string; request: PreparedRequest;
+    model_id: string; mode: ModelAttempt["mode"]; saved?: ModelAttempt};
+  model_dispatch: {attempt: ModelAttempt; max_tokens?: number | null; total_tokens?: number; recovery?: ModelRecovery};
+  model_record: {scope: ModelDecision["receipt"]["scope"]; previous_digest?: string; request: PreparedRequest; response: ProviderTurnResult; attempt?: ModelAttempt;
+    model_id: string; recorded_at_ms: number};
+  model_replay: {scope: ModelDecision["receipt"]["scope"]; previous_digest?: string; request: PreparedRequest; receipt: ModelDecision["receipt"]};
+  model_trace: {tenant_id: string; agent_id: string; run_id: string; decisions: readonly ModelDecision[]; expected_turns: number};
+  effect_lookup: {intent: ToolEffectRecord};
+  business_key: {tenant_id: string; business_key: string};
+  business_check: {
+    cmd: Parameters<AgentStore["beginToolEffect"]>[0]; business_key_hash: string;
+    bound_hash?: string; has_call: boolean; origin?: ToolEffectRecord;
+  };
+  effect_legacy: {args_version: number; stored_digest: string; legacy_args_sha256?: string;
+    owner_id?: string; status: string; has_result: boolean};
+  rpc: {method: string; binding?: { tenant_id: string | null; key: string; body: Record<string, unknown> }};
+  rpc_receipt: {plan: SubagentPlans["rpc"]; result: unknown;
+    replay?: {issued_ms?: number; wall_ms: number; created_at_ms: number}};
+  effect_key: {tenant_id: string; run_id: string; call_id: string};
+  reconcile: {intent: ToolEffectRecord; receipt: unknown; now_ms: number};
+  reconcile_commit: {stored: ToolEffectRecord; cmd: Parameters<AgentStore["finishToolEffect"]>[0]};
+  wait_queued: { tenant_id: string; parent_run_id: string; item: SubagentPlans["delegation"];
+    existing_digest?: string; contract?: Record<string,unknown> };
+  wait_lane: {tenant_id: string; agent_id: string};
+  approval_checkpoint: { pending: Pick<WaitSuspension, "tenant_id" | "agent_id" | "run_id" | "suspension_id" | "kind" | "expires_at_ms">;
+    claim: string; now_ms: number };
+  validate_resume: { loaded: WaitSuspension; governance: GovernancePolicy; resolution: SuspensionResolution; now_ms: number };
+  peer_dispatch: { tenant_id: string; suspension_id: string; kind: SuspensionKind; tainted: boolean; now_ms: number };
+  peer_reply: { tenant_id: string; peer_reply: unknown; output: string; is_error: boolean; tainted: boolean; now_ms: number };
+  wait_batch: { tenant_id: string; agent_id: string; dispatch_lane?: string; batch: WakeupBatch };
+  wait_pending: { tenant_id: string; run_id: string; call_id: string; name: string; args: unknown; contracts: Record<string,string> };
+  wait_dispatch: { cmd: WaitCommit };
+  wait_checkpoint: { batch: WakeupBatch; checkpoint: RunCheckpoint };
+  wait_route: { batch: WakeupBatch; loaded: WaitSuspension | null; contracts: Record<string,string>; now_ms: number };
+  wait_finish: { batch: WakeupBatch; loaded: WaitSuspension; outputs: Record<string,string>; tainted: boolean; now_ms: number };
+  capacity: { runs_active: number; max_unfinished?: number | null; runs_executing: number; max_concurrent: number };
+  execution_batch: { calls: { name: string; arguments: unknown }[] };
+  authority_transition: SubagentInputs["authority"];
+  delegation: {
+    parent_turn?: number; batch?: number; index?: number; batch_tokens?: number | null;
+    tenant_id: string; parent_run_id: string; parent_call_id: string; agent_id: string;
+    goal: string; background: boolean; context_mode: SubagentContextMode; artifact_refs: string[];
+    previous_run_id?: string; history: import("./types.js").TurnMessage[]; summary?: string;
+    contract: Record<string, unknown>;
+  };
+  batch: {
+    calls: { id: string; name: string }[]; max_tokens?: number | null; tokens_used: number; tokens_reserved: number;
+    max_tokens_per_child?: number; batch_tokens?: number | null;
+  };
+  reservation: { max_tokens?: number | null; tokens_used: number; tokens_reserved: number; token_grant?: number | null };
+  local_reservation: SubagentInputs["reservation"] & { runs_active: number; max_unfinished?: number };
+  restore_order: { cursor?: number; slots: [number | undefined, number | undefined][] };
+  ready_prefix: { pending: { batch: number; ready: boolean }[]; through_batch?: number };
+  ordered_results: { run_ids: string[]; results: Record<string, unknown> };
+  contract: { contract: Record<string, unknown> };
+  tool_digest: { arguments: unknown };
+  effect_claim: {
+    tenant_id: string; lease?: LeaseToken | null; owner_id?: string | null;
+    receipt?: {
+      claim_id: string | null; claim_generation: number | null; call_id: string; result_envelope_json?: unknown;
+    };
+  };
+  parent_context: { turns: unknown[]; state_turn?: string };
+  checkpoint: {
+    durable_child: boolean; leased: boolean; durable_delegations: boolean; calls: [string, boolean][];
+  };
+  recovery: { status: string; approval: boolean; has_handler: boolean };
+  child_entry: {
+    resume: boolean;
+    recovered: { status: string; execution_yielded: boolean; suspended: boolean; command: "resolution" | "cancel" | null } | null;
+  };
+  reclaim: {
+    status: string; group_active: boolean; same_owner: boolean;
+    previous_released?: boolean; previous_lease?: LeaseToken | null; parent_lease?: LeaseToken | null;
+  };
+  approval: {
+    requests: ApprovalRequestItem[];
+    decision: {
+      approved: boolean; responder: string; reason?: string;
+      per_call?: ApprovalInput["perCall"]; abort_turn_on_deny?: boolean;
+    };
+  };
+  approval_timeout: { timeout_ms?: number };
+  publish: { status: RunOutcome["status"]; stored_status: string };
+  transition: {
+    phase: ChildPhase; event: "cancel" | "resume" | "suspend" | "settle";
+    suspension_id?: string | null; expected_suspension_id?: string | null;
+  };
+  authority: {
+    execution?: "yield" | "acquire" | null; yielded?: boolean; capacity?: SubagentInputs["capacity"] | null;
+    status: string; group_active: boolean; tainted: boolean; now_ms: number;
+    suspension_id?: string | null; expires_at_ms?: number | null;
+    kind?: SuspensionKind | null; claim?: ChildApprovalClaim | null;
+    durable?: boolean; resume?: unknown;
+  };
+  notice: { run_id: string; agent_id: string; status: RunOutcome["status"]; detail: string };
+  admission_rejection: { message: string };
+  admission: {
+    depth: number; max_depth?: number; started: number; max_total_runs?: number;
+    background: boolean; allow_background?: boolean;
+  };
+  budget: {
+    token_grant?: number | null; tokens_reserved?: number;
+    budget: SubagentBudget; group?: TokenBalance; resume?: TokenBalance; max_total_cost_usd?: number;
+  };
+  settlement: {
+    token_grant?: number | null;
+    budget: SubagentBudget; tokens_used: number; estimate: number | null; status: RunOutcome["status"]; reason?: string;
+  };
+  context: {
+    policy: {
+      context_mode: SubagentContextMode; memory_policy?: SubagentMemoryPolicy;
+      allow_memory_writes?: boolean; can_spawn_subagents?: boolean;
+    };
+    parent_agent_id: string; shared_memory_agent_id?: string; has_store: boolean;
+    parent_tainted: boolean; history_tainted: boolean; group_tainted: boolean;
+    depth: number; max_depth?: number;
+  };
+  knowledge: {
+    parent_summary?: string; artifact_refs: string[]; index_memory: boolean;
+    own: Record<string, unknown>[]; shared: Record<string, unknown>[];
+  };
+}
+
+export interface SubagentPlans {
+  archive_check: null;
+  decision_key: string;
+  decision_append: { entry: DecisionEntry; head: unknown } | null;
+  decision_read: DecisionTrace | null;
+  decision_replay: DecisionEvent[];
+  effect_error: import("./types.js").ToolResultEnvelope | null;
+  model_attempt_check: null;
+  model_prepare: ModelAttempt;
+  model_dispatch: {action:"send"; attempt:ModelAttempt; estimated_retry_tokens:number} | {action:"lookup"}
+    | {action:"recovered"; response:ProviderTurnResult};
+  model_record: ModelDecision["receipt"];
+  model_replay: ProviderTurnResult;
+  model_trace: ProviderTurnResult[];
+  effect_lookup: ToolEffectRecord & {idempotency_key: string};
+  business_key: string;
+  business_check: {insert_origin: boolean | null; replay: BeginToolEffectOutcome | null};
+  effect_legacy: boolean;
+  rpc: {policy: "live" | "receipt" | "wakeup" | "outbox"; key_hash?: string; request_hash?: string; omit_empty?: boolean};
+  rpc_receipt: {action: "omit" | "marker" | "store" | "replay" | "claim_replayed" | "stale_lease"}
+    | {action: "verify"; now_ms: number};
+  effect_key: string;
+  reconcile: Parameters<AgentStore["finishToolEffect"]>[0] | null;
+  reconcile_commit: boolean;
+  wait_queued: boolean;
+  wait_lane: string;
+  approval_checkpoint: boolean;
+  validate_resume: SuspensionResolution;
+  peer_dispatch: PushInboxInput[];
+  peer_reply: PushInboxInput | null;
+  wait_batch: boolean;
+  wait_pending: [string[], Record<string,unknown>] | null;
+  wait_dispatch: PushInboxInput | null;
+  wait_checkpoint: boolean;
+  wait_route: {action:"skip" | "ready"} | {action:"dispatch"; calls: Array<{id:string; name:string; arguments:Record<string,unknown>}>};
+  wait_finish: WaitCommit;
+  capacity: { error: string | null };
+  execution_batch: { yield_for: boolean[] };
+  authority_transition: { authority: ChildRunAuthority; yielded: boolean | null };
+  batch: { entries: { call_id: string; index: number; token_grant: number | null; batch_tokens: number | null }[] };
+  reservation: { token_grant: number | null; error: string | null };
+  local_reservation: SubagentPlans["reservation"];
+  restore_order: { last_batch: number; entries: { row: number; replay: boolean }[] };
+  ready_prefix: { count: number };
+  ordered_results: { json: string };
+  delegation: { run_id: string; input_digest: string; request: Record<string, unknown> };
+  contract: { digest: string };
+  tool_digest: { digest: string };
+  effect_claim: { Ok: string | null } | { Err: { fenced: string } | { invalid: string } };
+  parent_context: { turns: import("./types.js").TurnMessage[]; state_turn: string };
+  checkpoint: { save: boolean };
+  recovery: { needs_driver: boolean };
+  child_entry: { permit_first: boolean; admit: boolean; source: "start" | "stored" | "resume" | "parked" | "cancel" };
+  reclaim: { action: "replay" | "takeover" | "busy" };
+  approval: { resolution: SuspensionResolution | null; error: string | null };
+  approval_timeout: { timeout_ms: number };
+  publish: { status: RunOutcome["status"]; reason: string | null; error: string | null };
+  transition: { phase: ChildPhase; error: string | null; cancelled: boolean };
+  authority: ChildRunAuthority;
+  notice: { text: string };
+  admission_rejection: { rejection: { error: string; refund_started: boolean; notify: boolean } | null };
+  admission: { started: number; error: string | null };
+  budget: { budget: SubagentBudget; max_tokens: number | null; error: string | null };
+  settlement: {
+    budget: SubagentBudget; cost_used_usd: number; status: RunOutcome["status"];
+    reason: string | null; suppress_output: boolean;
+  };
+  context: {
+    tainted: boolean; can_spawn: boolean; fork_prefix: boolean; inherit_summary: boolean;
+    read_own: boolean; shared_id: string | null; memory_writes_enabled: boolean;
+  };
+  knowledge: { initial_knowledge: InitialKnowledgeItem[]; memory_index: MemoryIndexEntry[] };
+}
+
+/** Pure host decisions from ds-runtime. No store, callback or conversation handle crosses this boundary. */
+export function hostPlanSubagent<K extends keyof SubagentInputs>(
+  input: { op: K } & SubagentInputs[K],
+): SubagentPlans[K] {
+  return JSON.parse(loadNative().hostPlanSubagent(JSON.stringify(input)));
+}
+
+/** Number of additional FIFO events admitted to a fresh inbox batch. */
+export function hostPlanInbox(input: {
+  primary: InboxEventRecord;
+  candidates: InboxEventRecord[];
+  max_bytes: number;
+  max_tokens: number;
+}): number {
+  return loadNative().hostPlanInbox(JSON.stringify(input));
+}
+
+export type OutboxClaim = Pick<OutboxMessageRecord, "tenant_id" | "agent_id" | "id" | "attempts" | "not_before_ms">;
+type DeliveryMessage = OutboxClaim & { status: string };
+type TimerOwner = { kind: string; created_by: string };
+
+export function hostPlanDelivery(input: {
+  op: "prepare"; message: DeliveryMessage; tenant_id: string; agent_id: string; now_ms: number;
+}): OutboxClaim | null;
+export function hostPlanDelivery(input: {
+  op: "settle"; message: DeliveryMessage; claim?: OutboxClaim; failed: boolean; now_ms: number;
+}): { apply?: boolean; invalid?: string; fencing?: string };
+export function hostPlanDelivery(input: {
+  op: "claim"; now_ms: number; claim_ttl_ms?: number;
+}): { until: number } | { invalid: string };
+export function hostPlanDelivery(input: {
+  op: "followup_time"; now_ms: number; delay_seconds: unknown;
+}): { next_fire_at_ms: number } | { invalid: string };
+export function hostPlanDelivery(input: {
+  op: "followup"; current?: TimerOwner; kind: string; next_fire_at_ms?: number | null;
+  now_ms: number; active: number; limits: { max_active_followups: number; min_followup_delay_ms: number };
+}): { invalid?: string; quota?: string };
+export function hostPlanDelivery(input: { op: "cancel_followup" } & TimerOwner): boolean;
+export function hostPlanDelivery(input: unknown): unknown {
+  return JSON.parse(loadNative().hostPlanDelivery(JSON.stringify(input)));
+}
+
+export function hostPlanMemory(input: {
+  op: "proposal";
+  tainted: boolean;
+  decision?: { accepted: boolean; persist?: boolean; record_id?: string; message?: string };
+}): { accepted: boolean; persist: boolean; record_id: string; message: string };
+export function hostPlanMemory(input: {
+  op: "write";
+  model: boolean;
+  slot: string;
+  pinned: boolean;
+  current_pinned: boolean;
+  current_updated_by?: string;
+  current_revision?: number;
+  expected_revision?: number | null;
+}): { read_only?: string; conflict?: string };
+export function hostPlanMemory(input: unknown): unknown {
+  return JSON.parse(loadNative().hostPlanMemory(JSON.stringify(input)));
+}
+
 export function hostPlanWakeup(input: {
   tenant_id: string;
   agent_id: string;
@@ -279,6 +657,8 @@ export function hostPlanApproval(input: {
     snapshot: unknown;
     tainted: boolean;
   };
+  scope?: { tenant_id: string; agent_id: string; suspension_id: string };
+  per_call?: ApprovalInput["perCall"];
   approved: boolean;
   responder: string;
   reason?: string;
@@ -295,6 +675,7 @@ export function hostPlanApproval(input: {
   payload_json: {
     suspension_id: string;
     run_id: string;
+    approval_digest: string;
     decisions: ApprovalDecision[];
     abort_turn_on_deny: boolean;
   };
@@ -311,6 +692,11 @@ export function hostMergeOutboxPolicy(partial?: Partial<OutboxPolicy> | null): O
 }
 
 export function hostComputeStepDigest(input: {
+  agent_id?: string;
+  directives?: string[];
+  tainted?: boolean;
+  max_turns?: number;
+  tool_policy?: unknown[];
   step_key: string;
   prompt: string;
   system_prompt?: string;
@@ -449,6 +835,7 @@ export class LocalFsBlobStore implements BlobStore {
 }
 
 export interface SaveRunCheckpointCmd {
+  owner_id?: string;
   tenant_id: string;
   run_id: string;
   agent_id: string;
@@ -480,6 +867,8 @@ export type ToolEffectStatus = "intent" | "committed" | "failed";
 
 /** One entry of the irreversible tool-effect journal. */
 export interface ToolEffectRecord {
+  /** Digest of an explicit cross-run business operation, scoped to this tenant. */
+  business_key_hash?: string;
   tenant_id: string;
   run_id: string;
   call_id: string;
@@ -560,14 +949,19 @@ export interface AgentStore {
   }): Promise<void>;
   upsertTimer(cmd: Record<string, unknown>): Promise<Record<string, unknown>>;
   cancelTimer(tenantId: string, agentId: string, name: string, nowMs: number): Promise<boolean>;
+  cancelFollowup?(tenantId: string, agentId: string, name: string, nowMs: number): Promise<boolean>;
   listTimers(tenantId: string, agentId: string): Promise<Array<Record<string, unknown>>>;
   pollDueTimers(nowMs: number, tenantId?: string): Promise<Array<Record<string, unknown>>>;
   createRunGroup(cmd: Record<string, unknown>): Promise<Record<string, unknown>>;
   getRunGroup(tenantId: string, groupId: string): Promise<Record<string, unknown> | null>;
-  acquireGroupSlot(cmd: Record<string, unknown>): Promise<{ MemoHit?: { output_json: unknown }; Admitted?: { tainted: boolean } }>;
+  acquireGroupSlot(cmd: Record<string, unknown>): Promise<GroupSlotOutcome>;
+  listChildRuns(cmd: ListChildRunsCmd): Promise<StoredChild[]>;
+  /** Check a child or atomically consume its exact pending approval round. */
+  childRunAuthority(cmd: ChildRunAuthorityCmd): Promise<ChildRunAuthority>;
   cancelRunGroup(tenantId: string, groupId: string, reason: string, nowMs: number): Promise<number>;
   createRun(cmd: Record<string, unknown>): Promise<void>;
   commitSuspension(cmd: {
+    owner_id?: string;
     tenant_id: string;
     run_id: string;
     agent_id: string;
@@ -594,6 +988,7 @@ export interface AgentStore {
   } | null>;
   pollExpiredSuspensions(nowMs: number, tenantId?: string): Promise<Array<Record<string, unknown>>>;
   completeRun(cmd: {
+    owner_id?: string;
     tenant_id: string;
     run_id: string;
     status: string;
@@ -612,17 +1007,27 @@ export interface AgentStore {
    */
   saveRunCheckpoint(cmd: SaveRunCheckpointCmd): Promise<void>;
   loadRunCheckpoint(tenantId: string, runId: string): Promise<RunCheckpoint | null>;
+  appendDecision?(event: DecisionEvent): Promise<void>;
+  loadDecisionTrace?(tenantId: string, agentId: string, runId: string): Promise<DecisionTrace | null>;
   beginToolEffect(cmd: {
+    owner_id?: string;
     tenant_id: string;
     run_id: string;
     call_id: string;
     tool_name: string;
     args_sha256: string;
+    /** Previous root digest, only for read-only replay of pre-migration entries. */
+    legacy_args_sha256?: string;
     side_effect: string;
     lease: LeaseToken | null;
     now_ms: number;
   }): Promise<BeginToolEffectOutcome>;
+  /** Atomically reserve a cross-run operation or return its original result. */
+  beginBusinessEffect?(cmd: Parameters<AgentStore["beginToolEffect"]>[0] & {
+    business_key_hash: string;
+  }): Promise<BeginToolEffectOutcome>;
   finishToolEffect(cmd: {
+    owner_id?: string;
     tenant_id: string;
     run_id: string;
     call_id: string;
@@ -654,8 +1059,8 @@ export interface AgentStore {
    * expires and the message becomes claimable again.
    */
   claimDueOutbox(cmd: ClaimOutboxCmd): Promise<OutboxMessageRecord[]>;
-  markOutboxDelivered(cmd: { tenant_id: string; message_id: string; now_ms: number }): Promise<void>;
-  markOutboxFailed(cmd: { tenant_id: string; message_id: string; retry_after_ms: number; now_ms: number }): Promise<void>;
+  markOutboxDelivered(cmd: { tenant_id: string; message_id: string; now_ms: number; claim?: OutboxClaim }): Promise<void>;
+  markOutboxFailed(cmd: { tenant_id: string; message_id: string; retry_after_ms: number; now_ms: number; claim?: OutboxClaim }): Promise<void>;
   listOutbox(tenantId: string, agentId: string): Promise<OutboxMessageRecord[]>;
   upsertMemory(cmd: Record<string, unknown>): Promise<Record<string, unknown>>;
   getMemory(tenantId: string, agentId: string, recordId: string): Promise<Record<string, unknown> | null>;
@@ -681,6 +1086,12 @@ export class SqliteAgentStore implements AgentStore {
   }
   static openInMemory(): SqliteAgentStore {
     return new SqliteAgentStore(loadNative().NativeRuntimeStore.openInMemory());
+  }
+
+  /** Called by the database service after authenticating the tenant. */
+  async rpcOnce(input: { method: string; binding: { tenant_id: string | null; key: string; body: Record<string, unknown> } }):
+    Promise<{ result: unknown } | { error: "idempotency_conflict" | "claim_replayed" | "stale_lease" }> {
+    return JSON.parse(await this.raw.rpcOnce(JSON.stringify(input)));
   }
 
   async pushInbox(cmd: Parameters<AgentStore["pushInbox"]>[0]) {
@@ -709,6 +1120,9 @@ export class SqliteAgentStore implements AgentStore {
   async cancelTimer(tenantId: string, agentId: string, name: string, nowMs: number) {
     return this.raw.cancelTimer(tenantId, agentId, name, nowMs);
   }
+  async cancelFollowup(tenantId: string, agentId: string, name: string, nowMs: number) {
+    return this.raw.cancelFollowup(tenantId, agentId, name, nowMs);
+  }
   async listTimers(tenantId: string, agentId: string) {
     return JSON.parse(await this.raw.listTimers(tenantId, agentId));
   }
@@ -724,6 +1138,12 @@ export class SqliteAgentStore implements AgentStore {
   }
   async acquireGroupSlot(cmd: Record<string, unknown>) {
     return JSON.parse(await this.raw.acquireGroupSlot(JSON.stringify(cmd)));
+  }
+  async listChildRuns(cmd: ListChildRunsCmd): Promise<StoredChild[]> {
+    return JSON.parse(await this.raw.listChildRuns(JSON.stringify(cmd)));
+  }
+  async childRunAuthority(cmd: ChildRunAuthorityCmd): Promise<ChildRunAuthority> {
+    return JSON.parse(await this.raw.childRunAuthority(JSON.stringify(cmd)));
   }
   async cancelRunGroup(tenantId: string, groupId: string, reason: string, nowMs: number) {
     return this.raw.cancelRunGroup(tenantId, groupId, reason, nowMs);
@@ -748,11 +1168,21 @@ export class SqliteAgentStore implements AgentStore {
     const r = await this.raw.loadRunCheckpoint(tenantId, runId);
     return r ? (JSON.parse(r) as RunCheckpoint) : null;
   }
+  async appendDecision(event: DecisionEvent): Promise<void> {
+    await this.raw.appendDecision(JSON.stringify(event));
+  }
+  async loadDecisionTrace(tenantId: string, agentId: string, runId: string): Promise<DecisionTrace | null> {
+    const r = await this.raw.loadDecisionTrace(tenantId, agentId, runId);
+    return r ? JSON.parse(r) : null;
+  }
   async completeRun(cmd: Parameters<AgentStore["completeRun"]>[0]) {
     await this.raw.completeRun(JSON.stringify(cmd));
   }
   async beginToolEffect(cmd: Parameters<AgentStore["beginToolEffect"]>[0]) {
     return JSON.parse(await this.raw.beginToolEffect(JSON.stringify(cmd))) as BeginToolEffectOutcome;
+  }
+  async beginBusinessEffect(cmd: Parameters<NonNullable<AgentStore["beginBusinessEffect"]>>[0]) {
+    return JSON.parse(await this.raw.beginBusinessEffect(JSON.stringify(cmd))) as BeginToolEffectOutcome;
   }
   async finishToolEffect(cmd: Parameters<AgentStore["finishToolEffect"]>[0]) {
     await this.raw.finishToolEffect(JSON.stringify(cmd));

@@ -948,6 +948,14 @@ pub struct KernelSnapshot {
     pub repeat_fuse: crate::governance::RepeatFuseSnapshot,
     pub rate_limit_windows: BTreeMap<String, Vec<u64>>,
     pub pending_provider_effect: Option<EffectId>,
+    /// Single-turn notices already consumed by the in-flight provider request.
+    /// Older snapshots have no replay metadata for a pending provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_provider_notices: Option<Vec<String>>,
+    /// The exact state shown to the provider that issued the outstanding calls.
+    /// Their prefix is already in context.turns until settlement commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_state_turn: Option<String>,
     pub final_report_turn: bool,
     pub terminal: Option<RunTerminal>,
     pub config: RunConfig,

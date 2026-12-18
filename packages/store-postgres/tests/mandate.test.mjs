@@ -3,9 +3,10 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import pg from "pg";
-import { approvalResolution, defineAgent, ReplayProvider, SqliteAgentStore, tool } from "@deepstrike/sdk";
+import { approvalResolution, defineAgent, persistentProvider, ReplayProvider, replayStoredDecisions, SqliteAgentStore, tool } from "@deepstrike/sdk";
 import { goalKey, SqliteGoalStore } from "@deepstrike/sdk/goals/store";
 import * as Mandate from "@deepstrike/sdk/mandate";
 import { PostgresAgentStore, PostgresGoalStore } from "../dist/index.js";
@@ -21,16 +22,23 @@ const terms = {
   attention: { maxInterrupts: 1 },
 };
 
-async function stores(t, kind) {
+async function stores(t, kind, clock) {
   if (kind === "sqlite") {
     const root = mkdtempSync(join(tmpdir(), "ds-mandate-"));
-    const goals = new SqliteGoalStore(join(root, "goals.sqlite"));
+    const open = () => ({
+      goals: new SqliteGoalStore(join(root, "goals.sqlite"), { clock }),
+      agents: SqliteAgentStore.open(join(root, "agents.sqlite")),
+    });
+    const db = open();
     t.after(() => {
-      goals.close();
+      db.goals.close();
       rmSync(root, { force: true, recursive: true });
     });
-    await goals.migrate();
-    return { root, goals, agents: SqliteAgentStore.open(join(root, "agents.sqlite")) };
+    await db.goals.migrate();
+    return { root, ...db, reopen() {
+      db.goals.close();
+      return Object.assign(db, open());
+    } };
   }
   const schema = "mandate_" + randomUUID().replaceAll("-", "");
   const admin = new pg.Pool({ connectionString: url, max: 1 });
@@ -41,11 +49,11 @@ async function stores(t, kind) {
     await admin.query("DROP SCHEMA " + schema + " CASCADE");
     await admin.end();
   });
-  const goals = new PostgresGoalStore(pool);
-  const agents = new PostgresAgentStore(pool);
+  const reopen = () => ({ goals: new PostgresGoalStore(pool, { clock }), agents: new PostgresAgentStore(pool) });
+  const { goals, agents } = reopen();
   await goals.migrate();
   await agents.migrate();
-  return { goals, agents };
+  return { goals, agents, reopen, pool };
 }
 
 /** Tools that record what really ran, so the test checks effects rather than model claims. */
@@ -67,16 +75,20 @@ function world() {
 }
 
 const usage = { input_tokens: 100, output_tokens: 20 };
+/** The same mandate with a price on reading: $3 a page, within a $10 budget. */
+const priced = { ...terms, authority: { ...terms.authority, spend: { read_page: { cap: 3_000_000 } } },
+  budget: { ...terms.budget, costMicros: 10_000_000 } };
+const pagePrice = name => name === "read_page" ? 3_000_000 : 0;
 const script = () => new ReplayProvider([
   { content: "", tool_calls: [{ id: "c_read", name: "read_page", arguments: { lang: "zh" } }], usage },
   { content: "", tool_calls: [{ id: "c_issue", name: "open_issue", arguments: { title: "zh page lags v0.3.5" } }], usage },
   { content: "Opened the issue. All criteria passed.", usage },
 ]);
 
-async function issued(goals, tenantId = "team") {
+async function issued(goals, tenantId = "team", confirmed = terms) {
   const ownerKey = goalKey();
   const ref = { tenantId, goalId: "watch/" + randomUUID() };
-  const { terms: normalized, digest } = Mandate.draft(terms);
+  const { terms: normalized, digest } = Mandate.draft(confirmed);
   await Mandate.issue(goals, { tenantId, mandateId: ref.goalId, target: { tag: "v0.3.5" }, terms: normalized, digest, ownerKey });
   const workerKey = await goals.grant(ref, ownerKey, 1, "worker", ["reported"]);
   return { ref, ownerKey, workerKey };
@@ -123,6 +135,149 @@ test("authority narrows: unlisted and over-cap tools are denied, a looser host p
 });
 
 for (const kind of kinds) {
+  test(kind + " / persistent replay binds the effective mandate once across approval and settlement", async t => {
+    const { goals, agents } = await stores(t, kind);
+    const { ref, workerKey } = await issued(goals);
+    const w = world();
+    const model = script();
+    const agent = defineAgent({ id: "watcher", model: persistentProvider(model, agents), tools: w.tools });
+    const base = { store: goals, ref, workerKey, agent, agentStore: agents, verify: w.verify };
+    const parked = await Mandate.dispatch({ ...base, criterion: "reported", goal: "Check the zh page" });
+    assert.equal(parked.status, "parked");
+    const scope = [ref.tenantId, agent.id, parked.outcome.runId];
+    const prefix = await agents.loadDecisionTrace(...scope);
+    assert.equal(prefix.terminal, false);
+    assert.deepEqual(prefix.events.map(row => row.event.kind), ["mandate", "model", "tool_results", "model"]);
+    const mandate = prefix.events[0].event;
+    assert.equal(mandate.data.mandate_id, ref.goalId);
+    assert.equal(mandate.data.version, 1);
+    assert.equal(mandate.data.terms_digest, Mandate.draft(terms).digest);
+    assert.equal(mandate.data.criterion, "reported");
+    assert.equal(mandate.data.charge, parked.lease.charge);
+    assert.deepEqual(mandate.data.governance, Mandate.authority(terms, w.tools));
+    const done = await Mandate.decide({
+      ...base, suspensionId: parked.outcome.suspensionId, approved: true, responder: "Lin",
+    });
+    assert.equal(done.verdict, "pass");
+    const trace = await agents.loadDecisionTrace(...scope);
+    assert.equal(trace.terminal, true);
+    assert.deepEqual(trace.events.slice(0, prefix.count), prefix.events);
+    const events = await replayStoredDecisions(agents, ...scope);
+    assert.deepEqual(events.map(e => e.kind), [
+      "mandate", "model", "tool_results", "model", "approval", "tool_results", "model", "terminal",
+    ]);
+    assert.equal(events[4].data.suspension_id, parked.outcome.suspensionId);
+    assert.equal(events[4].data.resolution.decisions[0].call_id, "c_issue");
+    assert.equal(events[5].data.results[0].content, "issue #1");
+    assert.equal(events[7].data.usage.total_tokens, 360);
+    await assert.rejects(agents.appendDecision({
+      ...mandate, data: { ...mandate.data, version: 2 },
+    }), /decision_event_conflict/);
+    assert.deepEqual(await agents.loadDecisionTrace(...scope), trace);
+    assert.equal(model.recordedRequests.length, 3);
+    assert.deepEqual(w.ran, ["read_page", "open_issue"]);
+  });
+
+  test(kind + " / stale approval cannot follow a reused call id into another attempt", async t => {
+    const { goals, agents } = await stores(t, kind);
+    const { ref, ownerKey, workerKey } = await issued(goals);
+    const w = world();
+    const model = new ReplayProvider(["original", "changed"].flatMap(title => [
+      { content: "", tool_calls: [{ id: "same-call", name: "open_issue", arguments: { title } }], usage },
+      { content: "done", usage },
+    ]));
+    const x = { store: goals, ref, workerKey, agentStore: agents, agent: defineAgent({ model, tools: w.tools }),
+      verify: w.verify, criterion: "reported", goal: "check" };
+    const first = await Mandate.dispatch(x);
+    const suspensionId = first.outcome.suspensionId;
+    const resolution = approvalResolution(first.outcome.suspensionKind, { approved: true, responder: "Lin" });
+    await Mandate.decide({ ...x, suspensionId, approved: false, responder: "Lin" });
+    const second = await Mandate.dispatch(x);
+    const current = second.outcome.suspensionId;
+    assert.notEqual(current, suspensionId);
+    await assert.rejects(Mandate.resume({ ...x, suspensionId, resolution }), /stale_suspension/);
+    await assert.rejects(Mandate.decide({ ...x, suspensionId, approved: true, responder: "Lin" }), /stale_suspension/);
+    await assert.rejects(Mandate.decide({ ...x, approved: true, responder: "Lin" }), /stale_suspension/);
+    await assert.rejects(Mandate.resume({ ...x, suspensionId: current,
+      resolution: { ...resolution, decisions: [...resolution.decisions, ...resolution.decisions] } }), /not pending/);
+    await assert.rejects(Mandate.resume({ ...x, suspensionId: current,
+      resolution: { kind: "timed_out", reason: "premature" } }), /premature suspension timeout/);
+    const approval = { ...x, suspensionId: current, approved: true, responder: "Lin" };
+    await assert.rejects(Mandate.decide({ ...approval, governance: { default_action: "deny" } }),
+      /resume_contract_changed/);
+    const altered = w.tools.map(def => def.schema.name === "open_issue" ? { ...def, sideEffect: "read_only" } : def);
+    await assert.rejects(Mandate.decide({ ...approval, agent: defineAgent({ model, tools: altered }) }),
+      /resume_contract_changed/);
+    const saved = await agents.loadSuspension(ref.tenantId, current);
+    const copy = structuredClone(saved);
+    const turn = copy.snapshot.turn_settlement;
+    copy.kind.requests[0].arguments_json.title = "another";
+    turn.active_suspension.kind = copy.kind;
+    turn.assistant_turn.tool_calls[0].arguments.title = "another";
+    const save = value => agents.commitSuspension({ ...value, lease: null, acked_inbox_ids: [], now_ms: Date.now() });
+    await save(copy);
+    await assert.rejects(Mandate.decide(approval), /resume_contract_changed/);
+    await save(saved);
+    assert.equal((await Mandate.pending(goals, { ref, ownerKey, agentStore: agents })).suspensionId, current);
+    assert.deepEqual(w.issues, []);
+    await Mandate.decide({ ...x, suspensionId: current, approved: true, responder: "Lin" });
+    assert.deepEqual(w.issues, ["changed"]);
+  });
+
+  test(kind + " / an older parked lease still checks the snapshot policy before unpark", async t => {
+    const { goals, agents } = await stores(t, kind);
+    const { ref, workerKey } = await issued(goals);
+    const w = world();
+    const park = goals.park.bind(goals);
+    goals.park = (ref, key, lease, { resumeDigest, ...legacy }) => park(ref, key, lease, legacy);
+    const x = { store: goals, ref, workerKey, agentStore: agents, agent: defineAgent({ model: script(), tools: w.tools }),
+      verify: w.verify, criterion: "reported", goal: "check" };
+    const result = await Mandate.dispatch(x);
+    assert.equal(result.lease.parked.resumeDigest, undefined);
+    const approval = { ...x, suspensionId: result.outcome.suspensionId, approved: true, responder: "Lin" };
+    await assert.rejects(Mandate.decide({ ...approval, governance: { default_action: "deny" } }),
+      /resume_contract_changed/);
+    assert.deepEqual(w.issues, []);
+    assert.equal((await Mandate.decide(approval)).status, "settled");
+    assert.deepEqual(w.issues, ["zh page lags v0.3.5"]);
+  });
+
+  test(kind + " / a run parked before metering keeps its usage when an upgraded host resumes or cancels it", async t => {
+    const { goals, agents } = await stores(t, kind);
+    const w = world();
+    // An older host: usage only on the parked lease, nothing metered.
+    const { meter, park } = { meter: goals.meter, park: goals.park };
+    goals.meter = async () => false;
+    goals.park = (ref, key, lease, { metered, ...legacy }) => park.call(goals, ref, key, lease, legacy);
+    const parkLegacy = async () => {
+      const ids = await issued(goals, "team", priced);
+      const x = { store: goals, ...ids, agentStore: agents, price: pagePrice, verify: w.verify,
+        agent: defineAgent({ model: script(), tools: w.tools }), criterion: "reported", goal: "check" };
+      const result = await Mandate.dispatch(x);
+      assert.equal(result.lease.parked.metered, undefined);
+      assert.equal((await goals.read(ids.ref, ids.ownerKey)).projection.usage, undefined);
+      return { ...ids, x, result };
+    };
+    const resumed = await parkLegacy();
+    const cancelled = await parkLegacy();
+    Object.assign(goals, { meter, park });
+    const spent = async ({ ref, ownerKey }) => {
+      const v = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs });
+      return [v.resources.tokens.used, v.resources.costMicros.used];
+    };
+    assert.deepEqual(await spent(resumed), [240, 3_000_000]);
+
+    const done = await Mandate.decide({ ...resumed.x, suspensionId: resumed.result.outcome.suspensionId,
+      approved: true, responder: "Lin" });
+    assert.deepEqual([done.status, done.usage.tokens], ["settled", 360]);
+    assert.deepEqual(await spent(resumed), [360, 3_000_000]);
+
+    await Mandate.terminate(goals, { ref: cancelled.ref, ownerKey: cancelled.ownerKey, reason: "cancelled", agentStore: agents });
+    assert.deepEqual((await goals.read(cancelled.ref, cancelled.ownerKey)).projection.usage,
+      { ...cancelled.result.usage });
+    assert.deepEqual(await spent(cancelled), [240, 3_000_000]);
+  });
+
   test(kind + " / closed loop: dispatch, interrupt, approve, verify, sign off; usage and attention in the ledger", async t => {
     const { goals, agents } = await stores(t, kind);
     const { ref, ownerKey, workerKey } = await issued(goals);
@@ -147,7 +302,7 @@ for (const kind of kinds) {
     assert.equal((await goals.read(ref, ownerKey)).attention.interrupts, 1);
 
     const suspension = await agents.loadSuspension(ref.tenantId, first.outcome.suspensionId);
-    const done = await Mandate.resume({ ...base,
+    const done = await Mandate.resume({ ...base, suspensionId: first.outcome.suspensionId,
       resolution: approvalResolution(suspension.kind, { approved: true, responder: "Lin" }) });
     assert.equal(done.status, "settled");
     assert.equal(done.verdict, "pass");
@@ -171,8 +326,10 @@ for (const kind of kinds) {
     assert.equal(view.valid.status, "accepted");
     assert.deepEqual(view.next, { working: null, decisions: [], truncated: false });
     assert.equal(view.who.digest, Mandate.draft(terms).digest);
+    // Usage is settled per stretch of the run (before parking, before the check); the verdict carries none.
     const { ledger } = await goals.audit(ref, ownerKey);
-    assert.equal(ledger.events.filter(e => e.action.type === "checked")[0].action.usage.tokens, 360);
+    assert.equal(ledger.events.filter(e => e.action.type === "checked")[0].action.usage, undefined);
+    assert.deepEqual(ledger.events.filter(e => e.action.type === "metered").map(e => e.action.usage.tokens), [240, 120]);
   });
 
   test(kind + " / terminate while parked: ledger first, run closed, never resumed; a stop fences the next tool call", async t => {
@@ -188,7 +345,7 @@ for (const kind of kinds) {
     assert.deepEqual(stopped.closedRuns, [first.outcome.runId]);
     assert.equal(await agents.loadSuspension(ref.tenantId, first.outcome.suspensionId), null);
     // An approval arriving after the stop loses the race: the run never continues.
-    await assert.rejects(Mandate.resume({ ...base, agent: defineAgent({ model: script(), tools: w.tools }),
+    await assert.rejects(Mandate.resume({ ...base, suspensionId: first.outcome.suspensionId, agent: defineAgent({ model: script(), tools: w.tools }),
       resolution: approvalResolution(suspension.kind, { approved: true, responder: "Lin" }) }), /not_parked|stale_lease/);
     assert.deepEqual(w.ran, ["read_page"]);
     const view = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs });
@@ -214,7 +371,271 @@ for (const kind of kinds) {
       agent: defineAgent({ model, tools }), criterion: "reported", goal: "check" }), /stale_lease|goal|lease/);
     assert.deepEqual(v.ran, ["read_page"]);
   });
+
+  test(kind + " / cancelling a parked run keeps what it spent; a retried terminate closes the run it left", async t => {
+    const { goals, agents } = await stores(t, kind);
+    const { ref, ownerKey, workerKey } = await issued(goals, "team", priced);
+    const w = world();
+    const x = { store: goals, ref, workerKey, agentStore: agents, price: pagePrice, verify: w.verify,
+      agent: defineAgent({ model: script(), tools: w.tools }), criterion: "reported", goal: "check" };
+    const parked = await Mandate.dispatch(x);
+    assert.equal(parked.status, "parked");
+    const spent = view => [view.resources.tokens.used, view.resources.toolCalls.used, view.resources.costMicros.used];
+    assert.deepEqual(spent(await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs })), [240, 1, 3_000_000]);
+
+    // The stop commits, then the connection drops before the run is closed.
+    let refuse = 1;
+    const flaky = new Proxy(agents, { get(target, key) {
+      if (key === "completeRun") return async cmd => {
+        if (refuse-- > 0) throw new Error("connection reset");
+        return target.completeRun(cmd);
+      };
+      const value = target[key];
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    await assert.rejects(Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore: flaky }), /connection reset/);
+    assert.ok(await agents.loadSuspension(ref.tenantId, parked.outcome.suspensionId));
+    const retried = await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore: flaky });
+    assert.deepEqual(retried.closedRuns, [parked.outcome.runId]);
+    assert.equal(await agents.loadSuspension(ref.tenantId, parked.outcome.suspensionId), null);
+    // Closing an already closed run is harmless.
+    assert.deepEqual((await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore: agents })).closedRuns,
+      [parked.outcome.runId]);
+
+    const view = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs });
+    assert.equal(view.valid.status, "cancelled");
+    assert.deepEqual(spent(view), [240, 1, 3_000_000]);
+    assert.deepEqual(view.next.decisions, []);
+    assert.deepEqual(w.ran, ["read_page"]);
+  });
+
+  test(kind + " / lost suspension acknowledgement preserves usage and retries cleanup before the next charge", async t => {
+    let now = Date.now();
+    const { goals, agents, reopen } = await stores(t, kind, () => now);
+    const { ref, ownerKey, workerKey } = await issued(goals, "team", priced);
+    const w = world();
+    const x = { store: goals, ref, workerKey, agentStore: agents, verify: w.verify, price: pagePrice,
+      leaseMs: 30000, criterion: "reported", goal: "check" };
+    const commit = agents.commitSuspension.bind(agents);
+    let suspensionId, atCommit;
+    agents.commitSuspension = async cmd => {
+      await commit(cmd);
+      suspensionId = cmd.suspension_id;
+      atCommit = (await goals.read(ref, ownerKey)).projection.usage;
+      throw new Error("lost suspension reply");
+    };
+    const dispatch = () => Mandate.dispatch({ ...x, agent: defineAgent({ model: script(), tools: w.tools }) });
+    await assert.rejects(dispatch(), /lost suspension reply/);
+    agents.commitSuspension = commit;
+    assert.equal(atCommit?.tokens, 240);
+    assert.equal(atCommit.costMicros, 3_000_000);
+    const pending = () => agents.loadSuspension(ref.tenantId, suspensionId);
+    assert.equal(await dispatch(), null);
+    assert.ok(await pending());
+    now += 30000;
+    // An owner read has already removed the expired lease when the replacement arrives.
+    const view = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs });
+    assert.deepEqual(view.next, { working: null, decisions: [], truncated: false });
+    agents.completeRun = async () => { throw new Error("cleanup unavailable"); };
+    await assert.rejects(dispatch(), /cleanup unavailable/);
+    assert.equal((await goals.read(ref, ownerKey)).projection.used, 1);
+    const fresh = reopen();
+    x.store = fresh.goals;
+    x.agentStore = fresh.agents;
+    const next = await dispatch();
+    assert.equal(next.status, "parked");
+    assert.equal(next.lease.charge, 2);
+    assert.equal(await pending(), null);
+    assert.ok(await fresh.agents.loadSuspension(ref.tenantId, next.outcome.suspensionId));
+    const { ledger } = await fresh.goals.audit(ref, ownerKey);
+    assert.deepEqual(ledger.events.filter(e => e.action.type === "metered").map(e => e.action.usage.tokens), [240, 240]);
+  });
+
+  test(kind + " / terminate can retry an unparked suspension after a crash before park", async t => {
+    let now = Date.now();
+    const { goals, agents } = await stores(t, kind, () => now);
+    const w = world();
+    let orphan;
+    goals.park = async (_ref, _key, _lease, run) => { orphan = run; throw new Error("before park"); };
+    for (const end of ["stop", "lease", "deadline"]) {
+      const spec = { ...priced, budget: { ...priced.budget, deadline: now + 60000 } };
+      const { ref, ownerKey, workerKey } = await issued(goals, "team", spec);
+      await assert.rejects(Mandate.dispatch({ store: goals, ref, workerKey, agentStore: agents, verify: w.verify,
+        agent: defineAgent({ model: script(), tools: w.tools }), price: pagePrice, leaseMs: 30000,
+        criterion: "reported", goal: "check" }), /before park/);
+      now += { stop: 0, lease: 30000, deadline: 60000 }[end];
+      const pending = () => agents.loadSuspension(ref.tenantId, orphan.suspensionId);
+      assert.ok(await pending());
+      const terminate = agentStore => Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore });
+      await assert.rejects(terminate({ completeRun: async cmd => {
+        assert.deepEqual([cmd.run_id, cmd.tokens_used, cmd.cost_used_usd], [orphan.runId, 240, 3]);
+        throw new Error("cleanup unavailable");
+      } }), /cleanup unavailable/);
+      assert.deepEqual((await terminate(agents)).closedRuns, [orphan.runId]);
+      assert.equal(await pending(), null);
+      assert.equal((await goals.read(ref, ownerKey)).projection.usage.tokens, 240);
+      await goals.audit(ref, ownerKey);
+    }
+  });
+
+  test(kind + " / termination before the first run insert cannot leave a running row", async t => {
+    const { goals, agents, root, pool } = await stores(t, kind);
+    const { ref, ownerKey, workerKey } = await issued(goals);
+    const w = world();
+    const create = agents.createRun.bind(agents);
+    agents.createRun = async cmd => {
+      await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore: agents });
+      return create(cmd);
+    };
+    await assert.rejects(Mandate.dispatch({ store: goals, ref, workerKey, agentStore: agents, verify: w.verify,
+      agent: defineAgent({ model: script(), tools: w.tools }), criterion: "reported", goal: "check" }), /stale_lease/);
+    const sql = "SELECT run_id,status FROM runs_and_suspensions";
+    const db = root && new DatabaseSync(join(root, "agents.sqlite"), { readOnly: true });
+    try {
+      const rows = db ? db.prepare(sql).all() : (await pool.query(sql)).rows;
+      assert.deepEqual(rows.map(r => [r.run_id, r.status]), [[Mandate.runIdFor(ref, 1), "cancelled"]]);
+    } finally { db?.close(); }
+    assert.equal((await goals.read(ref, ownerKey)).projection.usage.tokens, 240);
+  });
+
+  test(kind + " / termination between the suspension fence and commit cannot leave a pending approval", async t => {
+    const { goals, agents } = await stores(t, kind);
+    const { ref, ownerKey, workerKey } = await issued(goals);
+    const w = world();
+    const commit = agents.commitSuspension.bind(agents);
+    let attempted;
+    agents.commitSuspension = async cmd => {
+      attempted = cmd.suspension_id;
+      await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore: agents });
+      await commit(cmd);
+    };
+    await assert.rejects(Mandate.dispatch({ store: goals, ref, workerKey, agentStore: agents, verify: w.verify,
+      agent: defineAgent({ model: script(), tools: w.tools }), criterion: "reported", goal: "check" }),
+      /terminal|revision.conflict/i);
+    assert.ok(attempted);
+    assert.equal(await agents.loadSuspension(ref.tenantId, attempted), null);
+    const head = await goals.read(ref, ownerKey);
+    assert.equal(head.projection.status, "cancelled");
+    assert.equal(head.projection.usage.tokens, 240);
+  });
+
+  test(kind + " / dispatch cleans up a failed second park even with no budget for a new attempt", async t => {
+    let now = Date.now();
+    const { goals, agents } = await stores(t, kind, () => now);
+    const { ref, workerKey, ownerKey } = await issued(goals, "team", { ...terms, budget: { attempts: 1 } });
+    const w = world();
+    const model = new ReplayProvider(["first", "second"].map(title => ({
+      content: "", tool_calls: [{ id: title, name: "open_issue", arguments: { title } }], usage,
+    })));
+    const x = { store: goals, ref, workerKey, agentStore: agents, agent: defineAgent({ model, tools: w.tools }),
+      verify: w.verify, criterion: "reported", goal: "check", leaseMs: 30000 };
+    const first = await Mandate.dispatch(x);
+    let second;
+    goals.park = async (_ref, _key, _lease, run) => { second = run; throw new Error("park interrupted"); };
+    await assert.rejects(Mandate.decide({ ...x, suspensionId: first.outcome.suspensionId,
+      approved: false, responder: "Lin" }), /park interrupted/);
+    assert.ok(await agents.loadSuspension(ref.tenantId, second.suspensionId));
+    const close = agents.completeRun.bind(agents);
+    let closed;
+    agents.completeRun = async cmd => { closed = cmd; return close(cmd); };
+    now += 30000;
+    assert.equal(await Mandate.dispatch(x), null);
+    assert.equal(closed.run_id, first.outcome.runId);
+    assert.equal(closed.tokens_used, 240);
+    assert.equal(await agents.loadSuspension(ref.tenantId, second.suspensionId), null);
+    const head = await goals.read(ref, ownerKey);
+    assert.equal(head.projection.used, 1);
+    assert.equal(head.projection.usage.tokens, 240);
+  });
+
+  test(kind + " / a lost settlement reply retries the original amount before any suspension is visible", async t => {
+    const { goals, agents } = await stores(t, kind);
+    const { ref, ownerKey, workerKey } = await issued(goals);
+    const w = world();
+    const meter = goals.meter.bind(goals);
+    const reports = [];
+    goals.meter = async (...args) => {
+      reports.push(structuredClone(args[3]));
+      const accepted = await meter(...args);
+      if (accepted) throw new Error("lost meter reply");
+      return accepted;
+    };
+    let published = false;
+    agents.commitSuspension = async () => { published = true; };
+    await assert.rejects(Mandate.dispatch({ store: goals, ref, workerKey, agentStore: agents, verify: w.verify,
+      agent: defineAgent({ model: script(), tools: w.tools }), criterion: "reported", goal: "check" }),
+      /lost meter reply/);
+    assert.equal(published, false);
+    assert.equal(reports.length, 2);
+    assert.deepEqual(reports[0], reports[1]);
+    assert.equal((await goals.read(ref, ownerKey)).projection.usage.tokens, 240);
+    assert.equal((await goals.audit(ref, ownerKey)).entries.filter(e => e.kind === "metered").length, 1);
+  });
+
+  test(kind + " / a checker that throws loses no usage; the next attempt adds to it", async t => {
+    const { goals, agents } = await stores(t, kind);
+    const { ref, ownerKey, workerKey } = await issued(goals);
+    const w = world();
+    const reading = () => new ReplayProvider([
+      { content: "", tool_calls: [{ id: "r", name: "read_page", arguments: { lang: "zh" } }], usage },
+      { content: "done", usage },
+    ]);
+    const x = { store: goals, ref, workerKey, agentStore: agents, leaseMs: 100, criterion: "reported", goal: "check" };
+    await assert.rejects(Mandate.dispatch({ ...x, agent: defineAgent({ model: reading(), tools: w.tools }),
+      verify: async () => { throw new Error("checker down"); } }), /checker down/);
+    let view = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs });
+    assert.deepEqual([view.resources.tokens.used, view.resources.toolCalls.used, view.resources.attempts.used], [240, 1, 1]);
+    // The abandoned lease expires; the next attempt's usage is cumulative.
+    await new Promise(resolve => setTimeout(resolve, 150));
+    const next = await Mandate.dispatch({ ...x, agent: defineAgent({ model: reading(), tools: w.tools }), verify: w.verify });
+    assert.equal(next.verdict, "fail");
+    view = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs });
+    assert.deepEqual([view.resources.tokens.used, view.resources.toolCalls.used, view.resources.attempts.used], [480, 2, 2]);
+  });
 }
+
+test("a host revoked mid-run still settles what its run spent", async t => {
+  const { goals, agents } = await stores(t, "sqlite");
+  const { ref, ownerKey, workerKey } = await issued(goals, "team", priced);
+  const w = world();
+  const grantSeq = (await goals.read(ref, ownerKey)).grants[0].grantSeq;
+  const tools = w.tools.map(d => d.schema.name !== "read_page" ? d : { ...d, async execute(args, ctx) {
+    const out = await d.execute(args, ctx);
+    await goals.revoke(ref, ownerKey, 1, "worker", grantSeq);
+    return out;
+  } });
+  const model = new ReplayProvider([
+    { content: "", tool_calls: [{ id: "a", name: "read_page", arguments: { lang: "en" } }], usage },
+    { content: "", tool_calls: [{ id: "b", name: "read_page", arguments: { lang: "zh" } }], usage },
+    { content: "done", usage },
+  ]);
+  await assert.rejects(Mandate.dispatch({ store: goals, ref, workerKey, agentStore: agents, price: pagePrice,
+    verify: w.verify, agent: defineAgent({ model, tools }), criterion: "reported", goal: "check" }), /unauthorized|lease/);
+  assert.deepEqual(w.ran, ["read_page"]);
+  const view = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs });
+  assert.equal(view.resources.costMicros.used, 3_000_000);
+  assert.ok(view.resources.tokens.used >= 120);
+});
+
+test("status answers from one snapshot when the terms are revised while it reads", async t => {
+  const { goals, agents } = await stores(t, "sqlite");
+  const { ref, ownerKey } = await issued(goals);
+  const read = goals.read.bind(goals);
+  let raced = false;
+  goals.read = async (...args) => {
+    const head = await read(...args);
+    if (!raced) {
+      raced = true;
+      const wider = Mandate.draft({ ...terms, budget: { ...terms.budget, tokens: 20_000 } });
+      await Mandate.amend(goals, { ref, ownerKey, version: 1, target: { tag: "v0.3.6" }, terms: wider.terms, digest: wider.digest });
+    }
+    return head;
+  };
+  const raced1 = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs });
+  assert.deepEqual([raced1.version, raced1.resources.tokens.limit, raced1.who.digest], [1, 10_000, Mandate.draft(terms).digest]);
+  const fresh = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs });
+  assert.deepEqual([fresh.version, fresh.resources.tokens.limit], [2, 20_000]);
+});
 
 test("a revision that raises the budget replays identically across ledger pages and after a move", async t => {
   const { goals, root } = await stores(t, "sqlite");
@@ -266,7 +687,7 @@ class RandomModel {
 
 test("M-08: a model emitting random proposals causes no transition outside rules or signed decisions", async t => {
   const { goals, agents } = await stores(t, "sqlite");
-  const allowed = new Set(["created", "granted", "claimed", "renewed", "parked", "unparked", "checked",
+  const allowed = new Set(["created", "granted", "claimed", "renewed", "metered", "parked", "unparked", "checked",
     "approved", "cancelled", "lease_expired", "attention"]);
   const outcomes = { settled: 0, parked: 0 };
   for (let seed = 1; seed <= 25; seed++) {
@@ -287,7 +708,7 @@ test("M-08: a model emitting random proposals causes no transition outside rules
       }
       const approve = model.next() < 0.5;
       if (approve) for (const r of s.kind.requests) approvedCalls.add(r.call_id);
-      result = await Mandate.resume({ ...base, agent,
+      result = await Mandate.resume({ ...base, agent, suspensionId: result.outcome.suspensionId,
         resolution: approvalResolution(s.kind, { approved: approve, responder: "Lin" }) }).catch(e => e);
     }
     // Lease loss after a stop is the only failure a well-behaved host may see here.
@@ -424,7 +845,7 @@ test("spend threshold: small calls run on their own, larger ones wait for a pers
   const waiting = await Mandate.pending(goals, { ref, ownerKey, agentStore: agents });
   assert.equal(waiting.suspensionId, first.outcome.suspensionId);
   assert.deepEqual(waiting.requests.map(r => [r.tool_name, r.risk_hint]), [["buy_ad", "spend_above_threshold"]]);
-  const second = await Mandate.decide({ ...x, approved: false, perCall: { big: true }, responder: "Lin" });
+  const second = await Mandate.decide({ ...x, suspensionId: waiting.suspensionId, approved: false, perCall: { big: true }, responder: "Lin" });
   // $3 approved and spent.
   // $9 is over the $4 cap: refused without asking anyone.
   assert.equal(second.status, "settled");
@@ -432,7 +853,7 @@ test("spend threshold: small calls run on their own, larger ones wait for a pers
   const view = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs });
   assert.equal(view.resources.costMicros.used, 5_000_000);
   assert.equal(await Mandate.pending(goals, { ref, ownerKey, agentStore: agents }), null);
-  await assert.rejects(Mandate.decide({ ...x, approved: true, responder: "Lin" }), /not_parked/);
+  await assert.rejects(Mandate.decide({ ...x, suspensionId: waiting.suspensionId, approved: true, responder: "Lin" }), /not_parked/);
 });
 
 test("spend threshold after untrusted content: the threshold decides, not the taint guard", async t => {
@@ -465,7 +886,7 @@ test("spend threshold after untrusted content: the threshold decides, not the ta
   // Only $3 waits, and for its amount.
   const waiting = await Mandate.pending(goals, { ref, ownerKey, agentStore: agents });
   assert.deepEqual(waiting.requests.map(r => [r.tool_name, r.risk_hint]), [["buy_ad", "spend_above_threshold"]]);
-  await Mandate.decide({ ...x, approved: true, responder: "Lin" });
+  await Mandate.decide({ ...x, suspensionId: waiting.suspensionId, approved: true, responder: "Lin" });
   assert.deepEqual(w.charges, [2, 3]);
 });
 
@@ -498,7 +919,7 @@ test("a priced tool at defer: every call that could run waits for a person, one 
   assert.deepEqual(w.charges, []);
   const waiting = await Mandate.pending(goals, { ref, ownerKey, agentStore: agents });
   assert.deepEqual(waiting.requests.map(r => [r.call_id, r.tool_name]), [["first", "buy_ad"]]);
-  const second = await Mandate.decide({ ...x, approved: true, responder: "Lin" });
+  const second = await Mandate.decide({ ...x, suspensionId: waiting.suspensionId, approved: true, responder: "Lin" });
   assert.equal(second.status, "settled");
   assert.deepEqual(w.charges, [3]);
   assert.equal(await Mandate.pending(goals, { ref, ownerKey, agentStore: agents }), null);

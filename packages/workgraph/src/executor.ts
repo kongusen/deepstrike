@@ -1,11 +1,11 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
-  buildApprovalDecisions,
   driveRun,
+  hostComputeStepDigest,
+  hostPlanSubagent,
   ToolRegistry,
   type AgentStore,
   type ApprovalInput,
-  type ApprovalDecision,
   type BlobStore,
   type LLMProvider,
   type RunEvent,
@@ -30,6 +30,11 @@ export interface WorkGraphExecutorOptions {
   now?: () => number;
 }
 
+interface GraphProgress {
+  snapshot: WorkGraphSnapshot;
+  revision: number;
+}
+
 export class WorkGraphExecutor {
   private readonly defaultTenantId: string;
   private readonly defaultAgentId: string;
@@ -45,9 +50,12 @@ export class WorkGraphExecutor {
     return `workgraph:${graphId}`;
   }
 
-  private async saveSnapshot(snapshot: WorkGraphSnapshot): Promise<void> {
+  // Only the scheduler writes snapshots. Parallel nodes share one in-memory
+  // state, but no two writes from the same scheduler can race this revision.
+  private async saveSnapshot(progress: GraphProgress): Promise<void> {
+    const { snapshot, revision } = progress;
     snapshot.updatedAtMs = this.nowFn();
-    await this.opts.store.upsertMemory({
+    const doc = await this.opts.store.upsertMemory({
       tenant_id: snapshot.tenantId,
       agent_id: snapshot.agentId,
       slot: "active_tasks",
@@ -56,41 +64,54 @@ export class WorkGraphExecutor {
       body_markdown: JSON.stringify(snapshot),
       pinned: false,
       updated_by: "system",
+      expected_revision: revision,
       now_ms: snapshot.updatedAtMs,
     });
+    progress.revision = Number(doc.revision);
   }
 
   async loadSnapshot(
     graphId: string,
     opts?: { tenantId?: string; agentId?: string },
   ): Promise<WorkGraphSnapshot | null> {
-    const tenantId = opts?.tenantId ?? this.defaultTenantId;
-    const agentId = opts?.agentId ?? this.defaultAgentId;
+    const progress = await this.readProgress(graphId, opts?.tenantId ?? this.defaultTenantId,
+      opts?.agentId ?? this.defaultAgentId);
+    return progress?.snapshot ?? null;
+  }
+
+  private async readProgress(graphId: string, tenantId: string, agentId: string): Promise<GraphProgress | null> {
     const docs = await this.opts.store.listMemoryDocuments(tenantId, agentId, "active_tasks");
     const targetName = this.snapshotDocName(graphId);
     const match = docs.find((d) => String(d.name) === targetName);
-    if (!match || typeof match.body_markdown !== "string") return null;
-    return JSON.parse(match.body_markdown) as WorkGraphSnapshot;
+    if (!match) return null;
+    if (match.updated_by !== "system") throw new Error("Untrusted WorkGraph snapshot");
+    const snapshot = JSON.parse(String(match.body_markdown)) as WorkGraphSnapshot;
+    const revision = Number(match.revision);
+    if (snapshot.graphId !== graphId || snapshot.groupId !== `wg:${graphId}` ||
+        snapshot.tenantId !== tenantId || snapshot.agentId !== agentId ||
+        !Number.isSafeInteger(revision) || revision < 1) {
+      throw new Error(`Invalid WorkGraph snapshot for '${graphId}'`);
+    }
+    return { snapshot, revision };
   }
 
-  private async ensureGroup(spec: WorkGraphSpec, tenantId: string, agentId: string): Promise<string> {
-    const groupId = `wg:${spec.graphId}`;
-    const existing = await this.opts.store.getRunGroup(tenantId, groupId);
-    if (!existing) {
-      await this.opts.store.createRunGroup({
-        tenant_id: tenantId,
-        group_id: groupId,
-        root_agent_id: agentId,
-        max_total_runs: spec.maxTotalRuns ?? null,
-        max_concurrent: spec.maxConcurrent ?? 4,
-        max_spawn_depth: 3,
-        max_total_tokens: spec.maxTotalTokens ?? null,
-        max_total_cost_usd: spec.maxTotalCostUsd ?? null,
-        tainted: false,
-        now_ms: this.nowFn(),
+  private async activeGroup(snapshot: WorkGraphSnapshot, create?: WorkGraphSpec) {
+    const { tenantId, agentId, groupId } = snapshot;
+    let group = await this.opts.store.getRunGroup(tenantId, groupId);
+    if (!group && create) {
+      group = await this.opts.store.createRunGroup({
+        tenant_id: tenantId, group_id: groupId, root_agent_id: agentId,
+        max_total_runs: create.maxTotalRuns ?? null,
+        max_concurrent: create.maxConcurrent ?? 4, max_spawn_depth: 3,
+        max_total_tokens: create.maxTotalTokens ?? null,
+        max_total_cost_usd: create.maxTotalCostUsd ?? null,
+        tainted: false, now_ms: this.nowFn(),
       });
     }
-    return groupId;
+    if (!group || group.status !== "active" || group.root_agent_id !== agentId) {
+      throw new Error(`WorkGraph group '${groupId}' is ${group?.status ?? "missing"} or belongs to another agent`);
+    }
+    return group;
   }
 
   async run(spec: WorkGraphSpec): Promise<WorkGraphRunResult> {
@@ -98,9 +119,9 @@ export class WorkGraphExecutor {
     const tenantId = spec.tenantId ?? this.defaultTenantId;
     const agentId = spec.agentId ?? this.defaultAgentId;
     const { criticalPath } = computeCriticalPath(spec);
-    const groupId = await this.ensureGroup(spec, tenantId, agentId);
+    const previous = await this.readProgress(spec.graphId, tenantId, agentId);
 
-    const nodesState: Record<string, WorkNodeState> = {};
+    const nodesState: Record<string, WorkNodeState> = Object.create(null);
     for (const n of spec.nodes) {
       nodesState[n.id] = { id: n.id, kind: n.kind, status: "pending" };
     }
@@ -109,14 +130,21 @@ export class WorkGraphExecutor {
       graphId: spec.graphId,
       tenantId,
       agentId,
-      groupId,
+      groupId: `wg:${spec.graphId}`,
       status: "running",
       criticalPath,
       nodes: nodesState,
       updatedAtMs: this.nowFn(),
     };
-    await this.saveSnapshot(snapshot);
-    return this.advanceGraph(spec, snapshot);
+    const group = await this.activeGroup(snapshot, previous ? undefined : spec);
+    if (previous?.snapshot.status === "cancelled") throw new Error("WorkGraph was cancelled");
+    if (previous?.snapshot.status === "running") {
+      throw new Error("WorkGraph is running or interrupted. Reconcile outstanding effects before retrying.");
+    }
+    if (previous?.snapshot.status === "suspended") return this.buildResult(spec, previous.snapshot);
+    const progress = { snapshot, revision: previous?.revision ?? 0 };
+    await this.saveSnapshot(progress);
+    return this.advanceGraph(spec, progress, Number(group.max_concurrent));
   }
 
   async resumeApproval(
@@ -127,11 +155,17 @@ export class WorkGraphExecutor {
     validateWorkGraph(spec);
     const tenantId = spec.tenantId ?? this.defaultTenantId;
     const agentId = spec.agentId ?? this.defaultAgentId;
-    const snapshot = await this.loadSnapshot(spec.graphId, { tenantId, agentId });
-    if (!snapshot) {
+    const progress = await this.readProgress(spec.graphId, tenantId, agentId);
+    if (!progress) {
       throw new Error(`WorkGraph snapshot not found for '${spec.graphId}'`);
     }
-
+    const { snapshot } = progress;
+    if (snapshot.status !== "suspended") throw new Error("WorkGraph is not awaiting approval");
+    if (spec.nodes.length !== Object.keys(snapshot.nodes).length ||
+        spec.nodes.some(n => snapshot.nodes[n.id]?.kind !== n.kind)) {
+      throw new Error("WorkGraph nodes changed while awaiting approval");
+    }
+    const group = await this.activeGroup(snapshot);
     const nodeEntry = Object.values(snapshot.nodes).find(
       (n) => n.status === "suspended" && n.suspensionId === suspensionId,
     );
@@ -151,13 +185,33 @@ export class WorkGraphExecutor {
       throw new Error(`Suspension '${suspensionId}' is '${loaded.kind.kind}', expected 'approval'`);
     }
 
-    const decisions: ApprovalDecision[] = buildApprovalDecisions(loaded.kind.requests, decision);
+    const { resolved, registry, digest } = this.prepareStep(nodeSpec, snapshot);
+    if (loaded.tenant_id !== tenantId || loaded.agent_id !== resolved.agentId ||
+        loaded.run_id !== nodeEntry.runId || loaded.suspension_id !== suspensionId ||
+        digest !== nodeEntry.inputDigest ||
+        hostPlanSubagent({ op: "tool_digest", arguments: loaded.kind }).digest !== nodeEntry.suspensionDigest) {
+      throw new Error("WorkGraph approval no longer matches its original step and pending calls");
+    }
+    const { approved, responder, reason, perCall, abortTurnOnDeny, ...unknown } = decision;
+    if (Object.keys(unknown).length) throw new Error("Unknown WorkGraph approval fields");
+    const { resolution, error } = hostPlanSubagent({
+      op: "approval", requests: loaded.kind.requests,
+      decision: { approved, responder, reason, per_call: perCall, abort_turn_on_deny: abortTurnOnDeny },
+    });
+    if (!resolution) throw new Error(error ?? "Invalid WorkGraph approval");
+    const { authority } = hostPlanSubagent({
+      op: "authority_transition", status: nodeEntry.status, group_active: true, tainted: loaded.tainted,
+      suspension_id: loaded.suspension_id, kind: loaded.kind, expires_at_ms: loaded.expires_at_ms,
+      claim: { suspension_id: suspensionId, requests: loaded.kind.requests }, now_ms: this.nowFn(),
+    });
+    if (authority.status !== "running") throw new Error(`WorkGraph approval is ${authority.status}`);
 
+    // The revision change is the claim. A crash after it may have performed
+    // an external effect, so neither run nor resume may silently replay it.
+    snapshot.status = "running";
     nodeEntry.status = "running";
-    await this.saveSnapshot(snapshot);
+    await this.saveSnapshot(progress);
 
-    const resolved = this.resolveNodeRuntimeConfig(nodeSpec, agentId);
-    const registry = new ToolRegistry(resolved.tools);
     const outcome = await driveRun(
       {
         tenantId,
@@ -172,6 +226,7 @@ export class WorkGraphExecutor {
         onEvent: resolved.onEvent,
         onMemoryProposal: resolved.onMemoryProposal,
         lineage: { groupId: snapshot.groupId, depth: 1, agentId: resolved.agentId },
+        checkChildExecution: async () => Boolean((await this.activeGroup(snapshot)).tainted),
         tainted: loaded.tainted,
         now: this.nowFn,
       },
@@ -181,37 +236,49 @@ export class WorkGraphExecutor {
         input: {
           type: "suspension_resolved",
           suspension_id: suspensionId,
-          resolution: {
-            kind: "approval",
-            decisions,
-            abort_turn_on_deny: Boolean(decision.abortTurnOnDeny),
-          },
+          resolution,
         },
       },
     );
 
     await this.recordOutcome(nodeEntry, snapshot.tenantId, loaded.run_id, outcome);
-    await this.saveSnapshot(snapshot);
-    return this.advanceGraph(spec, snapshot);
+    await this.saveSnapshot(progress);
+    return this.advanceGraph(spec, progress, Number(group.max_concurrent));
   }
 
   async cancel(spec: WorkGraphSpec, reason = "cancelled by host"): Promise<WorkGraphRunResult> {
     const tenantId = spec.tenantId ?? this.defaultTenantId;
     const agentId = spec.agentId ?? this.defaultAgentId;
-    const snapshot = await this.loadSnapshot(spec.graphId, { tenantId, agentId });
-    if (!snapshot) {
+    const previous = await this.readProgress(spec.graphId, tenantId, agentId);
+    if (!previous) {
       throw new Error(`WorkGraph snapshot not found for '${spec.graphId}'`);
     }
-    await this.opts.store.cancelRunGroup(tenantId, snapshot.groupId, reason, this.nowFn());
-    for (const node of Object.values(snapshot.nodes)) {
-      if (node.status === "pending" || node.status === "running" || node.status === "suspended") {
-        node.status = "cancelled";
-        node.error = reason;
+    if (previous.snapshot.status === "cancelled") return this.buildResult(spec, previous.snapshot);
+    const group = await this.opts.store.getRunGroup(tenantId, previous.snapshot.groupId);
+    if (group?.root_agent_id !== agentId) throw new Error("WorkGraph group missing or belongs to another agent");
+    await this.opts.store.cancelRunGroup(tenantId, previous.snapshot.groupId, reason, this.nowFn());
+    // A concurrently finishing node may still commit its final snapshot.
+    // Retry cancellation only when a newer committed revision proves a race.
+    let progress = previous;
+    for (;;) {
+      const { snapshot } = progress;
+      if (snapshot.status === "cancelled") return this.buildResult(spec, snapshot);
+      for (const node of Object.values(snapshot.nodes)) {
+        if (node.status === "pending" || node.status === "running" || node.status === "suspended") {
+          node.status = "cancelled";
+          node.error = reason;
+        }
+      }
+      snapshot.status = "cancelled";
+      try {
+        await this.saveSnapshot(progress);
+        return this.buildResult(spec, snapshot);
+      } catch (err) {
+        const latest = await this.readProgress(spec.graphId, tenantId, agentId);
+        if (!latest || latest.revision <= progress.revision) throw err;
+        progress = latest;
       }
     }
-    snapshot.status = "cancelled";
-    await this.saveSnapshot(snapshot);
-    return this.buildResult(spec, snapshot);
   }
 
   private async recordOutcome(
@@ -223,10 +290,13 @@ export class WorkGraphExecutor {
     if (outcome.status === "suspended") {
       state.status = "suspended";
       state.suspensionId = outcome.suspensionId;
+      state.suspensionDigest = hostPlanSubagent({ op: "tool_digest", arguments: outcome.suspensionKind }).digest;
       state.runId = runId;
       return;
     }
 
+    delete state.suspensionId;
+    delete state.suspensionDigest;
     const tokens = Number((outcome.usage as { total_tokens?: number })?.total_tokens ?? 0);
     await this.opts.store.completeRun({
       tenant_id: tenantId,
@@ -244,7 +314,6 @@ export class WorkGraphExecutor {
       state.status = "completed";
       state.output = outcome.output ?? "";
       state.tokensUsed = tokens;
-      state.suspensionId = undefined;
     } else if (outcome.status === "cancelled") {
       state.status = "cancelled";
       state.error = outcome.reason ?? "cancelled";
@@ -273,17 +342,45 @@ export class WorkGraphExecutor {
     };
   }
 
+  private depOutputs(node: WorkNodeSpec, snapshot: WorkGraphSnapshot) {
+    return Object.fromEntries(node.deps.map(id => [id, snapshot.nodes[id]?.output ?? ""]));
+  }
+
+  private prepareStep(node: WorkNodeSpec, snapshot: WorkGraphSnapshot) {
+    const resolved = this.resolveNodeRuntimeConfig(node, snapshot.agentId);
+    const registry = new ToolRegistry(resolved.tools);
+    const provider = resolved.provider as LLMProvider & { modelId?: string; model?: string };
+    const promptText = typeof node.prompt === "function"
+      ? node.prompt(this.depOutputs(node, snapshot)) : String(node.prompt ?? "");
+    const tools = registry.schemas();
+    const input = {
+      step_key: node.id,
+      agent_id: resolved.agentId,
+      prompt: promptText,
+      system_prompt: resolved.systemPrompt,
+      model_id: provider.modelId ?? provider.model ?? "",
+      directives: resolved.directives,
+      tools,
+      tool_policy: tools.map(({ name }) => {
+        const def = registry.get(name)!;
+        return {
+          name, trust_tier: def.trustTier, side_effect: def.sideEffect,
+          sensitive: Boolean(def.sensitive), taint_guard_exempt: Boolean(def.taintGuardExempt),
+        };
+      }),
+      governance: resolved.governance,
+      max_turns: resolved.maxTurns,
+      tainted: Boolean(node.tainted),
+    };
+    return { resolved, registry, promptText, digest: hostComputeStepDigest(input) };
+  }
+
   private async executeNode(node: WorkNodeSpec, snapshot: WorkGraphSnapshot): Promise<void> {
     const state = snapshot.nodes[node.id];
-    const depOutputs: Record<string, string> = {};
-    for (const dep of node.deps) {
-      depOutputs[dep] = snapshot.nodes[dep]?.output ?? "";
-    }
-
     if (node.kind === "reduce") {
       try {
         state.status = "running";
-        const reduced = await node.reducer!(depOutputs);
+        const reduced = await node.reducer!(this.depOutputs(node, snapshot));
         state.status = "completed";
         state.output = reduced;
         state.tokensUsed = 0;
@@ -291,27 +388,14 @@ export class WorkGraphExecutor {
         state.status = "failed";
         state.error = err instanceof Error ? err.message : String(err);
       }
-      await this.saveSnapshot(snapshot);
       return;
     }
 
-    const resolved = this.resolveNodeRuntimeConfig(node, snapshot.agentId);
-    const promptText =
-      typeof node.prompt === "function" ? node.prompt(depOutputs) : String(node.prompt ?? "");
-    const digest = createHash("sha256")
-      .update(
-        JSON.stringify({
-          id: node.id,
-          agentId: resolved.agentId,
-          prompt: promptText,
-          systemPrompt: resolved.systemPrompt,
-        }),
-      )
-      .digest("hex");
+    const { resolved, registry, promptText, digest } = this.prepareStep(node, snapshot);
     const runId = `${snapshot.groupId}:${node.id}:${randomUUID().slice(0, 8)}`;
 
     state.status = "running";
-    state.runId = runId;
+    state.inputDigest = digest;
 
     const slot = await this.opts.store.acquireGroupSlot({
       tenant_id: snapshot.tenantId,
@@ -332,11 +416,11 @@ export class WorkGraphExecutor {
       state.output = hit?.output ?? "";
       state.memoHit = true;
       state.tokensUsed = 0;
-      await this.saveSnapshot(snapshot);
       return;
     }
 
-    const registry = new ToolRegistry(resolved.tools);
+    if (!slot.Admitted) throw new Error(`WorkGraph step '${node.id}' is already in progress`);
+    state.runId = runId;
     const outcome = await driveRun(
       {
         tenantId: snapshot.tenantId,
@@ -351,7 +435,8 @@ export class WorkGraphExecutor {
         onEvent: resolved.onEvent,
         onMemoryProposal: resolved.onMemoryProposal,
         lineage: { groupId: snapshot.groupId, depth: 1, agentId: resolved.agentId },
-        tainted: Boolean(slot.Admitted?.tainted),
+        tainted: slot.Admitted.tainted,
+        checkChildExecution: async () => Boolean((await this.activeGroup(snapshot)).tainted),
         now: this.nowFn,
       },
       {
@@ -369,17 +454,17 @@ export class WorkGraphExecutor {
     );
 
     await this.recordOutcome(state, snapshot.tenantId, runId, outcome);
-    await this.saveSnapshot(snapshot);
   }
 
   private async advanceGraph(
     spec: WorkGraphSpec,
-    snapshot: WorkGraphSnapshot,
+    progress: GraphProgress,
+    groupLimit: number,
   ): Promise<WorkGraphRunResult> {
+    const { snapshot } = progress;
     const { priorityByNode } = computeCriticalPath(spec);
-    const maxConcurrent = spec.maxConcurrent ?? 4;
-    const nodeMap = new Map(spec.nodes.map((n) => [n.id, n]));
-    const active = new Map<string, Promise<void>>();
+    const maxConcurrent = Math.min(spec.maxConcurrent ?? groupLimit, groupLimit);
+    const active = new Map<string, Promise<{ id: string; error?: unknown }>>();
 
     const propagateBlocked = () => {
       let changed = true;
@@ -411,16 +496,31 @@ export class WorkGraphExecutor {
         })
         .sort((a, b) => (priorityByNode[b.id] ?? 0) - (priorityByNode[a.id] ?? 0));
 
-      while (ready.length > 0 && active.size < maxConcurrent) {
-        const nextNode = ready.shift()!;
-        const p = this.executeNode(nodeMap.get(nextNode.id)!, snapshot).finally(() => {
-          active.delete(nextNode.id);
-        });
-        active.set(nextNode.id, p);
+      // Parentless agents retain their store permit on suspension. Reducers
+      // use no permit and can still progress while all permits are held.
+      let held = Object.values(snapshot.nodes).filter(
+        n => n.kind === "agent" && (n.status === "suspended" || n.status === "running"),
+      ).length;
+      for (const node of ready) {
+        if (active.size >= maxConcurrent) break;
+        if (node.kind === "agent") {
+          if (held >= maxConcurrent) continue;
+          held++;
+        }
+        const id = node.id;
+        active.set(id, this.executeNode(node, snapshot).then(() => ({ id }), error => ({ id, error })));
       }
 
       if (active.size === 0) break;
-      await Promise.race(active.values());
+      const finished = await Promise.race(active.values());
+      active.delete(finished.id);
+      try {
+        if ("error" in finished) throw finished.error;
+        await this.saveSnapshot(progress);
+      } catch (err) {
+        await Promise.allSettled(active.values());
+        throw err;
+      }
     }
 
     const states = Object.values(snapshot.nodes);
@@ -436,7 +536,7 @@ export class WorkGraphExecutor {
       snapshot.status = "failed";
     }
 
-    await this.saveSnapshot(snapshot);
+    await this.saveSnapshot(progress);
     return this.buildResult(spec, snapshot);
   }
 

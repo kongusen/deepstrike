@@ -51,6 +51,13 @@ pub enum Action {
         #[serde(skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
     },
+    /// Resources an attempt consumed, settled apart from its verdict. Whatever
+    /// happens to the attempt afterwards (park, stop, revocation, a failed
+    /// check), consumption already recorded stays in the cumulative usage.
+    Metered {
+        charge: u64,
+        usage: Usage,
+    },
     Abandoned {
         criterion: String,
         charge: u64,
@@ -217,7 +224,12 @@ fn fold_goal(log: &GoalReplay, checkpoint: Option<Projection>) -> Result<Project
             return Err("invalid_version");
         }
         let stale = event.version < state.version;
-        if stale && !matches!(event.action, Checked { .. } | Approved { .. }) {
+        if stale
+            && !matches!(
+                event.action,
+                Checked { .. } | Metered { .. } | Approved { .. }
+            )
+        {
             return Err("stale_version");
         }
         if !matches!(state.status, Accepted | Status::Cancelled | Expired)
@@ -267,6 +279,14 @@ fn fold_goal(log: &GoalReplay, checkpoint: Option<Projection>) -> Result<Project
                         };
                     }
                 }
+            }
+            // Consumption never changes progress, so it is admitted in any status
+            // and under any earlier version, but only for a charge that was started.
+            Metered { charge, usage } => {
+                if *charge == 0 || *charge > state.used {
+                    return Err("invalid_meter");
+                }
+                state.usage.get_or_insert_default().add(usage)?;
             }
             Approved { .. } if stale || closed => state.late += 1,
             Revised { actor, .. } | Observed { actor, .. } => {

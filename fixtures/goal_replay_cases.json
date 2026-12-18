@@ -230,7 +230,10 @@
       "edit": {"id":"edit","goalId":"watch:docs","version":3,"at":7,"action":{"type":"revised","actor":"Lin","policy":{"requireApproval":false,"budget":5}}},
       "wrong": {"id":"wrong","goalId":"watch:docs","version":1,"at":8,"action":{"type":"observed","actor":"Mallory","newRound":true}},
       "cancel": {"id":"cancel","goalId":"watch:docs","version":1,"at":9,"action":{"type":"cancelled"}},
-      "large": {"id":"large","goalId":"watch:docs","version":2,"at":10,"action":{"type":"checked","criterion":"page","charge":2,"verdict":"pass","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","usage":{"tokens":9007199254740991,"toolCalls":1,"durationMs":5,"costMicros":8}}}
+      "large": {"id":"large","goalId":"watch:docs","version":2,"at":10,"action":{"type":"checked","criterion":"page","charge":2,"verdict":"pass","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","usage":{"tokens":9007199254740991,"toolCalls":1,"durationMs":5,"costMicros":8}}},
+      "meter1": {"id":"meter1","goalId":"watch:docs","version":1,"at":2,"action":{"type":"metered","charge":1,"usage":{"tokens":240,"toolCalls":1,"durationMs":7,"costMicros":3000000}}},
+      "meterLate": {"id":"meterLate","goalId":"watch:docs","version":1,"at":10,"action":{"type":"metered","charge":1,"usage":{"tokens":10,"toolCalls":0,"durationMs":1,"costMicros":0}}},
+      "meterAhead": {"id":"meterAhead","goalId":"watch:docs","version":1,"at":2,"action":{"type":"metered","charge":2,"usage":{"tokens":1,"toolCalls":0,"durationMs":0,"costMicros":0}}}
     },
     "cases": [
       {"name":"an observation clears evidence but retains usage","order":["start1","ok1","ok1","update"],"expect":{"goalId":"watch:docs","version":2,"status":"waiting","used":1,"usage":{"tokens":4,"toolCalls":1,"durationMs":5,"costMicros":8},"cycle":{"revision":1,"round":1,"observation":2},"remaining":["page"],"passed":{},"inFlight":{},"duplicates":1,"late":0}},
@@ -239,6 +242,10 @@
       {"name":"revision resets round and keeps cumulative usage","order":["start1","ok1","update","start2","ok2","release","edit"],"expect":{"goalId":"watch:docs","version":4,"status":"waiting","used":2,"usage":{"tokens":12,"toolCalls":3,"durationMs":15,"costMicros":24},"cycle":{"revision":2,"round":1,"observation":1},"remaining":["page"],"passed":{},"inFlight":{},"duplicates":0,"late":0}},
       {"name":"observations do not delegate authority","order":["wrong"],"error":"invalid_revision"},
       {"name":"observation cannot restart a cancelled delegation","order":["cancel","update"],"error":"invalid_revision"},
+      {"name":"metered usage outlives a cancellation","order":["start1","meter1","cancel","meterLate"],"expect":{"goalId":"watch:docs","version":1,"status":"cancelled","used":1,"usage":{"tokens":250,"toolCalls":1,"durationMs":8,"costMicros":3000000},"remaining":["page"],"passed":{},"inFlight":{},"duplicates":0,"late":0}},
+      {"name":"metered and checked usage add up without a second verdict","order":["start1","meter1","ok1"],"expect":{"goalId":"watch:docs","version":1,"status":"accepted","used":1,"usage":{"tokens":244,"toolCalls":2,"durationMs":12,"costMicros":3000008},"remaining":[],"passed":{"page":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"inFlight":{},"duplicates":0,"late":0}},
+      {"name":"metered usage survives a revision","order":["start1","meter1","update","meterLate"],"expect":{"goalId":"watch:docs","version":2,"status":"waiting","used":1,"usage":{"tokens":250,"toolCalls":1,"durationMs":8,"costMicros":3000000},"cycle":{"revision":1,"round":1,"observation":2},"remaining":["page"],"passed":{},"inFlight":{},"duplicates":0,"late":0}},
+      {"name":"usage cannot be metered for an unstarted charge","order":["start1","meterAhead"],"error":"invalid_meter"},
       {"name":"usage addition must fit all SDKs","order":["start1","ok1","update","start2","large"],"error":"usage_overflow"}
     ]
   }

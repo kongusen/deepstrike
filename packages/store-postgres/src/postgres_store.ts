@@ -5,14 +5,25 @@
 // this store takes row locks (FOR UPDATE, SKIP LOCKED) or an advisory lock instead.
 import { createHash, randomUUID } from "node:crypto";
 import {
-  countTokens,
+  hostPlanInbox,
   hostCronNextFireAfter,
   hostDecideOutbox,
+  hostPlanDelivery,
+  hostPlanMemory,
+  hostPlanSubagent,
   hostResolveInboxTriggerTrust,
   hostScanMemoryDir,
   hostScanSkillsDir,
   type AgentStore,
   type BeginToolEffectOutcome,
+  type ChildRunAuthority,
+  type ChildRunAuthorityCmd,
+  type DecisionEvent,
+  type DecisionTrace,
+  type DelegationBinding,
+  type GroupSlotOutcome,
+  type ListChildRunsCmd,
+  type StoredChild,
   type ClaimOutboxCmd,
   type InboxEventRecord,
   type LeaseToken,
@@ -31,6 +42,8 @@ import {
 } from "@deepstrike/sdk";
 import { PassthroughCodec, type StorageCodec } from "./codec.js";
 import { getPgInitSql } from "./migrations.js";
+import { appendEvent, readTrace } from "./decision_archive.js";
+import { invokeStore, type RpcCommand, type RpcReceipt } from "./rpc_dispatch.js";
 
 export interface PgQueryResult<R = Record<string, unknown>> {
   rows: R[];
@@ -117,6 +130,38 @@ function jsonParam(val: unknown): string | null {
   return val === undefined || val === null ? null : JSON.stringify(val);
 }
 
+function toolEffectRecord(r: Record<string, unknown>): ToolEffectRecord {
+  return {
+    ...(r.business_key_hash != null && { business_key_hash: String(r.business_key_hash) }),
+    tenant_id: String(r.tenant_id),
+    run_id: String(r.run_id),
+    call_id: String(r.call_id),
+    tool_name: String(r.tool_name),
+    args_sha256: String(r.args_sha256),
+    side_effect: String(r.side_effect),
+    status: String(r.status) as ToolEffectRecord["status"],
+    result_envelope_json: r.result_envelope_json == null ? null : parseJsonCol<unknown>(r.result_envelope_json),
+    created_at_ms: num(r.created_at),
+    updated_at_ms: num(r.updated_at),
+  };
+}
+
+function effectClaim(
+  cmd: Parameters<AgentStore["beginToolEffect"]>[0] | Parameters<AgentStore["finishToolEffect"]>[0],
+  row?: Record<string, unknown>,
+): string | null {
+  const result = hostPlanSubagent({
+    op: "effect_claim", tenant_id: cmd.tenant_id, lease: cmd.lease, owner_id: cmd.owner_id,
+    receipt: row && "status" in cmd ? {
+      claim_id: optStr(row.claim_id), claim_generation: optNum(row.claim_generation),
+      call_id: cmd.call_id, result_envelope_json: cmd.result_envelope_json,
+    } : undefined,
+  });
+  if ("Ok" in result) return result.Ok;
+  if ("fenced" in result.Err) throw fencing(result.Err.fenced);
+  throw invalid(result.Err.invalid);
+}
+
 /** BIGINT columns arrive as strings from `pg`. */
 function num(val: unknown): number {
   return Number(val);
@@ -186,7 +231,21 @@ function mapTimerRow(r: Record<string, unknown>): Record<string, unknown> {
   };
 }
 
+// A live child's grant survives suspension and transfer. Terminal rows keep
+// their original grant for replay and no longer count against the balance.
+const activeGrantsSql = `
+  SELECT COALESCE(SUM(token_grant), 0) AS tokens_reserved FROM runs_and_suspensions
+  WHERE tenant_id = $1 AND group_id = $2 AND token_grant IS NOT NULL AND status IN ('running', 'suspended')`;
+
+// A bare group label grants no execution rights. Workflow steps resume
+// outside childRunAuthority, so they keep their permit through suspension.
+const executingRunsSql = `
+  SELECT COUNT(*) FROM runs_and_suspensions
+  WHERE tenant_id = $1 AND group_id = $2 AND group_admitted AND NOT execution_yielded
+    AND (status = 'running' OR (status = 'suspended' AND parent_run_id IS NULL))`;
+
 function mapRunGroupRow(r: Record<string, unknown>): Record<string, unknown> {
+  const reserved = num(r.tokens_reserved ?? 0);
   return {
     tenant_id: String(r.tenant_id),
     group_id: String(r.group_id),
@@ -194,12 +253,15 @@ function mapRunGroupRow(r: Record<string, unknown>): Record<string, unknown> {
     status: String(r.status),
     max_total_runs: optNum(r.max_total_runs),
     max_concurrent: num(r.max_concurrent),
+    ...(r.max_unfinished != null && { max_unfinished: num(r.max_unfinished) }),
     max_spawn_depth: num(r.max_spawn_depth),
     max_total_tokens: optNum(r.max_total_tokens),
     max_total_cost_usd: optNum(r.max_total_cost_usd),
     runs_started: num(r.runs_started),
     runs_active: num(r.runs_active),
+    runs_executing: num(r.runs_executing ?? 0),
     tokens_used: num(r.tokens_used),
+    ...(reserved > 0 && { tokens_reserved: reserved }),
     cost_used_usd: num(r.cost_used_usd),
     tainted: Boolean(r.tainted),
     cancel_reason: optStr(r.cancel_reason),
@@ -294,6 +356,7 @@ interface CreateRunGroupCmd {
   root_agent_id: string;
   max_total_runs?: number | null;
   max_concurrent: number;
+  max_unfinished?: number | null;
   max_spawn_depth: number;
   max_total_tokens?: number | null;
   max_total_cost_usd?: number | null;
@@ -302,11 +365,14 @@ interface CreateRunGroupCmd {
 }
 
 interface AcquireGroupSlotCmd {
+  delegation?: DelegationBinding | null;
+  token_grant?: number | null;
   tenant_id: string;
   group_id: string;
   run_id: string;
   agent_id: string;
   parent_run_id?: string | null;
+  parent_lease?: LeaseToken | null;
   spawn_depth: number;
   parent_tainted?: boolean;
   step_memo_key?: string | null;
@@ -337,6 +403,7 @@ interface UpsertMemoryCmd {
   body_markdown: string;
   pinned?: boolean;
   source_run_id?: string | null;
+  owner_id?: string | null;
   updated_by: string;
   expected_revision?: number | null;
   lease?: LeaseToken | null;
@@ -380,14 +447,21 @@ export class PostgresAgentStore implements AgentStore {
   private readonly codec: StorageCodec;
   private readonly notifyOnPush: boolean;
   private readonly timerLimits: TimerLimits;
+  private transaction?: PgClientLike;
 
   constructor(
-    private readonly pool: PgPoolLike,
+    private readonly connections: PgPoolLike,
     opts: PostgresAgentStoreOptions = {},
   ) {
     this.codec = opts.codec ?? new PassthroughCodec();
     this.notifyOnPush = opts.notifyOnPush ?? true;
     this.timerLimits = opts.timerLimits ?? DEFAULT_TIMER_LIMITS;
+  }
+
+  // Every store method, including those normally issuing a single query,
+  // must use the RPC transaction when invoked on a transaction-bound view.
+  private get pool(): Pick<PgClientLike, "query"> {
+    return this.transaction ?? this.connections;
   }
 
   /** Creates the tables, or brings an existing schema up to date. Safe to run repeatedly. */
@@ -396,7 +470,8 @@ export class PostgresAgentStore implements AgentStore {
   }
 
   private async withTx<T>(fn: (client: PgClientLike) => Promise<T>): Promise<T> {
-    const client = await this.pool.connect();
+    if (this.transaction) return fn(this.transaction);
+    const client = await this.connections.connect();
     try {
       await client.query("BEGIN");
       const res = await fn(client);
@@ -410,14 +485,88 @@ export class PostgresAgentStore implements AgentStore {
     }
   }
 
+  /** The write and its response are committed together, even with one pool connection. */
+  async rpcOnce(command: RpcCommand): Promise<RpcReceipt> {
+    // Retain the exact wire input across async lock acquisition.
+    const input: RpcCommand = JSON.parse(JSON.stringify(command));
+    const { method, binding: { body, tenant_id } } = input;
+    const plan = hostPlanSubagent({ op: "rpc", method, binding: input.binding });
+    const { policy, key_hash, request_hash, omit_empty } = plan;
+    if (!key_hash || !request_hash || policy === "live") throw invalid("expected a keyed RPC mutation");
+    return this.withTx(async client => {
+      // A waiter reads the committed receipt in a fresh READ COMMITTED statement.
+      // A rollback releases the lock with neither mutation nor receipt visible.
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", ["rpc:" + key_hash]);
+      const { rows: [previous] } = await client.query(
+        "SELECT request_hash, response_blob, created_at_ms FROM rpc_receipts WHERE key_hash = $1", [key_hash],
+      );
+      if (previous) {
+        if (previous.request_hash !== request_hash) return { error: "idempotency_conflict" };
+        const result = JSON.parse(this.codec.decode(previous.response_blob as Buffer).toString("utf8"));
+        if (policy !== "receipt") {
+          const live = policy === "wakeup" && result !== null ? await this.claimState(client, result) : null;
+          const action = hostPlanSubagent({ op: "rpc_receipt", plan, result,
+            replay: { issued_ms: Number(body.now_ms), wall_ms: live?.db_ms ?? 0, created_at_ms: num(previous.created_at_ms) },
+          });
+          if (action.action === "claim_replayed") return { error: "claim_replayed" };
+          if (action.action !== "replay" && !(action.action === "verify" && live && action.now_ms < live.expires_at_ms)) {
+            return { error: "stale_lease" };
+          }
+        }
+        return { result };
+      }
+
+      // A private view avoids leaking a transaction to other calls on this store.
+      const scoped = new PostgresAgentStore(this.connections, {
+        codec: this.codec, notifyOnPush: this.notifyOnPush, timerLimits: this.timerLimits,
+      });
+      scoped.transaction = client;
+      const result = await invokeStore(scoped, method, tenant_id, body);
+      const action = omit_empty || policy === "outbox"
+        ? hostPlanSubagent({ op: "rpc_receipt", plan, result }).action : "store";
+      if (action === "omit") return { result };
+      const stored = action === "marker" ? true : result;
+      const encoded = this.codec.encode(Buffer.from(JSON.stringify(stored), "utf8"));
+      await client.query(
+        `INSERT INTO rpc_receipts (key_hash, request_hash, response_blob, created_at_ms)
+         VALUES ($1,$2,$3,floor(extract(epoch FROM transaction_timestamp()) * 1000)::bigint)`,
+        [key_hash, request_hash, encoded],
+      );
+      return { result };
+    });
+  }
+
+  /** Lock the original generation and verify every event without extending the lease. */
+  private async claimState(client: PgClientLike, batch: WakeupBatch) {
+    const { lease, primary, coalesced_items } = batch;
+    const { rows: [current] } = await client.query(
+      `SELECT lease_expires_at FROM agent_leases
+       WHERE tenant_id = $1 AND agent_id = $2 AND worker_id = $3 AND generation = $4 FOR SHARE`,
+      [lease.tenant_id, lease.agent_id, lease.worker_id, lease.generation],
+    );
+    if (!current) return null;
+    const ids = [primary.id, ...coalesced_items.map(e => e.id)];
+    const { rows: [state] } = await client.query(
+      `SELECT count(*) AS claimed, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS db_ms
+       FROM inbox_events WHERE tenant_id = $1 AND agent_id = $2 AND claim_generation = $3
+        AND id = ANY($4::text[]) AND batch_id = $5 AND status = 'claimed'`,
+      [lease.tenant_id, lease.agent_id, lease.generation, ids, primary.id],
+    );
+    if (num(state.claimed) !== ids.length) return null;
+    return { db_ms: num(state.db_ms), expires_at_ms: num(current.lease_expires_at) };
+  }
+
   /** Locks the agent's lease row and checks that `lease` still holds it at `nowMs`. */
   private async verifyLease(client: PgClientLike, lease: LeaseToken, nowMs: number): Promise<void> {
     const res = await client.query<Record<string, unknown>>(
       "SELECT worker_id, generation, lease_expires_at FROM agent_leases WHERE tenant_id = $1 AND agent_id = $2 FOR UPDATE",
       [lease.tenant_id, lease.agent_id],
     );
-    const row = res.rows[0];
-    if (!row) throw fencing("no active lease found for agent");
+    this.checkLeaseRow(res.rows[0], lease, nowMs);
+  }
+
+  private checkLeaseRow(row: Record<string, unknown> | undefined, lease: LeaseToken, nowMs: number): void {
+    if (row?.lease_expires_at == null) throw fencing("no active lease found for agent");
     const workerId = String(row.worker_id);
     const generation = num(row.generation);
     const expiresAt = num(row.lease_expires_at);
@@ -428,6 +577,49 @@ export class PostgresAgentStore implements AgentStore {
       );
     }
     if (expiresAt <= nowMs) throw fencing(`lease expired at ${expiresAt} <= ${nowMs}`);
+  }
+
+  // Lock the parent's lease before any
+  // group, run or journal row so a competing claim or lease renewal cannot slip in.
+  private async lockParentLease(client: PgClientLike, cmd: { tenant_id: string; run_id: string }) {
+    const res = await client.query(
+      `SELECT r.parent_lease_json, l.worker_id, l.generation, l.lease_expires_at
+       FROM runs_and_suspensions r
+       LEFT JOIN LATERAL (
+         SELECT worker_id, generation, lease_expires_at FROM agent_leases
+         WHERE tenant_id = r.tenant_id AND agent_id = r.parent_lease_json->>'agent_id' FOR SHARE
+       ) l ON TRUE
+       WHERE r.tenant_id = $1 AND r.run_id = $2 AND r.parent_lease_json IS NOT NULL`,
+      [cmd.tenant_id, cmd.run_id],
+    );
+    return res.rows[0];
+  }
+
+  private checkParentLease(
+    row: Record<string, unknown> | undefined,
+    cmd: { tenant_id: string; now_ms: number },
+    ackOrRelease = false,
+  ) {
+    if (row?.parent_lease_json == null) return;
+    const lease = parseJsonCol<LeaseToken>(row.parent_lease_json);
+    if (lease.tenant_id !== cmd.tenant_id) throw invalid("parent_lease tenant_id mismatch");
+    if (ackOrRelease) throw invalid("child cannot ack or release a parent wakeup");
+    this.checkLeaseRow(row, lease, cmd.now_ms);
+  }
+
+  // Rebinding the parent's lease must never revive an old driver. Compare
+  // its independent token on the locked run row, after any concurrent takeover.
+  private checkChildOwner(row: Record<string, unknown> | undefined, ownerId?: string | null) {
+    if (optStr(row?.child_owner_id) !== (ownerId ?? null)) throw fencing("stale_child_owner");
+  }
+
+  private encodeChildValue(value: unknown): Buffer | null {
+    return value == null ? null : this.codec.encode(Buffer.from(JSON.stringify(value), "utf8"));
+  }
+
+  private decodeChildValue<T = unknown>(value: unknown): T {
+    if (value == null) throw serialization("missing delegated run payload");
+    return JSON.parse(this.codec.decode(value as Buffer).toString("utf8")) as T;
   }
 
   /** Marks a lease released (`lease_expires_at = 0`) while keeping `generation` monotonic. */
@@ -469,12 +661,21 @@ export class PostgresAgentStore implements AgentStore {
     return num(res.rows[0]?.seq);
   }
 
-  private async ackInbox(client: PgClientLike, tenantId: string, ids: string[], nowMs: number): Promise<void> {
+  // A dispatch lane can differ from the suspended run's agent. Use the
+  // verified lease to identify the inbox, preserving same-lease ACK replays.
+  private async ackInbox(
+    client: PgClientLike, tenantId: string, lease: LeaseToken | null | undefined, ids: string[], nowMs: number,
+  ): Promise<void> {
+    if (lease && lease.tenant_id !== tenantId) throw fencing("inbox lease tenant mismatch");
     if (ids.length === 0) return;
-    await client.query(
-      "UPDATE inbox_events SET status = 'done', processed_at = $1 WHERE tenant_id = $2 AND id = ANY($3::text[])",
-      [nowMs, tenantId, ids],
+    if (!lease) throw fencing("inbox ack requires a lease");
+    const ack = await client.query(
+      `UPDATE inbox_events SET status = 'done', processed_at = COALESCE(processed_at, $1)
+       WHERE tenant_id = $2 AND agent_id = $3 AND claim_generation = $4 AND id = ANY($5::text[])
+         AND status IN ('claimed', 'done')`,
+      [nowMs, tenantId, lease.agent_id, lease.generation, ids],
     );
+    if (ack.rowCount !== new Set(ids).size) throw fencing("inbox claim mismatch");
   }
 
   // ── Inbox and leases ──────────────────────────────────────────────────────
@@ -602,38 +803,30 @@ export class PostgresAgentStore implements AgentStore {
       const primary = mapInboxRow(primaryRes.rows[0]);
 
       let coalesced: InboxEventRecord[] = [];
-      if (primary.coalesce_key != null && maxEvents > 1) {
-        const primaryJson = canonicalJson(primary.payload_json);
-        let usedBytes = Buffer.byteLength(primaryJson, "utf8");
-        let usedTokens = countTokens(primaryJson);
-
+      // A retry must replay the same checkpoint inputs, even if new events
+      // arrived or the replacement worker has different coalescing limits.
+      const retry = primary.attempts > 0;
+      if (primary.coalesce_key != null && (retry || maxEvents > 1)) {
         const res = await client.query<Record<string, unknown>>(
           `SELECT ${INBOX_COLS} FROM inbox_events
            WHERE tenant_id = $1 AND agent_id = $2 AND status = 'pending'
              AND coalesce_key = $3 AND available_at <= $4 AND id <> $5
+             AND ${retry ? "batch_id = $5" : "attempts = 0"}
            ORDER BY created_at ASC, seq ASC
            LIMIT $6`,
-          [cmd.tenant_id, cmd.agent_id, primary.coalesce_key, cmd.now_ms, primary.id, maxEvents - 1],
+          [cmd.tenant_id, cmd.agent_id, primary.coalesce_key, cmd.now_ms, primary.id, retry ? null : maxEvents - 1],
         );
-        for (const row of res.rows) {
-          const item = mapInboxRow(row);
-          const itemJson = canonicalJson(item.payload_json);
-          const itemBytes = Buffer.byteLength(itemJson, "utf8");
-          const itemTokens = countTokens(itemJson);
-          if (usedBytes + itemBytes > maxBytes || usedTokens + itemTokens > maxTokens) {
-            break;
-          }
-          usedBytes += itemBytes;
-          usedTokens += itemTokens;
-          coalesced.push(item);
-        }
+        const candidates = res.rows.map(mapInboxRow);
+        coalesced = retry ? candidates : candidates.slice(0, hostPlanInbox({
+          primary, candidates, max_bytes: maxBytes, max_tokens: maxTokens,
+        }));
       }
 
       const ids = [primary.id, ...coalesced.map((e) => e.id)];
       await client.query(
-        `UPDATE inbox_events SET status = 'claimed', claim_generation = $1, attempts = attempts + 1
-         WHERE tenant_id = $2 AND id = ANY($3::text[])`,
-        [newGen, cmd.tenant_id, ids],
+        `UPDATE inbox_events SET status = 'claimed', claim_generation = $1, attempts = attempts + 1, batch_id = $4
+         WHERE tenant_id = $2 AND id = ANY($3::text[]) AND agent_id = $5 AND status = 'pending'`,
+        [newGen, cmd.tenant_id, ids, primary.id, cmd.agent_id],
       );
       for (const e of [primary, ...coalesced]) {
         e.status = "claimed";
@@ -714,13 +907,7 @@ export class PostgresAgentStore implements AgentStore {
   async ackWakeup(cmd: Parameters<AgentStore["ackWakeup"]>[0]): Promise<void> {
     await this.withTx(async (client) => {
       await this.verifyLease(client, cmd.lease, cmd.now_ms);
-      if (cmd.event_ids.length > 0) {
-        await client.query(
-          `UPDATE inbox_events SET status = 'done', processed_at = $1
-           WHERE tenant_id = $2 AND agent_id = $3 AND claim_generation = $4 AND id = ANY($5::text[])`,
-          [cmd.now_ms, cmd.lease.tenant_id, cmd.lease.agent_id, cmd.lease.generation, cmd.event_ids],
-        );
-      }
+      await this.ackInbox(client, cmd.lease.tenant_id, cmd.lease, cmd.event_ids, cmd.now_ms);
       if (cmd.release_lease) await this.releaseLease(client, cmd.lease.tenant_id, cmd.lease.agent_id, cmd.lease.generation, cmd.now_ms);
     });
   }
@@ -730,14 +917,15 @@ export class PostgresAgentStore implements AgentStore {
       await this.verifyLease(client, cmd.lease, cmd.now_ms);
       if (cmd.event_ids.length > 0) {
         // Out of attempts: dead. Otherwise pending again after the retry delay.
-        await client.query(
+        const nack = await client.query(
           `UPDATE inbox_events
            SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'pending' END,
                processed_at = CASE WHEN attempts >= max_attempts THEN $1 ELSE processed_at END,
                claim_generation = CASE WHEN attempts >= max_attempts THEN claim_generation ELSE NULL END,
                available_at = CASE WHEN attempts >= max_attempts THEN available_at ELSE $2 END,
                last_error = $3
-           WHERE tenant_id = $4 AND claim_generation = $5 AND id = ANY($6::text[])`,
+           WHERE tenant_id = $4 AND claim_generation = $5 AND id = ANY($6::text[])
+             AND agent_id = $7 AND status = 'claimed'`,
           [
             cmd.now_ms,
             cmd.now_ms + cmd.retry_after_ms,
@@ -745,8 +933,10 @@ export class PostgresAgentStore implements AgentStore {
             cmd.lease.tenant_id,
             cmd.lease.generation,
             cmd.event_ids,
+            cmd.lease.agent_id,
           ],
         );
+        if (nack.rowCount !== new Set(cmd.event_ids).size) throw fencing("inbox claim mismatch");
       }
       if (cmd.release_lease) await this.releaseLease(client, cmd.lease.tenant_id, cmd.lease.agent_id, cmd.lease.generation, cmd.now_ms);
     });
@@ -761,24 +951,28 @@ export class PostgresAgentStore implements AgentStore {
     const missedPolicy = cmd.missed_policy ?? "coalesce";
     if (missedPolicy !== "coalesce" && missedPolicy !== "skip") throw invalid(`invalid missed policy '${missedPolicy}'`);
     return this.withTx(async (client) => {
+      // A row lock cannot protect a missing timer or the agent's quota.
+      // Serialize all upserts, including a host taking over a model timer.
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+        JSON.stringify(["ds_timers", cmd.tenant_id, cmd.agent_id]),
+      ]);
+      if (createdBy === "model") {
+        const current = await this.lockTimerOwner(client, cmd.tenant_id, cmd.agent_id, cmd.name);
+        const cnt = await client.query<{ n: string }>(
+          `SELECT COUNT(*) AS n FROM timers
+           WHERE tenant_id = $1 AND agent_id = $2 AND kind = 'followup' AND enabled AND name <> $3`,
+          [cmd.tenant_id, cmd.agent_id, cmd.name],
+        );
+        const check = hostPlanDelivery({
+          op: "followup", current, kind: cmd.kind, next_fire_at_ms: cmd.next_fire_at_ms,
+          now_ms: cmd.now_ms, active: num(cnt.rows[0]?.n ?? 0), limits: this.timerLimits,
+        });
+        if (check.invalid) throw invalid(check.invalid);
+        if (check.quota) throw quota(check.quota);
+      }
       let nextFireAt: number;
       if (cmd.kind === "followup") {
         if (cmd.next_fire_at_ms == null) throw invalid("followup timer requires next_fire_at_ms");
-        if (createdBy === "model") {
-          const delay = Math.max(0, cmd.next_fire_at_ms - cmd.now_ms);
-          if (delay < this.timerLimits.min_followup_delay_ms) {
-            throw quota(`followup delay ${delay}ms < minimum ${this.timerLimits.min_followup_delay_ms}ms`);
-          }
-          const cnt = await client.query<{ n: string }>(
-            `SELECT COUNT(*) AS n FROM timers
-             WHERE tenant_id = $1 AND agent_id = $2 AND kind = 'followup' AND enabled AND name <> $3`,
-            [cmd.tenant_id, cmd.agent_id, cmd.name],
-          );
-          const active = num(cnt.rows[0]?.n ?? 0);
-          if (active >= this.timerLimits.max_active_followups) {
-            throw quota(`active followups (${active}) reached limit ${this.timerLimits.max_active_followups}`);
-          }
-        }
         nextFireAt = cmd.next_fire_at_ms;
       } else if (cmd.kind === "cron") {
         if (cmd.cron_expr == null) throw invalid("cron timer requires cron_expr");
@@ -831,6 +1025,27 @@ export class PostgresAgentStore implements AgentStore {
       [nowMs, tenantId, agentId, name],
     );
     return (res.rowCount ?? 0) > 0;
+  }
+
+  private async lockTimerOwner(client: PgClientLike, tenantId: string, agentId: string, name: string) {
+    const res = await client.query<{ kind: string; created_by: string }>(
+      `SELECT kind, created_by FROM timers WHERE tenant_id = $1 AND agent_id = $2 AND name = $3 FOR UPDATE`,
+      [tenantId, agentId, name],
+    );
+    return res.rows[0];
+  }
+
+  async cancelFollowup(tenantId: string, agentId: string, name: string, nowMs: number): Promise<boolean> {
+    return this.withTx(async (client) => {
+      const owner = await this.lockTimerOwner(client, tenantId, agentId, name);
+      if (!owner || !hostPlanDelivery({ op: "cancel_followup", ...owner })) return false;
+      const res = await client.query(
+        `UPDATE timers SET enabled = FALSE, updated_at = $1
+         WHERE tenant_id = $2 AND agent_id = $3 AND name = $4 AND enabled`,
+        [nowMs, tenantId, agentId, name],
+      );
+      return (res.rowCount ?? 0) > 0;
+    });
   }
 
   async listTimers(tenantId: string, agentId: string) {
@@ -919,11 +1134,17 @@ export class PostgresAgentStore implements AgentStore {
 
   async createRunGroup(input: Record<string, unknown>) {
     const cmd = input as unknown as CreateRunGroupCmd;
+    if (cmd.max_unfinished != null && (!Number.isInteger(cmd.max_unfinished) || cmd.max_unfinished < 0 || cmd.max_unfinished > 0xffffffff)) {
+      throw invalid("max_unfinished must be an unsigned 32-bit integer");
+    }
+    if (cmd.max_total_tokens != null && (!Number.isSafeInteger(cmd.max_total_tokens) || cmd.max_total_tokens < 0)) {
+      throw invalid("max_total_tokens must be a non-negative safe integer");
+    }
     await this.pool.query(
       `INSERT INTO run_groups (
          tenant_id, group_id, root_agent_id, status, max_total_runs, max_concurrent,
-         max_spawn_depth, max_total_tokens, max_total_cost_usd, tainted, created_at, updated_at
-       ) VALUES ($1,$2,$3,'active',$4,$5,$6,$7,$8,$9,$10,$10)`,
+         max_spawn_depth, max_total_tokens, max_total_cost_usd, tainted, created_at, updated_at, max_unfinished
+       ) VALUES ($1,$2,$3,'active',$4,$5,$6,$7,$8,$9,$10,$10,$11)`,
       [
         cmd.tenant_id,
         cmd.group_id,
@@ -935,6 +1156,7 @@ export class PostgresAgentStore implements AgentStore {
         cmd.max_total_cost_usd ?? null,
         Boolean(cmd.tainted),
         cmd.now_ms,
+        cmd.max_unfinished ?? null,
       ],
     );
     const group = await this.getRunGroup(cmd.tenant_id, cmd.group_id);
@@ -944,30 +1166,73 @@ export class PostgresAgentStore implements AgentStore {
 
   async getRunGroup(tenantId: string, groupId: string) {
     const res = await this.pool.query<Record<string, unknown>>(
-      "SELECT * FROM run_groups WHERE tenant_id = $1 AND group_id = $2",
+      `SELECT g.*, (${activeGrantsSql}) AS tokens_reserved, (${executingRunsSql}) AS runs_executing
+         FROM run_groups g WHERE tenant_id = $1 AND group_id = $2`,
       [tenantId, groupId],
     );
     return res.rows[0] ? mapRunGroupRow(res.rows[0]) : null;
   }
 
-  async acquireGroupSlot(input: Record<string, unknown>) {
+  // Reuse one credential-free projection when listing a parent and acquiring
+  // one existing run under a transaction.
+  private async storedChildren(
+    client: Pick<PgClientLike, "query">, tenantId: string, groupId: string, parentRunId: string, runId?: string,
+  ): Promise<StoredChild[]> {
+    const result = await client.query(
+      `SELECT r.run_id, r.agent_id, r.input_digest, r.status, r.tainted OR g.tainted AS tainted,
+              r.delegation_blob, r.output_json::text AS output_json, r.delegation_resume_blob, r.child_history_blob,
+              r.suspension_id, r.suspension_meta_json, r.suspension_expires_at, r.token_grant, r.execution_yielded,
+              CASE WHEN r.status = 'suspended' OR r.delegation_resume_blob IS NOT NULL THEN r.snapshot_blob END AS snapshot_blob
+       FROM runs_and_suspensions r JOIN run_groups g
+         ON r.tenant_id = g.tenant_id AND r.group_id = g.group_id
+       WHERE r.tenant_id = $1 AND r.group_id = $2 AND r.parent_run_id = $3
+         AND r.delegation_blob IS NOT NULL ${runId == null ? "" : "AND r.run_id = $4"}
+       ORDER BY r.created_at, r.run_id COLLATE "C"`,
+      runId == null ? [tenantId, groupId, parentRunId] : [tenantId, groupId, parentRunId, runId],
+    );
+    return result.rows.map(row => {
+      const run_id = String(row.run_id);
+      const agent_id = String(row.agent_id);
+      const tainted = Boolean(row.tainted);
+      const resume = row.status === "running" && row.delegation_resume_blob != null
+        ? this.decodeChildValue<Record<string, unknown>>(row.delegation_resume_blob) : null;
+      const suspended = row.status === "suspended" || resume != null;
+      const output_json = row.output_json == null ? null : parseJsonCol<Record<string, unknown>>(row.output_json);
+      if (row.child_history_blob != null) {
+        if (!output_json) throw serialization("missing child result");
+        output_json.history = this.decodeChildValue(row.child_history_blob);
+      }
+      return {
+        execution_yielded: Boolean(row.execution_yielded),
+        run_id, agent_id, tainted, input_digest: String(row.input_digest), status: String(row.status),
+        ...(row.token_grant != null && { token_grant: num(row.token_grant) }),
+        request: this.decodeChildValue<Record<string, unknown>>(row.delegation_blob), output_json, resume,
+        suspension: suspended ? {
+          tenant_id: tenantId, run_id, agent_id, tainted, suspension_id: String(row.suspension_id),
+          kind: parseJsonCol<SuspensionKind>(row.suspension_meta_json),
+          expires_at_ms: optNum(row.suspension_expires_at) as number | undefined,
+          snapshot: this.decodeChildValue(row.snapshot_blob),
+        } : null,
+      };
+    });
+  }
+
+  async listChildRuns(cmd: ListChildRunsCmd): Promise<StoredChild[]> {
+    return this.storedChildren(this.pool, cmd.tenant_id, cmd.group_id, cmd.parent_run_id);
+  }
+
+  async acquireGroupSlot(input: Record<string, unknown>): Promise<GroupSlotOutcome> {
     const cmd = input as unknown as AcquireGroupSlotCmd;
     return this.withTx(async (client) => {
-      // A completed step with the same memo key and input digest is reused at no cost.
-      if (cmd.step_memo_key != null && cmd.input_digest != null) {
-        const memo = await client.query<{ output_json: unknown }>(
-          `SELECT output_json FROM runs_and_suspensions
-           WHERE tenant_id = $1 AND group_id = $2 AND step_memo_key = $3 AND input_digest = $4
-             AND status = 'completed'
-           LIMIT 1`,
-          [cmd.tenant_id, cmd.group_id, cmd.step_memo_key, cmd.input_digest],
-        );
-        if (memo.rows[0]) {
-          const out = memo.rows[0].output_json;
-          return { MemoHit: { output_json: out == null ? null : parseJsonCol<unknown>(out) } };
-        }
+      if (cmd.parent_lease != null) {
+        if (cmd.parent_lease.tenant_id !== cmd.tenant_id) throw invalid("parent_lease tenant_id mismatch");
+        if (cmd.parent_run_id == null) throw invalid("parent_lease requires parent_run_id");
+        await this.verifyLease(client, cmd.parent_lease, cmd.now_ms);
       }
-
+      const binding = cmd.delegation;
+      if (binding != null && (!binding.owner_id?.trim() || !cmd.parent_run_id || !cmd.input_digest
+          || cmd.step_memo_key != null || !binding.request || typeof binding.request !== "object"
+          || Array.isArray(binding.request))) throw invalid("invalid delegation binding");
       const res = await client.query<Record<string, unknown>>(
         "SELECT * FROM run_groups WHERE tenant_id = $1 AND group_id = $2 FOR UPDATE",
         [cmd.tenant_id, cmd.group_id],
@@ -975,23 +1240,99 @@ export class PostgresAgentStore implements AgentStore {
       if (!res.rows[0]) throw notFound(`run_group '${cmd.group_id}' not found`);
       const g = mapRunGroupRow(res.rows[0]);
       const status = String(g.status);
+      if (binding != null) {
+        // Lock group then run, including when admission would exceed quota.
+        // An existing delegation must never spend its grant a second time.
+        const prev = await client.query(
+          `SELECT group_id, parent_run_id, agent_id, input_digest, status, child_owner_id, parent_lease_json
+           FROM runs_and_suspensions WHERE tenant_id = $1 AND run_id = $2 FOR UPDATE`,
+          [cmd.tenant_id, cmd.run_id],
+        );
+        const row = prev.rows[0];
+        if (row) {
+          if (row.group_id !== cmd.group_id || row.parent_run_id !== cmd.parent_run_id ||
+              row.agent_id !== cmd.agent_id || row.input_digest !== cmd.input_digest || row.child_owner_id == null) {
+            throw revisionConflict("delegation_conflict");
+          }
+          const previous = row.parent_lease_json == null ? null : parseJsonCol<LeaseToken>(row.parent_lease_json);
+          let previous_released = false;
+          if (previous && cmd.parent_lease && previous.agent_id !== cmd.parent_lease.agent_id) {
+            // Released generations never become live again. No second lease lock is needed.
+            const old = await client.query(
+              `SELECT 1 FROM agent_leases WHERE tenant_id = $1 AND agent_id = $2
+                 AND (generation > $3 OR (generation = $3 AND lease_expires_at = 0))`,
+              [cmd.tenant_id, previous.agent_id, previous.generation],
+            );
+            previous_released = old.rows.length > 0;
+          }
+          const plan = hostPlanSubagent({
+            op: "reclaim", status: String(row.status), group_active: status === "active",
+            same_owner: row.child_owner_id === binding.owner_id,
+            previous_lease: previous, previous_released,
+            parent_lease: cmd.parent_lease ?? null,
+          });
+          if (plan.action === "takeover") {
+            await client.query(
+              `UPDATE runs_and_suspensions SET child_owner_id = $1, parent_lease_json = $2::jsonb,
+                 updated_at = $3, tainted = tainted OR $4 WHERE tenant_id = $5 AND run_id = $6`,
+              [binding.owner_id, jsonParam(cmd.parent_lease), cmd.now_ms, Boolean(g.tainted || cmd.parent_tainted),
+                cmd.tenant_id, cmd.run_id],
+            );
+            if (cmd.parent_tainted && !g.tainted) {
+              await client.query(
+                "UPDATE run_groups SET tainted = TRUE, updated_at = $1 WHERE tenant_id = $2 AND group_id = $3",
+                [cmd.now_ms, cmd.tenant_id, cmd.group_id],
+              );
+            }
+          } else if (plan.action !== "replay") return { Busy: {} };
+          const [child] = await this.storedChildren(client, cmd.tenant_id, cmd.group_id, cmd.parent_run_id!, cmd.run_id);
+          if (!child) throw revisionConflict("delegation_conflict");
+          return { Recovered: { child } };
+        }
+      }
       const maxSpawnDepth = Number(g.max_spawn_depth);
-      const runsActive = Number(g.runs_active);
-      const maxConcurrent = Number(g.max_concurrent);
       const runsStarted = Number(g.runs_started);
       const tokensUsed = Number(g.tokens_used);
       const costUsed = Number(g.cost_used_usd);
       if (status !== "active") throw quota(`run_group '${cmd.group_id}' is '${status}'`);
+      // Read after locking the group, so two first callers cannot both start the step.
+      if (cmd.step_memo_key != null && cmd.input_digest != null) {
+        const memo = await client.query<{ output_json: unknown; status: string }>(
+          `SELECT output_json, status FROM runs_and_suspensions
+           WHERE tenant_id = $1 AND group_id = $2 AND step_memo_key = $3 AND input_digest = $4
+             AND status IN ('completed','running','suspended')
+           LIMIT 1`,
+          [cmd.tenant_id, cmd.group_id, cmd.step_memo_key, cmd.input_digest],
+        );
+        if (memo.rows[0]) {
+          if (memo.rows[0].status !== "completed") throw revisionConflict("step_in_progress");
+          const out = memo.rows[0].output_json;
+          return { MemoHit: { output_json: out == null ? null : parseJsonCol<unknown>(out) } };
+        }
+      }
+
       if (cmd.spawn_depth > maxSpawnDepth) {
         throw quota(`spawn_depth ${cmd.spawn_depth} exceeds max_spawn_depth ${maxSpawnDepth}`);
       }
-      if (runsActive >= maxConcurrent) throw quota(`active runs ${runsActive} reached max_concurrent ${maxConcurrent}`);
+      // Read the live slots after the group lock. Under READ COMMITTED a
+      // waiting FOR UPDATE statement may have started before another admission.
+      const { rows: [usage] } = await client.query(
+        `SELECT (${executingRunsSql}) AS runs_executing, (${activeGrantsSql}) AS tokens_reserved`,
+        [cmd.tenant_id, cmd.group_id],
+      );
+      const capacity = hostPlanSubagent({
+        op: "capacity", runs_active: num(g.runs_active), max_unfinished: optNum(g.max_unfinished),
+        max_concurrent: num(g.max_concurrent), runs_executing: num(usage.runs_executing),
+      });
+      if (capacity.error) throw quota(capacity.error);
       if (g.max_total_runs != null && runsStarted >= Number(g.max_total_runs)) {
         throw quota(`total runs ${runsStarted} reached max_total_runs ${g.max_total_runs}`);
       }
-      if (g.max_total_tokens != null && tokensUsed >= Number(g.max_total_tokens)) {
-        throw quota(`tokens_used ${tokensUsed} reached max_total_tokens ${g.max_total_tokens}`);
-      }
+      const reservation = hostPlanSubagent({
+        op: "reservation", max_tokens: optNum(g.max_total_tokens), tokens_used: tokensUsed,
+        tokens_reserved: num(usage.tokens_reserved), token_grant: cmd.token_grant ?? null,
+      });
+      if (reservation.error) throw quota(reservation.error);
       if (g.max_total_cost_usd != null && costUsed >= Number(g.max_total_cost_usd)) {
         throw quota(`cost_used_usd ${costUsed} reached max_total_cost_usd ${g.max_total_cost_usd}`);
       }
@@ -1007,8 +1348,9 @@ export class PostgresAgentStore implements AgentStore {
       await client.query(
         `INSERT INTO runs_and_suspensions (
            tenant_id, run_id, agent_id, group_id, parent_run_id, spawn_depth,
-           step_memo_key, input_digest, status, tainted, created_at, updated_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'running',$9,$10,$10)`,
+           step_memo_key, input_digest, status, tainted, created_at, updated_at, parent_lease_json,
+           child_owner_id, delegation_blob, token_grant, group_admitted
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'running',$9,$10,$10,$11::jsonb,$12,$13,$14,TRUE)`,
         [
           cmd.tenant_id,
           cmd.run_id,
@@ -1020,9 +1362,86 @@ export class PostgresAgentStore implements AgentStore {
           cmd.input_digest ?? null,
           tainted,
           cmd.now_ms,
+          jsonParam(cmd.parent_lease),
+          binding?.owner_id ?? null,
+          this.encodeChildValue(binding?.request),
+          reservation.token_grant,
         ],
       );
-      return { Admitted: { tainted } };
+      return { Admitted: { tainted, ...(reservation.token_grant != null && { token_grant: reservation.token_grant }) } };
+    });
+  }
+
+  async childRunAuthority(cmd: ChildRunAuthorityCmd): Promise<ChildRunAuthority> {
+    const mutating = cmd.claim != null || cmd.execution != null;
+    const read = async (client: Pick<PgClientLike, "query">) => {
+      const res = await client.query(
+        `SELECT r.status, g.status AS group_status, r.tainted OR g.tainted AS tainted,
+                r.suspension_id, r.suspension_meta_json, r.parent_lease_json, r.child_owner_id,
+                r.execution_yielded, g.runs_active, g.max_concurrent, g.max_unfinished,
+                ${mutating ? `(${executingRunsSql}) AS runs_executing,` : ""}
+                l.worker_id, l.generation, l.lease_expires_at,
+                CASE WHEN r.suspension_timed_out THEN 0 ELSE r.suspension_expires_at END AS expires_at_ms
+         FROM runs_and_suspensions r JOIN run_groups g
+           ON r.tenant_id = g.tenant_id AND r.group_id = g.group_id
+         LEFT JOIN agent_leases l
+           ON r.tenant_id = l.tenant_id AND l.agent_id = r.parent_lease_json->>'agent_id'
+         WHERE r.tenant_id = $1 AND r.group_id = $2 AND r.run_id = $3 AND r.parent_run_id IS NOT NULL AND r.group_admitted
+         ${mutating ? "FOR UPDATE OF r" : ""}`,
+        [cmd.tenant_id, cmd.group_id, cmd.run_id],
+      );
+      const row = res.rows[0];
+      if (!row) return { authority: { status: "stale", tainted: false }, yielded: null };
+      if (row.status === "running" || row.status === "suspended") {
+        this.checkChildOwner(row, cmd.owner_id);
+        this.checkParentLease(row, cmd);
+      }
+      return hostPlanSubagent({
+        op: "authority_transition",
+        status: String(row.status),
+        group_active: row.group_status === "active",
+        tainted: Boolean(row.tainted),
+        suspension_id: optStr(row.suspension_id),
+        kind: cmd.claim != null ? parseJsonCol<SuspensionKind | null>(row.suspension_meta_json) : null,
+        expires_at_ms: optNum(row.expires_at_ms),
+        now_ms: cmd.now_ms,
+        claim: cmd.claim,
+        durable: cmd.owner_id != null,
+        resume: cmd.resume,
+        execution: cmd.execution,
+        yielded: Boolean(row.execution_yielded),
+        capacity: mutating ? {
+          runs_active: num(row.runs_active), max_unfinished: optNum(row.max_unfinished),
+          runs_executing: num(row.runs_executing), max_concurrent: num(row.max_concurrent),
+        } : undefined,
+      });
+    };
+    if (!mutating) return (await read(this.pool)).authority;
+    return this.withTx(async (client) => {
+      await this.lockParentLease(client, cmd);
+      // Serialize with new admissions and claims on other children before
+      // counting available slots. Keep the lease -> group -> run lock order.
+      await client.query("SELECT 1 FROM run_groups WHERE tenant_id = $1 AND group_id = $2 FOR UPDATE", [
+        cmd.tenant_id, cmd.group_id,
+      ]);
+      const { authority, yielded } = await read(client);
+      if (yielded != null && cmd.claim != null) {
+        await client.query(
+          `UPDATE runs_and_suspensions
+           SET status = 'running', tainted = $1, suspension_expires_at = NULL, updated_at = $2,
+               delegation_resume_blob = $5, execution_yielded = $6
+           WHERE tenant_id = $3 AND run_id = $4`,
+          [authority.tainted, cmd.now_ms, cmd.tenant_id, cmd.run_id,
+            cmd.owner_id == null ? null : this.encodeChildValue(cmd.resume), yielded],
+        );
+      } else if (yielded != null) {
+        await client.query(
+          `UPDATE runs_and_suspensions SET execution_yielded = $1, updated_at = $2
+           WHERE tenant_id = $3 AND run_id = $4`,
+          [yielded, cmd.now_ms, cmd.tenant_id, cmd.run_id],
+        );
+      }
+      return authority;
     });
   }
 
@@ -1034,8 +1453,10 @@ export class PostgresAgentStore implements AgentStore {
         [reason, nowMs, tenantId, groupId],
       );
       const res = await client.query(
-        `UPDATE runs_and_suspensions SET status = 'cancelled', updated_at = $1
-         WHERE tenant_id = $2 AND group_id = $3 AND status IN ('running', 'suspended')`,
+        `UPDATE runs_and_suspensions
+         SET status = 'cancelled', cancel_usage_pending = (parent_run_id IS NOT NULL OR step_memo_key IS NOT NULL), updated_at = $1,
+             delegation_resume_blob = NULL
+         WHERE tenant_id = $2 AND group_id = $3 AND group_admitted AND status IN ('running', 'suspended')`,
         [nowMs, tenantId, groupId],
       );
       return res.rowCount ?? 0;
@@ -1068,6 +1489,31 @@ export class PostgresAgentStore implements AgentStore {
 
   // ── Suspensions, completion and checkpoints ───────────────────────────────
 
+  // A peer may carry a group label without belonging to a persisted run group.
+  private async verifyRunWrite(
+    client: PgClientLike, tenantId: string, runId: string, ownerId?: string, suspensionId?: string,
+  ) {
+    const prev = await client.query(
+      `SELECT status, agent_id, suspension_id, child_owner_id, parent_run_id IS NOT NULL AND group_admitted AS is_child,
+              CASE WHEN status = 'suspended' THEN suspension_meta_json END AS pending_kind,
+              CASE WHEN suspension_timed_out THEN 0 ELSE suspension_expires_at END AS expires_at_ms
+       FROM runs_and_suspensions WHERE tenant_id = $1 AND run_id = $2 FOR UPDATE`,
+      [tenantId, runId],
+    );
+    const row = prev.rows[0];
+    this.checkChildOwner(row, ownerId);
+    if (row?.status === "completed" || row?.status === "failed" || row?.status === "cancelled") {
+      throw revisionConflict(`run '${runId}' is already in terminal state '${row.status}'`);
+    }
+    if (row?.is_child) {
+      if (suspensionId != null && row.suspension_id === suspensionId) {
+        throw revisionConflict(`child suspension '${suspensionId}' already recorded`);
+      }
+      if (row.status === "suspended") throw revisionConflict(`child run '${runId}' is suspended`);
+    }
+    return row;
+  }
+
   async commitSuspension(cmd: Parameters<AgentStore["commitSuspension"]>[0]): Promise<void> {
     const kindName = (cmd.kind as { kind?: unknown })?.kind;
     if (typeof kindName !== "string" || !SUSPENSION_KINDS.has(kindName)) {
@@ -1078,14 +1524,8 @@ export class PostgresAgentStore implements AgentStore {
     const encodedSnapshot = this.codec.encode(Buffer.from(JSON.stringify(cmd.snapshot), "utf8"));
     await this.withTx(async (client) => {
       if (cmd.lease) await this.verifyLease(client, cmd.lease, cmd.now_ms);
-      const prev = await client.query<{ status: string }>(
-        "SELECT status FROM runs_and_suspensions WHERE tenant_id = $1 AND run_id = $2 FOR UPDATE",
-        [cmd.tenant_id, cmd.run_id],
-      );
-      const existingStatus = prev.rows[0]?.status;
-      if (existingStatus === "completed" || existingStatus === "failed" || existingStatus === "cancelled") {
-        throw revisionConflict(`run '${cmd.run_id}' is already in terminal state '${existingStatus}'`);
-      }
+      this.checkParentLease(await this.lockParentLease(client, cmd), cmd, !!cmd.lease || !!cmd.acked_inbox_ids?.length);
+      await this.verifyRunWrite(client, cmd.tenant_id, cmd.run_id, cmd.owner_id, cmd.suspension_id);
       // Upsert: `runAgent` never calls `createRun`, so its run has no row until it first suspends.
       await client.query(
         `INSERT INTO runs_and_suspensions (
@@ -1098,6 +1538,8 @@ export class PostgresAgentStore implements AgentStore {
            suspension_kind = EXCLUDED.suspension_kind,
            suspension_meta_json = EXCLUDED.suspension_meta_json,
            suspension_expires_at = EXCLUDED.suspension_expires_at,
+           suspension_timed_out = FALSE,
+           delegation_resume_blob = NULL,
            snapshot_schema_ver = EXCLUDED.snapshot_schema_ver,
            snapshot_blob = EXCLUDED.snapshot_blob,
            tainted = runs_and_suspensions.tainted OR EXCLUDED.tainted,
@@ -1141,7 +1583,7 @@ export class PostgresAgentStore implements AgentStore {
         );
       }
 
-      await this.ackInbox(client, cmd.tenant_id, cmd.acked_inbox_ids ?? [], cmd.now_ms);
+      await this.ackInbox(client, cmd.tenant_id, cmd.lease, cmd.acked_inbox_ids ?? [], cmd.now_ms);
       // A run resumed from this suspension must not fall back to an older checkpoint.
       await client.query("DELETE FROM run_checkpoints WHERE tenant_id = $1 AND run_id = $2", [
         cmd.tenant_id,
@@ -1169,7 +1611,8 @@ export class PostgresAgentStore implements AgentStore {
 
   async loadSuspension(tenantId: string, suspensionId: string) {
     const res = await this.pool.query<Record<string, unknown>>(
-      `SELECT tenant_id, run_id, agent_id, suspension_id, suspension_meta_json, suspension_expires_at,
+      `SELECT tenant_id, run_id, agent_id, suspension_id, suspension_meta_json,
+              CASE WHEN suspension_timed_out THEN 0 ELSE suspension_expires_at END AS suspension_expires_at,
               snapshot_blob, tainted
        FROM runs_and_suspensions
        WHERE tenant_id = $1 AND suspension_id = $2 AND status = 'suspended'`,
@@ -1229,7 +1672,7 @@ export class PostgresAgentStore implements AgentStore {
         if (ins.rows.length > 0) await this.notifyWakeup(client, String(s.tenant_id), String(s.agent_id), evtId);
         // Clear the deadline so later polls do not emit the timeout again.
         const upd = await client.query(
-          `UPDATE runs_and_suspensions SET suspension_expires_at = NULL, updated_at = $1
+          `UPDATE runs_and_suspensions SET suspension_expires_at = NULL, suspension_timed_out = TRUE, updated_at = $1
            WHERE tenant_id = $2 AND suspension_id = $3`,
           [nowMs, s.tenant_id, s.suspension_id],
         );
@@ -1248,39 +1691,73 @@ export class PostgresAgentStore implements AgentStore {
   }
 
   async completeRun(cmd: Parameters<AgentStore["completeRun"]>[0]): Promise<void> {
+    if (cmd.status !== "completed" && cmd.status !== "failed" && cmd.status !== "cancelled") {
+      throw invalid("complete_run requires a terminal status");
+    }
     if (!Number.isFinite(cmd.cost_used_usd) || cmd.cost_used_usd < 0) {
       throw invalid("cost_used_usd must be finite and >= 0");
     }
+    if (!Number.isSafeInteger(cmd.tokens_used) || cmd.tokens_used < 0) {
+      throw invalid("tokens_used must be a non-negative safe integer");
+    }
     await this.withTx(async (client) => {
       if (cmd.lease) await this.verifyLease(client, cmd.lease, cmd.now_ms);
-      const prev = await client.query<{ group_id: string | null; status: string }>(
-        "SELECT group_id, status FROM runs_and_suspensions WHERE tenant_id = $1 AND run_id = $2 FOR UPDATE",
+      this.checkParentLease(await this.lockParentLease(client, cmd), cmd, !!cmd.lease || !!cmd.acked_inbox_ids?.length);
+      // Match cancelRunGroup's group -> run lock order to avoid a deadlock.
+      await client.query(
+        `SELECT 1 FROM run_groups WHERE tenant_id = $1 AND group_id = (
+           SELECT group_id FROM runs_and_suspensions WHERE tenant_id = $1 AND run_id = $2
+         ) FOR UPDATE`,
+        [cmd.tenant_id, cmd.run_id],
+      );
+      const prev = await client.query(
+        "SELECT group_id, status, cancel_usage_pending, child_owner_id, group_admitted, step_memo_key FROM runs_and_suspensions WHERE tenant_id = $1 AND run_id = $2 FOR UPDATE",
         [cmd.tenant_id, cmd.run_id],
       );
       const row = prev.rows[0];
+      if (row?.step_memo_key != null && row.status !== "running" && !row.cancel_usage_pending && cmd.status === "failed"
+          && (cmd.output_json as { host_error?: boolean } | null)?.host_error === true) {
+        throw revisionConflict("step_already_advanced");
+      }
+      this.checkChildOwner(row, cmd.owner_id);
       if (row && (row.status === "running" || row.status === "suspended")) {
+        let output = cmd.output_json;
+        let history = null;
+        if (cmd.owner_id && output && typeof output === "object" && "history" in output && output.history != null) {
+          const { history: turns, ...rest } = output;
+          history = this.encodeChildValue(turns);
+          output = rest;
+        }
         await client.query(
-          `UPDATE runs_and_suspensions SET status = $1, output_json = $2::jsonb, suspension_expires_at = NULL, updated_at = $3
+          `UPDATE runs_and_suspensions SET status = $1, output_json = $2::jsonb, suspension_expires_at = NULL,
+             updated_at = $3, delegation_resume_blob = NULL, child_history_blob = $6
            WHERE tenant_id = $4 AND run_id = $5`,
-          [cmd.status, JSON.stringify(cmd.output_json ?? null), cmd.now_ms, cmd.tenant_id, cmd.run_id],
+          [cmd.status, JSON.stringify(output ?? null), cmd.now_ms, cmd.tenant_id, cmd.run_id, history],
+        );
+      } else if (row?.cancel_usage_pending) {
+        // Cancellation released the slot. Account once without publishing a late result.
+        await client.query(
+          "UPDATE runs_and_suspensions SET cancel_usage_pending = FALSE WHERE tenant_id = $1 AND run_id = $2",
+          [cmd.tenant_id, cmd.run_id],
         );
       }
       await client.query("DELETE FROM run_checkpoints WHERE tenant_id = $1 AND run_id = $2", [
         cmd.tenant_id,
         cmd.run_id,
       ]);
-      if (row?.group_id != null && (row.status === "running" || row.status === "suspended")) {
+      if (row?.group_id != null && (row.status === "running" || row.status === "suspended" || row.cancel_usage_pending)) {
         await client.query(
           `UPDATE run_groups
-           SET runs_active = GREATEST(0, runs_active - 1),
+           SET runs_active = GREATEST(0, runs_active - $6),
                tokens_used = tokens_used + $1,
                cost_used_usd = cost_used_usd + $2,
                updated_at = $3
            WHERE tenant_id = $4 AND group_id = $5`,
-          [cmd.tokens_used ?? 0, cmd.cost_used_usd ?? 0, cmd.now_ms, cmd.tenant_id, row.group_id],
+          [cmd.tokens_used, cmd.cost_used_usd, cmd.now_ms, cmd.tenant_id, row.group_id,
+            row.group_admitted && !row.cancel_usage_pending ? 1 : 0],
         );
       }
-      await this.ackInbox(client, cmd.tenant_id, cmd.acked_inbox_ids ?? [], cmd.now_ms);
+      await this.ackInbox(client, cmd.tenant_id, cmd.lease, cmd.acked_inbox_ids ?? [], cmd.now_ms);
       for (const ev of cmd.follow_up_inbox_events ?? []) {
         if (ev.tenant_id !== cmd.tenant_id) {
           throw invalid("follow_up_inbox_events tenant_id mismatch");
@@ -1296,14 +1773,17 @@ export class PostgresAgentStore implements AgentStore {
     const encodedSnapshot = this.codec.encode(Buffer.from(JSON.stringify(cmd.snapshot), "utf8"));
     await this.withTx(async (client) => {
       if (cmd.lease) await this.verifyLease(client, cmd.lease, cmd.now_ms);
-      const prev = await client.query<{ status: string }>(
-        "SELECT status FROM runs_and_suspensions WHERE tenant_id = $1 AND run_id = $2 FOR UPDATE",
-        [cmd.tenant_id, cmd.run_id],
-      );
-      const existingStatus = prev.rows[0]?.status;
-      if (existingStatus === "completed" || existingStatus === "failed" || existingStatus === "cancelled") {
-        throw revisionConflict(`run '${cmd.run_id}' is already in terminal state '${existingStatus}'`);
-      }
+      this.checkParentLease(await this.lockParentLease(client, cmd), cmd);
+      const pending = await this.verifyRunWrite(client, cmd.tenant_id, cmd.run_id, cmd.owner_id);
+      const claim = (cmd.snapshot as { config?: { host_metadata?: { approval_claim?: string } } })?.config?.host_metadata?.approval_claim;
+      if (pending?.status === "suspended" && claim != null && !hostPlanSubagent({
+        op: "approval_checkpoint", claim, now_ms: cmd.now_ms,
+        pending: {
+          tenant_id: cmd.tenant_id, agent_id: String(pending.agent_id), run_id: cmd.run_id,
+          suspension_id: String(pending.suspension_id), kind: parseJsonCol<SuspensionKind>(pending.pending_kind),
+          expires_at_ms: optNum(pending.expires_at_ms) ?? undefined,
+        },
+      })) throw revisionConflict("stale approval checkpoint");
       await client.query(
         `INSERT INTO run_checkpoints (
            tenant_id, run_id, agent_id, tainted, snapshot_schema_ver, snapshot_blob, created_at, updated_at
@@ -1327,6 +1807,7 @@ export class PostgresAgentStore implements AgentStore {
         `UPDATE runs_and_suspensions
          SET status = CASE WHEN status = 'suspended' THEN 'running' ELSE status END,
              suspension_expires_at = NULL,
+             delegation_resume_blob = NULL,
              tainted = tainted OR $4,
              updated_at = $1
          WHERE tenant_id = $2 AND run_id = $3`,
@@ -1353,25 +1834,134 @@ export class PostgresAgentStore implements AgentStore {
     };
   }
 
+  async appendDecision(event: DecisionEvent): Promise<void> {
+    const frozen: DecisionEvent = JSON.parse(JSON.stringify(event));
+    await this.withTx(client => appendEvent(client, this.codec, frozen));
+  }
+
+  async loadDecisionTrace(tenantId: string, agentId: string, runId: string): Promise<DecisionTrace | null> {
+    return readTrace(this.pool, this.codec, tenantId, agentId, runId);
+  }
+
   // ── Irreversible tool effects ─────────────────────────────────────────────
 
+  private async verifyChildDispatch(
+    client: PgClientLike,
+    cmd: { tenant_id: string; run_id: string; owner_id?: string | null },
+    memoryAgent?: string,
+  ) {
+    if (memoryAgent !== undefined) {
+      // A sibling admission can taint the whole group without updating this
+      // child. Lock group before run, as cancellation and takeover do.
+      await client.query(
+        `SELECT 1 FROM run_groups g JOIN runs_and_suspensions r
+           ON g.tenant_id = r.tenant_id AND g.group_id = r.group_id
+         WHERE r.tenant_id = $1 AND r.run_id = $2 AND (r.parent_run_id IS NOT NULL OR (r.group_admitted AND r.step_memo_key IS NOT NULL))
+         FOR SHARE OF g`,
+        [cmd.tenant_id, cmd.run_id],
+      );
+    }
+    const result = await client.query(
+      `SELECT r.status, g.status AS group_status, r.child_owner_id, r.execution_yielded, r.group_admitted,
+              r.agent_id, r.tainted OR g.tainted AS tainted, r.parent_run_id
+       FROM runs_and_suspensions r JOIN run_groups g
+         ON r.tenant_id = g.tenant_id AND r.group_id = g.group_id
+       WHERE r.tenant_id = $1 AND r.run_id = $2 AND r.group_id IS NOT NULL AND (r.parent_run_id IS NOT NULL OR (r.group_admitted AND r.step_memo_key IS NOT NULL))
+       FOR SHARE OF r`,
+      [cmd.tenant_id, cmd.run_id],
+    );
+    const row = result.rows[0];
+    this.checkChildOwner(row, cmd.owner_id);
+    if (row && memoryAgent !== undefined) {
+      if (row.agent_id !== memoryAgent) throw fencing("child memory agent mismatch");
+      if (row.tainted) throw readOnlySlot("tainted child cannot write memory");
+    }
+    // WorkGraph approval resumes under the original reservation.
+    const workflowResume = row?.parent_run_id == null && row?.status === "suspended";
+    if (row && (!row.group_admitted || (row.status !== "running" && !workflowResume)
+        || row.group_status !== "active" || row.execution_yielded)) {
+      throw revisionConflict(`child run '${cmd.run_id}' is not authorized to dispatch`);
+    }
+  }
+
   async beginToolEffect(cmd: Parameters<AgentStore["beginToolEffect"]>[0]): Promise<BeginToolEffectOutcome> {
+    return this.beginBoundEffect(cmd);
+  }
+
+  async beginBusinessEffect(cmd: Parameters<NonNullable<AgentStore["beginBusinessEffect"]>>[0]): Promise<BeginToolEffectOutcome> {
+    if (typeof cmd.business_key_hash !== "string") throw invalid("invalid_business_key");
+    return this.beginBoundEffect(cmd, cmd.business_key_hash);
+  }
+
+  private async beginBoundEffect(
+    input: Parameters<AgentStore["beginToolEffect"]>[0], businessKey?: string,
+  ): Promise<BeginToolEffectOutcome> {
+    const cmd = structuredClone(input);
     return this.withTx(async (client) => {
       if (cmd.lease) await this.verifyLease(client, cmd.lease, cmd.now_ms);
+      const parent = await this.lockParentLease(client, cmd);
       const claimGen = cmd.lease?.generation ?? null;
+      const claimId = effectClaim(cmd);
+      const scope = [cmd.tenant_id, cmd.run_id, cmd.call_id];
+      // Lock the call first, including ordinary calls. The business mapping
+      // may not yet exist and a concurrent caller might omit or change it.
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+        [JSON.stringify(["tool-call", ...scope])]);
+      const { rows: [bound] } = await client.query<{ business_key_hash: string }>(
+        "SELECT business_key_hash FROM tool_business_calls WHERE tenant_id=$1 AND run_id=$2 AND call_id=$3", scope,
+      );
+      if (businessKey === undefined) {
+        if (bound) throw invalid("business_key_conflict");
+      } else {
+        await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+          [JSON.stringify(["business", cmd.tenant_id, businessKey])]);
+        const { rows: [original] } = await client.query(
+          `SELECT j.*, b.business_key_hash FROM tool_business_calls b
+           JOIN tool_effect_journal j USING(tenant_id,run_id,call_id)
+           WHERE b.tenant_id=$1 AND b.business_key_hash=$2 AND b.is_origin=1 FOR UPDATE OF j`,
+          [cmd.tenant_id, businessKey],
+        );
+        const { rows: [existing] } = await client.query(
+          "SELECT 1 FROM tool_effect_journal WHERE tenant_id=$1 AND run_id=$2 AND call_id=$3", scope,
+        );
+        let plan;
+        try {
+          plan = hostPlanSubagent({
+            op: "business_check", cmd, business_key_hash: businessKey, bound_hash: bound?.business_key_hash,
+            has_call: !!existing, origin: original && toolEffectRecord(original),
+          });
+        } catch (error) {
+          throw invalid(error instanceof Error ? error.message : String(error));
+        }
+        if (plan.insert_origin !== null) {
+          if (!plan.insert_origin) {
+            this.checkParentLease(parent, cmd);
+            await this.verifyChildDispatch(client, cmd);
+          }
+          await client.query(
+            `INSERT INTO tool_business_calls(tenant_id,run_id,call_id,business_key_hash,is_origin)
+             VALUES ($1,$2,$3,$4,$5)`, [...scope, businessKey, plan.insert_origin ? 1 : 0],
+          );
+        }
+        if (plan.replay) return plan.replay;
+      }
       const ins = await client.query(
         `INSERT INTO tool_effect_journal (
            tenant_id, run_id, call_id, tool_name, args_sha256, side_effect,
-           status, result_envelope_json, claim_generation, created_at, updated_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,'intent',NULL,$7,$8,$8)
+           status, result_envelope_json, claim_generation, created_at, updated_at, claim_id, args_version
+         ) VALUES ($1,$2,$3,$4,$5,$6,'intent',NULL,$7,$8,$8,$9,1)
          ON CONFLICT (tenant_id, run_id, call_id) DO NOTHING
          RETURNING call_id`,
-        [cmd.tenant_id, cmd.run_id, cmd.call_id, cmd.tool_name, cmd.args_sha256, cmd.side_effect, claimGen, cmd.now_ms],
+        [cmd.tenant_id, cmd.run_id, cmd.call_id, cmd.tool_name, cmd.args_sha256, cmd.side_effect, claimGen, cmd.now_ms, claimId],
       );
-      if (ins.rows.length > 0) return { status: "proceed" };
+      if (ins.rows.length > 0) {
+        this.checkParentLease(parent, cmd);
+        await this.verifyChildDispatch(client, cmd);
+        return { status: "proceed" };
+      }
 
       const res = await client.query<Record<string, unknown>>(
-        `SELECT status, result_envelope_json, tool_name, args_sha256, created_at FROM tool_effect_journal
+        `SELECT status, result_envelope_json, tool_name, args_sha256, created_at, args_version, side_effect FROM tool_effect_journal
          WHERE tenant_id = $1 AND run_id = $2 AND call_id = $3 FOR UPDATE`,
         [cmd.tenant_id, cmd.run_id, cmd.call_id],
       );
@@ -1379,7 +1969,12 @@ export class PostgresAgentStore implements AgentStore {
       if (!row) throw notFound("tool_effect_journal row vanished");
       const existingTool = String(row.tool_name);
       const existingArgsHash = String(row.args_sha256);
-      if (existingTool !== cmd.tool_name || existingArgsHash !== cmd.args_sha256) {
+      if (existingTool !== cmd.tool_name || row.side_effect !== cmd.side_effect ||
+          (existingArgsHash !== cmd.args_sha256 && !hostPlanSubagent({
+            op: "effect_legacy", args_version: num(row.args_version), stored_digest: existingArgsHash,
+            legacy_args_sha256: cmd.legacy_args_sha256, owner_id: cmd.owner_id,
+            status: String(row.status), has_result: row.result_envelope_json != null,
+          }))) {
         throw invalid(
           `tool effect identity mismatch for call_id '${cmd.call_id}': expected tool '${existingTool}' (${existingArgsHash}), got '${cmd.tool_name}' (${cmd.args_sha256})`,
         );
@@ -1398,11 +1993,13 @@ export class PostgresAgentStore implements AgentStore {
       if (row.result_envelope_json != null) {
         return { status: "already_committed", result_envelope_json: parseJsonCol<unknown>(row.result_envelope_json) };
       }
+      this.checkParentLease(parent, cmd);
+      await this.verifyChildDispatch(client, cmd);
       await client.query(
         `UPDATE tool_effect_journal
-         SET status = 'intent', result_envelope_json = NULL, claim_generation = $1, updated_at = $2
+         SET status = 'intent', result_envelope_json = NULL, claim_generation = $1, updated_at = $2, claim_id = $6, args_version = 1
          WHERE tenant_id = $3 AND run_id = $4 AND call_id = $5`,
-        [claimGen, cmd.now_ms, cmd.tenant_id, cmd.run_id, cmd.call_id],
+        [claimGen, cmd.now_ms, cmd.tenant_id, cmd.run_id, cmd.call_id, claimId],
       );
       return { status: "proceed" };
     });
@@ -1417,17 +2014,43 @@ export class PostgresAgentStore implements AgentStore {
     }
     await this.withTx(async (client) => {
       if (cmd.lease) await this.verifyLease(client, cmd.lease, cmd.now_ms);
+      // Operator reconciliation can record a verified external outcome after
+      // lease loss. Worker completions must carry their original attempt.
+      if (cmd.owner_id != null) this.checkParentLease(await this.lockParentLease(client, cmd), cmd);
+      // Match beginToolEffect's lease -> journal -> run lock order.
       const cur = await client.query<Record<string, unknown>>(
-        `SELECT status, result_envelope_json FROM tool_effect_journal
+        `SELECT tenant_id, run_id, call_id, tool_name, args_sha256, side_effect, status,
+                result_envelope_json, created_at, updated_at, claim_id, claim_generation,
+                (SELECT business_key_hash FROM tool_business_calls
+                 WHERE tenant_id=$1 AND run_id=$2 AND call_id=$3 AND is_origin=1) AS business_key_hash
+         FROM tool_effect_journal
          WHERE tenant_id = $1 AND run_id = $2 AND call_id = $3 FOR UPDATE`,
         [cmd.tenant_id, cmd.run_id, cmd.call_id],
       );
+      if (cmd.owner_id != null) {
+        const run = await client.query(
+          "SELECT child_owner_id FROM runs_and_suspensions WHERE tenant_id = $1 AND run_id = $2 FOR SHARE",
+          [cmd.tenant_id, cmd.run_id],
+        );
+        this.checkChildOwner(run.rows[0], cmd.owner_id);
+      }
       const row = cur.rows[0];
       if (!row) throw notFound(`tool effect '${cmd.run_id}:${cmd.call_id}' not found`);
+      const env = cmd.result_envelope_json;
+      if (env && typeof env === "object" && Object.hasOwn(env, "ds_reconciliation")) {
+        try {
+          if (!hostPlanSubagent({ op: "reconcile_commit", stored: toolEffectRecord(row), cmd })) return;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (message.includes("conflicting external receipt")) throw revisionConflict("conflicting external receipt");
+          throw invalid(message.replace(/^invalid input: /, ""));
+        }
+      }
       const curStatus = String(row.status);
       if (curStatus === "committed" || (curStatus === "failed" && row.result_envelope_json != null)) {
         throw revisionConflict(`tool effect '${cmd.run_id}:${cmd.call_id}' is already in terminal state '${curStatus}'`);
       }
+      effectClaim(cmd, row);
       await client.query(
         `UPDATE tool_effect_journal SET status = $1, result_envelope_json = $2::jsonb, updated_at = $3
          WHERE tenant_id = $4 AND run_id = $5 AND call_id = $6`,
@@ -1442,25 +2065,16 @@ export class PostgresAgentStore implements AgentStore {
     }
     const res = await this.pool.query<Record<string, unknown>>(
       `SELECT tenant_id, run_id, call_id, tool_name, args_sha256, side_effect, status,
-              result_envelope_json, created_at, updated_at
-       FROM tool_effect_journal
+              result_envelope_json, created_at, updated_at,
+              (SELECT b.business_key_hash FROM tool_business_calls b
+               WHERE b.tenant_id=j.tenant_id AND b.run_id=j.run_id AND b.call_id=j.call_id AND b.is_origin=1) AS business_key_hash
+       FROM tool_effect_journal j
        WHERE tenant_id = $1 AND ($2::text IS NULL OR run_id = $2) AND ($3::text IS NULL OR status = $3)
        ORDER BY created_at ASC, run_id COLLATE "C" ASC, call_id COLLATE "C" ASC
        LIMIT $4`,
       [cmd.tenant_id, cmd.run_id ?? null, cmd.status ?? null, cmd.limit ?? 100],
     );
-    return res.rows.map((r) => ({
-      tenant_id: String(r.tenant_id),
-      run_id: String(r.run_id),
-      call_id: String(r.call_id),
-      tool_name: String(r.tool_name),
-      args_sha256: String(r.args_sha256),
-      side_effect: String(r.side_effect),
-      status: String(r.status) as ToolEffectRecord["status"],
-      result_envelope_json: r.result_envelope_json == null ? null : parseJsonCol<unknown>(r.result_envelope_json),
-      created_at_ms: num(r.created_at),
-      updated_at_ms: num(r.updated_at),
-    }));
+    return res.rows.map(toolEffectRecord);
   }
 
   // ── Outbox ────────────────────────────────────────────────────────────────
@@ -1556,12 +2170,9 @@ export class PostgresAgentStore implements AgentStore {
   }
 
   async claimDueOutbox(cmd: ClaimOutboxCmd): Promise<OutboxMessageRecord[]> {
-    if (cmd.claim_ttl_ms !== undefined && !(Number(cmd.claim_ttl_ms) > 0)) {
-      throw invalid("claim_ttl_ms must be > 0");
-    }
-    // A `queued` row is due at `not_before`; a `sending` row keeps its claim expiry there, so a
-    // claim whose deliverer died becomes claimable again.
-    const claimUntil = cmd.now_ms + (cmd.claim_ttl_ms ?? 60_000);
+    const plan = hostPlanDelivery({ op: "claim", now_ms: cmd.now_ms, claim_ttl_ms: cmd.claim_ttl_ms });
+    if ("invalid" in plan) throw invalid(plan.invalid);
+    const claimUntil = plan.until;
     const res = await this.pool.query<Record<string, unknown>>(
       `WITH due AS (
          SELECT id FROM outbox_messages
@@ -1584,20 +2195,35 @@ export class PostgresAgentStore implements AgentStore {
       .map(mapOutboxRow);
   }
 
+  private async checkReceipt(
+    client: PgClientLike, cmd: Parameters<AgentStore["markOutboxDelivered"]>[0], failed: boolean,
+  ) {
+    const res = await client.query<Record<string, unknown>>(
+      `SELECT agent_id, channel, subject, dedupe_key, run_id, status, attempts, not_before
+       FROM outbox_messages WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+      [cmd.tenant_id, cmd.message_id],
+    );
+    const msg = res.rows[0];
+    if (!msg) {
+      if (failed && !cmd.claim) return;
+      throw notFound(`outbox message '${cmd.message_id}' not found`);
+    }
+    const plan = hostPlanDelivery({
+      op: "settle", claim: cmd.claim, failed, now_ms: cmd.now_ms,
+      message: {
+        tenant_id: cmd.tenant_id, id: cmd.message_id, agent_id: String(msg.agent_id),
+        status: String(msg.status), attempts: num(msg.attempts), not_before_ms: num(msg.not_before),
+      },
+    });
+    if (plan.invalid) throw invalid(plan.invalid);
+    if (plan.fencing) throw fencing(plan.fencing);
+    return plan.apply ? msg : undefined;
+  }
+
   async markOutboxDelivered(cmd: Parameters<AgentStore["markOutboxDelivered"]>[0]): Promise<void> {
     await this.withTx(async (client) => {
-      const res = await client.query<Record<string, unknown>>(
-        `SELECT agent_id, channel, subject, dedupe_key, run_id, status FROM outbox_messages
-         WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
-        [cmd.tenant_id, cmd.message_id],
-      );
-      const msg = res.rows[0];
-      if (!msg) throw notFound(`outbox message '${cmd.message_id}' not found`);
-      const curStatus = String(msg.status);
-      if (curStatus === "sent") return;
-      if (curStatus !== "queued" && curStatus !== "sending") {
-        throw invalid(`outbox message '${cmd.message_id}' cannot be marked delivered from status '${curStatus}'`);
-      }
+      const msg = await this.checkReceipt(client, cmd, false);
+      if (!msg) return;
       await client.query(
         `UPDATE outbox_messages SET status = 'sent', sent_at = $1, attempts = attempts + 1
          WHERE tenant_id = $2 AND id = $3`,
@@ -1647,11 +2273,14 @@ export class PostgresAgentStore implements AgentStore {
   }
 
   async markOutboxFailed(cmd: Parameters<AgentStore["markOutboxFailed"]>[0]): Promise<void> {
-    await this.pool.query(
-      `UPDATE outbox_messages SET status = 'queued', attempts = attempts + 1, not_before = $1
-       WHERE tenant_id = $2 AND id = $3 AND status IN ('queued', 'sending')`,
-      [cmd.now_ms + cmd.retry_after_ms, cmd.tenant_id, cmd.message_id],
-    );
+    await this.withTx(async (client) => {
+      if (!(await this.checkReceipt(client, cmd, true))) return;
+      await client.query(
+        `UPDATE outbox_messages SET status = 'queued', attempts = attempts + 1, not_before = $1
+         WHERE tenant_id = $2 AND id = $3`,
+        [cmd.now_ms + cmd.retry_after_ms, cmd.tenant_id, cmd.message_id],
+      );
+    });
   }
 
   async listOutbox(tenantId: string, agentId: string): Promise<OutboxMessageRecord[]> {
@@ -1668,30 +2297,42 @@ export class PostgresAgentStore implements AgentStore {
   async upsertMemory(input: Record<string, unknown>) {
     const cmd = input as unknown as UpsertMemoryCmd;
     if (!MEMORY_SLOTS.has(cmd.slot)) throw invalid(`invalid memory slot '${String(cmd.slot)}'`);
-    if (cmd.updated_by === "model" && (cmd.slot === "instructions" || cmd.slot === "comms_history")) {
-      throw readOnlySlot(`slot '${cmd.slot}' is read-only to the model`);
-    }
-    if (cmd.updated_by === "model" && Boolean(cmd.pinned)) {
-      throw readOnlySlot("model cannot set pinned=true on memory documents");
-    }
     return this.withTx(async (client) => {
-      if (cmd.lease) await this.verifyLease(client, cmd.lease, cmd.now_ms);
-      const cur = await client.query<{ id: string; revision: string }>(
-        `SELECT id, revision FROM memory_documents
+      if (cmd.lease) {
+        if (cmd.lease.tenant_id !== cmd.tenant_id || cmd.lease.agent_id !== cmd.agent_id) {
+          throw fencing("memory lease scope mismatch");
+        }
+        await this.verifyLease(client, cmd.lease, cmd.now_ms);
+      }
+      if (cmd.updated_by === "model" || cmd.owner_id != null) {
+        if (cmd.source_run_id != null) {
+          const source = { tenant_id: cmd.tenant_id, run_id: cmd.source_run_id, owner_id: cmd.owner_id };
+          this.checkParentLease(await this.lockParentLease(client, source), cmd);
+          await this.verifyChildDispatch(client, source, cmd.agent_id);
+        } else {
+          this.checkChildOwner(undefined, cmd.owner_id);
+        }
+      }
+      // FOR UPDATE cannot lock a missing document. Serialize creators of the
+      // same key before observing its revision and pin, including reviving a tombstone.
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+        JSON.stringify(["ds_memory", cmd.tenant_id, cmd.agent_id, cmd.slot, cmd.name]),
+      ]);
+      const cur = await client.query<{ id: string; revision: string; pinned: boolean; updated_by: string }>(
+        `SELECT id, revision, pinned, updated_by FROM memory_documents
          WHERE tenant_id = $1 AND agent_id = $2 AND slot = $3 AND name = $4 AND deleted_at IS NULL
          FOR UPDATE`,
         [cmd.tenant_id, cmd.agent_id, cmd.slot, cmd.name],
       );
       const existing = cur.rows[0];
-      if (cmd.expected_revision != null) {
-        const expected = Number(cmd.expected_revision);
-        if (existing && num(existing.revision) !== expected) {
-          throw revisionConflict(`expected revision ${expected}, found ${num(existing.revision)}`);
-        }
-        if (!existing && expected !== 0) {
-          throw revisionConflict(`expected revision ${expected}, document does not exist`);
-        }
-      }
+      const check = hostPlanMemory({
+        op: "write", model: cmd.updated_by === "model", slot: cmd.slot, pinned: Boolean(cmd.pinned),
+        current_pinned: Boolean(existing?.pinned), current_revision: existing && num(existing.revision),
+        current_updated_by: existing?.updated_by,
+        expected_revision: cmd.expected_revision,
+      });
+      if (check.read_only) throw readOnlySlot(check.read_only);
+      if (check.conflict) throw revisionConflict(check.conflict);
       const docId = existing ? String(existing.id) : `${cmd.slot}-${cmd.name}`;
       const res = await client.query<Record<string, unknown>>(
         `INSERT INTO memory_documents (

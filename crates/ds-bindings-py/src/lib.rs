@@ -4,9 +4,8 @@ use std::path::Path;
 use ds_kernel::{KernelInput, KernelSnapshot, RunConfig, RunKernel, RunPhase, StepOutput};
 use ds_runtime::blob::{BlobStore, LocalFsBlobStore};
 use ds_runtime::host_plan::{
-    PartialOutboxPolicy, PlanApprovalInput, PlanWakeupInput, StepDigestInput, compute_step_digest,
-    derive_wakeup_run_id, merge_outbox_policy, plan_approval_resolution, plan_wakeup,
-    resolve_inbox_trigger_trust,
+    PartialOutboxPolicy, PlanWakeupInput, ScopedStep, derive_wakeup_run_id, merge_outbox_policy,
+    plan_wakeup, resolve_inbox_trigger_trust, scoped_step_digest,
 };
 #[cfg(feature = "sqlite")]
 use ds_runtime::markdown::{load_skills_from_dir, sync_memory_dir_to_store};
@@ -14,11 +13,11 @@ use ds_runtime::markdown::{load_skills_from_dir, sync_memory_dir_to_store};
 use ds_runtime::store::AgentStore;
 #[cfg(feature = "sqlite")]
 use ds_runtime::{
-    AckWakeupCmd, AcquireGroupSlotCmd, AuditEventInput, BeginToolEffectCmd, ClaimOutboxCmd,
-    ClaimReadyWakeupCmd, ClaimWakeupCmd, CommitSuspensionCmd, CompleteRunCmd, CreateRunCmd,
-    CreateRunGroupCmd, EnqueueOutboxCmd, FinishToolEffectCmd, ListToolEffectsCmd,
-    MarkOutboxDeliveredCmd, MarkOutboxFailedCmd, MemorySlot, NackWakeupCmd, PushInboxCmd,
-    RenewLeaseCmd, SaveRunCheckpointCmd, UpsertMemoryCmd, UpsertSkillCmd, UpsertTimerCmd,
+    AckWakeupCmd, AcquireGroupSlotCmd, AuditEventInput, ClaimOutboxCmd, ClaimReadyWakeupCmd,
+    ClaimWakeupCmd, CommitSuspensionCmd, CompleteRunCmd, CreateRunCmd, CreateRunGroupCmd,
+    EnqueueOutboxCmd, FinishToolEffectCmd, ListToolEffectsCmd, MarkOutboxDeliveredCmd,
+    MarkOutboxFailedCmd, MemorySlot, NackWakeupCmd, PushInboxCmd, RenewLeaseCmd,
+    SaveRunCheckpointCmd, UpsertSkillCmd, UpsertTimerCmd,
 };
 #[cfg(feature = "sqlite")]
 use ds_store_sqlite::SqliteAgentStore;
@@ -136,6 +135,21 @@ fn replay_goal(input_json: &str) -> PyResult<String> {
 }
 
 #[pyfunction]
+fn host_plan_delivery(input_json: &str) -> PyResult<String> {
+    ds_runtime::delivery::plan_json(input_json).map_err(to_py_err)
+}
+
+#[pyfunction]
+fn host_plan_memory(input_json: &str) -> PyResult<String> {
+    ds_runtime::memory::plan_json(input_json).map_err(to_py_err)
+}
+
+#[pyfunction]
+fn host_plan_subagent(input_json: &str) -> PyResult<String> {
+    ds_runtime::subagent::plan_json(input_json).map_err(to_py_err)
+}
+
+#[pyfunction]
 fn host_plan_wakeup(input_json: &str) -> PyResult<String> {
     let input: PlanWakeupInput = serde_json::from_str(input_json).map_err(to_py_err)?;
     let plan = plan_wakeup(input).map_err(to_py_err)?;
@@ -144,8 +158,9 @@ fn host_plan_wakeup(input_json: &str) -> PyResult<String> {
 
 #[pyfunction]
 fn host_plan_approval(input_json: &str) -> PyResult<String> {
-    let input: PlanApprovalInput = serde_json::from_str(input_json).map_err(to_py_err)?;
-    let decision = plan_approval_resolution(input).map_err(to_py_err)?;
+    let input: ds_runtime::resolution::ApprovalCommand =
+        serde_json::from_str(input_json).map_err(to_py_err)?;
+    let decision = input.plan().map_err(to_py_err)?;
     serde_json::to_string(&decision).map_err(to_py_err)
 }
 
@@ -162,8 +177,8 @@ fn host_merge_outbox_policy(partial_json: Option<&str>) -> PyResult<String> {
 
 #[pyfunction]
 fn host_compute_step_digest(input_json: &str) -> PyResult<String> {
-    let input: StepDigestInput = serde_json::from_str(input_json).map_err(to_py_err)?;
-    Ok(compute_step_digest(input))
+    let input: ScopedStep = serde_json::from_str(input_json).map_err(to_py_err)?;
+    Ok(scoped_step_digest(input))
 }
 
 #[pyfunction]
@@ -197,6 +212,14 @@ impl NativeRuntimeStore {
             .allow_threads(SqliteAgentStore::open_in_memory)
             .map_err(to_py_err)?;
         Ok(Self { inner: store })
+    }
+
+    fn rpc_once(&self, py: Python<'_>, input_json: &str) -> PyResult<String> {
+        let input = serde_json::from_str(input_json).map_err(to_py_err)?;
+        let reply = py
+            .allow_threads(|| self.inner.rpc_once(input))
+            .map_err(to_py_err)?;
+        serde_json::to_string(&reply).map_err(to_py_err)
     }
 
     fn push_inbox(&self, py: Python<'_>, cmd_json: &str) -> PyResult<String> {
@@ -269,6 +292,21 @@ impl NativeRuntimeStore {
             .map_err(to_py_err)
     }
 
+    fn cancel_followup(
+        &self,
+        py: Python<'_>,
+        tenant_id: &str,
+        agent_id: &str,
+        name: &str,
+        now_ms: u64,
+    ) -> PyResult<bool> {
+        py.allow_threads(|| {
+            self.inner
+                .cancel_followup(tenant_id, agent_id, name, now_ms)
+        })
+        .map_err(to_py_err)
+    }
+
     fn list_timers(&self, py: Python<'_>, tenant_id: &str, agent_id: &str) -> PyResult<String> {
         let res = py
             .allow_threads(|| self.inner.list_timers(tenant_id, agent_id))
@@ -323,6 +361,22 @@ impl NativeRuntimeStore {
         serde_json::to_string(&res).map_err(to_py_err)
     }
 
+    fn list_child_runs(&self, py: Python<'_>, cmd_json: &str) -> PyResult<String> {
+        let cmd = serde_json::from_str(cmd_json).map_err(to_py_err)?;
+        let res = py
+            .allow_threads(|| self.inner.list_child_runs(cmd))
+            .map_err(to_py_err)?;
+        serde_json::to_string(&res).map_err(to_py_err)
+    }
+
+    fn child_run_authority(&self, py: Python<'_>, cmd_json: &str) -> PyResult<String> {
+        let cmd = serde_json::from_str(cmd_json).map_err(to_py_err)?;
+        let res = py
+            .allow_threads(|| self.inner.child_run_authority(cmd))
+            .map_err(to_py_err)?;
+        serde_json::to_string(&res).map_err(to_py_err)
+    }
+
     fn cancel_run_group(
         &self,
         py: Python<'_>,
@@ -371,6 +425,25 @@ impl NativeRuntimeStore {
         }
     }
 
+    fn append_decision(&self, py: Python<'_>, event_json: &str) -> PyResult<()> {
+        let event = serde_json::from_str(event_json).map_err(to_py_err)?;
+        py.allow_threads(|| self.inner.append_decision(event))
+            .map_err(to_py_err)
+    }
+
+    fn load_decision_trace(
+        &self,
+        py: Python<'_>,
+        tenant_id: &str,
+        agent_id: &str,
+        run_id: &str,
+    ) -> PyResult<Option<String>> {
+        py.allow_threads(|| self.inner.load_decision_trace(tenant_id, agent_id, run_id))
+            .map_err(to_py_err)?
+            .map(|trace| serde_json::to_string(&trace).map_err(to_py_err))
+            .transpose()
+    }
+
     fn load_suspension(
         &self,
         py: Python<'_>,
@@ -409,9 +482,25 @@ impl NativeRuntimeStore {
     }
 
     fn begin_tool_effect(&self, py: Python<'_>, cmd_json: &str) -> PyResult<String> {
-        let cmd: BeginToolEffectCmd = serde_json::from_str(cmd_json).map_err(to_py_err)?;
+        let input: ds_runtime::reconciliation::EffectBegin =
+            serde_json::from_str(cmd_json).map_err(to_py_err)?;
         let res = py
-            .allow_threads(|| self.inner.begin_tool_effect(cmd))
+            .allow_threads(|| {
+                self.inner
+                    .begin_tool_effect_with_legacy(input.cmd, input.legacy_args_sha256)
+            })
+            .map_err(to_py_err)?;
+        serde_json::to_string(&res).map_err(to_py_err)
+    }
+
+    fn begin_business_effect(&self, py: Python<'_>, cmd_json: &str) -> PyResult<String> {
+        let input: ds_runtime::business::Begin =
+            serde_json::from_str(cmd_json).map_err(to_py_err)?;
+        let res = py
+            .allow_threads(|| {
+                self.inner
+                    .begin_business_effect(input.cmd, input.business_key_hash)
+            })
             .map_err(to_py_err)?;
         serde_json::to_string(&res).map_err(to_py_err)
     }
@@ -447,14 +536,16 @@ impl NativeRuntimeStore {
     }
 
     fn mark_outbox_delivered(&self, py: Python<'_>, cmd_json: &str) -> PyResult<()> {
-        let cmd: MarkOutboxDeliveredCmd = serde_json::from_str(cmd_json).map_err(to_py_err)?;
-        py.allow_threads(|| self.inner.mark_outbox_delivered(cmd))
+        let cmd: ds_runtime::delivery::Receipt<MarkOutboxDeliveredCmd> =
+            serde_json::from_str(cmd_json).map_err(to_py_err)?;
+        py.allow_threads(|| self.inner.mark_outbox_delivered_fenced(cmd))
             .map_err(to_py_err)
     }
 
     fn mark_outbox_failed(&self, py: Python<'_>, cmd_json: &str) -> PyResult<()> {
-        let cmd: MarkOutboxFailedCmd = serde_json::from_str(cmd_json).map_err(to_py_err)?;
-        py.allow_threads(|| self.inner.mark_outbox_failed(cmd))
+        let cmd: ds_runtime::delivery::Receipt<MarkOutboxFailedCmd> =
+            serde_json::from_str(cmd_json).map_err(to_py_err)?;
+        py.allow_threads(|| self.inner.mark_outbox_failed_fenced(cmd))
             .map_err(to_py_err)
     }
 
@@ -466,9 +557,9 @@ impl NativeRuntimeStore {
     }
 
     fn upsert_memory(&self, py: Python<'_>, cmd_json: &str) -> PyResult<String> {
-        let cmd: UpsertMemoryCmd = serde_json::from_str(cmd_json).map_err(to_py_err)?;
+        let write = serde_json::from_str(cmd_json).map_err(to_py_err)?;
         let res = py
-            .allow_threads(|| self.inner.upsert_memory(cmd))
+            .allow_threads(|| self.inner.upsert_memory_fenced(write))
             .map_err(to_py_err)?;
         serde_json::to_string(&res).map_err(to_py_err)
     }
@@ -682,6 +773,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeBlobStore>()?;
     m.add_function(wrap_pyfunction!(host_derive_wakeup_run_id, m)?)?;
     m.add_function(wrap_pyfunction!(replay_goal, m)?)?;
+    m.add_function(wrap_pyfunction!(host_plan_subagent, m)?)?;
+    m.add_function(wrap_pyfunction!(host_plan_delivery, m)?)?;
+    m.add_function(wrap_pyfunction!(host_plan_memory, m)?)?;
     m.add_function(wrap_pyfunction!(host_plan_wakeup, m)?)?;
     m.add_function(wrap_pyfunction!(host_plan_approval, m)?)?;
     m.add_function(wrap_pyfunction!(host_merge_outbox_policy, m)?)?;

@@ -5,19 +5,21 @@ import inspect
 import uuid
 from typing import TYPE_CHECKING, Any, Callable
 
-from .driver import DriveRunContext, drive_run
+from .driver import DriveRunContext, check_archive, drive_run
 from .native import (
     AgentStore,
     BlobStore,
     host_compute_step_digest,
     host_derive_wakeup_run_id,
     host_merge_outbox_policy,
+    host_plan_delivery,
+    host_plan_subagent,
     host_plan_wakeup,
     host_resolve_inbox_trigger_trust,
     now_ms,
 )
 from .providers import LLMProvider
-from .subagents import SubagentCoordinator, create_subagent_tools
+from .subagents import SubagentCoordinator, create_subagent_tools, has_saved_delegation, wait_contracts
 from .tools import ToolDef, ToolRegistry, create_always_on_tools
 
 if TYPE_CHECKING:
@@ -145,6 +147,11 @@ class AlwaysOnWorker:
         self._on_memory_proposal = on_memory_proposal
         self._subagents = list(subagents or [])
         self._delegation = delegation
+        self._dispatch_lane: str | None = None
+        if delegation and delegation.get("durable_child_waits") is True and delegation.get("durable_child_runs", True):
+            self._dispatch_lane = host_plan_subagent({
+                "op": "wait_lane", "tenant_id": tenant_id, "agent_id": agent_id,
+            })
         self._estimate_cost_usd = estimate_cost_usd
         self._shared_memory_agent_id = shared_memory_agent_id
         self._on_child_runs_suspended = on_child_runs_suspended
@@ -166,6 +173,11 @@ class AlwaysOnWorker:
         self._now_fn = now_fn
         self._running = False
         self._task: asyncio.Task[None] | None = None
+
+    @property
+    def dispatch_lane(self) -> str | None:
+        """The optional Inbox address for child work under a separate lease."""
+        return self._dispatch_lane
 
     async def tick_once(self, now_override: int | None = None) -> dict[str, Any]:
         clock = (lambda: now_override) if now_override is not None else self._now_fn
@@ -190,6 +202,8 @@ class AlwaysOnWorker:
         if self._max_coalesced_tokens is not None:
             claim_cmd["max_coalesced_tokens"] = self._max_coalesced_tokens
         batch = await self._store.claim_next_wakeup(claim_cmd)
+        if batch is None and self._dispatch_lane is not None:
+            batch = await self._store.claim_next_wakeup({**claim_cmd, "agent_id": self._dispatch_lane})
 
         if batch is not None:
             res = await self.execute_claimed_batch(batch, now_override=now_override)
@@ -205,7 +219,21 @@ class AlwaysOnWorker:
         clock = (lambda: now_override) if now_override is not None else self._now_fn
         acked_ids = [batch["primary"]["id"], *(e["id"] for e in batch["coalesced_items"])]
         lease = batch["lease"]
+        primary = batch["primary"]
+        if not host_plan_subagent({
+            "op": "wait_batch", "tenant_id": self._tenant_id, "agent_id": self._agent_id,
+            "dispatch_lane": self._dispatch_lane, "batch": batch,
+        }):
+            raise RuntimeError("wakeup_lease_mismatch")
+        # The scheduler may have held this batch past its lease expiry.
+        try:
+            lease = await self._store.renew_lease(
+                {"lease": lease, "extend_ms": self._lease_ms, "now_ms": clock()}
+            )
+        except Exception as err:
+            raise LeaseLostError(f"lost the lease on agent '{self._agent_id}': {err}") from err
         lease_lost: list[LeaseLostError] = []
+        lease_lost_event = asyncio.Event()
 
         async def _renew_loop() -> None:
             nonlocal lease
@@ -220,17 +248,27 @@ class AlwaysOnWorker:
                     lost = LeaseLostError(f"lost the lease on agent '{self._agent_id}': {err}")
                     lost.__cause__ = err
                     lease_lost.append(lost)
+                    lease_lost_event.set()
                     return
 
         def ensure_lease_held() -> None:
             if lease_lost:
                 raise lease_lost[0]
 
+        def stop_for_child(reason: str) -> None:
+            # A child can observe a takeover before the heartbeat. An ambiguous
+            # write likewise requires another attempt, not a parent completion.
+            if not lease_lost:
+                lease_lost.append(LeaseLostError(reason))
+            lease_lost_event.set()
+
         renew_task = asyncio.create_task(_renew_loop())
         outcome: dict[str, Any] | None = None
         try:
-            allow_wake = True
-            if self._should_wake is not None:
+            internal = primary["kind"] in ("subagent_dispatch", "subagent_ready")
+            on_lane = primary["agent_id"] == self._dispatch_lane
+            allow_wake = on_lane == (primary["kind"] == "subagent_dispatch")
+            if allow_wake and self._should_wake is not None and not internal:
                 res = self._should_wake(batch)
                 allow_wake = await res if inspect.isawaitable(res) else bool(res)
 
@@ -245,11 +283,15 @@ class AlwaysOnWorker:
                 )
             else:
                 outcome, host_metadata, run_tainted = await self._execute_wakeup(
-                    batch, acked_ids, clock, ensure_lease_held
+                    batch, acked_ids, clock, ensure_lease_held, lease_lost_event, stop_for_child,
                 )
+                if outcome is None:
+                    # Dispatch and stale deliveries have already committed their own acknowledgements.
+                    return {"woke": True, "outcome": None}
                 if outcome["status"] == "suspended":
                     sk = outcome.get("suspension_kind") or {}
-                    if sk.get("kind") == "child_runs" and self._on_child_runs_suspended is not None:
+                    managed = isinstance(sk.get("metadata"), dict) and "delegation_wait_v1" in sk["metadata"]
+                    if sk.get("kind") == "child_runs" and not managed and self._on_child_runs_suspended is not None:
                         r = self._on_child_runs_suspended(
                             {
                                 "run_id": outcome["run_id"],
@@ -262,49 +304,16 @@ class AlwaysOnWorker:
                         if inspect.isawaitable(r):
                             await r
                 else:
+                    # A parked child's final claim can fail while the parent drains.
+                    ensure_lease_held()
                     done_ts = clock()
-                    p = batch["primary"].get("payload_json")
-                    p = p if isinstance(p, dict) else {}
-                    peer_reply = (host_metadata or {}).get("peer_reply") if isinstance(host_metadata, dict) else None
-                    if isinstance(peer_reply, dict):
-                        reply_agent = peer_reply.get("agent_id")
-                        reply_susp = peer_reply.get("suspension_id")
-                        reply_call = peer_reply.get("call_id")
-                        reply_run = peer_reply.get("run_id")
-                    else:
-                        reply_agent = p.get("reply_to_agent_id")
-                        reply_susp = p.get("reply_to_suspension_id")
-                        reply_call = p.get("reply_to_call_id")
-                        reply_run = p.get("reply_to_run_id")
-                    follow_up_events: list[dict[str, Any]] = []
-                    if isinstance(reply_agent, str) and reply_agent and isinstance(reply_susp, str) and reply_susp and isinstance(reply_call, str) and reply_call:
-                        reply_payload: dict[str, Any] = {
-                            "suspension_id": reply_susp,
-                            "child_runs_result": {
-                                "call_id": reply_call,
-                                "output": str(outcome.get("output") or outcome.get("reason") or ""),
-                                "is_error": outcome.get("status") != "completed",
-                            },
-                        }
-                        if isinstance(reply_run, str) and reply_run:
-                            reply_payload["run_id"] = reply_run
-                        if run_tainted:
-                            # A tainted peer's output is untrusted: the requester resumes tainted.
-                            reply_payload["tainted"] = True
-                        follow_up_events.append(
-                            {
-                                "tenant_id": self._tenant_id,
-                                "agent_id": reply_agent,
-                                "source": "agent",
-                                "kind": "suspension_resolved",
-                                "trigger_trust": "untrusted_external" if run_tainted else "trusted",
-                                "dedupe_key": f"child_res:{reply_susp}",
-                                "priority": 90,
-                                "payload_json": reply_payload,
-                                "available_at_ms": done_ts,
-                                "now_ms": done_ts,
-                            }
-                        )
+                    peer_reply = (host_metadata or {}).get("peer_reply")
+                    reply = host_plan_subagent({
+                        "op": "peer_reply", "tenant_id": self._tenant_id, "peer_reply": peer_reply,
+                        "output": str(outcome.get("output") or outcome.get("reason") or ""),
+                        "is_error": outcome["status"] != "completed",
+                        "tainted": run_tainted, "now_ms": done_ts,
+                    }) if peer_reply else None
                     usage = outcome.get("usage") or {}
                     cost_used = 0.0
                     if self._estimate_cost_usd is not None and usage:
@@ -324,8 +333,8 @@ class AlwaysOnWorker:
                         "acked_inbox_ids": acked_ids,
                         "now_ms": done_ts,
                     }
-                    if follow_up_events:
-                        complete_cmd["follow_up_inbox_events"] = follow_up_events
+                    if reply:
+                        complete_cmd["follow_up_inbox_events"] = [reply]
                     await self._store.complete_run(complete_cmd)
                     if self._on_wakeup_complete is not None:
                         r = self._on_wakeup_complete(batch, outcome)
@@ -367,28 +376,35 @@ class AlwaysOnWorker:
             }
         )
         for msg in due:
+            claim = host_plan_delivery(
+                {
+                    "op": "prepare",
+                    "tenant_id": self._tenant_id,
+                    "agent_id": self._agent_id,
+                    "now_ms": clock(),
+                    "message": {
+                        k: msg[k] for k in ("id", "tenant_id", "agent_id", "attempts", "status", "not_before_ms")
+                    },
+                }
+            )
+            if claim is None:
+                continue
+            receipt = {"tenant_id": self._tenant_id, "message_id": msg["id"], "claim": claim}
             try:
                 dres = self._deliver(msg)
                 if inspect.isawaitable(dres):
                     await dres
-                await self._store.mark_outbox_delivered(
-                    {"tenant_id": self._tenant_id, "message_id": msg["id"], "now_ms": clock()}
-                )
-                delivered_outbox += 1
             except Exception as err:
                 report_background_error(
                     self._on_error,
                     err,
-                    {"phase": "deliver", "agent_id": self._agent_id, "message_id": msg["id"]},
+                    {"phase": "deliver", "agent_id": self._agent_id, "message_id": receipt["message_id"]},
                 )
-                await self._store.mark_outbox_failed(
-                    {
-                        "tenant_id": self._tenant_id,
-                        "message_id": msg["id"],
-                        "retry_after_ms": 60_000,
-                        "now_ms": clock(),
-                    }
-                )
+                await self._store.mark_outbox_failed({**receipt, "retry_after_ms": 60_000, "now_ms": clock()})
+                continue
+            # A lost acknowledgement is not a failed delivery. Leave the claim intact.
+            await self._store.mark_outbox_delivered({**receipt, "now_ms": clock()})
+            delivered_outbox += 1
         return delivered_outbox
 
     async def _execute_wakeup(
@@ -397,20 +413,47 @@ class AlwaysOnWorker:
         acked_ids: list[str],
         now_fn: Callable[[], int],
         ensure_active: Callable[[], None],
-    ) -> tuple[dict[str, Any], dict[str, Any] | None, bool]:
+        lease_lost_event: asyncio.Event,
+        stop_for_child: Callable[[str], None],
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool]:
         primary = batch["primary"]
         # Every attempt at this wakeup drives the same run. If an earlier attempt was interrupted
         # after checkpointing, continue from there: its calls keep their ids, so the effect
         # journal recognises the ones that already started.
         derived_run_id = host_derive_wakeup_run_id(batch)
-        checkpoint = await self._store.load_run_checkpoint(self._tenant_id, derived_run_id)
+        internal = primary["kind"] in ("subagent_dispatch", "subagent_ready")
+        checkpoint = None if internal else await self._store.load_run_checkpoint(self._tenant_id, derived_run_id)
 
         loaded: dict[str, Any] | None = None
-        if primary["kind"] == "suspension_resolved" and checkpoint is None:
-            susp_id = str(primary["payload_json"].get("suspension_id", ""))
+        route: dict[str, Any] | None = None
+        if internal or (primary["kind"] == "suspension_resolved" and checkpoint is None):
+            payload = primary.get("payload_json")
+            susp_id = str(payload.get("suspension_id", "")) if isinstance(payload, dict) else ""
             loaded = await self._store.load_suspension(self._tenant_id, susp_id)
-            if loaded is None:
-                raise RuntimeError(f"Suspended run not found for suspension_id='{susp_id}'")
+            if internal:
+                route = host_plan_subagent({
+                    "op": "wait_route", "batch": batch, "loaded": loaded,
+                    "contracts": wait_contracts(self._subagents), "now_ms": now_fn(),
+                })
+                if loaded is None and primary["kind"] == "subagent_ready":
+                    checkpoint = await self._store.load_run_checkpoint(self._tenant_id, derived_run_id)
+                    if checkpoint is not None and host_plan_subagent({
+                        "op": "wait_checkpoint", "batch": batch, "checkpoint": checkpoint,
+                    }):
+                        route = {"action": "ready"}
+                if route["action"] == "skip":
+                    await self._store.ack_wakeup({
+                        "lease": batch["lease"], "event_ids": acked_ids,
+                        "release_lease": True, "now_ms": now_fn(),
+                    })
+                    return None, None, False
+            elif loaded is None:
+                # Another resolution already consumed this round.
+                await self._store.ack_wakeup({
+                    "lease": batch["lease"], "event_ids": acked_ids,
+                    "release_lease": True, "now_ms": now_fn(),
+                })
+                return None, None, False
 
         run_id = loaded["run_id"] if loaded is not None else derived_run_id
         always_on_tools = create_always_on_tools(
@@ -434,18 +477,25 @@ class AlwaysOnWorker:
         payload_obj = primary.get("payload_json")
         if not isinstance(payload_obj, dict):
             payload_obj = {}
-        group_id = payload_obj.get("group_id") or f"grp:{run_id}"
-        depth = int(payload_obj.get("spawn_depth", 0))
+        saved = (checkpoint or loaded or {}).get("snapshot")
+        check_archive(self._provider, saved)
+        saved_cfg = (saved or {}).get("config") or {}
+        saved_lineage = (saved_cfg.get("host_metadata") or {}).get("delegation_lineage") or {}
+        group_id = saved_lineage.get("group_id") or payload_obj.get("group_id") or f"grp:{run_id}"
+        depth = int(saved_lineage.get("depth", payload_obj.get("spawn_depth", 0)))
 
         coordinator: SubagentCoordinator | None = None
-        if self._subagents:
+        managed_waits = False
+        dispatch = route is not None and route["action"] == "dispatch"
+        if self._subagents or has_saved_delegation(saved):
             batch_untrusted = any(
                 host_resolve_inbox_trigger_trust(str(ev.get("source", "")), ev.get("trigger_trust"))
                 == "untrusted_external"
                 for ev in [primary, *batch.get("coalesced_items", [])]
             )
             is_tainted = bool(
-                (loaded or {}).get("tainted")
+                (checkpoint or {}).get("tainted")
+                or (loaded or {}).get("tainted")
                 or payload_obj.get("tainted")
                 or batch_untrusted
             )
@@ -458,13 +508,65 @@ class AlwaysOnWorker:
                 depth=depth,
                 tainted=is_tainted,
                 store=self._store,
+                decision_store=getattr(self._provider, "decision_store", None),
                 blob_store=self._blob_store,
                 on_event=self._on_event,
                 parent_cancel_event=self._cancel_event,
+                parent_lease=batch["lease"],
+                ensure_active=ensure_active,
+                lease_lost_event=lease_lost_event,
+                stop_parent=stop_for_child,
                 delegation=self._delegation,
+                durable_by_default=True,
                 now_fn=now_fn,
             )
-            registry = ToolRegistry([*base_tools, *create_subagent_tools(coordinator)])
+            managed_waits = coordinator.durable and self._dispatch_lane is not None
+            if dispatch:
+                registry = ToolRegistry(create_subagent_tools(coordinator))
+            elif self._subagents:
+                registry = ToolRegistry([
+                    *base_tools, *create_subagent_tools(coordinator, defer_waits=managed_waits),
+                ])
+
+        if dispatch:
+            if not managed_waits or coordinator is None or loaded is None or route is None:
+                raise RuntimeError("durable_child_waits_disabled")
+            # Only built-ins that the kernel already authorized may run here.
+            # Recovery first reattaches old slots and restores the original parent frame.
+            try:
+                await coordinator.restore_children(saved)
+                await coordinator.prepare_batch(saved["turn_settlement"]["assistant_turn"]["tool_calls"])
+
+                async def _invoke(call: dict[str, Any]) -> str:
+                    ensure_active()
+                    tool_def = registry.get(call["name"])
+                    if tool_def is None:
+                        raise RuntimeError("missing_child_wait_tool")
+                    output = await tool_def.fn(call["arguments"], {
+                        "call_id": call["id"], "tainted": is_tainted, "mark_tainted": coordinator.mark_tainted,
+                    })
+                    if not isinstance(output, str):
+                        raise RuntimeError("invalid_child_result")
+                    return output
+
+                calls = route["calls"]
+                results = await asyncio.gather(*(_invoke(call) for call in calls))
+                ensure_active()
+                saved_cfg["host_metadata"] = {
+                    **(saved_cfg.get("host_metadata") or {}),
+                    "delegation_cursor": coordinator.delegation_cursor(),
+                    "delegation_pending": coordinator.pending_backgrounds(),
+                }
+                cmd = host_plan_subagent({
+                    "op": "wait_finish", "batch": batch, "loaded": loaded,
+                    "outputs": {call["id"]: result for call, result in zip(calls, results)},
+                    "tainted": coordinator.tainted, "now_ms": now_fn(),
+                })
+                lease_lost_event.set()
+                await self._store.commit_suspension(cmd)
+                return None, None, coordinator.tainted
+            finally:
+                lease_lost_event.set()
 
         plan_input: dict[str, Any] = {
             "tenant_id": self._tenant_id,
@@ -508,8 +610,25 @@ class AlwaysOnWorker:
                 if res:
                     cmds.extend(res)
             if coordinator is not None:
-                cmds.extend(coordinator.drain_notices())
+                cmds.extend(coordinator.poll_notices())
             return cmds
+
+        drain_started = False
+
+        def _handoff_children() -> None:
+            nonlocal drain_started
+            drain_started = True
+            # A new lease can take over admitted runs. No cancellation settlement
+            # may consume their outstanding grants or pending approvals.
+            lease_lost_event.set()
+
+        async def _drain_children(reason: str = "parent_finished") -> None:
+            nonlocal drain_started
+            if coordinator is not None and not drain_started:
+                # Child writes require this wakeup's lease. A failed drain must
+                # prevent suspension and must not be retried by the finally block.
+                drain_started = True
+                await coordinator.cancel_all(reason)
 
         lineage = (
             {
@@ -518,7 +637,7 @@ class AlwaysOnWorker:
                 "depth": depth,
                 "agent_id": self._agent_id,
             }
-            if payload_obj.get("group_id")
+            if payload_obj.get("group_id") or saved_lineage
             else None
         )
 
@@ -550,13 +669,24 @@ class AlwaysOnWorker:
                 on_memory_proposal=self._on_memory_proposal,
                 lineage=lineage,
                 on_prepared_request=coordinator.record_parent_request if coordinator is not None else None,
+                before_commit_suspension=(lambda: _drain_children("parent_suspended")) if coordinator is not None else None,
+                before_archive_terminal=_drain_children if coordinator is not None else None,
+                check_child_archive=coordinator.check_archive if coordinator is not None else None,
+                durable_child_runs=coordinator is not None and coordinator.durable,
+                prepare_batch=coordinator.prepare_batch if coordinator is not None else None,
+                delegation_cursor=coordinator.delegation_cursor if coordinator is not None else None,
+                delegation_pending=coordinator.pending_backgrounds if managed_waits else None,
+                before_managed_wait=_handoff_children if managed_waits else None,
             )
+            if coordinator is not None:
+                if plan["tainted"]:
+                    coordinator.mark_tainted()
+                await coordinator.restore_children(mode.get("checkpoint") or mode.get("snapshot"))
             outcome = await drive_run(run_ctx, **mode)
             # drive_run latches taint on the context; a peer reply carries it back to the requester.
             return outcome, host_metadata, bool(run_ctx.tainted)
         finally:
-            if coordinator is not None:
-                coordinator.cancel_all("parent_finished")
+            await _drain_children()
 
     def start(self) -> None:
         if self._running:
@@ -630,6 +760,15 @@ class DurableFlowContext:
                 "tools": registry.schemas(),
                 "governance": governance or {},
                 "model_id": str(model_id),
+                "agent_id": step_agent_id,
+                "directives": list(directives or []),
+                "tainted": tainted,
+                "max_turns": max_turns,
+                "tool_policy": [
+                    {"name": t.schema["name"], "trust_tier": t.trust_tier, "side_effect": t.side_effect,
+                     "sensitive": bool(t.sensitive), "taint_guard_exempt": bool(t.taint_guard_exempt)}
+                    for t in tools or []
+                ],
             }
         )
         run_id = f"{self._group_id}:{step_key}:{uuid.uuid4().hex[:6]}"
@@ -650,7 +789,8 @@ class DurableFlowContext:
                 }
             )
             if "MemoHit" in slot:
-                return {"output": slot["MemoHit"]["output_json"].get("output", ""), "memo_hit": True, "run_id": run_id}
+                hit = slot["MemoHit"]["output_json"]
+                return {"output": hit.get("output", ""), "memo_hit": True, "run_id": hit.get("run_id", run_id)}
 
             cfg: dict[str, Any] = {
                 "run_id": run_id,
@@ -663,24 +803,44 @@ class DurableFlowContext:
             if max_turns:
                 cfg["budget"] = {"max_turns": max_turns}
 
-            outcome = await drive_run(
-                DriveRunContext(
-                    tenant_id=self._tenant_id,
-                    agent_id=step_agent_id,
-                    run_id=run_id,
-                    provider=provider,
-                    tools=registry,
-                    store=self._store,
-                    blob_store=self._blob_store,
-                    risk_classifier=risk_classifier,
-                    on_event=on_event,
-                    on_memory_proposal=on_memory_proposal,
-                    lineage={"group_id": self._group_id, "depth": 1, "agent_id": step_agent_id},
-                    tainted=bool(slot["Admitted"]["tainted"]),
-                    now_fn=self._now_fn,
-                ),
-                config=cfg,
+            async def _check_group() -> None:
+                group = await self._store.get_run_group(self._tenant_id, self._group_id)
+                if group is None or group["status"] != "active":
+                    raise RuntimeError(f"durable_flow step '{step_key}' failed: group_cancelled")
+                run_ctx.tainted |= bool(group.get("tainted"))
+
+            run_ctx = DriveRunContext(
+                tenant_id=self._tenant_id,
+                agent_id=step_agent_id,
+                run_id=run_id,
+                provider=provider,
+                tools=registry,
+                store=self._store,
+                blob_store=self._blob_store,
+                risk_classifier=risk_classifier,
+                on_event=on_event,
+                on_memory_proposal=on_memory_proposal,
+                lineage={"group_id": self._group_id, "depth": 1, "agent_id": step_agent_id},
+                tainted=bool(slot["Admitted"]["tainted"]),
+                now_fn=self._now_fn,
+                check_child_authority=_check_group,
+                before_commit_suspension=_check_group,
             )
+            try:
+                outcome = await drive_run(run_ctx, config=cfg)
+            except (Exception, asyncio.CancelledError):
+                # A lost suspension acknowledgement must leave that approval pending.
+                try:
+                    await self._store.complete_run({
+                        "tenant_id": self._tenant_id, "run_id": run_id, "status": "failed",
+                        "output_json": {"host_error": True},
+                        "tokens_used": int((run_ctx.interrupted_usage or {}).get("total_tokens", 0)),
+                        "cost_used_usd": 0.0,
+                        "lease": None, "acked_inbox_ids": [], "now_ms": self._now_fn(),
+                    })
+                except Exception:
+                    pass
+                raise
             if outcome["status"] == "suspended":
                 raise FlowSuspendedError(
                     run_id=run_id,
@@ -696,7 +856,7 @@ class DurableFlowContext:
                     "tenant_id": self._tenant_id,
                     "run_id": run_id,
                     "status": "completed" if outcome["status"] == "completed" else ("cancelled" if outcome["status"] == "cancelled" else "failed"),
-                    "output_json": {"output": out_text},
+                    "output_json": {"output": out_text, "run_id": run_id},
                     "tokens_used": int(usage.get("total_tokens", 0)),
                     "cost_used_usd": 0.0,
                     "lease": None,
@@ -706,6 +866,9 @@ class DurableFlowContext:
             )
             if outcome["status"] != "completed":
                 raise RuntimeError(f"durable_flow step '{step_key}' failed: {outcome.get('reason')}")
+            # Cancellation can win after the last effect, before complete_run.
+            # An idempotent terminal write alone does not prove our outcome won.
+            await _check_group()
             return {"output": out_text, "memo_hit": False, "run_id": run_id}
 
     async def agent(

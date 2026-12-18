@@ -1,0 +1,47 @@
+[
+  {
+    "name": "trusted default",
+    "input": { "op": "proposal", "tainted": false },
+    "expected": { "accepted": true, "persist": true, "record_id": "", "message": "memory persisted" }
+  },
+  {
+    "name": "tainted without a validator",
+    "input": { "op": "proposal", "tainted": true },
+    "expected": { "accepted": false, "persist": false, "record_id": "", "message": "memory writes are blocked for tainted runs" }
+  },
+  {
+    "name": "external receipt",
+    "input": { "op": "proposal", "tainted": false, "decision": { "accepted": true, "record_id": "external" } },
+    "expected": { "accepted": true, "persist": false, "record_id": "external", "message": "memory proposal accepted" }
+  },
+  {
+    "name": "explicit local copy after validation",
+    "input": { "op": "proposal", "tainted": true, "decision": { "accepted": true, "record_id": "external", "persist": true, "message": "reviewed" } },
+    "expected": { "accepted": true, "persist": true, "record_id": "external", "message": "reviewed" }
+  },
+  {
+    "name": "rejection wins over requested persistence",
+    "input": { "op": "proposal", "tainted": false, "decision": { "accepted": false, "persist": true } },
+    "expected": { "accepted": false, "persist": false, "record_id": "", "message": "memory proposal rejected" }
+  },
+  {
+    "name": "model cannot clear an existing pin",
+    "input": { "op": "write", "slot": "preferences", "model": true, "pinned": false, "current_pinned": true, "current_revision": 1 },
+    "expected": { "read_only": "model cannot overwrite pinned memory documents" }
+  },
+  {
+    "name": "model cannot replace a system snapshot",
+    "input": { "op": "write", "slot": "active_tasks", "model": true, "pinned": false, "current_pinned": false, "current_updated_by": "system", "current_revision": 1 },
+    "expected": { "read_only": "model cannot overwrite system memory documents" }
+  },
+  {
+    "name": "human may unpin at matching revision",
+    "input": { "op": "write", "slot": "preferences", "model": false, "pinned": false, "current_pinned": true, "current_revision": 1, "expected_revision": 1 },
+    "expected": {}
+  },
+  {
+    "name": "concurrent create loses",
+    "input": { "op": "write", "slot": "active_tasks", "model": true, "pinned": false, "current_pinned": false, "current_revision": 1, "expected_revision": 0 },
+    "expected": { "conflict": "expected revision 0, found 1" }
+  }
+]

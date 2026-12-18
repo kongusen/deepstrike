@@ -6,8 +6,11 @@ import pytest
 
 from deepstrike import (
     AlwaysOnWorker,
+    DriveRunContext,
     SqliteAgentStore,
     ToolError,
+    ToolRegistry,
+    drive_run,
     host_plan_approval,
     list_unresolved_tool_effects,
     resolve_tool_effect,
@@ -109,6 +112,67 @@ async def test_wakeup_that_failed_before_any_checkpoint_starts_over_on_retry():
     retried = await worker.tick_once()
     assert retried["outcome"]["status"] == "completed"
     assert model.calls == 1
+
+
+async def test_lease_loss_during_intent_recording_stops_a_root_tool_before_dispatch(monkeypatch):
+    store = SqliteAgentStore.open_in_memory()
+    begin = store.begin_tool_effect
+    lost = False
+
+    async def revoke(cmd):
+        nonlocal lost
+        result = await begin(cmd)
+        lost = True
+        return result
+
+    def ensure_active():
+        if lost:
+            raise RuntimeError("lost lease")
+
+    monkeypatch.setattr(store, "begin_tool_effect", revoke)
+    counts: dict[str, int] = {}
+    tools = ToolRegistry([irreversible("charge", counts)])
+    ctx = DriveRunContext(
+        tenant_id="default", agent_id="ops", run_id="test", provider=ModelFollowing(["charge"]),
+        tools=tools, store=store, ensure_active=ensure_active,
+    )
+    with pytest.raises(RuntimeError, match="lost lease"):
+        await drive_run(ctx, config={"run_id": "test", "goal": "charge", "tools": tools.schemas()})
+    assert len(await list_unresolved_tool_effects(store)) == 1
+    assert counts["charge"] == 0
+
+
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.TimeoutError])
+async def test_lost_commit_receipt_does_not_record_a_success_as_a_failed_tool(monkeypatch, error):
+    store = SqliteAgentStore.open_in_memory()
+    finish = store.finish_tool_effect
+    writes = []
+
+    async def fail_first(cmd):
+        writes.append(cmd["status"])
+        if len(writes) == 1:
+            raise error("receipt unavailable")
+        await finish(cmd)
+
+    monkeypatch.setattr(store, "finish_tool_effect", fail_first)
+    now = [1_000_000]
+    counts: dict[str, int] = {}
+    worker = AlwaysOnWorker(
+        agent_id="ops", store=store, provider=ModelFollowing(["charge"]),
+        tools=[irreversible("charge", counts)], now_fn=lambda: now[0],
+    )
+    await push_event(store, now[0])
+    with pytest.raises(error, match="receipt unavailable"):
+        await worker.tick_once()
+    assert writes == ["committed"]
+    [pending] = await list_unresolved_tool_effects(store)
+    await resolve_tool_effect(
+        store, run_id=pending["run_id"], call_id=pending["call_id"],
+        outcome="committed", content="paid", now=now[0],
+    )
+    now[0] += 600_000
+    assert (await worker.tick_once())["outcome"]["output"] == "paid"
+    assert counts["charge"] == 1
 
 
 async def test_crash_inside_irreversible_tool_does_not_run_it_again_when_another_worker_retries():
@@ -300,3 +364,76 @@ async def test_resolve_tool_effect_records_an_unknown_outcome_and_the_retry_repl
     release()
     with pytest.raises(Exception):
         await crashed
+
+
+async def test_queued_approval_cannot_outrun_expiry_and_duplicate_timeout_only_acknowledges():
+    store = SqliteAgentStore.open_in_memory()
+    now = 1000
+    counts = {}
+    provider = ModelFollowing(["deploy"])
+    worker = AlwaysOnWorker(
+        agent_id="ops", store=store, provider=provider, tools=[irreversible("deploy", counts)],
+        governance={"default_action": "defer"}, now_fn=lambda: now,
+    )
+    await push_event(store, now)
+    first = (await worker.tick_once())["outcome"]
+    suspension = await store.load_suspension("default", first["suspension_id"])
+    await store.commit_suspension({
+        **suspension, "lease": None, "acked_inbox_ids": [], "expires_at_ms": now + 10, "now_ms": now,
+    })
+    approval = {"suspension": suspension, "approved": True, "responder": "ops", "now_ms": now}
+    with pytest.raises(RuntimeError, match="responder"):
+        host_plan_approval({**approval, "responder": " "})
+    with pytest.raises(RuntimeError, match="not pending"):
+        host_plan_approval({**approval, "call_id": "wrong"})
+    await store.push_inbox(host_plan_approval(approval))
+    now += 10
+    assert len(await store.poll_expired_suspensions(now, "default")) == 1
+    expired = await store.load_suspension("default", first["suspension_id"])
+    with pytest.raises(RuntimeError, match="expired"):
+        host_plan_approval({**approval, "suspension": expired, "now_ms": now})
+    resumed = (await worker.tick_once())["outcome"]
+    assert "suspension timed out" in resumed["output"]
+    assert counts["deploy"] == 0
+    duplicate = await worker.tick_once()
+    assert duplicate["woke"] and not duplicate["outcome"]
+    assert not (await worker.tick_once())["woke"]
+    assert provider.calls == 2
+
+
+async def test_invalid_resolutions_cannot_spend_a_pending_approval_or_redirect_its_reply():
+    from pathlib import Path
+
+    cases = json.loads((Path(__file__).resolve().parents[3] / "fixtures/approval_wakeup_cases.json").read_text())
+    store = SqliteAgentStore.open_in_memory()
+    provider = ModelFollowing(["deploy"])
+    counts = {}
+    worker = AlwaysOnWorker(
+        agent_id="ops", store=store, provider=provider, tools=[irreversible("deploy", counts)],
+        governance={"default_action": "defer"}, now_fn=lambda: 1000,
+    )
+    await push_event(store, 1000)
+    first = (await worker.tick_once())["outcome"]
+    suspension = await store.load_suspension("default", first["suspension_id"])
+    valid = host_plan_approval({"suspension": suspension, "approved": True, "responder": "ops", "now_ms": 1000})
+    calls = suspension["snapshot"]["turn_settlement"]["assistant_turn"]["tool_calls"]
+    calls.append({**calls[0], "arguments": {"text": "not reviewed"}})
+    with pytest.raises(RuntimeError, match="duplicate tool call id"):
+        host_plan_approval({"suspension": suspension, "approved": True, "responder": "ops", "now_ms": 1000})
+    calls.pop()
+    for case in cases:
+        payload = {**valid["payload_json"], **case.pop("payload", {})}
+        error = case.pop("error")
+        await store.push_inbox({**valid, **case, "payload_json": payload, "dedupe_key": None})
+        with pytest.raises(RuntimeError, match=error):
+            await worker.tick_once()
+    assert counts["deploy"] == 0 and provider.calls == 1
+    valid["payload_json"].update(
+        reply_to_agent_id="unrelated", reply_to_suspension_id="other", reply_to_call_id="other",
+    )
+    await store.push_inbox(valid)
+    assert (await worker.tick_once())["outcome"]["status"] == "completed"
+    assert counts["deploy"] == 1
+    assert await store.claim_next_wakeup({
+        "tenant_id": "default", "agent_id": "unrelated", "worker_id": "test", "lease_ms": LEASE_MS, "now_ms": 1000,
+    }) is None

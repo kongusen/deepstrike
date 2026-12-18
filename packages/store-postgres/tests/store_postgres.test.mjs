@@ -1,8 +1,16 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { checkOutboxReceipts } from "./delivery.mjs";
+import { checkInboxClaims } from "./inbox_claims.mjs";
+import { checkChildAuthority, checkDelegationRecovery, checkExecutionCapacity, checkParentLease, checkTokenReservations } from "./child_authority.mjs";
 import {
   AlwaysOnWorker,
+  hostPlanSubagent,
+  reconcileToolEffect,
   ReplayProvider,
   RunKernelHandle,
   SqliteAgentStore,
@@ -77,11 +85,121 @@ test("Postgres DDL contains every table and index", () => {
     "skill_documents",
     "audit_events",
     "tool_effect_journal",
+    "tool_business_calls",
+    "idx_tool_business_origin",
     "run_checkpoints",
+    "rpc_receipts",
+    "decision_heads",
+    "decision_events",
     "idx_runs_memo",
+    "idx_delegated_children",
+    "idx_executing_runs",
   ]) {
     assert.ok(ddl.includes(tbl), `missing DDL object: ${tbl}`);
   }
+});
+
+test("decision RPC verifies tenant scope, replays a lost acknowledgement and rejects forks", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  let authorized = true;
+  const client = (dropReply = false) => {
+    const service = new DatabaseServiceHandler({
+      store, authorizeTenant: (_, tenant) => authorized && tenant === "default",
+    });
+    return new RemoteRpcAgentStore({ maxRetries: 0, transport: async request => {
+      const response = await service.handleRpc(request);
+      if (dropReply && response.status === 200) throw new Error("lost acknowledgement");
+      return response;
+    } });
+  };
+  const frames = JSON.parse(readFileSync(new URL("../../../fixtures/model_decisions.json", import.meta.url)));
+  const first = { tenant_id: "default", agent_id: "review", run_id: "trace", kind: "model", data: frames[0] };
+  const one = client(), two = client();
+  assert.equal(await one.loadDecisionTrace("default", "review", "trace"), null);
+  await assert.rejects(client(true).appendDecision(first), /lost acknowledgement/);
+  await Promise.all([one.appendDecision(first), two.appendDecision(first)]);
+  const prefix = await two.loadDecisionTrace("default", "review", "trace");
+  assert.equal(prefix.count, 1);
+  assert.equal(prefix.terminal, false);
+  assert.deepEqual(prefix.events[0].event, first);
+  await assert.rejects(one.appendDecision({ ...first, tenant_id: "other" }), e => e.code === "forbidden_tenant");
+  await assert.rejects(one.loadDecisionTrace("other", "review", "trace"), e => e.code === "forbidden_tenant");
+  await assert.rejects(one.appendDecision({ ...first, agent_id: "impostor" }), /decision_event_invalid/);
+  const changed = structuredClone(first);
+  changed.data.receipt.response.content = "changed";
+  await assert.rejects(two.appendDecision(changed), /decision_event_conflict/);
+  authorized = false;
+  await assert.rejects(two.appendDecision(first), e => e.code === "forbidden_tenant");
+  await assert.rejects(two.loadDecisionTrace("default", "review", "trace"), e => e.code === "forbidden_tenant");
+  authorized = true;
+  assert.deepEqual(await client().loadDecisionTrace("default", "review", "trace"), prefix);
+});
+
+test("RPC separates execution from unfinished counts without reusing stale authorizations", async () => {
+  const handler = new DatabaseServiceHandler({ store: SqliteAgentStore.openInMemory() });
+  const store = new RemoteRpcAgentStore({
+    transport: req => {
+      if (/\/(getRunGroup|acquireGroupSlot|childRunAuthority)$/.test(req.path)) req.headers["x-idempotency-key"] = "repeat";
+      return handler.handleRpc(req);
+    },
+  });
+  const { kernel } = RunKernelHandle.start({ run_id: "child", goal: "Deploy", system_prompt: "s", tools: [] }, 1);
+  await checkExecutionCapacity(store, kernel.snapshot());
+});
+
+test("RPC enforces tenant isolation, child approval claims and late cancellation accounting", async () => {
+  const handler = new DatabaseServiceHandler({
+    store: SqliteAgentStore.openInMemory(),
+    authorizeTenant: (bearer, tenantId) => bearer === `tok-${tenantId}`,
+  });
+  const store = new RemoteRpcAgentStore({
+    transport: (req) => {
+      // Even a reused transport key must not replay a prior dispatch authorization.
+      if (/\/(childRunAuthority|beginToolEffect)$/.test(req.path)) req.headers["x-idempotency-key"] = "repeat";
+      return handler.handleRpc(req);
+    },
+    bearerToken: "tok-tenant-a",
+  });
+  await assert.rejects(
+    () => store.childRunAuthority({ tenant_id: "tenant-b", group_id: "group", run_id: "child", now_ms: 1 }),
+    (err) => err instanceof RpcClientError && err.status === 403 && err.code === "forbidden_tenant",
+  );
+  const { kernel } = RunKernelHandle.start({ run_id: "child", goal: "Deploy", system_prompt: "s", tools: [] }, 1);
+  await checkChildAuthority(store, kernel.snapshot());
+  await checkParentLease(store, kernel.snapshot());
+});
+
+test("RPC token reservations observe the latest balance and keep distinct admissions separate", async () => {
+  const handler = new DatabaseServiceHandler({ store: SqliteAgentStore.openInMemory() });
+  const store = new RemoteRpcAgentStore({
+    transport: req => {
+      if (/\/(getRunGroup|acquireGroupSlot)$/.test(req.path)) req.headers["x-idempotency-key"] = "repeat";
+      return handler.handleRpc(req);
+    },
+  });
+  await checkTokenReservations(store);
+});
+
+test("RPC delegated recovery never caches authority, owner changes, or parent listings", async () => {
+  const handler = new DatabaseServiceHandler({
+    store: SqliteAgentStore.openInMemory(),
+    authorizeTenant: (bearer, tenantId) => bearer === `tok-${tenantId}`,
+  });
+  const store = new RemoteRpcAgentStore({
+    transport: req => {
+      if (/\/(acquireGroupSlot|listChildRuns|childRunAuthority|beginToolEffect)$/.test(req.path)) {
+        req.headers["x-idempotency-key"] = "repeat";
+      }
+      return handler.handleRpc(req);
+    },
+    bearerToken: "tok-tenant-a",
+  });
+  await assert.rejects(
+    () => store.listChildRuns({ tenant_id: "tenant-b", group_id: "group", parent_run_id: "root" }),
+    err => err instanceof RpcClientError && err.status === 403 && err.code === "forbidden_tenant",
+  );
+  const { kernel } = RunKernelHandle.start({ run_id: "child", goal: "Deploy", system_prompt: "s", tools: [] }, 1);
+  await checkDelegationRecovery(store, kernel.snapshot());
 });
 
 test("8 concurrent Worker Pods over Database-Service RPC: single-flight, zero duplicate runs, 409 fencing, and 403 tenant isolation", async () => {
@@ -365,6 +483,46 @@ test("run checkpoints: Postgres upserts, decodes and clears them; suspending ins
   }
 });
 
+test("RPC carries outbox claim proofs through takeover and immediate retry", async () => {
+  const handler = new DatabaseServiceHandler({ store: SqliteAgentStore.openInMemory() });
+  await checkOutboxReceipts(new RemoteRpcAgentStore({ transport: req => handler.handleRpc(req) }));
+});
+
+test("RPC rejects conflicting tenant spellings and embedded claims before dispatch", async () => {
+  const backend = SqliteAgentStore.openInMemory();
+  const handler = new DatabaseServiceHandler({
+    store: backend,
+    authorizeTenant: (bearer, tenantId) => bearer === `tok-${tenantId}`,
+  });
+  const tenant_id = "tenant-a";
+  const post = (method, body) => handler.handleRpc({
+    method: "POST", path: `/v1/store/${method}`, body,
+    headers: { authorization: "Bearer tok-tenant-a", "idempotency-key": "shared" },
+  });
+  await backend.upsertTimer({
+    tenant_id, agent_id: "ops", kind: "followup", name: "only-a", created_by: "model",
+    timezone: "UTC", missed_policy: "coalesce", payload_json: {}, now_ms: 1, next_fire_at_ms: 61_000,
+  });
+  const same = { tenant_id, tenantId: tenant_id, agentId: "ops" };
+  assert.equal((await post("listTimers", same)).status, 200);
+  for (const method of ["listTimers", "listOutbox", "cancelTimer", "cancelFollowup", "pollDueTimers"]) {
+    assert.equal((await post(method, { ...same, tenantId: "tenant-b" })).status, 403, method);
+  }
+  const cancelled = await post("cancelFollowup", { tenant_id, agentId: "ops", name: "only-a", nowMs: 2 });
+  assert.deepEqual(cancelled.body, { result: true });
+  assert.deepEqual(await post("cancelFollowup", { tenant_id, agentId: "ops", name: "only-a", nowMs: 2 }), cancelled);
+  assert.deepEqual(await backend.listTimers(tenant_id, "ops"), []);
+  assert.equal((await post("pollDueTimers", { tenantId: "", nowMs: 3 })).status, 403);
+  assert.equal((await handler.handleRpc({
+    method: "POST", path: "/v1/store/cancelTimer", body: { tenant_id, agentId: "ops", name: "only-a", nowMs: 2 },
+    headers: { authorization: "Bearer tok-tenant-a", "Idempotency-Key": "k1", "x-idempotency-key": "k2" },
+  })).status, 400);
+  const proof = { tenant_id: "tenant-b" };
+  assert.equal((await post("ackWakeup", { tenant_id, lease: proof })).status, 403);
+  assert.equal((await post("acquireGroupSlot", { tenant_id, parent_lease: proof })).status, 403);
+  assert.equal((await post("markOutboxFailed", { tenant_id, claim: proof })).status, 403);
+});
+
 test("RPC scheduler authorization boundary isolates tenant polls and restricts global polls", async () => {
   const backend = SqliteAgentStore.openInMemory();
   await backend.upsertTimer({
@@ -601,4 +759,266 @@ test("PostgresAgentStore claimNextWakeup enforces coalescing event/byte/token ca
   assert.match(ddl, /ALTER TABLE inbox_events ADD COLUMN seq BIGSERIAL/);
   assert.match(ddl, /ALTER TABLE inbox_events ADD COLUMN trigger_trust TEXT/);
   assert.match(ddl, /CREATE TABLE IF NOT EXISTS run_checkpoints/);
+});
+
+
+test("RPC inbox claims fence all acknowledgements and retain retry membership", async () => {
+  const handler = new DatabaseServiceHandler({ store: SqliteAgentStore.openInMemory() });
+  const store = new RemoteRpcAgentStore({ transport: req => handler.handleRpc(req) });
+  const { kernel } = RunKernelHandle.start({ run_id: "inbox-run", goal: "work", system_prompt: "s", tools: [] }, 1);
+  await checkInboxClaims(store, kernel.snapshot());
+});
+
+test("business effects give one cross-instance grant, bind every alias and retain one journal owner", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "business-rpc-"));
+  try {
+    const db = join(dir, "calls.sqlite");
+    const connect = () => {
+      const handler = new DatabaseServiceHandler({ store: SqliteAgentStore.open(db) });
+      return new RemoteRpcAgentStore({ transport: req => {
+        if (req.path.endsWith("beginBusinessEffect")) req.headers["x-idempotency-key"] = "repeated";
+        return handler.handleRpc(req);
+      } });
+    };
+    const a = connect();
+    const scope = { tenant_id: "shipments" };
+    // Ensure the first migration has completed before starting the other instance.
+    assert.deepEqual(await a.listToolEffects(scope), []);
+    const b = connect();
+    // pg_swap opens each replica with an asynchronous migration. Finish
+    // its DDL before the eight concurrent application transactions.
+    assert.deepEqual(await b.listToolEffects(scope), []);
+    const key = (business_key) => hostPlanSubagent({ op: "business_key", ...scope, business_key });
+    const args_sha256 = hostPlanSubagent({ op: "tool_digest", arguments: { quantity: 2 } }).digest;
+    const cmd = {
+      ...scope, tool_name: "ship", side_effect: "write_irreversible", args_sha256,
+      lease: null, now_ms: 10, business_key_hash: key("order:123"),
+    };
+    const requests = Array.from({ length: 8 }, (_, n) => ({ ...cmd, run_id: "run-" + n, call_id: "call-" + n }));
+    const begun = await Promise.all(requests.map((r, n) => (n % 2 ? a : b).beginBusinessEffect(r)));
+    assert.equal(begun.filter(r => r.status === "proceed").length, 1);
+    assert.equal(begun.filter(r => r.status === "in_flight_unknown").length, 7);
+    const winner = requests[begun.findIndex(r => r.status === "proceed")];
+    const alias = requests.find(r => r !== winner);
+    assert.equal((await a.beginBusinessEffect(winner)).status, "in_flight_unknown");
+    const journal = await b.listToolEffects(scope);
+    assert.equal(journal.length, 1);
+    const [intent] = journal;
+    assert.equal(intent.call_id, winner.call_id);
+    assert.equal(intent.business_key_hash, cmd.business_key_hash);
+    const conflict = e => e.status === 409 && e.code === "business_key_conflict";
+    for (const request of [winner, alias]) {
+      const { business_key_hash, ...ordinary } = request;
+      await assert.rejects(a.beginToolEffect(ordinary), conflict);
+      await assert.rejects(b.beginBusinessEffect({ ...request, business_key_hash: key("order:124") }), conflict);
+    }
+    await assert.rejects(a.finishToolEffect({
+      ...scope, run_id: alias.run_id, call_id: alias.call_id, lease: null, status: "committed",
+      result_envelope_json: { kind: "inline", call_id: alias.call_id, content: "late", is_error: false }, now_ms: 11,
+    }), e => e.status === 404);
+    const lookup = query => ({
+      outcome: "committed", idempotency_key: query.idempotency_key, receipt_id: "delivery-123", content: "shipped",
+    });
+    await assert.rejects(reconcileToolEffect(a, { ...intent, business_key_hash: key("forged") }, lookup, 12),
+      /reconciliation intent mismatch/);
+    await reconcileToolEffect(b, intent, lookup, 13);
+    const reopened = connect();
+    for (const request of requests) {
+      assert.deepEqual(await reopened.beginBusinessEffect(request), {
+        status: "already_committed",
+        result_envelope_json: { kind: "inline", call_id: request.call_id, content: "shipped", is_error: false },
+      });
+    }
+    const [row] = await reopened.listToolEffects(scope);
+    assert.equal(row.result_envelope_json.call_id, winner.call_id);
+    assert.equal(row.result_envelope_json.ds_reconciliation.idempotency_key, cmd.business_key_hash);
+    assert.equal(row.updated_at_ms, 13);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a rejected business reservation leaves no alias and cannot reinterpret a plain journal entry", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  const cmd = {
+    tenant_id: "t", run_id: "r", call_id: "c", tool_name: "ship", side_effect: "write_irreversible",
+    args_sha256: "a".repeat(64), lease: null, now_ms: 11,
+  };
+  const bound = { ...cmd, business_key_hash: "1".repeat(64) };
+  await assert.rejects(store.beginBusinessEffect({ ...bound, owner_id: "stale" }), /stale_child_owner/);
+  assert.deepEqual(await store.listToolEffects({ tenant_id: "t" }), []);
+  assert.deepEqual(await store.beginToolEffect(cmd), { status: "proceed" });
+  await assert.rejects(store.beginBusinessEffect(bound), /business_key_conflict/);
+  assert.deepEqual(await store.beginBusinessEffect({ ...bound, call_id: "new" }), { status: "proceed" });
+  const alias = { ...bound, run_id: "second" };
+  await assert.rejects(store.beginBusinessEffect({ ...alias, owner_id: "stale" }), /stale_child_owner/);
+  assert.equal((await store.beginBusinessEffect({ ...alias, business_key_hash: "2".repeat(64) })).status, "proceed");
+});
+
+test("business failures are terminal across runs and the operation ID cannot be repurposed", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  const first = {
+    tenant_id: "t", run_id: "r", call_id: "a", tool_name: "publish", side_effect: "write_irreversible",
+    args_sha256: "a".repeat(64), business_key_hash: "b".repeat(64), lease: null, now_ms: 1,
+  };
+  const next = { ...first, run_id: "s", call_id: "b" };
+  assert.equal((await store.beginBusinessEffect(first)).status, "proceed");
+  await assert.rejects(store.beginBusinessEffect({ ...next, tool_name: "delete" }), /business_key_conflict/);
+  const failed = { kind: "inline", call_id: "a", content: "declined", is_error: true, error_kind: "recoverable" };
+  await store.finishToolEffect({
+    tenant_id: "t", run_id: "r", call_id: "a", status: "failed", result_envelope_json: failed, lease: null, now_ms: 2,
+  });
+  await assert.rejects(store.beginBusinessEffect({ ...next, args_sha256: "c".repeat(64) }), /business_key_conflict/);
+  assert.deepEqual(await store.beginBusinessEffect(next), {
+    status: "already_committed", result_envelope_json: { ...failed, call_id: "b" },
+  });
+  await assert.rejects(store.beginBusinessEffect({ ...next, business_key_hash: "d".repeat(64) }), /business_key_conflict/);
+  assert.equal((await store.listToolEffects({ tenant_id: "t" })).length, 1);
+});
+
+test("RPC idempotency binds requests and never replays live authority or effect reads", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  let allowed = true;
+  const handler = new DatabaseServiceHandler({ store, authorizeTenant: () => allowed });
+  const post = (method, body, key = "one") => handler.handleRpc({
+    method: "POST", path: "/v1/store/" + method, headers: { "x-idempotency-key": key }, body,
+  });
+  const scope = { tenant_id: "t", agent_id: "a" };
+  const input = { ...scope, source: "user", kind: "event", payload_json: { goal: "A" }, available_at_ms: 1, now_ms: 1 };
+  const [first, concurrent] = await Promise.all([
+    post("pushInbox", input), post("pushInbox", Object.fromEntries(Object.entries(input).reverse())),
+  ]);
+  assert.deepEqual(first, concurrent);
+  assert.equal(first.status, 200);
+  assert.equal((await post("pushInbox", { ...input, agent_id: "b" })).body.code, "idempotency_conflict");
+  allowed = false;
+  assert.equal((await post("pushInbox", input)).status, 403);
+  allowed = true;
+
+  const claim = { ...scope, worker_id: "w", now_ms: 1, lease_ms: 100 };
+  const response = await post("claimNextWakeup", claim);
+  const { lease, primary } = response.body.result;
+  const renewal = { lease, now_ms: 2, extend_ms: 100 };
+  assert.equal((await post("renewLease", renewal)).status, 200);
+  const ack = { lease, event_ids: [primary.id], now_ms: 3, release_lease: true };
+  assert.equal((await post("ackWakeup", ack)).status, 200);
+  assert.equal((await post("ackWakeup", ack)).status, 200);
+  assert.equal((await post("renewLease", renewal)).body.code, "stale_lease");
+  assert.equal((await post("claimNextWakeup", claim, "two")).body.result, null);
+  await store.pushInbox({ ...input, payload_json: { goal: "B" } });
+  assert.equal((await post("claimNextWakeup", claim)).body.code, "stale_lease");
+  assert.equal((await post("claimNextWakeup", { ...claim, now_ms: 4 })).body.code, "idempotency_conflict");
+  assert.equal((await store.claimNextWakeup({ ...claim, now_ms: 4 })).primary.payload_json.goal, "B");
+
+  const command = { tenant_id: "t", run_id: "run" };
+  const calls = [];
+  const log = new DatabaseServiceHandler({ store: {
+    async finishToolEffect(cmd) { calls.push(cmd.call_id); },
+    async listToolEffects() { return [...calls]; },
+    async claimDueOutbox() { return [{ id: "msg" }]; },
+  } });
+  const rpc = new RemoteRpcAgentStore({ transport: req => {
+    req.headers["x-idempotency-key"] = "same";
+    return log.handleRpc(req);
+  } });
+  assert.deepEqual(await rpc.listToolEffects(command), []);
+  await rpc.finishToolEffect({ ...command, call_id: "one" });
+  await rpc.finishToolEffect({ ...command, call_id: "one" });
+  await assert.rejects(rpc.finishToolEffect({ ...command, call_id: "two" }), e => e.code === "idempotency_conflict");
+  assert.deepEqual(await rpc.listToolEffects(command), ["one"]);
+  assert.deepEqual(await rpc.claimDueOutbox(scope), [{ id: "msg" }]);
+  await assert.rejects(rpc.claimDueOutbox(scope), e => e.code === "claim_replayed");
+});
+
+test("RPC retries after a lost inbox response reuse the same operation key", async () => {
+  const handler = new DatabaseServiceHandler({ store: SqliteAgentStore.openInMemory() });
+  const attempts = new Map();
+  const remote = new RemoteRpcAgentStore({ transport: async req => {
+    const key = req.headers["x-idempotency-key"];
+    assert.ok(key);
+    attempts.set(key, (attempts.get(key) ?? 0) + 1);
+    const res = await handler.handleRpc(req);
+    return attempts.get(key) === 1 ? { status: 503, headers: {}, body: {} } : res;
+  } });
+  const scope = { tenant_id: "rpc-retry", agent_id: "a" };
+  const input = { ...scope, source: "user", kind: "event", payload_json: {}, available_at_ms: 1, now_ms: 1 };
+  const first = await remote.pushInbox(input);
+  const second = await remote.pushInbox(input);
+  assert.notEqual(first.event_id, second.event_id);
+  const claim = { ...scope, worker_id: "w", lease_ms: 30_000, now_ms: 2 };
+  for (const event of [first, second]) {
+    const batch = await remote.claimNextWakeup(claim);
+    assert.equal(batch.primary.id, event.event_id);
+    await remote.ackWakeup({ lease: batch.lease, event_ids: [event.event_id], now_ms: 3, release_lease: true });
+  }
+  assert.equal(await remote.claimNextWakeup(claim), null);
+  assert.deepEqual([...attempts.values()], [2, 2, 2, 2, 2, 2, 2]);
+});
+
+test("RPC commits once across independent connections, concurrent handlers and restarts", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "ds-rpc-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const open = () => SqliteAgentStore.open(join(dir, "store.sqlite"));
+  const a = open();
+  await a.listAudit("tenant", "agent", 0, 1);
+  const b = open();
+  const connect = (store, key) => {
+    const handler = new DatabaseServiceHandler({ store });
+    return new RemoteRpcAgentStore({ idempotencyKey: () => key, transport: req => handler.handleRpc(req) });
+  };
+  const clients = [connect(a, "write"), connect(b, "write")];
+  const scope = { tenant_id: "tenant", agent_id: "agent" };
+  const ev = { ...scope, ts_ms: 12, category: "tool", kind: "run",
+    payload_json: { args: [1, 0.5, "原始请求"], call: "c" } };
+  const results = await Promise.all(Array.from({ length: 10 }, (_, i) => clients[i % 2].appendAudit(ev)));
+  assert.equal(new Set(results).size, 1);
+  const restarted = connect(open(), "write");
+  assert.equal(await restarted.appendAudit({ ...ev, payload_json: { call: "c", args: ev.payload_json.args } }), results[0]);
+  await assert.rejects(restarted.appendAudit({ ...ev, ts_ms: 13 }), e => e.code === "idempotency_conflict");
+  assert.equal((await a.listAudit("tenant", "agent", 0, 10)).length, 1);
+  await restarted.appendAudit({ ...ev, tenant_id: "other" });
+  assert.equal((await b.listAudit("other", "agent", 0, 10)).length, 1);
+
+  const msg = { ...scope, channel: "mail", priority: "high", subject: "invoice", body: "ready",
+    policy: { dedupe_window_ms: 0, default_batch_key: "daily" }, now_ms: 100 };
+  assert.deepEqual(await clients[0].enqueueOutbox(msg), await restarted.enqueueOutbox(msg));
+  const claim = { ...scope, limit: 1, now_ms: 100, claim_ttl_ms: 60_000 };
+  assert.equal((await clients[0].claimDueOutbox(claim)).length, 1);
+  await assert.rejects(restarted.claimDueOutbox(claim), e => e.code === "claim_replayed");
+  assert.equal((await b.listOutbox("tenant", "agent")).length, 1);
+
+  const inbox = { ...scope, source: "user", kind: "event", now_ms: 100, available_at_ms: 100,
+    coalesce_key: "batch", payload_json: { goal: "go" } };
+  const claimNext = { tenant_id: "tenant", agent_ids: ["agent"], worker_id: "w", now_ms: 100, lease_ms: 60_000 };
+  const empty = connect(a, "explicit-empty");
+  assert.equal(await empty.claimNextReadyWakeup(claimNext), null);
+  await a.pushInbox(inbox);
+  await a.pushInbox(inbox);
+  assert.equal(await connect(b, "explicit-empty").claimNextReadyWakeup(claimNext), null);
+  const batch = await clients[0].claimNextReadyWakeup(claimNext);
+  assert.equal(batch.coalesced_count, 2);
+  assert.deepEqual(await restarted.claimNextReadyWakeup(claimNext), batch);
+  await a.ackWakeup({ lease: batch.lease, event_ids: [batch.coalesced_items[0].id], release_lease: false, now_ms: 101 });
+  await assert.rejects(restarted.claimNextReadyWakeup(claimNext), e => e.code === "stale_lease");
+});
+
+test("RPC retries a transport interruption on another handler with the original wire input", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  const cmd = { tenant_id: "t", agent_id: "agent", slot: "instructions", name: "style", summary: "summary",
+    body_markdown: "original", pinned: true, updated_by: "human", expected_revision: 0, now_ms: 100 };
+  const keys = [];
+  const client = new RemoteRpcAgentStore({ transport: async req => {
+    keys.push(req.headers["x-idempotency-key"]);
+    const response = await new DatabaseServiceHandler({ store }).handleRpc(req);
+    if (keys.length === 1) {
+      cmd.body_markdown = "mutated after commit";
+      throw new Error("connection lost");
+    }
+    return response;
+  } });
+  const doc = await client.upsertMemory(cmd);
+  assert.equal(doc.revision, 1);
+  assert.equal(doc.body_markdown, "original");
+  assert.ok(keys[0]);
+  assert.deepEqual(keys, [keys[0], keys[0]]);
 });

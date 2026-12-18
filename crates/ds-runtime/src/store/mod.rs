@@ -53,6 +53,18 @@ pub trait AgentStore: Send + Sync {
         name: &str,
         now_ms: u64,
     ) -> Result<bool, RuntimeError>;
+    /// Model cancellation must check ownership in the same transaction.
+    fn cancel_followup(
+        &self,
+        _tenant_id: &str,
+        _agent_id: &str,
+        _name: &str,
+        _now_ms: u64,
+    ) -> Result<bool, RuntimeError> {
+        Err(RuntimeError::InvalidInput(
+            "store does not support model follow-up cancellation".into(),
+        ))
+    }
     fn list_timers(
         &self,
         tenant_id: &str,
@@ -77,6 +89,25 @@ pub trait AgentStore: Send + Sync {
         &self,
         cmd: AcquireGroupSlotCmd,
     ) -> Result<GroupSlotOutcome, RuntimeError>;
+    /// Load the durable children of this exact parent in stable admission order.
+    fn list_child_runs(
+        &self,
+        _cmd: crate::ListChildRunsCmd,
+    ) -> Result<Vec<crate::StoredChild>, RuntimeError> {
+        Err(RuntimeError::InvalidInput(
+            "this store does not support delegated run recovery".into(),
+        ))
+    }
+    /// Check a delegated run, consuming only an exact, live approval round when requested.
+    /// Custom stores must support atomic claims before executing delegated work.
+    fn child_run_authority(
+        &self,
+        _cmd: crate::ChildRunAuthorityCmd,
+    ) -> Result<crate::ChildRunAuthority, RuntimeError> {
+        Err(RuntimeError::InvalidInput(
+            "this store does not support child run authority".into(),
+        ))
+    }
     fn cancel_run_group(
         &self,
         tenant_id: &str,
@@ -89,6 +120,25 @@ pub trait AgentStore: Send + Sync {
         &self,
         cmd: BeginToolEffectCmd,
     ) -> Result<BeginToolEffectOutcome, RuntimeError>;
+    /// Never silently degrade cross-run protection to a per-call insert.
+    fn begin_business_effect(
+        &self,
+        _cmd: BeginToolEffectCmd,
+        _business_key_hash: String,
+    ) -> Result<BeginToolEffectOutcome, RuntimeError> {
+        Err(RuntimeError::InvalidInput(
+            "business_effect_store_required".into(),
+        ))
+    }
+    /// Existing stores accept the current digest. A store that can identify
+    /// older rows may additionally replay them through reconciliation::LegacyMatch.
+    fn begin_tool_effect_with_legacy(
+        &self,
+        cmd: BeginToolEffectCmd,
+        _legacy_args_sha256: Option<String>,
+    ) -> Result<BeginToolEffectOutcome, RuntimeError> {
+        self.begin_tool_effect(cmd)
+    }
     /// Records a call's outcome. A `failed` call recorded with its error envelope is replayed by
     /// `begin_tool_effect` as that error; one recorded without an envelope runs again.
     fn finish_tool_effect(&self, cmd: FinishToolEffectCmd) -> Result<(), RuntimeError>;
@@ -128,6 +178,26 @@ pub trait AgentStore: Send + Sync {
         run_id: &str,
     ) -> Result<Option<RunCheckpoint>, RuntimeError>;
 
+    /// Opt-in archival of sensitive model I/O, retained after the run closes.
+    fn append_decision(
+        &self,
+        _event: crate::model_archive::DecisionEvent,
+    ) -> Result<(), RuntimeError> {
+        Err(RuntimeError::InvalidInput(
+            "store does not support decision archives".into(),
+        ))
+    }
+    fn load_decision_trace(
+        &self,
+        _tenant_id: &str,
+        _agent_id: &str,
+        _run_id: &str,
+    ) -> Result<Option<crate::model_archive::DecisionTrace>, RuntimeError> {
+        Err(RuntimeError::InvalidInput(
+            "store does not support decision archives".into(),
+        ))
+    }
+
     // ── Outbox (Start Quiet) ────────────────────────────────────────────────
     fn enqueue_outbox(&self, cmd: EnqueueOutboxCmd) -> Result<OutboxEnqueueResult, RuntimeError>;
     /// Claims this agent's due messages (status `sending` until the claim expires).
@@ -137,6 +207,28 @@ pub trait AgentStore: Send + Sync {
     ) -> Result<Vec<OutboxMessageRecord>, RuntimeError>;
     fn mark_outbox_delivered(&self, cmd: MarkOutboxDeliveredCmd) -> Result<(), RuntimeError>;
     fn mark_outbox_failed(&self, cmd: MarkOutboxFailedCmd) -> Result<(), RuntimeError>;
+    fn mark_outbox_delivered_fenced(
+        &self,
+        receipt: crate::delivery::Receipt<MarkOutboxDeliveredCmd>,
+    ) -> Result<(), RuntimeError> {
+        if receipt.claim.is_some() {
+            return Err(RuntimeError::FencingRejected(
+                "store does not support outbox claims on receipts".into(),
+            ));
+        }
+        self.mark_outbox_delivered(receipt.cmd)
+    }
+    fn mark_outbox_failed_fenced(
+        &self,
+        receipt: crate::delivery::Receipt<MarkOutboxFailedCmd>,
+    ) -> Result<(), RuntimeError> {
+        if receipt.claim.is_some() {
+            return Err(RuntimeError::FencingRejected(
+                "store does not support outbox claims on receipts".into(),
+            ));
+        }
+        self.mark_outbox_failed(receipt.cmd)
+    }
     fn list_outbox(
         &self,
         tenant_id: &str,
@@ -145,6 +237,20 @@ pub trait AgentStore: Send + Sync {
 
     // ── Logical Markdown Memory & Skills ────────────────────────────────────
     fn upsert_memory(&self, cmd: UpsertMemoryCmd) -> Result<MemoryDocument, RuntimeError>;
+    /// Verify a delegated writer and its parent lease in the mutation transaction.
+    /// An older store may continue handling unowned commands, but must not
+    /// silently discard a durable child's ownership token.
+    fn upsert_memory_fenced(
+        &self,
+        write: crate::memory::Write,
+    ) -> Result<MemoryDocument, RuntimeError> {
+        if write.owner_id.is_some() {
+            return Err(RuntimeError::FencingRejected(
+                "store does not support delegated memory writes".into(),
+            ));
+        }
+        self.upsert_memory(write.cmd)
+    }
     fn get_memory(
         &self,
         tenant_id: &str,

@@ -160,7 +160,7 @@ export function openVenture<H extends WorldHandle>(dir: string, world: WorldModu
               perCall[r.call_id] = await decide(request, level);
               report.asked.push({ ...request, shift: shift.name, level, approved: perCall[r.call_id] });
             }
-            result = await Mandate.decide({ ...x, approved: false, perCall, responder: owner.terms.owner });
+            result = await Mandate.decide({ ...x, suspensionId: waiting.suspensionId, approved: false, perCall, responder: owner.terms.owner });
           }
           report.verdict = result?.status === "settled" ? result.verdict : undefined;
         } catch (error) {

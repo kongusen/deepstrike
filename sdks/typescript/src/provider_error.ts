@@ -292,7 +292,7 @@ export async function withProviderRetry<T>(
   options: ProviderCallOptions | undefined,
   attempt: (options: ProviderCallOptions | undefined) => Promise<T>,
 ): Promise<T> {
-  const maxRetries = retry === false ? 0 : Math.max(0, retry?.maxRetries ?? 2);
+  const maxRetries = options?.disableRetries || retry === false ? 0 : Math.max(0, retry?.maxRetries ?? 2);
   const baseDelayMs = retry ? (retry.baseDelayMs ?? 500) : 500;
   const maxDelayMs = retry ? (retry.maxDelayMs ?? 30_000) : 30_000;
   for (let n = 0; ; n++) {

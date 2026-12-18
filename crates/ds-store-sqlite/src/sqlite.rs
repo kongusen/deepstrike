@@ -1,4 +1,8 @@
+use std::ops::Deref;
 use std::sync::{Arc, Mutex};
+
+mod archive;
+mod rpc;
 
 use ds_kernel::{KernelSnapshot, MemoryIndexEntry, SkillMetadata, SuspensionKind};
 use sha2::{Digest, Sha256};
@@ -8,25 +12,30 @@ use crate::schema::{MIGRATION_V1_SQL, SCHEMA_VERSION};
 use crate::sqlite_ffi::{SqliteConn, SqliteStmt};
 use ds_runtime::codec::{NoopCodec, StorageCodec};
 use ds_runtime::cron::next_fire_after;
+use ds_runtime::delivery;
 use ds_runtime::host_plan::resolve_inbox_trigger_trust;
 use ds_runtime::outbox::{OutboxDecision, OutboxDecisionInput, decide_outbox};
 use ds_runtime::store::AgentStore;
+use ds_runtime::subagent::{AuthorityInput, Capacity, MAX_SAFE_TOKENS, Reclaim, Reservation};
 use ds_runtime::types::{
     AckWakeupCmd, AcquireGroupSlotCmd, AuditEventInput, AuditEventRecord, BeginToolEffectCmd,
-    BeginToolEffectOutcome, ClaimOutboxCmd, ClaimReadyWakeupCmd, ClaimWakeupCmd,
-    CommitSuspensionCmd, CompleteRunCmd, CreateRunCmd, CreateRunGroupCmd,
-    DEFAULT_MAX_COALESCED_BYTES, DEFAULT_MAX_COALESCED_EVENTS, DEFAULT_MAX_COALESCED_TOKENS,
-    EnqueueOutboxCmd, ExpiredSuspension, FinishToolEffectCmd, FiredTimer, GroupSlotOutcome,
-    InboxEventRecord, LeaseToken, ListToolEffectsCmd, LoadedSuspension, MarkOutboxDeliveredCmd,
-    MarkOutboxFailedCmd, MemoryDocument, MemorySlot, MissedPolicy, NackWakeupCmd,
-    OutboxEnqueueResult, OutboxMessageRecord, OutboxPriority, PushInboxCmd, PushInboxResult,
-    RenewLeaseCmd, RunCheckpoint, RunGroupRecord, RuntimeError, SaveRunCheckpointCmd,
-    SkillDocument, TimerKind, TimerLimits, TimerRecord, ToolEffectRecord, ToolEffectStatus,
-    UpsertMemoryCmd, UpsertSkillCmd, UpsertTimerCmd, WakeupBatch,
+    BeginToolEffectOutcome, ChildRunAuthority, ChildRunAuthorityCmd, ClaimOutboxCmd,
+    ClaimReadyWakeupCmd, ClaimWakeupCmd, CommitSuspensionCmd, CompleteRunCmd, CreateRunCmd,
+    CreateRunGroupCmd, DEFAULT_MAX_COALESCED_BYTES, DEFAULT_MAX_COALESCED_EVENTS,
+    DEFAULT_MAX_COALESCED_TOKENS, EnqueueOutboxCmd, ExpiredSuspension, FinishToolEffectCmd,
+    FiredTimer, GroupSlotOutcome, InboxEventRecord, LeaseToken, ListChildRunsCmd,
+    ListToolEffectsCmd, LoadedSuspension, MarkOutboxDeliveredCmd, MarkOutboxFailedCmd,
+    MemoryDocument, MemorySlot, MissedPolicy, NackWakeupCmd, OutboxEnqueueResult,
+    OutboxMessageRecord, OutboxPriority, PushInboxCmd, PushInboxResult, RenewLeaseCmd,
+    RunCheckpoint, RunGroupRecord, RuntimeError, SaveRunCheckpointCmd, SkillDocument, StoredChild,
+    TimerKind, TimerLimits, TimerRecord, ToolEffectRecord, ToolEffectStatus, UpsertMemoryCmd,
+    UpsertSkillCmd, UpsertTimerCmd, WakeupBatch,
 };
 
-pub struct SqliteAgentStore {
-    conn: Mutex<SqliteConn>,
+/// A normal store owns a connection. A synchronous RPC temporarily lends it
+/// to the same command implementation under the outer transaction.
+pub struct SqliteAgentStore<C = Box<SqliteConn>> {
+    conn: Mutex<C>,
     codec: Arc<dyn StorageCodec>,
     timer_limits: TimerLimits,
 }
@@ -62,20 +71,117 @@ impl SqliteAgentStore {
     fn from_conn(conn: SqliteConn) -> Result<Self, RuntimeError> {
         conn.execute_batch(MIGRATION_V1_SQL)?;
         {
-            let mut has_trigger_trust = false;
-            let mut info = conn.prepare("PRAGMA table_info(inbox_events)")?;
-            while info.step_row()? {
-                if info.col_text(1) == "trigger_trust" {
-                    has_trigger_trust = true;
-                    break;
+            let tx = conn.begin_immediate()?;
+            for column in ["trigger_trust", "batch_id"] {
+                let mut info = conn
+                    .prepare("SELECT 1 FROM pragma_table_info('inbox_events') WHERE name = ?1")?;
+                info.bind_text(1, column)?;
+                if !info.step_row()? {
+                    conn.execute_batch(&format!(
+                        "ALTER TABLE inbox_events ADD COLUMN {column} TEXT"
+                    ))?;
                 }
             }
-            if !has_trigger_trust {
-                conn.execute_batch("ALTER TABLE inbox_events ADD COLUMN trigger_trust TEXT")?;
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_inbox_batch
+                 ON inbox_events(tenant_id, agent_id, batch_id) WHERE status = 'pending' AND batch_id IS NOT NULL",
+            )?;
+            let mut info = conn.prepare(
+                "SELECT 1 FROM pragma_table_info('tool_effect_journal') WHERE name = 'claim_id'",
+            )?;
+            if !info.step_row()? {
+                conn.execute_batch("ALTER TABLE tool_effect_journal ADD COLUMN claim_id TEXT")?;
             }
-        }
-        {
-            let tx = conn.begin_immediate()?;
+            drop(info);
+            let mut info = conn.prepare(
+                "SELECT 1 FROM pragma_table_info('tool_effect_journal') WHERE name = 'args_version'",
+            )?;
+            if !info.step_row()? {
+                conn.execute_batch("ALTER TABLE tool_effect_journal ADD COLUMN args_version INTEGER NOT NULL DEFAULT 0")?;
+            }
+            drop(info);
+            let mut info = conn.prepare(
+                "SELECT 1 FROM pragma_table_info('run_groups') WHERE name = 'max_unfinished'",
+            )?;
+            if !info.step_row()? {
+                conn.execute_batch(
+                    "ALTER TABLE run_groups ADD COLUMN max_unfinished INTEGER CHECK(max_unfinished >= 0)",
+                )?;
+            }
+            drop(info);
+            // Older databases may already contain settled and cancelled runs. Never
+            // reopen those for accounting. Only a new group cancellation sets the flag.
+            for (column, definition) in [
+                ("suspension_timed_out", "INTEGER NOT NULL DEFAULT 0"),
+                ("cancel_usage_pending", "INTEGER NOT NULL DEFAULT 0"),
+                ("parent_lease_json", "TEXT"),
+                ("child_owner_id", "TEXT"),
+                ("delegation_blob", "BLOB"),
+                ("delegation_resume_blob", "BLOB"),
+                ("child_history_blob", "BLOB"),
+                ("token_grant", "INTEGER CHECK(token_grant > 0)"),
+                ("execution_yielded", "INTEGER NOT NULL DEFAULT 0"),
+                ("group_admitted", "INTEGER NOT NULL DEFAULT 0"),
+            ] {
+                let mut info = conn.prepare(
+                    "SELECT 1 FROM pragma_table_info('runs_and_suspensions') WHERE name = ?1",
+                )?;
+                info.bind_text(1, column)?;
+                if !info.step_row()? {
+                    conn.execute_batch(&format!(
+                        "ALTER TABLE runs_and_suspensions ADD COLUMN {column} {definition}"
+                    ))?;
+                    if column == "group_admitted" {
+                        // Old create_run records could carry a group label without
+                        // admission. Prefer explicit step/child evidence, retaining
+                        // anonymous legacy slots up to the original unfinished count.
+                        conn.execute_batch(
+                            "WITH ranked AS (
+                               SELECT r.tenant_id, r.run_id, g.runs_active,
+                                      ROW_NUMBER() OVER (PARTITION BY r.tenant_id, r.group_id
+                                        ORDER BY CASE
+                                          WHEN r.delegation_blob IS NOT NULL OR r.token_grant IS NOT NULL
+                                            OR r.step_memo_key IS NOT NULL OR r.parent_lease_json IS NOT NULL THEN 0
+                                          WHEN r.run_id LIKE 'run:inbox:%' THEN 3
+                                          WHEN r.parent_run_id IS NOT NULL OR r.spawn_depth > 0 THEN 1
+                                          ELSE 2 END, r.created_at, r.run_id) AS pos
+                               FROM runs_and_suspensions r JOIN run_groups g
+                                 ON r.tenant_id = g.tenant_id AND r.group_id = g.group_id
+                               WHERE r.status IN ('running', 'suspended') AND g.runs_active > 0
+                             )
+                             UPDATE runs_and_suspensions SET group_admitted = 1
+                             WHERE (tenant_id, run_id) IN (SELECT tenant_id, run_id FROM ranked WHERE pos <= runs_active)",
+                        )?;
+                    }
+                    if column == "suspension_timed_out" {
+                        // Before v2 polling cleared the deadline and recorded only
+                        // the deduplicated timeout event. Preserve those decisions.
+                        conn.execute_batch(
+                            "UPDATE runs_and_suspensions AS r SET suspension_timed_out = 1
+                             WHERE r.status = 'suspended' AND r.suspension_expires_at IS NULL
+                               AND EXISTS (SELECT 1 FROM inbox_events e
+                                 WHERE e.tenant_id = r.tenant_id AND e.agent_id = r.agent_id
+                                   AND e.dedupe_key = 'suspension_timeout:' || r.suspension_id)",
+                        )?;
+                    }
+                }
+            }
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_delegated_children
+                 ON runs_and_suspensions(tenant_id, group_id, parent_run_id, created_at, run_id)
+                 WHERE delegation_blob IS NOT NULL",
+            )?;
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_active_token_grants
+                 ON runs_and_suspensions(tenant_id, group_id, token_grant)
+                 WHERE token_grant IS NOT NULL AND status IN ('running', 'suspended')",
+            )?;
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_executing_runs
+                 ON runs_and_suspensions(tenant_id, group_id)
+                 WHERE group_admitted = 1 AND execution_yielded = 0
+                   AND (status = 'running' OR (status = 'suspended' AND parent_run_id IS NULL))",
+            )?;
             let mut stmt = conn.prepare(
                 "INSERT INTO schema_migrations(version, applied_at) VALUES(?1, ?2) ON CONFLICT(version) DO NOTHING",
             )?;
@@ -85,10 +191,154 @@ impl SqliteAgentStore {
             tx.commit()?;
         }
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Mutex::new(Box::new(conn)),
             codec: Arc::new(NoopCodec),
             timer_limits: TimerLimits::default(),
         })
+    }
+}
+
+impl<C: Deref<Target = SqliteConn> + Send> SqliteAgentStore<C> {
+    fn bind_encoded_json(
+        &self,
+        q: &mut SqliteStmt<'_>,
+        index: usize,
+        value: Option<&serde_json::Value>,
+    ) -> Result<(), RuntimeError> {
+        if let Some(value) = value {
+            let plain = serde_json::to_vec(value)
+                .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
+            q.bind_blob(index, &self.codec.encode(&plain)?)
+        } else {
+            q.bind_null(index)
+        }
+    }
+
+    fn decode_json<T: serde::de::DeserializeOwned>(
+        &self,
+        q: &SqliteStmt<'_>,
+        column: usize,
+    ) -> Result<T, RuntimeError> {
+        let blob = q
+            .col_opt_blob(column)
+            .ok_or_else(|| RuntimeError::Serialization("missing encoded JSON payload".into()))?;
+        serde_json::from_slice(&self.codec.decode(&blob)?)
+            .map_err(|e| RuntimeError::Serialization(e.to_string()))
+    }
+
+    /// The read model never includes a worker's execution credential. Acquire
+    /// reuses this projection inside its transaction, after checking ownership.
+    fn stored_children(
+        &self,
+        conn: &SqliteConn,
+        tenant: &str,
+        group: &str,
+        parent: &str,
+        run: Option<&str>,
+    ) -> Result<Vec<StoredChild>, RuntimeError> {
+        let filter = if run.is_some() {
+            "AND r.run_id = ?4"
+        } else {
+            ""
+        };
+        let mut q = conn.prepare(&format!(
+            "SELECT r.run_id, r.agent_id, r.input_digest, r.status, r.tainted OR g.tainted,
+                    r.delegation_blob, r.output_json, r.delegation_resume_blob, r.child_history_blob,
+                    r.suspension_id, r.suspension_meta_json, r.suspension_expires_at,
+                    CASE WHEN r.status = 'suspended' OR r.delegation_resume_blob IS NOT NULL THEN r.snapshot_blob END,
+                    r.token_grant, r.execution_yielded
+             FROM runs_and_suspensions r JOIN run_groups g
+               ON r.tenant_id = g.tenant_id AND r.group_id = g.group_id
+             WHERE r.tenant_id = ?1 AND r.group_id = ?2 AND r.parent_run_id = ?3
+               AND r.delegation_blob IS NOT NULL {filter}
+             ORDER BY r.created_at, r.run_id"
+        ))?;
+        q.bind_text(1, tenant)?;
+        q.bind_text(2, group)?;
+        q.bind_text(3, parent)?;
+        if let Some(run) = run {
+            q.bind_text(4, run)?;
+        }
+        let mut children = Vec::new();
+        while q.step_row()? {
+            let status = q.col_text(3);
+            let tainted = q.col_i64(4) != 0;
+            let mut output_json: Option<serde_json::Value> = q
+                .col_opt_text(6)
+                .map(|raw| serde_json::from_str(&raw))
+                .transpose()
+                .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
+            if !q.col_is_null(8) {
+                let output = output_json
+                    .as_mut()
+                    .and_then(|v| v.as_object_mut())
+                    .ok_or_else(|| RuntimeError::Serialization("missing child result".into()))?;
+                output.insert("history".into(), self.decode_json(&q, 8)?);
+            }
+            let resume = (status == "running" && !q.col_is_null(7))
+                .then(|| self.decode_json(&q, 7))
+                .transpose()?;
+            let suspension = if status == "suspended" || resume.is_some() {
+                Some(LoadedSuspension {
+                    tenant_id: tenant.into(),
+                    run_id: q.col_text(0),
+                    agent_id: q.col_text(1),
+                    suspension_id: q.col_text(9),
+                    kind: serde_json::from_str(&q.col_text(10))
+                        .map_err(|e| RuntimeError::Serialization(e.to_string()))?,
+                    expires_at_ms: q.col_opt_i64(11).map(|n| n as u64),
+                    snapshot: self.decode_json(&q, 12)?,
+                    tainted,
+                })
+            } else {
+                None
+            };
+            children.push(StoredChild {
+                execution_yielded: q.col_i64(14) != 0,
+                run_id: q.col_text(0),
+                agent_id: q.col_text(1),
+                input_digest: q.col_text(2),
+                token_grant: q.col_opt_i64(13).map(|n| n as u64),
+                status,
+                tainted,
+                request: self.decode_json(&q, 5)?,
+                output_json,
+                suspension,
+                resume,
+            });
+        }
+        Ok(children)
+    }
+
+    fn cancel_timer_inner(
+        &self,
+        tenant_id: &str,
+        agent_id: &str,
+        name: &str,
+        now_ms: u64,
+        model: bool,
+    ) -> Result<bool, RuntimeError> {
+        let conn = self.lock_conn()?;
+        let tx = conn.begin_immediate()?;
+        if model
+            && !timer_owner_tx(&conn, tenant_id, agent_id, name)?
+                .is_some_and(|t| t.model_can_edit())
+        {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let mut upd = conn.prepare(
+            "UPDATE timers SET enabled = 0, updated_at = ?1
+             WHERE tenant_id = ?2 AND agent_id = ?3 AND name = ?4 AND enabled = 1",
+        )?;
+        upd.bind_i64(1, now_ms as i64)?;
+        upd.bind_text(2, tenant_id)?;
+        upd.bind_text(3, agent_id)?;
+        upd.bind_text(4, name)?;
+        upd.step_done()?;
+        let changed = conn.changes() > 0;
+        tx.commit()?;
+        Ok(changed)
     }
 
     fn poll_due_timers_inner(
@@ -271,7 +521,7 @@ impl SqliteAgentStore {
             ins.step_done()?;
 
             let mut upd = conn.prepare(
-                "UPDATE runs_and_suspensions SET suspension_expires_at = NULL, updated_at = ?1
+                "UPDATE runs_and_suspensions SET suspension_expires_at = NULL, suspension_timed_out = 1, updated_at = ?1
                  WHERE tenant_id = ?2 AND suspension_id = ?3",
             )?;
             upd.bind_i64(1, now_ms as i64)?;
@@ -294,7 +544,7 @@ impl SqliteAgentStore {
         Ok(out)
     }
 
-    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, SqliteConn>, RuntimeError> {
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, C>, RuntimeError> {
         self.conn
             .lock()
             .map_err(|_| RuntimeError::Sqlite("sqlite connection mutex poisoned".into()))
@@ -363,6 +613,49 @@ fn release_lease_tx(
     upd.bind_text(3, agent_id)?;
     upd.bind_i64(4, generation as i64)?;
     upd.step_done()
+}
+
+// Called inside the transaction that verified this lease. A dispatch lane can
+// differ from the suspended run's agent, so the lease identifies the inbox.
+fn ack_inbox_tx(
+    conn: &SqliteConn,
+    tenant_id: &str,
+    lease: Option<&LeaseToken>,
+    ids: &[String],
+    now_ms: u64,
+) -> Result<(), RuntimeError> {
+    let Some(lease) = lease else {
+        return if ids.is_empty() {
+            Ok(())
+        } else {
+            Err(RuntimeError::FencingRejected(
+                "inbox ack requires a lease".into(),
+            ))
+        };
+    };
+    if lease.tenant_id != tenant_id {
+        return Err(RuntimeError::FencingRejected(
+            "inbox lease tenant mismatch".into(),
+        ));
+    }
+    for id in ids {
+        // Replaying an ACK under the same live lease keeps the first timestamp.
+        let mut upd = conn.prepare(
+            "UPDATE inbox_events SET status = 'done', processed_at = COALESCE(processed_at, ?1)
+             WHERE id = ?2 AND tenant_id = ?3 AND agent_id = ?4 AND claim_generation = ?5
+               AND status IN ('claimed', 'done')",
+        )?;
+        upd.bind_i64(1, now_ms as i64)?;
+        upd.bind_text(2, id)?;
+        upd.bind_text(3, tenant_id)?;
+        upd.bind_text(4, &lease.agent_id)?;
+        upd.bind_i64(5, lease.generation as i64)?;
+        upd.step_done()?;
+        if conn.changes() != 1 {
+            return Err(RuntimeError::FencingRejected("inbox claim mismatch".into()));
+        }
+    }
+    Ok(())
 }
 
 fn read_inbox_row(stmt: &SqliteStmt<'_>) -> Result<InboxEventRecord, RuntimeError> {
@@ -443,6 +736,80 @@ fn insert_inbox_event_tx(
     })
 }
 
+// Compute execution slots and token grants from the same snapshot as the
+// group. A parked child releases execution. A workflow step with no parent
+// resumes outside child_run_authority and must retain its permit.
+fn read_run_group(
+    conn: &SqliteConn,
+    tenant_id: &str,
+    group_id: &str,
+) -> Result<Option<RunGroupRecord>, RuntimeError> {
+    let mut q = conn.prepare(
+        "SELECT tenant_id, group_id, root_agent_id, status, max_total_runs, max_concurrent,
+                max_spawn_depth, max_total_tokens, max_total_cost_usd, runs_started,
+                runs_active, tokens_used, cost_used_usd, tainted, cancel_reason,
+                (SELECT COALESCE(SUM(token_grant), 0) FROM runs_and_suspensions
+                 WHERE tenant_id = ?1 AND group_id = ?2 AND token_grant IS NOT NULL
+                   AND status IN ('running', 'suspended')),
+                max_unfinished,
+                (SELECT COUNT(*) FROM runs_and_suspensions
+                 WHERE tenant_id = ?1 AND group_id = ?2 AND group_admitted = 1 AND execution_yielded = 0
+                   AND (status = 'running' OR (status = 'suspended' AND parent_run_id IS NULL)))
+         FROM run_groups WHERE tenant_id = ?1 AND group_id = ?2",
+    )?;
+    q.bind_text(1, tenant_id)?;
+    q.bind_text(2, group_id)?;
+    if !q.step_row()? {
+        return Ok(None);
+    }
+    Ok(Some(RunGroupRecord {
+        tenant_id: q.col_text(0),
+        group_id: q.col_text(1),
+        root_agent_id: q.col_text(2),
+        status: q.col_text(3),
+        max_total_runs: q.col_opt_i64(4).map(|v| v as u32),
+        max_concurrent: q.col_i64(5) as u32,
+        max_spawn_depth: q.col_i64(6) as u32,
+        max_total_tokens: q.col_opt_i64(7).map(|v| v as u64),
+        max_total_cost_usd: if q.col_is_null(8) {
+            None
+        } else {
+            Some(q.col_f64(8))
+        },
+        runs_started: q.col_i64(9) as u32,
+        runs_active: q.col_i64(10) as u32,
+        tokens_used: q.col_i64(11) as u64,
+        cost_used_usd: q.col_f64(12),
+        tainted: q.col_i64(13) != 0,
+        cancel_reason: q.col_opt_text(14),
+        tokens_reserved: q.col_i64(15) as u64,
+        max_unfinished: q.col_opt_i64(16).map(|v| v as u32),
+        runs_executing: q.col_i64(17) as u32,
+    }))
+}
+
+fn timer_owner_tx(
+    conn: &SqliteConn,
+    tenant_id: &str,
+    agent_id: &str,
+    name: &str,
+) -> Result<Option<delivery::TimerOwner>, RuntimeError> {
+    let mut q = conn.prepare(
+        "SELECT kind, created_by FROM timers
+         WHERE tenant_id = ?1 AND agent_id = ?2 AND name = ?3",
+    )?;
+    q.bind_text(1, tenant_id)?;
+    q.bind_text(2, agent_id)?;
+    q.bind_text(3, name)?;
+    if !q.step_row()? {
+        return Ok(None);
+    }
+    Ok(Some(delivery::TimerOwner {
+        kind: TimerKind::from_str(&q.col_text(0))?,
+        created_by: q.col_text(1),
+    }))
+}
+
 fn read_timer_row(stmt: &SqliteStmt<'_>) -> Result<TimerRecord, RuntimeError> {
     let payload_str = stmt.col_text(8);
     let payload_json: serde_json::Value = serde_json::from_str(&payload_str)
@@ -462,6 +829,80 @@ fn read_timer_row(stmt: &SqliteStmt<'_>) -> Result<TimerRecord, RuntimeError> {
         created_by: stmt.col_text(11),
         created_at_ms: stmt.col_i64(12) as u64,
         updated_at_ms: stmt.col_i64(13) as u64,
+    })
+}
+
+struct SentSummary {
+    agent_id: String,
+    channel: String,
+    subject: String,
+    dedupe_key: Option<String>,
+    run_id: Option<String>,
+}
+
+fn check_receipt_tx(
+    conn: &SqliteConn,
+    tenant_id: &str,
+    message_id: &str,
+    claim: Option<&delivery::Claim>,
+    failed: bool,
+    now_ms: u64,
+) -> Result<Option<SentSummary>, RuntimeError> {
+    let mut q = conn.prepare(
+        "SELECT agent_id, channel, subject, dedupe_key, run_id, status, attempts, not_before
+         FROM outbox_messages WHERE tenant_id = ?1 AND id = ?2",
+    )?;
+    q.bind_text(1, tenant_id)?;
+    q.bind_text(2, message_id)?;
+    if !q.step_row()? {
+        if failed && claim.is_none() {
+            return Ok(None);
+        }
+        return Err(RuntimeError::NotFound(format!(
+            "outbox message '{message_id}' not found"
+        )));
+    }
+    let message = delivery::Message {
+        claim: delivery::Claim {
+            id: message_id.into(),
+            tenant_id: tenant_id.into(),
+            agent_id: q.col_text(0),
+            attempts: q.col_i64(6) as u32,
+            not_before_ms: q.col_i64(7) as u64,
+        },
+        status: q.col_text(5),
+    };
+    if !message.settle(claim, failed, now_ms)? {
+        return Ok(None);
+    }
+    Ok(Some(SentSummary {
+        agent_id: message.claim.agent_id,
+        channel: q.col_text(1),
+        subject: q.col_text(2),
+        dedupe_key: q.col_opt_text(3),
+        run_id: q.col_opt_text(4),
+    }))
+}
+
+fn read_tool_effect_row(sel: &SqliteStmt<'_>) -> Result<ToolEffectRecord, RuntimeError> {
+    let result_envelope_json = match sel.col_opt_text(7) {
+        Some(raw) => Some(
+            serde_json::from_str(&raw).map_err(|e| RuntimeError::Serialization(e.to_string()))?,
+        ),
+        None => None,
+    };
+    Ok(ToolEffectRecord {
+        business_key_hash: sel.col_opt_text(10),
+        tenant_id: sel.col_text(0),
+        run_id: sel.col_text(1),
+        call_id: sel.col_text(2),
+        tool_name: sel.col_text(3),
+        args_sha256: sel.col_text(4),
+        side_effect: sel.col_text(5),
+        status: ToolEffectStatus::from_str(&sel.col_text(6))?,
+        result_envelope_json,
+        created_at_ms: sel.col_i64(8) as u64,
+        updated_at_ms: sel.col_i64(9) as u64,
     })
 }
 
@@ -557,6 +998,153 @@ fn delete_run_checkpoint_tx(
     del.step_done()
 }
 
+/// Rebinding the parent's lease alone would also revive the old child driver.
+/// Compare the caller's owner under the same transaction as the protected write.
+fn verify_child_owner(stored: Option<String>, owner: Option<&str>) -> Result<(), RuntimeError> {
+    if stored.as_deref() != owner {
+        return Err(RuntimeError::FencingRejected("stale_child_owner".into()));
+    }
+    Ok(())
+}
+
+/// A parent's lease fences child work. The child never owns its wakeup.
+fn verify_parent_lease_tx(
+    conn: &SqliteConn,
+    tenant_id: &str,
+    parent_lease_json: Option<String>,
+    now_ms: u64,
+    ack_or_release: bool,
+) -> Result<(), RuntimeError> {
+    if let Some(raw) = parent_lease_json {
+        let lease: LeaseToken =
+            serde_json::from_str(&raw).map_err(|e| RuntimeError::Serialization(e.to_string()))?;
+        if lease.tenant_id != tenant_id {
+            return Err(RuntimeError::InvalidInput(
+                "parent_lease tenant_id mismatch".into(),
+            ));
+        }
+        if ack_or_release {
+            return Err(RuntimeError::InvalidInput(
+                "child cannot ack or release a parent wakeup".into(),
+            ));
+        }
+        verify_lease_tx(conn, &lease, now_ms)?;
+    }
+    Ok(())
+}
+
+/// Peer messages can carry a group label without holding a run-group slot.
+/// Only an admitted child must claim an approval before advancing.
+fn verify_run_write_tx(
+    conn: &SqliteConn,
+    tenant_id: &str,
+    run_id: &str,
+    suspension_id: Option<&str>,
+    now_ms: u64,
+    ack_or_release: bool,
+    owner_id: Option<&str>,
+) -> Result<(), RuntimeError> {
+    let mut q = conn.prepare(
+        "SELECT status, suspension_id, parent_run_id IS NOT NULL AND group_admitted = 1,
+                parent_lease_json, child_owner_id
+         FROM runs_and_suspensions WHERE tenant_id = ?1 AND run_id = ?2",
+    )?;
+    q.bind_text(1, tenant_id)?;
+    q.bind_text(2, run_id)?;
+    if q.step_row()? {
+        verify_child_owner(q.col_opt_text(4), owner_id)?;
+        verify_parent_lease_tx(conn, tenant_id, q.col_opt_text(3), now_ms, ack_or_release)?;
+        let status = q.col_text(0);
+        if matches!(status.as_str(), "completed" | "failed" | "cancelled") {
+            return Err(RuntimeError::RevisionConflict(format!(
+                "run '{run_id}' is already in terminal state '{status}'"
+            )));
+        }
+        if q.col_i64(2) != 0 {
+            if let Some(id) = suspension_id.filter(|id| q.col_opt_text(1).as_deref() == Some(id)) {
+                return Err(RuntimeError::RevisionConflict(format!(
+                    "child suspension '{id}' already recorded"
+                )));
+            }
+            if status == "suspended" {
+                return Err(RuntimeError::RevisionConflict(format!(
+                    "child run '{run_id}' is suspended"
+                )));
+            }
+        }
+    } else {
+        verify_child_owner(None, owner_id)?;
+    }
+    Ok(())
+}
+
+/// Only a new dispatch needs authority. Previously recorded results remain readable
+/// for reconciliation, even when the child is now terminal.
+fn verify_child_dispatch_tx(
+    conn: &SqliteConn,
+    cmd: &BeginToolEffectCmd,
+) -> Result<(), RuntimeError> {
+    check_dispatch_tx(
+        conn,
+        &cmd.tenant_id,
+        &cmd.run_id,
+        cmd.owner_id.as_deref(),
+        cmd.now_ms,
+        None,
+    )
+}
+
+fn check_dispatch_tx(
+    conn: &SqliteConn,
+    tenant_id: &str,
+    run_id: &str,
+    owner_id: Option<&str>,
+    now_ms: u64,
+    memory_agent: Option<&str>,
+) -> Result<(), RuntimeError> {
+    let mut q = conn.prepare(
+        "SELECT r.status, g.status, r.parent_lease_json, r.child_owner_id, r.execution_yielded,
+                r.group_admitted, r.agent_id, r.tainted OR g.tainted, r.parent_run_id IS NULL
+         FROM runs_and_suspensions r JOIN run_groups g
+           ON r.tenant_id = g.tenant_id AND r.group_id = g.group_id
+         WHERE r.tenant_id = ?1 AND r.run_id = ?2 AND r.group_id IS NOT NULL
+           AND (r.parent_run_id IS NOT NULL OR (r.group_admitted = 1 AND r.step_memo_key IS NOT NULL))",
+    )?;
+    q.bind_text(1, tenant_id)?;
+    q.bind_text(2, run_id)?;
+    if q.step_row()? {
+        verify_child_owner(q.col_opt_text(3), owner_id)?;
+        verify_parent_lease_tx(conn, tenant_id, q.col_opt_text(2), now_ms, false)?;
+        if let Some(agent) = memory_agent {
+            if q.col_text(6) != agent {
+                return Err(RuntimeError::FencingRejected(
+                    "child memory agent mismatch".into(),
+                ));
+            }
+            if q.col_i64(7) != 0 {
+                return Err(RuntimeError::ReadOnlySlot(
+                    "tainted child cannot write memory".into(),
+                ));
+            }
+        }
+        // An approved workflow step retains its slot and suspension until
+        // the next commit. Its group can still revoke further dispatch.
+        let workflow_resume = q.col_i64(8) != 0 && q.col_text(0) == "suspended";
+        if (q.col_text(0) != "running" && !workflow_resume)
+            || q.col_text(1) != "active"
+            || q.col_i64(4) != 0
+            || q.col_i64(5) == 0
+        {
+            return Err(RuntimeError::RevisionConflict(format!(
+                "child run '{run_id}' is not authorized to dispatch"
+            )));
+        }
+    } else {
+        verify_child_owner(None, owner_id)?;
+    }
+    Ok(())
+}
+
 fn insert_audit_tx(conn: &SqliteConn, ev: &AuditEventInput) -> Result<i64, RuntimeError> {
     let payload_str = serde_json::to_string(&ev.payload_json)
         .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
@@ -576,7 +1164,230 @@ fn insert_audit_tx(conn: &SqliteConn, ev: &AuditEventInput) -> Result<i64, Runti
     Ok(stmt.col_i64(0))
 }
 
-impl AgentStore for SqliteAgentStore {
+/// Called under BEGIN IMMEDIATE. A new binding and the first intent either
+/// both commit or both roll back. Never insert a duplicate effect for an alias.
+fn bind_business_call(
+    conn: &SqliteConn,
+    cmd: &BeginToolEffectCmd,
+    business_key_hash: Option<String>,
+) -> Result<Option<BeginToolEffectOutcome>, RuntimeError> {
+    let bound_hash = {
+        let mut q = conn.prepare(
+            "SELECT business_key_hash FROM tool_business_calls
+             WHERE tenant_id = ?1 AND run_id = ?2 AND call_id = ?3",
+        )?;
+        q.bind_text(1, &cmd.tenant_id)?;
+        q.bind_text(2, &cmd.run_id)?;
+        q.bind_text(3, &cmd.call_id)?;
+        q.step_row()?.then(|| q.col_text(0))
+    };
+    let Some(hash) = business_key_hash else {
+        if bound_hash.is_some() {
+            return Err(RuntimeError::InvalidInput("business_key_conflict".into()));
+        }
+        return Ok(None);
+    };
+    let has_call = {
+        let mut q = conn.prepare(
+            "SELECT 1 FROM tool_effect_journal
+             WHERE tenant_id = ?1 AND run_id = ?2 AND call_id = ?3",
+        )?;
+        q.bind_text(1, &cmd.tenant_id)?;
+        q.bind_text(2, &cmd.run_id)?;
+        q.bind_text(3, &cmd.call_id)?;
+        q.step_row()?
+    };
+    let origin = {
+        let mut q = conn.prepare(
+            "SELECT j.tenant_id, j.run_id, j.call_id, j.tool_name, j.args_sha256, j.side_effect,
+                    j.status, j.result_envelope_json, j.created_at, j.updated_at, b.business_key_hash
+             FROM tool_business_calls b JOIN tool_effect_journal j USING(tenant_id, run_id, call_id)
+             WHERE b.tenant_id = ?1 AND b.business_key_hash = ?2 AND b.is_origin = 1",
+        )?;
+        q.bind_text(1, &cmd.tenant_id)?;
+        q.bind_text(2, &hash)?;
+        q.step_row()?
+            .then(|| read_tool_effect_row(&q))
+            .transpose()?
+    };
+    let plan = ds_runtime::business::Check {
+        cmd: cmd.clone(),
+        business_key_hash: hash.clone(),
+        bound_hash,
+        has_call,
+        origin,
+    }
+    .plan()?;
+    if let Some(is_origin) = plan.insert_origin {
+        if !is_origin {
+            verify_child_dispatch_tx(conn, cmd)?;
+        }
+        let mut ins = conn.prepare(
+            "INSERT INTO tool_business_calls(tenant_id,run_id,call_id,business_key_hash,is_origin)
+             VALUES(?1,?2,?3,?4,?5)",
+        )?;
+        ins.bind_text(1, &cmd.tenant_id)?;
+        ins.bind_text(2, &cmd.run_id)?;
+        ins.bind_text(3, &cmd.call_id)?;
+        ins.bind_text(4, &hash)?;
+        ins.bind_i64(5, i64::from(is_origin))?;
+        ins.step_done()?;
+    }
+    Ok(plan.replay)
+}
+
+impl<C: Deref<Target = SqliteConn> + Send> SqliteAgentStore<C> {
+    fn begin_bound_effect(
+        &self,
+        cmd: BeginToolEffectCmd,
+        legacy_args_sha256: Option<String>,
+        business_key_hash: Option<String>,
+    ) -> Result<BeginToolEffectOutcome, RuntimeError> {
+        let conn = self.lock_conn()?;
+        let tx = conn.begin_immediate()?;
+        if let Some(ref lease) = cmd.lease {
+            verify_lease_tx(&conn, lease, cmd.now_ms)?;
+        }
+        if let Some(replay) = bind_business_call(&conn, &cmd, business_key_hash)? {
+            tx.commit()?;
+            return Ok(replay);
+        }
+        let claim_gen = cmd.lease.as_ref().map(|l| l.generation as i64);
+        let claim_id = ds_runtime::subagent::effect_claim(
+            &cmd.tenant_id,
+            cmd.lease.as_ref(),
+            cmd.owner_id.as_deref(),
+            None,
+        )?;
+        {
+            let mut ins = conn.prepare(
+                "INSERT INTO tool_effect_journal(
+                    tenant_id, run_id, call_id, tool_name, args_sha256, side_effect,
+                    status, result_envelope_json, claim_generation, created_at, updated_at, claim_id, args_version
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'intent', NULL, ?7, ?8, ?8, ?9, 1)
+                 ON CONFLICT(tenant_id, run_id, call_id) DO NOTHING",
+            )?;
+            ins.bind_text(1, &cmd.tenant_id)?;
+            ins.bind_text(2, &cmd.run_id)?;
+            ins.bind_text(3, &cmd.call_id)?;
+            ins.bind_text(4, &cmd.tool_name)?;
+            ins.bind_text(5, &cmd.args_sha256)?;
+            ins.bind_text(6, &cmd.side_effect)?;
+            ins.bind_opt_i64(7, claim_gen)?;
+            ins.bind_i64(8, cmd.now_ms as i64)?;
+            ins.bind_opt_text(9, claim_id.as_deref())?;
+            ins.step_done()?;
+        }
+        if conn.changes() > 0 {
+            verify_child_dispatch_tx(&conn, &cmd)?;
+            tx.commit()?;
+            return Ok(BeginToolEffectOutcome::Proceed);
+        }
+
+        let (
+            status,
+            raw_env,
+            tool_name,
+            existing_args_sha256,
+            started_at_ms,
+            args_version,
+            side_effect,
+        ) = {
+            let mut q = conn.prepare(
+                "SELECT status, result_envelope_json, tool_name, args_sha256, created_at, args_version, side_effect
+                 FROM tool_effect_journal
+                 WHERE tenant_id = ?1 AND run_id = ?2 AND call_id = ?3",
+            )?;
+            q.bind_text(1, &cmd.tenant_id)?;
+            q.bind_text(2, &cmd.run_id)?;
+            q.bind_text(3, &cmd.call_id)?;
+            if !q.step_row()? {
+                return Err(RuntimeError::NotFound(
+                    "tool_effect_journal row vanished".into(),
+                ));
+            }
+            (
+                ToolEffectStatus::from_str(&q.col_text(0))?,
+                q.col_opt_text(1),
+                q.col_text(2),
+                q.col_text(3),
+                q.col_i64(4) as u64,
+                q.col_i64(5),
+                q.col_text(6),
+            )
+        };
+
+        if tool_name != cmd.tool_name
+            || side_effect != cmd.side_effect
+            || (existing_args_sha256 != cmd.args_sha256
+                && !(ds_runtime::reconciliation::LegacyMatch {
+                    args_version,
+                    stored_digest: existing_args_sha256.clone(),
+                    legacy_args_sha256,
+                    owner_id: cmd.owner_id.clone(),
+                    status,
+                    has_result: raw_env.is_some(),
+                })
+                .allowed())
+        {
+            return Err(RuntimeError::InvalidInput(format!(
+                "tool effect identity mismatch for call_id '{}': expected tool '{}' ({}), got '{}' ({})",
+                cmd.call_id, tool_name, existing_args_sha256, cmd.tool_name, cmd.args_sha256
+            )));
+        }
+
+        match status {
+            ToolEffectStatus::Committed => {
+                let result_envelope_json: serde_json::Value = match raw_env {
+                    Some(s) => serde_json::from_str(&s)
+                        .map_err(|e| RuntimeError::Serialization(e.to_string()))?,
+                    None => serde_json::Value::Null,
+                };
+                tx.commit()?;
+                Ok(BeginToolEffectOutcome::AlreadyCommitted {
+                    result_envelope_json,
+                })
+            }
+            ToolEffectStatus::Intent => {
+                tx.commit()?;
+                Ok(BeginToolEffectOutcome::InFlightUnknown {
+                    tool_name,
+                    started_at_ms,
+                })
+            }
+            // A failure recorded with its error is replayed: the irreversible tool may have
+            // acted before it failed, so it must not run again under the same call id.
+            ToolEffectStatus::Failed if raw_env.is_some() => {
+                let result_envelope_json: serde_json::Value =
+                    serde_json::from_str(raw_env.as_deref().unwrap_or("null"))
+                        .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
+                tx.commit()?;
+                Ok(BeginToolEffectOutcome::AlreadyCommitted {
+                    result_envelope_json,
+                })
+            }
+            ToolEffectStatus::Failed => {
+                verify_child_dispatch_tx(&conn, &cmd)?;
+                let mut upd = conn.prepare(
+                    "UPDATE tool_effect_journal
+                     SET status = 'intent', result_envelope_json = NULL, claim_generation = ?1, updated_at = ?2, claim_id = ?6, args_version = 1
+                     WHERE tenant_id = ?3 AND run_id = ?4 AND call_id = ?5",
+                )?;
+                upd.bind_opt_i64(1, claim_gen)?;
+                upd.bind_i64(2, cmd.now_ms as i64)?;
+                upd.bind_text(3, &cmd.tenant_id)?;
+                upd.bind_text(4, &cmd.run_id)?;
+                upd.bind_text(5, &cmd.call_id)?;
+                upd.bind_opt_text(6, claim_id.as_deref())?;
+                upd.step_done()?;
+                tx.commit()?;
+                Ok(BeginToolEffectOutcome::Proceed)
+            }
+        }
+    }
+}
+
+impl<C: Deref<Target = SqliteConn> + Send> AgentStore for SqliteAgentStore<C> {
     fn push_inbox(&self, cmd: PushInboxCmd) -> Result<PushInboxResult, RuntimeError> {
         let conn = self.lock_conn()?;
         let tx = conn.begin_immediate()?;
@@ -717,12 +1528,15 @@ impl AgentStore for SqliteAgentStore {
 
         let mut coalesced_items = Vec::new();
         if let Some(ref ck) = primary.coalesce_key {
-            if max_events > 1 {
-                let primary_json = serde_json::to_string(&primary.payload_json)
-                    .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
-                let mut used_bytes = primary_json.len();
-                let mut used_tokens = ds_kernel::count_tokens(&primary_json) as usize;
-
+            // The checkpoint belongs to this primary. Replaying a recorded
+            // batch must neither absorb new items nor split under new caps.
+            let retry = primary.attempts > 0;
+            let mut budget = if retry || max_events == 1 {
+                None
+            } else {
+                ds_runtime::inbox::CoalescingBudget::new(&primary, max_bytes, max_tokens)?
+            };
+            if retry || budget.is_some() {
                 let mut csel = conn.prepare(
                     "SELECT id, tenant_id, agent_id, source, kind, dedupe_key, coalesce_key,
                             payload_json, priority, status, attempts, max_attempts, available_at,
@@ -730,28 +1544,24 @@ impl AgentStore for SqliteAgentStore {
                      FROM inbox_events
                      WHERE tenant_id = ?1 AND agent_id = ?2 AND status = 'pending'
                        AND coalesce_key = ?3 AND available_at <= ?4 AND id != ?5
+                       AND ((?6 = 0 AND attempts = 0) OR (?6 = 1 AND batch_id = ?5))
                      ORDER BY created_at ASC, rowid ASC
-                     LIMIT ?6",
+                     LIMIT ?7",
                 )?;
                 csel.bind_text(1, &cmd.tenant_id)?;
                 csel.bind_text(2, &cmd.agent_id)?;
                 csel.bind_text(3, ck)?;
                 csel.bind_i64(4, cmd.now_ms as i64)?;
                 csel.bind_text(5, &primary.id)?;
-                csel.bind_i64(6, (max_events - 1) as i64)?;
+                csel.bind_i64(6, i64::from(retry))?;
+                csel.bind_i64(7, if retry { -1 } else { (max_events - 1) as i64 })?;
                 while csel.step_row()? {
                     let item = read_inbox_row(&csel)?;
-                    let item_json = serde_json::to_string(&item.payload_json)
-                        .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
-                    let item_bytes = item_json.len();
-                    let item_tokens = ds_kernel::count_tokens(&item_json) as usize;
-                    if used_bytes.saturating_add(item_bytes) > max_bytes
-                        || used_tokens.saturating_add(item_tokens) > max_tokens
-                    {
-                        break;
+                    if let Some(ref mut budget) = budget {
+                        if !budget.admit(&item)? {
+                            break;
+                        }
                     }
-                    used_bytes = used_bytes.saturating_add(item_bytes);
-                    used_tokens = used_tokens.saturating_add(item_tokens);
                     coalesced_items.push(item);
                 }
             }
@@ -767,12 +1577,14 @@ impl AgentStore for SqliteAgentStore {
         for id in &all_ids {
             let mut upd = conn.prepare(
                 "UPDATE inbox_events
-                 SET status = 'claimed', claim_generation = ?1, attempts = attempts + 1
-                 WHERE id = ?2 AND tenant_id = ?3",
+                 SET status = 'claimed', claim_generation = ?1, attempts = attempts + 1, batch_id = ?4
+                 WHERE id = ?2 AND tenant_id = ?3 AND agent_id = ?5 AND status = 'pending'",
             )?;
             upd.bind_i64(1, new_gen as i64)?;
             upd.bind_text(2, id)?;
             upd.bind_text(3, &cmd.tenant_id)?;
+            upd.bind_text(4, &primary.id)?;
+            upd.bind_text(5, &cmd.agent_id)?;
             upd.step_done()?;
         }
 
@@ -903,19 +1715,13 @@ impl AgentStore for SqliteAgentStore {
         let tx = conn.begin_immediate()?;
         verify_lease_tx(&conn, &cmd.lease, cmd.now_ms)?;
 
-        for id in &cmd.event_ids {
-            let mut upd = conn.prepare(
-                "UPDATE inbox_events
-                 SET status = 'done', processed_at = ?1
-                 WHERE id = ?2 AND tenant_id = ?3 AND agent_id = ?4 AND claim_generation = ?5",
-            )?;
-            upd.bind_i64(1, cmd.now_ms as i64)?;
-            upd.bind_text(2, id)?;
-            upd.bind_text(3, &cmd.lease.tenant_id)?;
-            upd.bind_text(4, &cmd.lease.agent_id)?;
-            upd.bind_i64(5, cmd.lease.generation as i64)?;
-            upd.step_done()?;
-        }
+        ack_inbox_tx(
+            &conn,
+            &cmd.lease.tenant_id,
+            Some(&cmd.lease),
+            &cmd.event_ids,
+            cmd.now_ms,
+        )?;
 
         if cmd.release_lease {
             release_lease_tx(
@@ -937,40 +1743,31 @@ impl AgentStore for SqliteAgentStore {
         verify_lease_tx(&conn, &cmd.lease, cmd.now_ms)?;
 
         let next_avail = cmd.now_ms.saturating_add(cmd.retry_after_ms);
+        let mut seen = std::collections::HashSet::new();
         for id in &cmd.event_ids {
-            let mut q = conn.prepare(
-                "SELECT attempts, max_attempts FROM inbox_events WHERE id = ?1 AND tenant_id = ?2",
+            if !seen.insert(id) {
+                continue;
+            }
+            let mut upd = conn.prepare(
+                "UPDATE inbox_events
+                 SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'pending' END,
+                     processed_at = CASE WHEN attempts >= max_attempts THEN ?1 ELSE processed_at END,
+                     claim_generation = CASE WHEN attempts >= max_attempts THEN claim_generation ELSE NULL END,
+                     available_at = CASE WHEN attempts >= max_attempts THEN available_at ELSE ?2 END,
+                     last_error = ?3
+                 WHERE id = ?4 AND tenant_id = ?5 AND agent_id = ?6 AND claim_generation = ?7
+                   AND status = 'claimed'",
             )?;
-            q.bind_text(1, id)?;
-            q.bind_text(2, &cmd.lease.tenant_id)?;
-            if q.step_row()? {
-                let attempts = q.col_i64(0) as u32;
-                let max_attempts = q.col_i64(1) as u32;
-                if attempts >= max_attempts {
-                    let mut dead = conn.prepare(
-                        "UPDATE inbox_events
-                         SET status = 'dead', processed_at = ?1, last_error = ?2
-                         WHERE id = ?3 AND tenant_id = ?4 AND claim_generation = ?5",
-                    )?;
-                    dead.bind_i64(1, cmd.now_ms as i64)?;
-                    dead.bind_text(2, &cmd.error)?;
-                    dead.bind_text(3, id)?;
-                    dead.bind_text(4, &cmd.lease.tenant_id)?;
-                    dead.bind_i64(5, cmd.lease.generation as i64)?;
-                    dead.step_done()?;
-                } else {
-                    let mut ret = conn.prepare(
-                        "UPDATE inbox_events
-                         SET status = 'pending', claim_generation = NULL, available_at = ?1, last_error = ?2
-                         WHERE id = ?3 AND tenant_id = ?4 AND claim_generation = ?5",
-                    )?;
-                    ret.bind_i64(1, next_avail as i64)?;
-                    ret.bind_text(2, &cmd.error)?;
-                    ret.bind_text(3, id)?;
-                    ret.bind_text(4, &cmd.lease.tenant_id)?;
-                    ret.bind_i64(5, cmd.lease.generation as i64)?;
-                    ret.step_done()?;
-                }
+            upd.bind_i64(1, cmd.now_ms as i64)?;
+            upd.bind_i64(2, next_avail as i64)?;
+            upd.bind_text(3, &cmd.error)?;
+            upd.bind_text(4, id)?;
+            upd.bind_text(5, &cmd.lease.tenant_id)?;
+            upd.bind_text(6, &cmd.lease.agent_id)?;
+            upd.bind_i64(7, cmd.lease.generation as i64)?;
+            upd.step_done()?;
+            if conn.changes() != 1 {
+                return Err(RuntimeError::FencingRejected("inbox claim mismatch".into()));
             }
         }
 
@@ -992,38 +1789,31 @@ impl AgentStore for SqliteAgentStore {
         let conn = self.lock_conn()?;
         let tx = conn.begin_immediate()?;
 
-        let next_fire_at_ms = match cmd.kind {
-            TimerKind::Followup => {
-                let target = cmd.next_fire_at_ms.ok_or_else(|| {
-                    RuntimeError::InvalidInput("followup timer requires next_fire_at_ms".into())
-                })?;
-                if cmd.created_by == "model" {
-                    let delay = target.saturating_sub(cmd.now_ms);
-                    if delay < self.timer_limits.min_followup_delay_ms {
-                        return Err(RuntimeError::QuotaExceeded(format!(
-                            "followup delay {delay}ms < minimum {}ms",
-                            self.timer_limits.min_followup_delay_ms
-                        )));
-                    }
-                    let mut cnt = conn.prepare(
-                        "SELECT COUNT(*) FROM timers
-                         WHERE tenant_id = ?1 AND agent_id = ?2 AND kind = 'followup'
-                           AND enabled = 1 AND name != ?3",
-                    )?;
-                    cnt.bind_text(1, &cmd.tenant_id)?;
-                    cnt.bind_text(2, &cmd.agent_id)?;
-                    cnt.bind_text(3, &cmd.name)?;
-                    cnt.step_row()?;
-                    let active = cnt.col_i64(0) as u32;
-                    if active >= self.timer_limits.max_active_followups {
-                        return Err(RuntimeError::QuotaExceeded(format!(
-                            "active followups ({active}) reached limit {}",
-                            self.timer_limits.max_active_followups
-                        )));
-                    }
-                }
-                target
+        if cmd.created_by == "model" {
+            let mut cnt = conn.prepare(
+                "SELECT COUNT(*) FROM timers
+                 WHERE tenant_id = ?1 AND agent_id = ?2 AND kind = 'followup'
+                   AND enabled = 1 AND name != ?3",
+            )?;
+            cnt.bind_text(1, &cmd.tenant_id)?;
+            cnt.bind_text(2, &cmd.agent_id)?;
+            cnt.bind_text(3, &cmd.name)?;
+            cnt.step_row()?;
+            delivery::Followup {
+                current: timer_owner_tx(&conn, &cmd.tenant_id, &cmd.agent_id, &cmd.name)?,
+                kind: cmd.kind,
+                next_fire_at_ms: cmd.next_fire_at_ms,
+                now_ms: cmd.now_ms,
+                active: cnt.col_i64(0) as u32,
+                limits: self.timer_limits,
             }
+            .validate()?;
+        }
+
+        let next_fire_at_ms = match cmd.kind {
+            TimerKind::Followup => cmd.next_fire_at_ms.ok_or_else(|| {
+                RuntimeError::InvalidInput("followup timer requires next_fire_at_ms".into())
+            })?,
             TimerKind::Cron => {
                 let expr = cmd.cron_expr.as_deref().ok_or_else(|| {
                     RuntimeError::InvalidInput("cron timer requires cron_expr".into())
@@ -1093,20 +1883,17 @@ impl AgentStore for SqliteAgentStore {
         name: &str,
         now_ms: u64,
     ) -> Result<bool, RuntimeError> {
-        let conn = self.lock_conn()?;
-        let tx = conn.begin_immediate()?;
-        let mut upd = conn.prepare(
-            "UPDATE timers SET enabled = 0, updated_at = ?1
-             WHERE tenant_id = ?2 AND agent_id = ?3 AND name = ?4 AND enabled = 1",
-        )?;
-        upd.bind_i64(1, now_ms as i64)?;
-        upd.bind_text(2, tenant_id)?;
-        upd.bind_text(3, agent_id)?;
-        upd.bind_text(4, name)?;
-        upd.step_done()?;
-        let changed = conn.changes() > 0;
-        tx.commit()?;
-        Ok(changed)
+        self.cancel_timer_inner(tenant_id, agent_id, name, now_ms, false)
+    }
+
+    fn cancel_followup(
+        &self,
+        tenant_id: &str,
+        agent_id: &str,
+        name: &str,
+        now_ms: u64,
+    ) -> Result<bool, RuntimeError> {
+        self.cancel_timer_inner(tenant_id, agent_id, name, now_ms, true)
     }
 
     fn list_timers(
@@ -1143,14 +1930,23 @@ impl AgentStore for SqliteAgentStore {
     }
 
     fn create_run_group(&self, cmd: CreateRunGroupCmd) -> Result<RunGroupRecord, RuntimeError> {
+        if cmd
+            .max_total_tokens
+            .is_some_and(|limit| limit > MAX_SAFE_TOKENS)
+        {
+            return Err(RuntimeError::InvalidInput(
+                "max_total_tokens must be a non-negative safe integer".into(),
+            ));
+        }
         {
             let conn = self.lock_conn()?;
             let tx = conn.begin_immediate()?;
             let mut ins = conn.prepare(
                 "INSERT INTO run_groups(
                     tenant_id, group_id, root_agent_id, status, max_total_runs, max_concurrent,
-                    max_spawn_depth, max_total_tokens, max_total_cost_usd, tainted, created_at, updated_at
-                 ) VALUES(?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                    max_spawn_depth, max_total_tokens, max_total_cost_usd, tainted, created_at, updated_at,
+                    max_unfinished
+                 ) VALUES(?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
             )?;
             ins.bind_text(1, &cmd.tenant_id)?;
             ins.bind_text(2, &cmd.group_id)?;
@@ -1166,6 +1962,7 @@ impl AgentStore for SqliteAgentStore {
             }
             ins.bind_i64(9, i64::from(cmd.tainted))?;
             ins.bind_i64(10, cmd.now_ms as i64)?;
+            ins.bind_opt_i64(11, cmd.max_unfinished.map(i64::from))?;
             ins.step_done()?;
             tx.commit()?;
         }
@@ -1180,38 +1977,18 @@ impl AgentStore for SqliteAgentStore {
         group_id: &str,
     ) -> Result<Option<RunGroupRecord>, RuntimeError> {
         let conn = self.lock_conn()?;
-        let mut q = conn.prepare(
-            "SELECT tenant_id, group_id, root_agent_id, status, max_total_runs, max_concurrent,
-                    max_spawn_depth, max_total_tokens, max_total_cost_usd, runs_started,
-                    runs_active, tokens_used, cost_used_usd, tainted, cancel_reason
-             FROM run_groups WHERE tenant_id = ?1 AND group_id = ?2",
-        )?;
-        q.bind_text(1, tenant_id)?;
-        q.bind_text(2, group_id)?;
-        if !q.step_row()? {
-            return Ok(None);
-        }
-        Ok(Some(RunGroupRecord {
-            tenant_id: q.col_text(0),
-            group_id: q.col_text(1),
-            root_agent_id: q.col_text(2),
-            status: q.col_text(3),
-            max_total_runs: q.col_opt_i64(4).map(|v| v as u32),
-            max_concurrent: q.col_i64(5) as u32,
-            max_spawn_depth: q.col_i64(6) as u32,
-            max_total_tokens: q.col_opt_i64(7).map(|v| v as u64),
-            max_total_cost_usd: if q.col_is_null(8) {
-                None
-            } else {
-                Some(q.col_f64(8))
-            },
-            runs_started: q.col_i64(9) as u32,
-            runs_active: q.col_i64(10) as u32,
-            tokens_used: q.col_i64(11) as u64,
-            cost_used_usd: q.col_f64(12),
-            tainted: q.col_i64(13) != 0,
-            cancel_reason: q.col_opt_text(14),
-        }))
+        read_run_group(&conn, tenant_id, group_id)
+    }
+
+    fn list_child_runs(&self, cmd: ListChildRunsCmd) -> Result<Vec<StoredChild>, RuntimeError> {
+        let conn = self.lock_conn()?;
+        self.stored_children(
+            &conn,
+            &cmd.tenant_id,
+            &cmd.group_id,
+            &cmd.parent_run_id,
+            None,
+        )
     }
 
     fn acquire_group_slot(
@@ -1220,13 +1997,163 @@ impl AgentStore for SqliteAgentStore {
     ) -> Result<GroupSlotOutcome, RuntimeError> {
         let conn = self.lock_conn()?;
         let tx = conn.begin_immediate()?;
+        let parent_lease_json = if let Some(lease) = &cmd.parent_lease {
+            if lease.tenant_id != cmd.tenant_id {
+                return Err(RuntimeError::InvalidInput(
+                    "parent_lease tenant_id mismatch".into(),
+                ));
+            }
+            if cmd.parent_run_id.is_none() {
+                return Err(RuntimeError::InvalidInput(
+                    "parent_lease requires parent_run_id".into(),
+                ));
+            }
+            verify_lease_tx(&conn, lease, cmd.now_ms)?;
+            Some(
+                serde_json::to_string(lease)
+                    .map_err(|e| RuntimeError::Serialization(e.to_string()))?,
+            )
+        } else {
+            None
+        };
 
-        // Check Step Memoization FIRST (0-cost hit if already completed)
+        if cmd.delegation.as_ref().is_some_and(|binding| {
+            binding.owner_id.trim().is_empty()
+                || cmd.parent_run_id.as_deref().is_none_or(str::is_empty)
+                || cmd.input_digest.as_deref().is_none_or(str::is_empty)
+                || cmd.step_memo_key.is_some()
+                || !binding.request.is_object()
+        }) {
+            return Err(RuntimeError::InvalidInput(
+                "invalid delegation binding".into(),
+            ));
+        }
+
+        let RunGroupRecord {
+            status,
+            max_total_runs,
+            max_concurrent,
+            max_unfinished,
+            max_spawn_depth,
+            max_total_tokens,
+            max_total_cost_usd,
+            runs_started,
+            runs_active,
+            runs_executing,
+            tokens_used,
+            tokens_reserved,
+            cost_used_usd,
+            tainted: group_tainted,
+            ..
+        } = read_run_group(&conn, &cmd.tenant_id, &cmd.group_id)?.ok_or_else(|| {
+            RuntimeError::NotFound(format!("run_group '{}' not found", cmd.group_id))
+        })?;
+
+        // An existing delegation already owns a slot or has completed. The
+        // acquire and potential ownership transfer are one write transaction.
+        if let Some(binding) = &cmd.delegation {
+            let mut q = conn.prepare(
+                "SELECT group_id, parent_run_id, agent_id, input_digest, status,
+                        child_owner_id, parent_lease_json
+                 FROM runs_and_suspensions WHERE tenant_id = ?1 AND run_id = ?2",
+            )?;
+            q.bind_text(1, &cmd.tenant_id)?;
+            q.bind_text(2, &cmd.run_id)?;
+            if q.step_row()? {
+                if q.col_opt_text(0).as_ref() != Some(&cmd.group_id)
+                    || q.col_opt_text(1) != cmd.parent_run_id
+                    || q.col_text(2) != cmd.agent_id
+                    || q.col_opt_text(3) != cmd.input_digest
+                    || q.col_is_null(5)
+                {
+                    return Err(RuntimeError::RevisionConflict("delegation_conflict".into()));
+                }
+                let previous_lease: Option<LeaseToken> = q
+                    .col_opt_text(6)
+                    .map(|raw| serde_json::from_str(&raw))
+                    .transpose()
+                    .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
+                let mut previous_released = false;
+                if let (Some(old), Some(new)) = (&previous_lease, &cmd.parent_lease) {
+                    if old.agent_id != new.agent_id {
+                        let mut check = conn.prepare(
+                            "SELECT generation,lease_expires_at FROM agent_leases
+                             WHERE tenant_id=?1 AND agent_id=?2",
+                        )?;
+                        check.bind_text(1, &cmd.tenant_id)?;
+                        check.bind_text(2, &old.agent_id)?;
+                        previous_released = check.step_row()?
+                            && (check.col_i64(0) as u64 > old.generation
+                                || (check.col_i64(0) as u64 == old.generation
+                                    && check.col_i64(1) == 0));
+                    }
+                }
+                let plan = Reclaim {
+                    status: q.col_text(4),
+                    group_active: status == "active",
+                    same_owner: q.col_text(5) == binding.owner_id,
+                    previous_lease,
+                    previous_released,
+                    parent_lease: cmd.parent_lease.clone(),
+                }
+                .plan();
+                drop(q);
+                match plan.action {
+                    "replay" => {}
+                    "takeover" => {
+                        let mut transfer = conn.prepare(
+                            "UPDATE runs_and_suspensions
+                             SET child_owner_id = ?1, parent_lease_json = ?2, updated_at = ?3,
+                                 tainted = tainted OR ?4
+                             WHERE tenant_id = ?5 AND run_id = ?6",
+                        )?;
+                        transfer.bind_text(1, &binding.owner_id)?;
+                        transfer.bind_opt_text(2, parent_lease_json.as_deref())?;
+                        transfer.bind_i64(3, cmd.now_ms as i64)?;
+                        transfer.bind_i64(4, i64::from(group_tainted || cmd.parent_tainted))?;
+                        transfer.bind_text(5, &cmd.tenant_id)?;
+                        transfer.bind_text(6, &cmd.run_id)?;
+                        transfer.step_done()?;
+                        if cmd.parent_tainted && !group_tainted {
+                            let mut group = conn.prepare(
+                                "UPDATE run_groups SET tainted = 1, updated_at = ?1 WHERE tenant_id = ?2 AND group_id = ?3"
+                            )?;
+                            group.bind_i64(1, cmd.now_ms as i64)?;
+                            group.bind_text(2, &cmd.tenant_id)?;
+                            group.bind_text(3, &cmd.group_id)?;
+                            group.step_done()?;
+                        }
+                    }
+                    _ => return Ok(GroupSlotOutcome::Busy {}),
+                }
+                let child = self
+                    .stored_children(
+                        &conn,
+                        &cmd.tenant_id,
+                        &cmd.group_id,
+                        cmd.parent_run_id.as_deref().expect("validated parent"),
+                        Some(&cmd.run_id),
+                    )?
+                    .pop()
+                    .ok_or_else(|| RuntimeError::RevisionConflict("delegation_conflict".into()))?;
+                tx.commit()?;
+                return Ok(GroupSlotOutcome::Recovered {
+                    child: Box::new(child),
+                });
+            }
+        }
+        if status != "active" {
+            return Err(RuntimeError::QuotaExceeded(format!(
+                "run_group '{}' is '{status}'",
+                cmd.group_id
+            )));
+        }
+        // The write transaction serializes the in-flight claim with completion.
         if let (Some(mk), Some(dig)) = (cmd.step_memo_key.as_deref(), cmd.input_digest.as_deref()) {
             let mut m = conn.prepare(
-                "SELECT output_json FROM runs_and_suspensions
+                "SELECT output_json, status FROM runs_and_suspensions
                  WHERE tenant_id = ?1 AND group_id = ?2 AND step_memo_key = ?3
-                   AND input_digest = ?4 AND status = 'completed'
+                   AND input_digest = ?4 AND status IN ('completed','running','suspended')
                  LIMIT 1",
             )?;
             m.bind_text(1, &cmd.tenant_id)?;
@@ -1234,6 +2161,9 @@ impl AgentStore for SqliteAgentStore {
             m.bind_text(3, mk)?;
             m.bind_text(4, dig)?;
             if m.step_row()? {
+                if m.col_text(1) != "completed" {
+                    return Err(RuntimeError::RevisionConflict("step_in_progress".into()));
+                }
                 let raw = m.col_opt_text(0).unwrap_or_else(|| "null".into());
                 let output_json: serde_json::Value = serde_json::from_str(&raw)
                     .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
@@ -1242,68 +2172,21 @@ impl AgentStore for SqliteAgentStore {
             }
         }
 
-        // Load and enforce RunGroup quotas
-        let (
-            status,
-            max_total_runs,
-            max_concurrent,
-            max_spawn_depth,
-            max_total_tokens,
-            max_total_cost_usd,
-            runs_started,
-            runs_active,
-            tokens_used,
-            cost_used_usd,
-            group_tainted,
-        ) = {
-            let mut g = conn.prepare(
-                "SELECT status, max_total_runs, max_concurrent, max_spawn_depth, max_total_tokens,
-                        max_total_cost_usd, runs_started, runs_active, tokens_used, cost_used_usd, tainted
-                 FROM run_groups WHERE tenant_id = ?1 AND group_id = ?2",
-            )?;
-            g.bind_text(1, &cmd.tenant_id)?;
-            g.bind_text(2, &cmd.group_id)?;
-            if !g.step_row()? {
-                return Err(RuntimeError::NotFound(format!(
-                    "run_group '{}' not found",
-                    cmd.group_id
-                )));
-            }
-            (
-                g.col_text(0),
-                g.col_opt_i64(1).map(|v| v as u32),
-                g.col_i64(2) as u32,
-                g.col_i64(3) as u32,
-                g.col_opt_i64(4).map(|v| v as u64),
-                if g.col_is_null(5) {
-                    None
-                } else {
-                    Some(g.col_f64(5))
-                },
-                g.col_i64(6) as u32,
-                g.col_i64(7) as u32,
-                g.col_i64(8) as u64,
-                g.col_f64(9),
-                g.col_i64(10) != 0,
-            )
-        };
-
-        if status != "active" {
-            return Err(RuntimeError::QuotaExceeded(format!(
-                "run_group '{}' is '{status}'",
-                cmd.group_id
-            )));
-        }
         if cmd.spawn_depth > max_spawn_depth {
             return Err(RuntimeError::QuotaExceeded(format!(
                 "spawn_depth {} exceeds max_spawn_depth {max_spawn_depth}",
                 cmd.spawn_depth
             )));
         }
-        if runs_active >= max_concurrent {
-            return Err(RuntimeError::QuotaExceeded(format!(
-                "active runs {runs_active} reached max_concurrent {max_concurrent}"
-            )));
+        let capacity = Capacity {
+            runs_active,
+            max_unfinished,
+            runs_executing,
+            max_concurrent,
+        }
+        .plan();
+        if let Some(error) = capacity.error {
+            return Err(RuntimeError::QuotaExceeded(error));
         }
         if let Some(cap) = max_total_runs {
             if runs_started >= cap {
@@ -1312,12 +2195,15 @@ impl AgentStore for SqliteAgentStore {
                 )));
             }
         }
-        if let Some(tok_cap) = max_total_tokens {
-            if tokens_used >= tok_cap {
-                return Err(RuntimeError::QuotaExceeded(format!(
-                    "tokens_used {tokens_used} reached max_total_tokens {tok_cap}"
-                )));
-            }
+        let reservation = Reservation {
+            max_tokens: max_total_tokens,
+            tokens_used,
+            tokens_reserved,
+            token_grant: cmd.token_grant,
+        }
+        .plan();
+        if let Some(error) = reservation.error {
+            return Err(RuntimeError::QuotaExceeded(error));
         }
         if let Some(cost_cap) = max_total_cost_usd {
             if cost_used_usd >= cost_cap {
@@ -1349,8 +2235,9 @@ impl AgentStore for SqliteAgentStore {
             let mut ir = conn.prepare(
                 "INSERT INTO runs_and_suspensions(
                     tenant_id, run_id, agent_id, group_id, parent_run_id, spawn_depth,
-                    step_memo_key, input_digest, status, tainted, created_at, updated_at
-                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'running', ?9, ?10, ?10)",
+                    step_memo_key, input_digest, status, tainted, created_at, updated_at, parent_lease_json,
+                    child_owner_id, delegation_blob, token_grant, group_admitted
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'running', ?9, ?10, ?10, ?11, ?12, ?13, ?14, 1)",
             )?;
             ir.bind_text(1, &cmd.tenant_id)?;
             ir.bind_text(2, &cmd.run_id)?;
@@ -1362,13 +2249,123 @@ impl AgentStore for SqliteAgentStore {
             ir.bind_opt_text(8, cmd.input_digest.as_deref())?;
             ir.bind_i64(9, i64::from(effective_tainted))?;
             ir.bind_i64(10, cmd.now_ms as i64)?;
+            ir.bind_opt_text(11, parent_lease_json.as_deref())?;
+            ir.bind_opt_text(12, cmd.delegation.as_ref().map(|b| b.owner_id.as_str()))?;
+            self.bind_encoded_json(&mut ir, 13, cmd.delegation.as_ref().map(|b| &b.request))?;
+            ir.bind_opt_i64(14, reservation.token_grant.map(|n| n as i64))?;
             ir.step_done()?;
         }
 
         tx.commit()?;
         Ok(GroupSlotOutcome::Admitted {
             tainted: effective_tainted,
+            token_grant: reservation.token_grant,
         })
+    }
+
+    fn child_run_authority(
+        &self,
+        cmd: ChildRunAuthorityCmd,
+    ) -> Result<ChildRunAuthority, RuntimeError> {
+        let conn = self.lock_conn()?;
+        // A claim or a permit change must serialize with every other admission.
+        // Ordinary dispatch checks only need one consistent read.
+        let mutating = cmd.claim.is_some() || cmd.execution.is_some();
+        let tx = mutating.then(|| conn.begin_immediate()).transpose()?;
+        let input = {
+            let mut q = conn.prepare(
+                "SELECT r.status, g.status, r.tainted OR g.tainted, r.suspension_id,
+                        r.suspension_meta_json, CASE WHEN r.suspension_timed_out THEN 0 ELSE r.suspension_expires_at END,
+                        r.parent_lease_json, r.child_owner_id, r.execution_yielded,
+                        g.runs_active, g.max_unfinished, g.max_concurrent,
+                        CASE WHEN ?4 THEN (SELECT COUNT(*) FROM runs_and_suspensions
+                            WHERE tenant_id = ?1 AND group_id = ?2 AND group_admitted = 1 AND execution_yielded = 0
+                              AND (status = 'running' OR (status = 'suspended' AND parent_run_id IS NULL)))
+                        END
+                 FROM runs_and_suspensions r JOIN run_groups g
+                   ON r.tenant_id = g.tenant_id AND r.group_id = g.group_id
+                 WHERE r.tenant_id = ?1 AND r.group_id = ?2 AND r.run_id = ?3 AND r.parent_run_id IS NOT NULL AND r.group_admitted = 1",
+            )?;
+            q.bind_text(1, &cmd.tenant_id)?;
+            q.bind_text(2, &cmd.group_id)?;
+            q.bind_text(3, &cmd.run_id)?;
+            q.bind_i64(4, i64::from(mutating))?;
+            if !q.step_row()? {
+                return Ok(ChildRunAuthority {
+                    status: "stale".into(),
+                    tainted: false,
+                });
+            }
+            let status = q.col_text(0);
+            if matches!(status.as_str(), "running" | "suspended") {
+                verify_child_owner(q.col_opt_text(7), cmd.owner_id.as_deref())?;
+                // q remains positioned on this row so a read-only check uses the
+                // same SQLite snapshot for the run, its group and the parent lease.
+                verify_parent_lease_tx(
+                    &conn,
+                    &cmd.tenant_id,
+                    q.col_opt_text(6),
+                    cmd.now_ms,
+                    false,
+                )?;
+            }
+            let kind = if cmd.claim.is_some() {
+                q.col_opt_text(4)
+                    .map(|meta| serde_json::from_str(&meta))
+                    .transpose()
+                    .map_err(|e| RuntimeError::Serialization(e.to_string()))?
+            } else {
+                None
+            };
+            AuthorityInput {
+                status,
+                group_active: q.col_text(1) == "active",
+                tainted: q.col_i64(2) != 0,
+                suspension_id: q.col_opt_text(3),
+                kind,
+                expires_at_ms: q.col_opt_i64(5).map(|v| v as u64),
+                now_ms: cmd.now_ms,
+                execution: cmd.execution,
+                yielded: q.col_i64(8) != 0,
+                capacity: mutating.then(|| Capacity {
+                    runs_active: q.col_i64(9) as u32,
+                    max_unfinished: q.col_opt_i64(10).map(|v| v as u32),
+                    max_concurrent: q.col_i64(11) as u32,
+                    runs_executing: q.col_i64(12) as u32,
+                }),
+                claim: cmd.claim,
+                durable: cmd.owner_id.is_some(),
+                resume: cmd.resume.clone(),
+            }
+        };
+        let claiming = input.claim.is_some();
+        let plan = input.transition();
+        if let Some(tx) = tx {
+            if let Some(yielded) = plan.yielded {
+                // Execution-only changes must preserve a previously claimed decision.
+                let mut upd = conn.prepare(if claiming {
+                    "UPDATE runs_and_suspensions
+                     SET execution_yielded = ?1, updated_at = ?2, status = 'running',
+                         tainted = ?5, suspension_expires_at = NULL, delegation_resume_blob = ?6
+                     WHERE tenant_id = ?3 AND run_id = ?4"
+                } else {
+                    "UPDATE runs_and_suspensions SET execution_yielded = ?1, updated_at = ?2
+                     WHERE tenant_id = ?3 AND run_id = ?4"
+                })?;
+                upd.bind_i64(1, i64::from(yielded))?;
+                upd.bind_i64(2, cmd.now_ms as i64)?;
+                upd.bind_text(3, &cmd.tenant_id)?;
+                upd.bind_text(4, &cmd.run_id)?;
+                if claiming {
+                    upd.bind_i64(5, i64::from(plan.authority.tainted))?;
+                    let resume = cmd.owner_id.as_ref().and(cmd.resume.as_ref());
+                    self.bind_encoded_json(&mut upd, 6, resume)?;
+                }
+                upd.step_done()?;
+            }
+            tx.commit()?;
+        }
+        Ok(plan.authority)
     }
 
     fn cancel_run_group(
@@ -1395,8 +2392,9 @@ impl AgentStore for SqliteAgentStore {
         let cancelled = {
             let mut ur = conn.prepare(
                 "UPDATE runs_and_suspensions
-                 SET status = 'cancelled', updated_at = ?1
-                 WHERE tenant_id = ?2 AND group_id = ?3 AND status IN ('running', 'suspended')",
+                 SET status = 'cancelled', cancel_usage_pending = (parent_run_id IS NOT NULL OR step_memo_key IS NOT NULL), updated_at = ?1,
+                     delegation_resume_blob = NULL
+                 WHERE tenant_id = ?2 AND group_id = ?3 AND group_admitted = 1 AND status IN ('running', 'suspended')",
             )?;
             ur.bind_i64(1, now_ms as i64)?;
             ur.bind_text(2, tenant_id)?;
@@ -1438,111 +2436,23 @@ impl AgentStore for SqliteAgentStore {
         &self,
         cmd: BeginToolEffectCmd,
     ) -> Result<BeginToolEffectOutcome, RuntimeError> {
-        let conn = self.lock_conn()?;
-        let tx = conn.begin_immediate()?;
-        if let Some(ref lease) = cmd.lease {
-            verify_lease_tx(&conn, lease, cmd.now_ms)?;
-        }
-        let claim_gen = cmd.lease.as_ref().map(|l| l.generation as i64);
-        {
-            let mut ins = conn.prepare(
-                "INSERT INTO tool_effect_journal(
-                    tenant_id, run_id, call_id, tool_name, args_sha256, side_effect,
-                    status, result_envelope_json, claim_generation, created_at, updated_at
-                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'intent', NULL, ?7, ?8, ?8)
-                 ON CONFLICT(tenant_id, run_id, call_id) DO NOTHING",
-            )?;
-            ins.bind_text(1, &cmd.tenant_id)?;
-            ins.bind_text(2, &cmd.run_id)?;
-            ins.bind_text(3, &cmd.call_id)?;
-            ins.bind_text(4, &cmd.tool_name)?;
-            ins.bind_text(5, &cmd.args_sha256)?;
-            ins.bind_text(6, &cmd.side_effect)?;
-            ins.bind_opt_i64(7, claim_gen)?;
-            ins.bind_i64(8, cmd.now_ms as i64)?;
-            ins.step_done()?;
-        }
-        if conn.changes() > 0 {
-            tx.commit()?;
-            return Ok(BeginToolEffectOutcome::Proceed);
-        }
+        self.begin_tool_effect_with_legacy(cmd, None)
+    }
 
-        let (status, raw_env, tool_name, existing_args_sha256, started_at_ms) = {
-            let mut q = conn.prepare(
-                "SELECT status, result_envelope_json, tool_name, args_sha256, created_at
-                 FROM tool_effect_journal
-                 WHERE tenant_id = ?1 AND run_id = ?2 AND call_id = ?3",
-            )?;
-            q.bind_text(1, &cmd.tenant_id)?;
-            q.bind_text(2, &cmd.run_id)?;
-            q.bind_text(3, &cmd.call_id)?;
-            if !q.step_row()? {
-                return Err(RuntimeError::NotFound(
-                    "tool_effect_journal row vanished".into(),
-                ));
-            }
-            (
-                ToolEffectStatus::from_str(&q.col_text(0))?,
-                q.col_opt_text(1),
-                q.col_text(2),
-                q.col_text(3),
-                q.col_i64(4) as u64,
-            )
-        };
+    fn begin_tool_effect_with_legacy(
+        &self,
+        cmd: BeginToolEffectCmd,
+        legacy_args_sha256: Option<String>,
+    ) -> Result<BeginToolEffectOutcome, RuntimeError> {
+        self.begin_bound_effect(cmd, legacy_args_sha256, None)
+    }
 
-        if tool_name != cmd.tool_name || existing_args_sha256 != cmd.args_sha256 {
-            return Err(RuntimeError::InvalidInput(format!(
-                "tool effect identity mismatch for call_id '{}': expected tool '{}' ({}), got '{}' ({})",
-                cmd.call_id, tool_name, existing_args_sha256, cmd.tool_name, cmd.args_sha256
-            )));
-        }
-
-        match status {
-            ToolEffectStatus::Committed => {
-                let result_envelope_json: serde_json::Value = match raw_env {
-                    Some(s) => serde_json::from_str(&s)
-                        .map_err(|e| RuntimeError::Serialization(e.to_string()))?,
-                    None => serde_json::Value::Null,
-                };
-                tx.commit()?;
-                Ok(BeginToolEffectOutcome::AlreadyCommitted {
-                    result_envelope_json,
-                })
-            }
-            ToolEffectStatus::Intent => {
-                tx.commit()?;
-                Ok(BeginToolEffectOutcome::InFlightUnknown {
-                    tool_name,
-                    started_at_ms,
-                })
-            }
-            // A failure recorded with its error is replayed: the irreversible tool may have
-            // acted before it failed, so it must not run again under the same call id.
-            ToolEffectStatus::Failed if raw_env.is_some() => {
-                let result_envelope_json: serde_json::Value =
-                    serde_json::from_str(raw_env.as_deref().unwrap_or("null"))
-                        .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
-                tx.commit()?;
-                Ok(BeginToolEffectOutcome::AlreadyCommitted {
-                    result_envelope_json,
-                })
-            }
-            ToolEffectStatus::Failed => {
-                let mut upd = conn.prepare(
-                    "UPDATE tool_effect_journal
-                     SET status = 'intent', result_envelope_json = NULL, claim_generation = ?1, updated_at = ?2
-                     WHERE tenant_id = ?3 AND run_id = ?4 AND call_id = ?5",
-                )?;
-                upd.bind_opt_i64(1, claim_gen)?;
-                upd.bind_i64(2, cmd.now_ms as i64)?;
-                upd.bind_text(3, &cmd.tenant_id)?;
-                upd.bind_text(4, &cmd.run_id)?;
-                upd.bind_text(5, &cmd.call_id)?;
-                upd.step_done()?;
-                tx.commit()?;
-                Ok(BeginToolEffectOutcome::Proceed)
-            }
-        }
+    fn begin_business_effect(
+        &self,
+        cmd: BeginToolEffectCmd,
+        business_key_hash: String,
+    ) -> Result<BeginToolEffectOutcome, RuntimeError> {
+        self.begin_bound_effect(cmd, None, Some(business_key_hash))
     }
 
     fn finish_tool_effect(&self, cmd: FinishToolEffectCmd) -> Result<(), RuntimeError> {
@@ -1556,9 +2466,29 @@ impl AgentStore for SqliteAgentStore {
         if let Some(ref lease) = cmd.lease {
             verify_lease_tx(&conn, lease, cmd.now_ms)?;
         }
-        {
+        // Explicit operator reconciliation may record an outcome after lease
+        // loss. A worker returning from dispatch must still own its attempt.
+        if cmd.owner_id.is_some() {
+            let mut q = conn.prepare(
+                "SELECT child_owner_id, parent_lease_json FROM runs_and_suspensions
+                 WHERE tenant_id = ?1 AND run_id = ?2",
+            )?;
+            q.bind_text(1, &cmd.tenant_id)?;
+            q.bind_text(2, &cmd.run_id)?;
+            if !q.step_row()? {
+                return Err(RuntimeError::FencingRejected("stale_child_owner".into()));
+            }
+            verify_child_owner(q.col_opt_text(0), cmd.owner_id.as_deref())?;
+            verify_parent_lease_tx(&conn, &cmd.tenant_id, q.col_opt_text(1), cmd.now_ms, false)?;
+        }
+        let receipt = {
             let mut cur = conn.prepare(
-                "SELECT status, result_envelope_json FROM tool_effect_journal
+                "SELECT tenant_id, run_id, call_id, tool_name, args_sha256, side_effect, status,
+                        result_envelope_json, created_at, updated_at,
+                        (SELECT business_key_hash FROM tool_business_calls
+                         WHERE tenant_id = ?1 AND run_id = ?2 AND call_id = ?3 AND is_origin = 1),
+                        claim_id, claim_generation
+                 FROM tool_effect_journal
                  WHERE tenant_id = ?1 AND run_id = ?2 AND call_id = ?3",
             )?;
             cur.bind_text(1, &cmd.tenant_id)?;
@@ -1570,8 +2500,18 @@ impl AgentStore for SqliteAgentStore {
                     cmd.run_id, cmd.call_id
                 )));
             }
-            let cur_status = ToolEffectStatus::from_str(&cur.col_text(0))?;
-            let has_env = cur.col_opt_text(1).is_some();
+            if cmd
+                .result_envelope_json
+                .as_ref()
+                .is_some_and(|v| v.get("ds_reconciliation").is_some())
+                && !ds_runtime::reconciliation::can_commit(&read_tool_effect_row(&cur)?, &cmd)?
+            {
+                drop(cur);
+                tx.commit()?;
+                return Ok(());
+            }
+            let cur_status = ToolEffectStatus::from_str(&cur.col_text(6))?;
+            let has_env = cur.col_opt_text(7).is_some();
             if cur_status == ToolEffectStatus::Committed
                 || (cur_status == ToolEffectStatus::Failed && has_env)
             {
@@ -1582,8 +2522,20 @@ impl AgentStore for SqliteAgentStore {
                     cur_status.as_str()
                 )));
             }
-        }
-        let env_str = match cmd.result_envelope_json {
+            ds_runtime::subagent::EffectReceipt {
+                claim_id: cur.col_opt_text(11),
+                claim_generation: cur.col_opt_i64(12).map(|n| n as u64),
+                call_id: cmd.call_id.clone(),
+                result_envelope_json: cmd.result_envelope_json,
+            }
+        };
+        ds_runtime::subagent::effect_claim(
+            &cmd.tenant_id,
+            cmd.lease.as_ref(),
+            cmd.owner_id.as_deref(),
+            Some(&receipt),
+        )?;
+        let env_str = match receipt.result_envelope_json {
             Some(ref v) => Some(
                 serde_json::to_string(v).map_err(|e| RuntimeError::Serialization(e.to_string()))?,
             ),
@@ -1612,8 +2564,10 @@ impl AgentStore for SqliteAgentStore {
         let conn = self.lock_conn()?;
         let mut sel = conn.prepare(
             "SELECT tenant_id, run_id, call_id, tool_name, args_sha256, side_effect, status,
-                    result_envelope_json, created_at, updated_at
-             FROM tool_effect_journal
+                    result_envelope_json, created_at, updated_at,
+                    (SELECT b.business_key_hash FROM tool_business_calls b
+                     WHERE b.tenant_id=j.tenant_id AND b.run_id=j.run_id AND b.call_id=j.call_id AND b.is_origin=1)
+             FROM tool_effect_journal j
              WHERE tenant_id = ?1 AND (?2 IS NULL OR run_id = ?2) AND (?3 IS NULL OR status = ?3)
              ORDER BY created_at ASC, run_id ASC, call_id ASC
              LIMIT ?4",
@@ -1624,25 +2578,7 @@ impl AgentStore for SqliteAgentStore {
         sel.bind_i64(4, cmd.limit as i64)?;
         let mut out = Vec::new();
         while sel.step_row()? {
-            let result_envelope_json = match sel.col_opt_text(7) {
-                Some(raw) => Some(
-                    serde_json::from_str(&raw)
-                        .map_err(|e| RuntimeError::Serialization(e.to_string()))?,
-                ),
-                None => None,
-            };
-            out.push(ToolEffectRecord {
-                tenant_id: sel.col_text(0),
-                run_id: sel.col_text(1),
-                call_id: sel.col_text(2),
-                tool_name: sel.col_text(3),
-                args_sha256: sel.col_text(4),
-                side_effect: sel.col_text(5),
-                status: ToolEffectStatus::from_str(&sel.col_text(6))?,
-                result_envelope_json,
-                created_at_ms: sel.col_i64(8) as u64,
-                updated_at_ms: sel.col_i64(9) as u64,
-            });
+            out.push(read_tool_effect_row(&sel)?);
         }
         Ok(out)
     }
@@ -1655,26 +2591,15 @@ impl AgentStore for SqliteAgentStore {
             verify_lease_tx(&conn, lease, cmd.now_ms)?;
         }
 
-        {
-            let mut st = conn.prepare(
-                "SELECT status FROM runs_and_suspensions WHERE tenant_id = ?1 AND run_id = ?2",
-            )?;
-            st.bind_text(1, &cmd.tenant_id)?;
-            st.bind_text(2, &cmd.run_id)?;
-            if st.step_row()? {
-                let existing_status = st.col_text(0);
-                if matches!(
-                    existing_status.as_str(),
-                    "completed" | "failed" | "cancelled"
-                ) {
-                    return Err(RuntimeError::RevisionConflict(format!(
-                        "run '{}' is already in terminal state '{existing_status}'",
-                        cmd.run_id
-                    )));
-                }
-            }
-        }
-
+        verify_run_write_tx(
+            &conn,
+            &cmd.tenant_id,
+            &cmd.run_id,
+            Some(&cmd.suspension_id),
+            cmd.now_ms,
+            cmd.lease.is_some() || !cmd.acked_inbox_ids.is_empty(),
+            cmd.owner_id.as_deref(),
+        )?;
         let snap_plain = serde_json::to_vec(&cmd.snapshot)
             .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
         let snap_blob = self.codec.encode(&snap_plain)?;
@@ -1695,6 +2620,8 @@ impl AgentStore for SqliteAgentStore {
                     suspension_kind = excluded.suspension_kind,
                     suspension_meta_json = excluded.suspension_meta_json,
                     suspension_expires_at = excluded.suspension_expires_at,
+                    suspension_timed_out = 0,
+                    delegation_resume_blob = NULL,
                     snapshot_schema_ver = excluded.snapshot_schema_ver,
                     snapshot_blob = excluded.snapshot_blob,
                     tainted = CASE WHEN runs_and_suspensions.tainted != 0 OR excluded.tainted != 0 THEN 1 ELSE 0 END,
@@ -1760,16 +2687,13 @@ impl AgentStore for SqliteAgentStore {
             om.step_done()?;
         }
 
-        for id in &cmd.acked_inbox_ids {
-            let mut ack = conn.prepare(
-                "UPDATE inbox_events SET status = 'done', processed_at = ?1
-                 WHERE id = ?2 AND tenant_id = ?3",
-            )?;
-            ack.bind_i64(1, cmd.now_ms as i64)?;
-            ack.bind_text(2, id)?;
-            ack.bind_text(3, &cmd.tenant_id)?;
-            ack.step_done()?;
-        }
+        ack_inbox_tx(
+            &conn,
+            &cmd.tenant_id,
+            cmd.lease.as_ref(),
+            &cmd.acked_inbox_ids,
+            cmd.now_ms,
+        )?;
 
         delete_run_checkpoint_tx(&conn, &cmd.tenant_id, &cmd.run_id)?;
 
@@ -1821,7 +2745,8 @@ impl AgentStore for SqliteAgentStore {
         let conn = self.lock_conn()?;
         let mut q = conn.prepare(
             "SELECT tenant_id, run_id, agent_id, suspension_id, suspension_meta_json,
-                    suspension_expires_at, snapshot_blob, tainted
+                    CASE WHEN suspension_timed_out THEN 0 ELSE suspension_expires_at END,
+                    snapshot_blob, tainted
              FROM runs_and_suspensions
              WHERE tenant_id = ?1 AND suspension_id = ?2 AND status = 'suspended'",
         )?;
@@ -1869,9 +2794,19 @@ impl AgentStore for SqliteAgentStore {
     }
 
     fn complete_run(&self, cmd: CompleteRunCmd) -> Result<(), RuntimeError> {
+        if !matches!(cmd.status.as_str(), "completed" | "failed" | "cancelled") {
+            return Err(RuntimeError::InvalidInput(
+                "complete_run requires a terminal status".into(),
+            ));
+        }
         if !cmd.cost_used_usd.is_finite() || cmd.cost_used_usd < 0.0 {
             return Err(RuntimeError::InvalidInput(
                 "cost_used_usd must be finite and >= 0".into(),
+            ));
+        }
+        if cmd.tokens_used > MAX_SAFE_TOKENS {
+            return Err(RuntimeError::InvalidInput(
+                "tokens_used must be a non-negative safe integer".into(),
             ));
         }
         let conn = self.lock_conn()?;
@@ -1881,27 +2816,60 @@ impl AgentStore for SqliteAgentStore {
             verify_lease_tx(&conn, lease, cmd.now_ms)?;
         }
 
-        let (group_id, prev_status): (Option<String>, Option<String>) = {
+        let (group_id, prev_status, cancel_usage_pending, admitted) = {
             let mut q = conn.prepare(
-                "SELECT group_id, status FROM runs_and_suspensions WHERE tenant_id = ?1 AND run_id = ?2",
+                "SELECT group_id, status, cancel_usage_pending, parent_lease_json, child_owner_id, group_admitted, step_memo_key
+                 FROM runs_and_suspensions WHERE tenant_id = ?1 AND run_id = ?2",
             )?;
             q.bind_text(1, &cmd.tenant_id)?;
             q.bind_text(2, &cmd.run_id)?;
             if q.step_row()? {
-                (q.col_opt_text(0), Some(q.col_text(1)))
+                // A driver error may be a lost acknowledgement of a committed
+                // suspension. Cleanup must not consume the approval or its slot.
+                if !q.col_is_null(6)
+                    && q.col_text(1) != "running"
+                    && q.col_i64(2) == 0
+                    && cmd.status == "failed"
+                    && cmd.output_json["host_error"] == true
+                {
+                    return Err(RuntimeError::RevisionConflict(
+                        "step_already_advanced".into(),
+                    ));
+                }
+                verify_child_owner(q.col_opt_text(4), cmd.owner_id.as_deref())?;
+                verify_parent_lease_tx(
+                    &conn,
+                    &cmd.tenant_id,
+                    q.col_opt_text(3),
+                    cmd.now_ms,
+                    cmd.lease.is_some() || !cmd.acked_inbox_ids.is_empty(),
+                )?;
+                (
+                    q.col_opt_text(0),
+                    Some(q.col_text(1)),
+                    q.col_i64(2) != 0,
+                    q.col_i64(5) != 0,
+                )
             } else {
-                (None, None)
+                verify_child_owner(None, cmd.owner_id.as_deref())?;
+                (None, None, false, false)
             }
         };
 
-        let out_str = serde_json::to_string(&cmd.output_json)
-            .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
-
         if let Some(ref prev) = prev_status {
             if prev == "running" || prev == "suspended" {
+                let mut output = cmd.output_json;
+                let history = if cmd.owner_id.is_some() {
+                    output.as_object_mut().and_then(|obj| obj.remove("history"))
+                } else {
+                    None
+                };
+                let out_str = serde_json::to_string(&output)
+                    .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
                 let mut ur = conn.prepare(
                     "UPDATE runs_and_suspensions
-                     SET status = ?1, output_json = ?2, suspension_expires_at = NULL, updated_at = ?3
+                     SET status = ?1, output_json = ?2, suspension_expires_at = NULL, updated_at = ?3,
+                         delegation_resume_blob = NULL, child_history_blob = ?6
                      WHERE tenant_id = ?4 AND run_id = ?5",
                 )?;
                 ur.bind_text(1, &cmd.status)?;
@@ -1909,16 +2877,27 @@ impl AgentStore for SqliteAgentStore {
                 ur.bind_i64(3, cmd.now_ms as i64)?;
                 ur.bind_text(4, &cmd.tenant_id)?;
                 ur.bind_text(5, &cmd.run_id)?;
+                self.bind_encoded_json(&mut ur, 6, history.as_ref())?;
                 ur.step_done()?;
+            } else if cancel_usage_pending {
+                // Group cancellation already released the slot. Consume the right
+                // to settle its final usage once, without changing status or output.
+                let mut accounted = conn.prepare(
+                    "UPDATE runs_and_suspensions SET cancel_usage_pending = 0
+                     WHERE tenant_id = ?1 AND run_id = ?2",
+                )?;
+                accounted.bind_text(1, &cmd.tenant_id)?;
+                accounted.bind_text(2, &cmd.run_id)?;
+                accounted.step_done()?;
             }
         }
         delete_run_checkpoint_tx(&conn, &cmd.tenant_id, &cmd.run_id)?;
 
         if let (Some(gid), Some(prev)) = (group_id, prev_status) {
-            if prev == "running" || prev == "suspended" {
+            if prev == "running" || prev == "suspended" || cancel_usage_pending {
                 let mut ug = conn.prepare(
                     "UPDATE run_groups
-                     SET runs_active = MAX(0, runs_active - 1),
+                     SET runs_active = MAX(0, runs_active - ?6),
                          tokens_used = tokens_used + ?1,
                          cost_used_usd = cost_used_usd + ?2,
                          updated_at = ?3
@@ -1929,20 +2908,18 @@ impl AgentStore for SqliteAgentStore {
                 ug.bind_i64(3, cmd.now_ms as i64)?;
                 ug.bind_text(4, &cmd.tenant_id)?;
                 ug.bind_text(5, &gid)?;
+                ug.bind_i64(6, i64::from(admitted && !cancel_usage_pending))?;
                 ug.step_done()?;
             }
         }
 
-        for id in &cmd.acked_inbox_ids {
-            let mut ack = conn.prepare(
-                "UPDATE inbox_events SET status = 'done', processed_at = ?1
-                 WHERE id = ?2 AND tenant_id = ?3",
-            )?;
-            ack.bind_i64(1, cmd.now_ms as i64)?;
-            ack.bind_text(2, id)?;
-            ack.bind_text(3, &cmd.tenant_id)?;
-            ack.step_done()?;
-        }
+        ack_inbox_tx(
+            &conn,
+            &cmd.tenant_id,
+            cmd.lease.as_ref(),
+            &cmd.acked_inbox_ids,
+            cmd.now_ms,
+        )?;
 
         for ev in &cmd.follow_up_inbox_events {
             if ev.tenant_id != cmd.tenant_id {
@@ -1977,22 +2954,44 @@ impl AgentStore for SqliteAgentStore {
         if let Some(ref lease) = cmd.lease {
             verify_lease_tx(&conn, lease, cmd.now_ms)?;
         }
+        verify_run_write_tx(
+            &conn,
+            &cmd.tenant_id,
+            &cmd.run_id,
+            None,
+            cmd.now_ms,
+            false,
+            cmd.owner_id.as_deref(),
+        )?;
+        if let Some(claim) = cmd
+            .snapshot
+            .config
+            .host_metadata
+            .as_ref()
+            .and_then(|m| m.get("approval_claim"))
+            .and_then(|v| v.as_str())
         {
-            let mut st = conn.prepare(
-                "SELECT status FROM runs_and_suspensions WHERE tenant_id = ?1 AND run_id = ?2",
+            let mut q = conn.prepare(
+                "SELECT agent_id, suspension_id, suspension_meta_json,
+                        CASE WHEN suspension_timed_out THEN 0 ELSE suspension_expires_at END
+                 FROM runs_and_suspensions WHERE tenant_id = ?1 AND run_id = ?2 AND status = 'suspended'",
             )?;
-            st.bind_text(1, &cmd.tenant_id)?;
-            st.bind_text(2, &cmd.run_id)?;
-            if st.step_row()? {
-                let existing_status = st.col_text(0);
-                if matches!(
-                    existing_status.as_str(),
-                    "completed" | "failed" | "cancelled"
-                ) {
-                    return Err(RuntimeError::RevisionConflict(format!(
-                        "run '{}' is already in terminal state '{existing_status}'",
-                        cmd.run_id
-                    )));
+            q.bind_text(1, &cmd.tenant_id)?;
+            q.bind_text(2, &cmd.run_id)?;
+            if q.step_row()? {
+                let pending = ds_runtime::resolution::PendingApproval {
+                    tenant_id: cmd.tenant_id.clone(),
+                    run_id: cmd.run_id.clone(),
+                    agent_id: q.col_text(0),
+                    suspension_id: q.col_text(1),
+                    kind: serde_json::from_str(&q.col_text(2))
+                        .map_err(|e| RuntimeError::Serialization(e.to_string()))?,
+                    expires_at_ms: q.col_opt_i64(3).map(|v| v as u64),
+                };
+                if !pending.can_commit(claim, cmd.now_ms) {
+                    return Err(RuntimeError::RevisionConflict(
+                        "stale approval checkpoint".into(),
+                    ));
                 }
             }
         }
@@ -2022,6 +3021,7 @@ impl AgentStore for SqliteAgentStore {
             "UPDATE runs_and_suspensions
              SET status = CASE WHEN status = 'suspended' THEN 'running' ELSE status END,
                  suspension_expires_at = NULL,
+                 delegation_resume_blob = NULL,
                  tainted = CASE WHEN tainted != 0 OR ?4 != 0 THEN 1 ELSE 0 END,
                  updated_at = ?1
              WHERE tenant_id = ?2 AND run_id = ?3",
@@ -2065,6 +3065,22 @@ impl AgentStore for SqliteAgentStore {
             snapshot,
             saved_at_ms: q.col_i64(3) as u64,
         }))
+    }
+
+    fn append_decision(
+        &self,
+        event: ds_runtime::model_archive::DecisionEvent,
+    ) -> Result<(), RuntimeError> {
+        self.append_archive_event(event)
+    }
+
+    fn load_decision_trace(
+        &self,
+        tenant_id: &str,
+        agent_id: &str,
+        run_id: &str,
+    ) -> Result<Option<ds_runtime::model_archive::DecisionTrace>, RuntimeError> {
+        self.read_archive(tenant_id, agent_id, run_id)
     }
 
     fn enqueue_outbox(&self, cmd: EnqueueOutboxCmd) -> Result<OutboxEnqueueResult, RuntimeError> {
@@ -2195,11 +3211,7 @@ impl AgentStore for SqliteAgentStore {
         &self,
         cmd: ClaimOutboxCmd,
     ) -> Result<Vec<OutboxMessageRecord>, RuntimeError> {
-        if cmd.claim_ttl_ms == 0 {
-            return Err(RuntimeError::InvalidInput(
-                "claim_ttl_ms must be > 0".into(),
-            ));
-        }
+        let claim_until = delivery::claim_deadline(cmd.now_ms, cmd.claim_ttl_ms)?;
         let conn = self.lock_conn()?;
         let tx = conn.begin_immediate()?;
         // A `queued` row is due at `not_before`; a `sending` row keeps its claim expiry in
@@ -2225,7 +3237,6 @@ impl AgentStore for SqliteAgentStore {
             }
         }
 
-        let claim_until = cmd.now_ms.saturating_add(cmd.claim_ttl_ms);
         for msg in &mut claimed {
             let mut upd = conn.prepare(
                 "UPDATE outbox_messages SET status = 'sending', not_before = ?1
@@ -2243,41 +3254,34 @@ impl AgentStore for SqliteAgentStore {
     }
 
     fn mark_outbox_delivered(&self, cmd: MarkOutboxDeliveredCmd) -> Result<(), RuntimeError> {
+        self.mark_outbox_delivered_fenced(delivery::Receipt { cmd, claim: None })
+    }
+
+    fn mark_outbox_delivered_fenced(
+        &self,
+        receipt: delivery::Receipt<MarkOutboxDeliveredCmd>,
+    ) -> Result<(), RuntimeError> {
+        let delivery::Receipt { cmd, claim } = receipt;
         let conn = self.lock_conn()?;
         let tx = conn.begin_immediate()?;
-
-        let (agent_id, channel, subject, dedupe_key, run_id, cur_status) = {
-            let mut q = conn.prepare(
-                "SELECT agent_id, channel, subject, dedupe_key, run_id, status
-                 FROM outbox_messages WHERE tenant_id = ?1 AND id = ?2",
-            )?;
-            q.bind_text(1, &cmd.tenant_id)?;
-            q.bind_text(2, &cmd.message_id)?;
-            if !q.step_row()? {
-                return Err(RuntimeError::NotFound(format!(
-                    "outbox message '{}' not found",
-                    cmd.message_id
-                )));
-            }
-            (
-                q.col_text(0),
-                q.col_text(1),
-                q.col_text(2),
-                q.col_opt_text(3),
-                q.col_opt_text(4),
-                q.col_text(5),
-            )
-        };
-        if cur_status == "sent" {
+        let Some(SentSummary {
+            agent_id,
+            channel,
+            subject,
+            dedupe_key,
+            run_id,
+        }) = check_receipt_tx(
+            &conn,
+            &cmd.tenant_id,
+            &cmd.message_id,
+            claim.as_ref(),
+            false,
+            cmd.now_ms,
+        )?
+        else {
             tx.commit()?;
             return Ok(());
-        }
-        if cur_status != "queued" && cur_status != "sending" {
-            return Err(RuntimeError::InvalidInput(format!(
-                "outbox message '{}' cannot be marked delivered from status '{}'",
-                cmd.message_id, cur_status
-            )));
-        }
+        };
 
         {
             let mut upd = conn.prepare(
@@ -2367,8 +3371,29 @@ impl AgentStore for SqliteAgentStore {
     }
 
     fn mark_outbox_failed(&self, cmd: MarkOutboxFailedCmd) -> Result<(), RuntimeError> {
+        self.mark_outbox_failed_fenced(delivery::Receipt { cmd, claim: None })
+    }
+
+    fn mark_outbox_failed_fenced(
+        &self,
+        receipt: delivery::Receipt<MarkOutboxFailedCmd>,
+    ) -> Result<(), RuntimeError> {
+        let delivery::Receipt { cmd, claim } = receipt;
         let conn = self.lock_conn()?;
         let tx = conn.begin_immediate()?;
+        if check_receipt_tx(
+            &conn,
+            &cmd.tenant_id,
+            &cmd.message_id,
+            claim.as_ref(),
+            true,
+            cmd.now_ms,
+        )?
+        .is_none()
+        {
+            tx.commit()?;
+            return Ok(());
+        }
         let next_at = cmd.now_ms.saturating_add(cmd.retry_after_ms);
         let mut upd = conn.prepare(
             "UPDATE outbox_messages
@@ -2406,32 +3431,45 @@ impl AgentStore for SqliteAgentStore {
     }
 
     fn upsert_memory(&self, cmd: UpsertMemoryCmd) -> Result<MemoryDocument, RuntimeError> {
-        if cmd.updated_by == "model"
-            && matches!(
-                cmd.slot,
-                MemorySlot::Instructions | MemorySlot::CommsHistory
-            )
-        {
-            return Err(RuntimeError::ReadOnlySlot(format!(
-                "slot '{}' is read-only to the model",
-                cmd.slot.as_str()
-            )));
-        }
-        if cmd.updated_by == "model" && cmd.pinned {
-            return Err(RuntimeError::ReadOnlySlot(
-                "model cannot set pinned=true on memory documents".into(),
-            ));
-        }
+        self.upsert_memory_fenced(ds_runtime::memory::Write {
+            cmd,
+            owner_id: None,
+        })
+    }
 
+    fn upsert_memory_fenced(
+        &self,
+        write: ds_runtime::memory::Write,
+    ) -> Result<MemoryDocument, RuntimeError> {
+        let ds_runtime::memory::Write { cmd, owner_id } = write;
         let conn = self.lock_conn()?;
         let tx = conn.begin_immediate()?;
         if let Some(ref lease) = cmd.lease {
+            if lease.tenant_id != cmd.tenant_id || lease.agent_id != cmd.agent_id {
+                return Err(RuntimeError::FencingRejected(
+                    "memory lease scope mismatch".into(),
+                ));
+            }
             verify_lease_tx(&conn, lease, cmd.now_ms)?;
         }
+        if cmd.updated_by == "model" || owner_id.is_some() {
+            if let Some(run_id) = cmd.source_run_id.as_deref() {
+                check_dispatch_tx(
+                    &conn,
+                    &cmd.tenant_id,
+                    run_id,
+                    owner_id.as_deref(),
+                    cmd.now_ms,
+                    Some(&cmd.agent_id),
+                )?;
+            } else {
+                verify_child_owner(None, owner_id.as_deref())?;
+            }
+        }
 
-        let existing: Option<(String, u64)> = {
+        let existing = {
             let mut q = conn.prepare(
-                "SELECT id, revision FROM memory_documents
+                "SELECT id, revision, pinned, updated_by FROM memory_documents
                  WHERE tenant_id = ?1 AND agent_id = ?2 AND slot = ?3 AND name = ?4 AND deleted_at IS NULL",
             )?;
             q.bind_text(1, &cmd.tenant_id)?;
@@ -2439,31 +3477,30 @@ impl AgentStore for SqliteAgentStore {
             q.bind_text(3, cmd.slot.as_str())?;
             q.bind_text(4, &cmd.name)?;
             if q.step_row()? {
-                Some((q.col_text(0), q.col_i64(1) as u64))
+                Some((
+                    q.col_text(0),
+                    q.col_i64(1) as u64,
+                    q.col_i64(2) != 0,
+                    q.col_text(3),
+                ))
             } else {
                 None
             }
         };
 
-        if let Some(exp_rev) = cmd.expected_revision {
-            match existing {
-                Some((_, cur)) if cur == exp_rev => {}
-                Some((_, cur)) => {
-                    return Err(RuntimeError::RevisionConflict(format!(
-                        "expected revision {exp_rev}, found {cur}"
-                    )));
-                }
-                None if exp_rev != 0 => {
-                    return Err(RuntimeError::RevisionConflict(format!(
-                        "expected revision {exp_rev}, document does not exist"
-                    )));
-                }
-                None => {}
-            }
+        ds_runtime::memory::WriteCheck {
+            model: cmd.updated_by == "model",
+            slot: cmd.slot,
+            pinned: cmd.pinned,
+            current_pinned: existing.as_ref().is_some_and(|row| row.2),
+            current_updated_by: existing.as_ref().map(|row| row.3.clone()),
+            current_revision: existing.as_ref().map(|row| row.1),
+            expected_revision: cmd.expected_revision,
         }
+        .validate()?;
 
         let doc_id = existing
-            .map(|(id, _)| id)
+            .map(|(id, ..)| id)
             .unwrap_or_else(|| format!("{}-{}", cmd.slot.as_str(), cmd.name));
 
         let mut up = conn.prepare(

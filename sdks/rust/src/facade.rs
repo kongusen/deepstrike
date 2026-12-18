@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 #[cfg(feature = "sqlite")]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +12,10 @@ use ds_kernel::{
 };
 #[cfg(feature = "sqlite")]
 use ds_runtime::LocalFsBlobStore;
-use ds_runtime::host_plan::{PartialOutboxPolicy, merge_outbox_policy};
+use ds_runtime::host_plan::{PartialOutboxPolicy, PlanApprovalInput, merge_outbox_policy};
+use ds_runtime::reconciliation::{self, EffectLookup, ExternalReceipt};
+use ds_runtime::resolution::{ApprovalCommand, ApprovalScope};
+use ds_runtime::subagent::{ApprovalInput as RuntimeApproval, CallOverride};
 use ds_runtime::{
     AgentStore, BlobStore, ClaimReadyWakeupCmd, FinishToolEffectCmd, ListToolEffectsCmd,
     MissedPolicy, NackWakeupCmd, OutboxPolicy, PushInboxCmd, PushInboxResult, RuntimeError,
@@ -25,8 +28,8 @@ use uuid::Uuid;
 
 use crate::attachments::{child_runs_pending_with_metadata, offload_payload_attachments};
 use crate::driver::{
-    CancelToken, ControlPoller, DriveMode, DriveRunContext, MemoryProposalFn, NowFn,
-    PreparedRequestFn, RunOutcome, TaintGuard, default_now_fn, drive_run,
+    CancelToken, ControlPoller, DriveMode, DriveRunContext, DriveScope, MemoryProposalFn, NowFn,
+    PreparedRequestFn, RunOutcome, TaintGuard, default_now_fn, drive_run_with_cleanup,
 };
 use crate::error::SdkError;
 use crate::events::{EventCallback, RunLineage};
@@ -304,50 +307,6 @@ pub async fn run_agent(
         .run_id
         .clone()
         .unwrap_or_else(|| format!("run-{}", Uuid::new_v4()));
-    let mut tools = spec.tools.clone();
-    let mut coordinator: Option<Arc<SubagentCoordinator>> = None;
-    let effective_tainted = opts.trigger_trust == "untrusted_external";
-    let merged_on_event = match (&spec.on_event, &opts.on_event) {
-        (Some(s), Some(o)) => {
-            let s = s.clone();
-            let o = o.clone();
-            Some(Arc::new(move |ev: crate::events::RunEvent| {
-                s(ev.clone());
-                o(ev);
-            }) as EventCallback)
-        }
-        (Some(s), None) => Some(s.clone()),
-        (None, Some(o)) => Some(o.clone()),
-        (None, None) => None,
-    };
-
-    if !spec.subagents.is_empty() {
-        let group_id = opts
-            .lineage
-            .as_ref()
-            .map(|l| l.group_id.clone())
-            .unwrap_or_else(|| format!("grp:{run_id}"));
-        let depth = opts.lineage.as_ref().map(|l| l.depth).unwrap_or(0);
-        let coord = SubagentCoordinator::new(SubagentCoordinatorOptions {
-            agents: spec.subagents.clone(),
-            parent_run_id: run_id.clone(),
-            parent_agent_id: spec.id.clone(),
-            tenant_id: opts.tenant_id.clone(),
-            group_id,
-            depth,
-            tainted: effective_tainted,
-            store: opts.store.clone(),
-            blob_store: opts.blob_store.clone(),
-            on_event: merged_on_event.clone(),
-            parent_cancel: opts.cancel_token.clone(),
-            delegation: spec.delegation.clone(),
-            now_fn: opts.now_fn.clone(),
-        });
-        tools.extend(create_subagent_tools(coord.clone()));
-        coordinator = Some(coord);
-    }
-
-    let registry = ToolRegistry::new(tools);
     let mut budget = ds_kernel::BudgetConfig::default();
     if let Some(max_turns) = spec.max_turns {
         budget.max_turns = max_turns;
@@ -363,7 +322,7 @@ pub async fn run_agent(
         memory_index: std::mem::take(&mut opts.memory_index),
         memory_writes_enabled: opts.memory_writes_enabled.unwrap_or(false),
         skills: Vec::new(),
-        tools: registry.schemas(),
+        tools: Vec::new(),
         exposure_baseline: None,
         governance: spec.governance.clone(),
         repeat_fuse: Default::default(),
@@ -372,7 +331,81 @@ pub async fn run_agent(
         prompt_budget: Default::default(),
         host_metadata: None,
     };
-    let mut ctx = run_context(spec, registry, run_id, opts);
+    drive_agent(spec, run_id, opts, DriveMode::Start(cfg)).await
+}
+
+/// Starts and approval resumes install the same coordinator and host tools.
+/// A restored kernel still owns the original tool exposure and approval scope.
+async fn drive_agent(
+    spec: &AgentSpec,
+    run_id: String,
+    opts: RunAgentOptions,
+    mut mode: DriveMode,
+) -> Result<RunOutcome, SdkError> {
+    let mut ctx = run_context(
+        spec,
+        ToolRegistry::new(spec.tools.clone()),
+        run_id.clone(),
+        opts,
+    );
+    let mut coordinator = None;
+    let parent_snapshot = match &mode {
+        DriveMode::Resume { snapshot, .. } | DriveMode::Checkpoint(snapshot) => Some(snapshot),
+        DriveMode::Start(_) => None,
+    };
+    let archive = crate::archive::Archive::for_context(&ctx);
+    crate::archive::check_archive(
+        parent_snapshot.and_then(|s| s.config.host_metadata.as_ref()),
+        archive.is_some(),
+    )?;
+    if !spec.subagents.is_empty() || parent_snapshot.is_some_and(SubagentCoordinator::was_enabled) {
+        let saved = parent_snapshot
+            .and_then(|s| s.config.host_metadata.as_ref())
+            .and_then(|meta| meta.get("delegation_lineage"));
+        let group_id = saved
+            .and_then(|lineage| lineage["group_id"].as_str())
+            .map(str::to_owned)
+            .or_else(|| ctx.lineage.as_ref().map(|l| l.group_id.clone()))
+            .unwrap_or_else(|| format!("grp:{run_id}"));
+        let depth = saved
+            .and_then(|lineage| lineage["depth"].as_u64())
+            .map(|depth| depth as u32)
+            .or_else(|| ctx.lineage.as_ref().map(|l| l.depth))
+            .unwrap_or(0);
+        if ctx.lineage.is_some()
+            && let DriveMode::Start(config) = &mut mode
+        {
+            config.host_metadata =
+                Some(json!({"delegation_lineage":{"group_id":group_id,"depth":depth}}));
+        }
+        let coord = SubagentCoordinator::with_guard(
+            SubagentCoordinatorOptions {
+                agents: spec.subagents.clone(),
+                parent_run_id: run_id.clone(),
+                parent_agent_id: spec.id.clone(),
+                tenant_id: ctx.tenant_id.clone(),
+                group_id,
+                depth,
+                tainted: ctx.tainted,
+                store: ctx.store.clone(),
+                blob_store: ctx.blob_store.clone(),
+                on_event: ctx.on_event.clone(),
+                parent_cancel: ctx.cancel_token.clone(),
+                delegation: spec.delegation.clone(),
+                now_fn: ctx.now_fn.clone(),
+            },
+            None,
+            None,
+            archive,
+        );
+        coord.restore_parent_context(&mode);
+        coord.restore_children().await?;
+        let mut tools = spec.tools.clone();
+        tools.extend(create_subagent_tools(coord.clone()));
+        ctx.tools = ToolRegistry::new(tools);
+        coordinator = Some(coord);
+    }
+
     if let Some(ref coord) = coordinator {
         // One taint flag for the run and its sub-agents (INV-11).
         ctx.taint_cell = Some(coord.taint_cell());
@@ -386,7 +419,7 @@ pub async fn run_agent(
                     Some(f) => f().await,
                     None => Vec::new(),
                 };
-                out.extend(c1.drain_notices());
+                out.extend(c1.drain_visible_notices());
                 out
             })
         }));
@@ -399,11 +432,28 @@ pub async fn run_agent(
             }
         }));
     }
-    let out = drive_run(&ctx, DriveMode::Start(cfg)).await;
-    if let Some(coord) = coordinator {
-        coord.cancel_all("parent_finished");
+    if let DriveMode::Start(config) = &mut mode {
+        config.tools = ctx.tools.schemas();
     }
-    out
+    let out = drive_run_with_cleanup(
+        &ctx,
+        mode,
+        &mut None,
+        DriveScope {
+            child_owner: None,
+            execution: None,
+            coordinator: coordinator.as_deref(),
+        },
+    )
+    .await;
+    if let Some(coord) = coordinator {
+        if matches!(out, Ok(RunOutcome::Suspended { .. })) {
+            coord.drain_on_suspend().await?;
+        } else {
+            coord.cancel_all("parent_finished").await?;
+        }
+    }
+    crate::archive::finish(&ctx, out)
 }
 
 fn run_context(
@@ -478,6 +528,21 @@ pub struct ApprovalInput {
 }
 
 impl ApprovalInput {
+    fn overrides(&self) -> BTreeMap<String, CallOverride> {
+        self.per_call
+            .iter()
+            .map(|(id, ov)| {
+                (
+                    id.clone(),
+                    CallOverride::Detailed {
+                        approved: ov.approved,
+                        reason: ov.reason.clone(),
+                    },
+                )
+            })
+            .collect()
+    }
+
     pub fn new(approved: bool, responder: impl Into<String>) -> Self {
         Self {
             approved,
@@ -515,38 +580,15 @@ pub fn build_approval_decisions(
     requests: &[ApprovalRequestItem],
     input: &ApprovalInput,
 ) -> Result<Vec<ApprovalDecision>, SdkError> {
-    let pending: BTreeSet<&str> = requests.iter().map(|r| r.call_id.as_str()).collect();
-    let unknown: Vec<&str> = input
-        .per_call
-        .keys()
-        .map(String::as_str)
-        .filter(|id| !pending.contains(id))
-        .collect();
-    if !unknown.is_empty() {
-        let pending_list: Vec<&str> = pending.into_iter().collect();
-        return Err(SdkError::Other(format!(
-            "per_call names calls not pending in this suspension: {} (pending: {})",
-            unknown.join(", "),
-            pending_list.join(", ")
-        )));
+    RuntimeApproval {
+        approved: input.approved,
+        responder: input.responder.clone(),
+        reason: input.reason.clone(),
+        per_call: Some(input.overrides()),
+        abort_turn_on_deny: input.abort_turn_on_deny,
     }
-    Ok(requests
-        .iter()
-        .map(|r| match input.per_call.get(&r.call_id) {
-            Some(ov) => ApprovalDecision {
-                call_id: r.call_id.clone(),
-                approved: ov.approved,
-                responder: input.responder.clone(),
-                reason: ov.reason.clone().or_else(|| input.reason.clone()),
-            },
-            None => ApprovalDecision {
-                call_id: r.call_id.clone(),
-                approved: input.approved,
-                responder: input.responder.clone(),
-                reason: input.reason.clone(),
-            },
-        })
-        .collect())
+    .decisions(requests)
+    .map_err(SdkError::Other)
 }
 
 /// Build the [`SuspensionResolution`] for an approval suspension, for [`resume_agent`].
@@ -592,10 +634,14 @@ pub async fn resume_agent(
     resolution: SuspensionResolution,
     opts: RunAgentOptions,
 ) -> Result<RunOutcome, SdkError> {
-    let registry = ToolRegistry::new(spec.tools.clone());
-    let ctx = run_context(spec, registry, run_id.into(), opts);
-    drive_run(
-        &ctx,
+    let run_id = run_id.into();
+    if snapshot.run_id != run_id {
+        return Err(SdkError::Other("snapshot belongs to another run".into()));
+    }
+    drive_agent(
+        spec,
+        run_id,
+        opts,
         DriveMode::Resume {
             snapshot,
             input: KernelInput::SuspensionResolved {
@@ -625,6 +671,28 @@ pub fn list_unresolved_tool_effects(
     })?)
 }
 
+/// Read a verified external receipt for an unresolved irreversible tool call.
+/// The lookup must be read-only. A pending receipt leaves the intent open and
+/// returns None. The same receipt can safely be retried after a lost acknowledgement.
+pub async fn reconcile_tool_effect<F, Fut>(
+    store: &dyn AgentStore,
+    intent: &ToolEffectRecord,
+    lookup: F,
+    now_ms: u64,
+) -> Result<Option<ToolEffectStatus>, SdkError>
+where
+    F: FnOnce(EffectLookup) -> Fut,
+    Fut: std::future::Future<Output = Result<ExternalReceipt, SdkError>>,
+{
+    let receipt = lookup(reconciliation::lookup(intent)?).await?;
+    let Some(cmd) = reconciliation::plan(intent, receipt, now_ms)? else {
+        return Ok(None);
+    };
+    let status = cmd.status;
+    store.finish_tool_effect(cmd)?;
+    Ok(Some(status))
+}
+
 /// What an operator found when checking an irreversible call from
 /// [`list_unresolved_tool_effects`].
 #[derive(Debug, Clone)]
@@ -640,8 +708,8 @@ pub struct ResolveToolEffect {
 }
 
 /// Records the outcome of an irreversible call. A later retry of the call replays `content` (as
-/// an error when the outcome is `Failed`) instead of reporting an unknown outcome. Replaces any
-/// outcome already recorded for the call.
+/// an error when the outcome is `Failed`) instead of reporting an unknown outcome. A conflicting
+/// terminal result is rejected.
 pub fn resolve_tool_effect(
     store: &dyn AgentStore,
     input: ResolveToolEffect,
@@ -663,6 +731,7 @@ pub fn resolve_tool_effect(
         error_kind: failed.then_some(ToolErrorKind::Recoverable),
     };
     store.finish_tool_effect(FinishToolEffectCmd {
+        owner_id: None,
         tenant_id: input.tenant_id,
         run_id: input.run_id,
         call_id: input.call_id,
@@ -811,40 +880,25 @@ impl MountedAgent {
             .store
             .load_suspension(&self.tenant_id, suspension_id)?
             .ok_or_else(|| SdkError::Other(format!("No suspended run for '{suspension_id}'")))?;
-        if loaded.agent_id != self.agent_id {
-            return Err(SdkError::Other(format!(
-                "Suspension '{}' belongs to agent '{}', not '{}'",
-                suspension_id, loaded.agent_id, self.agent_id
-            )));
-        }
-        let decisions = match &loaded.kind {
-            SuspensionKind::Approval { requests } => build_approval_decisions(requests, &input)?,
-            _ => {
-                return Err(SdkError::Other(format!(
-                    "Suspension '{suspension_id}' is not an approval"
-                )));
-            }
-        };
-        let now = (self.now_fn)();
-        let res = self.store.push_inbox(PushInboxCmd {
-            tenant_id: self.tenant_id.clone(),
-            agent_id: self.agent_id.clone(),
-            source: "approval".into(),
-            kind: "suspension_resolved".into(),
-            trigger_trust: Some("trusted".into()),
-            dedupe_key: Some(format!("resolve:{suspension_id}")),
-            coalesce_key: None,
-            priority: 90,
-            payload_json: json!({
-                "suspension_id": suspension_id,
-                "run_id": loaded.run_id,
-                "decisions": decisions,
-                "abort_turn_on_deny": input.abort_turn_on_deny
+        let cmd = ApprovalCommand {
+            scope: Some(ApprovalScope {
+                tenant_id: self.tenant_id.clone(),
+                agent_id: self.agent_id.clone(),
+                suspension_id: suspension_id.into(),
             }),
-            max_attempts: 5,
-            available_at_ms: now,
-            now_ms: now,
-        })?;
+            per_call: Some(input.overrides()),
+            input: PlanApprovalInput {
+                suspension: loaded,
+                approved: input.approved,
+                responder: input.responder,
+                reason: input.reason,
+                call_id: None,
+                abort_turn_on_deny: input.abort_turn_on_deny,
+                now_ms: (self.now_fn)(),
+            },
+        }
+        .plan()?;
+        let res = self.store.push_inbox(cmd)?;
         self.wake_notify.notify_one();
         Ok(res)
     }
@@ -1313,7 +1367,19 @@ impl AgentRuntime {
 
                 let snapshot: BTreeMap<String, Arc<MountedAgent>> =
                     { mounted.lock().unwrap_or_else(|e| e.into_inner()).clone() };
-                let agent_ids: Vec<String> = snapshot.keys().cloned().collect();
+                // Only dispatch events use this second lease. The real
+                // handle remains the owner of callbacks, tools and outbox.
+                let lanes: BTreeMap<_, _> = snapshot
+                    .values()
+                    .filter_map(|handle| {
+                        handle
+                            .worker
+                            .dispatch_lane
+                            .as_ref()
+                            .map(|lane| (lane.clone(), handle.clone()))
+                    })
+                    .collect();
+                let agent_ids: Vec<String> = snapshot.keys().chain(lanes.keys()).cloned().collect();
                 while run_flag.load(Ordering::SeqCst) && !agent_ids.is_empty() {
                     let Ok(permit) = sem.clone().try_acquire_owned() else {
                         break;
@@ -1340,7 +1406,24 @@ impl AgentRuntime {
                             break;
                         }
                     };
-                    let Some(agent_handle) = snapshot.get(&batch.primary.agent_id).cloned() else {
+                    let dispatch = batch.primary.kind == ds_runtime::child_wait::DISPATCH;
+                    let on_lane = lanes.contains_key(&batch.primary.agent_id);
+                    if on_lane != dispatch {
+                        let mut event_ids = vec![batch.primary.id];
+                        event_ids.extend(batch.coalesced_items.into_iter().map(|event| event.id));
+                        if let Err(err) = store.ack_wakeup(ds_runtime::AckWakeupCmd {
+                            lease: batch.lease,
+                            event_ids,
+                            release_lease: true,
+                            now_ms: now_fn(),
+                        }) {
+                            poll_failed(err);
+                            break;
+                        }
+                        continue;
+                    }
+                    let handles = if dispatch { &lanes } else { &snapshot };
+                    let Some(agent_handle) = handles.get(&batch.primary.agent_id).cloned() else {
                         drop(permit);
                         let mut ids = vec![batch.primary.id.clone()];
                         ids.extend(batch.coalesced_items.iter().map(|c| c.id.clone()));
@@ -1358,7 +1441,7 @@ impl AgentRuntime {
                     let on_error = on_error.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let agent_id = batch.primary.agent_id.clone();
+                        let agent_id = agent_handle.agent_id.clone();
                         if let Err(err) = agent_handle
                             .worker
                             .execute_claimed_batch(&batch, None)

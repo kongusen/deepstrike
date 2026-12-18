@@ -65,11 +65,19 @@ jobs:
           node --test examples/venture/replay.test.mjs
           npm run eval:dual-track
           PYTHONPATH=sdks/python python -m pytest sdks/python/tests/ -v
+      - name: Cross-process recovery across the three SDKs
+        run: |
+          bash scripts/test-subagent-recovery.sh
+          bash scripts/test-rpc-recovery.sh
+          bash scripts/test-effect-recovery.sh
+          bash scripts/test-business-recovery.sh
+          bash scripts/test-request-recovery.sh
+          bash scripts/test-model-replay.sh
       - name: PostgreSQL store (conformance and Node suites on PostgreSQL)
         env:
           DEEPSTRIKE_PG_URL: postgres://postgres:deepstrike@127.0.0.1:5432/postgres
         run: npm run test:pg
       - name: Goals network partition and worker recovery
         run: |
-          docker pull node:22-bookworm-slim
+          docker pull node:22-trixie-slim
           bash scripts/test-goals-postgres.sh --network

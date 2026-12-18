@@ -268,6 +268,9 @@ pub struct CreateRunGroupCmd {
     pub root_agent_id: String,
     pub max_total_runs: Option<u32>,
     pub max_concurrent: u32,
+    /// Optional bound on running and suspended delegations together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_unfinished: Option<u32>,
     pub max_spawn_depth: u32,
     pub max_total_tokens: Option<u64>,
     pub max_total_cost_usd: Option<f64>,
@@ -283,24 +286,78 @@ pub struct RunGroupRecord {
     pub status: String,
     pub max_total_runs: Option<u32>,
     pub max_concurrent: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_unfinished: Option<u32>,
     pub max_spawn_depth: u32,
     pub max_total_tokens: Option<u64>,
     pub max_total_cost_usd: Option<f64>,
     pub runs_started: u32,
+    /// All nonterminal runs, including approvals and parents waiting on children.
     pub runs_active: u32,
+    /// Runs currently holding an execution permit.
+    #[serde(default)]
+    pub runs_executing: u32,
     pub tokens_used: u64,
+    /// Sum of active and parked child grants. Terminal usage is in tokens_used.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tokens_reserved: u64,
     pub cost_used_usd: f64,
     pub tainted: bool,
     pub cancel_reason: Option<String>,
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegationBinding {
+    /// An execution token private to this coordinator instance.
+    pub owner_id: String,
+    pub request: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListChildRunsCmd {
+    pub tenant_id: String,
+    pub group_id: String,
+    pub parent_run_id: String,
+}
+
+/// A recovery record never discloses the current owner's token.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredChild {
+    #[serde(default)]
+    pub execution_yielded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_grant: Option<u64>,
+    pub run_id: String,
+    pub agent_id: String,
+    pub input_digest: String,
+    pub request: serde_json::Value,
+    pub status: String,
+    pub tainted: bool,
+    pub output_json: Option<serde_json::Value>,
+    pub suspension: Option<LoadedSuspension>,
+    pub resume: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcquireGroupSlotCmd {
+    /// Reserve this fixed, cumulative child allowance on first admission only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_grant: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<DelegationBinding>,
     pub tenant_id: String,
     pub group_id: String,
     pub run_id: String,
     pub agent_id: String,
     pub parent_run_id: Option<String>,
+    /// A delegated run must still be owned by this worker generation. The
+    /// store checks the lease without granting the child any release rights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_lease: Option<LeaseToken>,
     pub spawn_depth: u32,
     pub parent_tainted: bool,
     pub step_memo_key: Option<String>,
@@ -310,8 +367,50 @@ pub struct AcquireGroupSlotCmd {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum GroupSlotOutcome {
-    MemoHit { output_json: serde_json::Value },
-    Admitted { tainted: bool },
+    Recovered {
+        child: Box<StoredChild>,
+    },
+    Busy {},
+    MemoHit {
+        output_json: serde_json::Value,
+    },
+    Admitted {
+        tainted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_grant: Option<u64>,
+    },
+}
+
+/// The caller must present the original round and the exact pending operations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChildApprovalClaim {
+    pub suspension_id: String,
+    pub requests: Vec<ds_kernel::ApprovalRequestItem>,
+}
+
+/// A read, a permit transition, or an atomic compare-and-resume of a single approval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChildRunAuthorityCmd {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<crate::subagent::ExecutionAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
+    pub tenant_id: String,
+    pub group_id: String,
+    pub run_id: String,
+    pub now_ms: u64,
+    pub claim: Option<ChildApprovalClaim>,
+    /// Persist a consumed decision until superseded by the next checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildRunAuthority {
+    /// Only `running` authorizes dispatch. A lost claim is `stale`, even if another
+    /// host has since moved the run back into the running state.
+    pub status: String,
+    pub tainted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -331,6 +430,8 @@ pub struct CreateRunCmd {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommitSuspensionCmd {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
     pub tenant_id: String,
     pub run_id: String,
     pub agent_id: String,
@@ -374,6 +475,8 @@ pub struct ExpiredSuspension {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompleteRunCmd {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
     pub tenant_id: String,
     pub run_id: String,
     pub status: String, // "completed" | "failed" | "cancelled"
@@ -396,6 +499,8 @@ pub struct CompleteRunCmd {
 /// `complete_run` and `commit_suspension` delete the checkpoint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SaveRunCheckpointCmd {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
     pub tenant_id: String,
     pub run_id: String,
     pub agent_id: String,
@@ -771,6 +876,8 @@ impl ToolEffectStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeginToolEffectCmd {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
     pub tenant_id: String,
     pub run_id: String,
     pub call_id: String,
@@ -815,6 +922,9 @@ fn default_tool_effect_list_limit() -> usize {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolEffectRecord {
+    /// Stable across runs for host-keyed operations. The raw business key is never persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub business_key_hash: Option<String>,
     pub tenant_id: String,
     pub run_id: String,
     pub call_id: String,
@@ -830,6 +940,8 @@ pub struct ToolEffectRecord {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FinishToolEffectCmd {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
     pub tenant_id: String,
     pub run_id: String,
     pub call_id: String,

@@ -1,0 +1,85 @@
+[
+  {
+    "name": "last exactly representable follow-up timestamp",
+    "input": { "op": "followup_time", "now_ms": 9007199254680991, "delay_seconds": 60 },
+    "expected": { "next_fire_at_ms": 9007199254740991 }
+  },
+  {
+    "name": "reject follow-up timestamp rounding",
+    "input": { "op": "followup_time", "now_ms": 9007199254680992, "delay_seconds": 60 },
+    "expected": { "invalid": "followup timestamp is out of range" }
+  },
+  {
+    "name": "reject overflowing follow-up seconds",
+    "input": { "op": "followup_time", "now_ms": 1, "delay_seconds": 100000000000000000 },
+    "expected": { "invalid": "followup timestamp is out of range" }
+  },
+  {
+    "name": "fractional delay cannot be rounded or truncated",
+    "input": { "op": "followup_time", "now_ms": 1, "delay_seconds": 60.5 },
+    "expected": { "invalid": "delay_seconds must be a non-negative integer" }
+  },
+  {
+    "name": "negative delay cannot become a default reminder",
+    "input": { "op": "followup_time", "now_ms": 1, "delay_seconds": -60 },
+    "expected": { "invalid": "delay_seconds must be a non-negative integer" }
+  },
+  {
+    "name": "default claim duration",
+    "input": { "op": "claim", "now_ms": 12 },
+    "expected": { "until": 60012 }
+  },
+  {
+    "name": "reject a deadline that cannot round-trip through JavaScript",
+    "input": { "op": "claim", "now_ms": 9007199254740991, "claim_ttl_ms": 1 },
+    "expected": { "invalid": "outbox claim deadline is out of range" }
+  },
+  {
+    "name": "a claim expires at its deadline",
+    "input": {
+      "op": "prepare", "tenant_id": "t", "agent_id": "a", "now_ms": 10,
+      "message": { "id": "m", "tenant_id": "t", "agent_id": "a", "attempts": 0, "not_before_ms": 10, "status": "sending" }
+    },
+    "expected": null
+  },
+  {
+    "name": "a worker never delivers a different agent's message",
+    "input": {
+      "op": "prepare", "tenant_id": "t", "agent_id": "a", "now_ms": 9,
+      "message": { "id": "m", "tenant_id": "t", "agent_id": "b", "attempts": 0, "not_before_ms": 10, "status": "sending" }
+    },
+    "expected": null
+  },
+  {
+    "name": "same deadline after immediate retry is a new claim",
+    "input": {
+      "op": "settle", "failed": true, "now_ms": 9,
+      "claim": { "id": "m", "tenant_id": "t", "agent_id": "a", "attempts": 0, "not_before_ms": 10 },
+      "message": { "id": "m", "tenant_id": "t", "agent_id": "a", "attempts": 1, "not_before_ms": 10, "status": "sending" }
+    },
+    "expected": { "fencing": "stale outbox claim" }
+  },
+  {
+    "name": "replaying a committed receipt never appends a second summary",
+    "input": {
+      "op": "settle", "failed": false, "now_ms": 11,
+      "claim": { "id": "m", "tenant_id": "t", "agent_id": "a", "attempts": 0, "not_before_ms": 10 },
+      "message": { "id": "m", "tenant_id": "t", "agent_id": "a", "attempts": 1, "not_before_ms": 10, "status": "sent" }
+    },
+    "expected": { "apply": false }
+  },
+  {
+    "name": "a host follow-up cannot be overwritten",
+    "input": {
+      "op": "followup", "kind": "followup", "current": { "kind": "followup", "created_by": "host" },
+      "next_fire_at_ms": 61000, "now_ms": 1000, "active": 0,
+      "limits": { "max_active_followups": 20, "min_followup_delay_ms": 60000 }
+    },
+    "expected": { "invalid": "model can only manage its own follow-up timers" }
+  },
+  {
+    "name": "only model follow-ups can be cancelled by the model",
+    "input": { "op": "cancel_followup", "kind": "cron", "created_by": "model" },
+    "expected": false
+  }
+]

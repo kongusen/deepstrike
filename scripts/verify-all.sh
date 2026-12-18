@@ -52,4 +52,12 @@ PY_BIN="${DEEPSTRIKE_PYTHON:-$(command -v python3.12 || command -v python3)}"
 PYTHONPATH="$ROOT_DIR/sdks/python:$ROOT_DIR/sdks/python/.venv/lib/python3.11/site-packages" \
   "$PY_BIN" -m pytest sdks/python/tests/ -v
 
+echo "Running TypeScript → Python → Rust recovery for delegations, RPC, effects, and model decisions..."
+bash scripts/test-subagent-recovery.sh
+bash scripts/test-rpc-recovery.sh
+bash scripts/test-effect-recovery.sh
+bash scripts/test-business-recovery.sh
+bash scripts/test-request-recovery.sh
+bash scripts/test-model-replay.sh
+
 echo "DeepStrike v0.3 full verification passed."

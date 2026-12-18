@@ -110,6 +110,7 @@ console.log(replayGoal(ledger).status); // awaiting_approval
 | --- | --- |
 | started | 指定 `criterion` 和从 1 递增的全目标 `charge`。同项新启动替代旧启动，即使逻辑尝试相同也重新收费 |
 | checked | 必须对应本版本、本项的真实启动，一笔额度最多一个结果。提供 `pass / fail / unknown` 及 64 位小写十六进制 SHA-256。仅当前有效的 pass 可以填补缺口 |
+| metered | 用 `charge / usage` 结算一段尝试的实际消耗，与结论分开。只要求该额度已经启动，任何状态和更早版本都接受，不改变进度。取消、改版、撤销或检查失败之后补记的消耗照样计入 |
 | abandoned | 用 `criterion / charge` 放弃指定在途检查，不退款。换人后旧结果只进 `late` |
 | invalidated | 以 `criterion / sha256` 精确撤销一项通过记录。例如官网证据过期后重新检查 |
 | blocked | 宿主明确禁止继续派发本版工作，清空在途项。规格缺陷等待改稿，发布检查达到尝试上限时停止。无剩余额度时显示 `budget_exhausted` |
@@ -120,7 +121,7 @@ console.log(replayGoal(ledger).status); // awaiting_approval
 
 执行版本 `version` 用于拒绝旧租约和旧签收。契约改版、下一轮和新观测都会推进执行版本。首次出现 `observed` 后，输出增加 `cycle`，分别记录契约版次 `revision`、轮次 `round` 和轮内观测序号 `observation`。三个序号从 1 起算。此前只有 `revised` 的历史沿用已有版本编号。旧日志无需改写。写入新事件前，先升级所有会读取该账本的宿主及原生绑定。
 
-每次 `started` 占用一次额度。`checked` 可附带宿主实测的 `usage`，字段为 `tokens`、`toolCalls`、`durationMs` 和 `costMicros`，均为非负安全整数。同一目标约定同一货币，金额按百万分之一计。四端对已报告的增量求和，拒绝累计溢出。重复事件只计一次，已被承认的迟到工作仍有资源消耗。未报告的用量不会被估算，缺失回执的开销需要另行对账。用量是计量数据，只有 `budget` 和 `deadline` 参与当前的资源准入判定。
+每次 `started` 占用一次额度。`metered` 和 `checked` 都可携带宿主实测的 `usage`，前者独立于结论，宜在停表、检查和报告失租之前提交；字段为 `tokens`、`toolCalls`、`durationMs` 和 `costMicros`，均为非负安全整数。同一目标约定同一货币，金额按百万分之一计。四端对已报告的增量求和，拒绝累计溢出。重复事件只计一次，已被承认的迟到工作仍有资源消耗。未报告的用量不会被估算，缺失回执的开销需要另行对账。用量是计量数据，只有 `budget` 和 `deadline` 参与当前的资源准入判定。
 
 输出 `remaining` 按契约顺序排列，`passed` 映射到有效证据摘要，`inFlight` 映射到当前启动序号。空缺口仍可能是 `awaiting_approval`。未提交的最后一笔额度保留在途资格。应用可以细分等待原因，只有 `accepted` 表示验收完成。
 

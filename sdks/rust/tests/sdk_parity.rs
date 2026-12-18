@@ -586,7 +586,7 @@ async fn pre_wake_zero_token_and_durable_flow_step_memo() {
     assert!(err_res.is_err());
 
     let ok_res = durable_flow(
-        store,
+        store.clone(),
         None,
         flow_provider,
         "default",
@@ -609,6 +609,348 @@ async fn pre_wake_zero_token_and_durable_flow_step_memo() {
     .await;
     assert!(ok_res.is_ok());
     assert_eq!(flow_calls.load(Ordering::SeqCst), 3);
+    let group = store.get_run_group("default", "grp-rs-1").unwrap().unwrap();
+    assert_eq!((group.runs_active, group.runs_executing), (0, 0));
+}
+
+#[tokio::test]
+async fn durable_flow_observes_sibling_taint_before_a_sensitive_read() {
+    let store: Arc<dyn AgentStore> = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (started, gate) = (entered.clone(), release.clone());
+    let provider = Arc::new(ReplayProvider::new([ReplayTurn::Dynamic(Box::new(
+        move |_| {
+            started.notify_one();
+            let gate = gate.clone();
+            Box::pin(async move {
+                gate.notified().await;
+                Ok(ProviderTurnResult {
+                    content: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "read".into(),
+                        name: "read".into(),
+                        arguments: json!({}),
+                    }],
+                    usage: None,
+                    replay_envelope: None,
+                })
+            })
+        },
+    ))]));
+    let sibling = AgentSpec::new(
+        "other",
+        Arc::new(ReplayProvider::from_results([ProviderTurnResult {
+            content: "untrusted".into(),
+            tool_calls: vec![],
+            usage: None,
+            replay_envelope: None,
+        }])),
+    );
+    let read = fn_tool(
+        "read",
+        "read",
+        json!({"type":"object"}),
+        TrustTier::HostTrusted,
+        SideEffect::ReadOnly,
+        |_, _| async { panic!("sensitive read escaped the taint barrier") },
+    )
+    .sensitive();
+    let error = durable_flow(
+        store,
+        None,
+        provider,
+        "default",
+        "taint",
+        "lead",
+        |ctx| async move {
+            let first = ctx.agent("step", "prompt", vec![read], GovernancePolicy::default());
+            let second = async {
+                entered.notified().await;
+                let result = ctx.run_spec("other", &sibling, "prompt", true).await;
+                release.notify_one();
+                result
+            };
+            let (first, second) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(first, second)
+            })
+            .await
+            .unwrap();
+            second?;
+            first
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        ds_sdk::SdkError::Suspended {
+            suspension_kind: SuspensionKind::Approval { .. },
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn durable_flow_cancelled_during_provider_blocks_tools_and_terminal_output() {
+    for requests_tool in [true, false] {
+        let store: Arc<dyn AgentStore> = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
+        let db = store.clone();
+        let provider = Arc::new(ReplayProvider::new([ReplayTurn::from_fn(move |_| {
+            assert_eq!(db.cancel_run_group("default", "cancel", "stop", 123)?, 1);
+            let tool_calls = if requests_tool {
+                vec![ToolCall {
+                    id: "apply".into(),
+                    name: "apply".into(),
+                    arguments: json!({}),
+                }]
+            } else {
+                Vec::new()
+            };
+            Ok(ProviderTurnResult {
+                content: "stale success".into(),
+                tool_calls,
+                usage: Some(ds_kernel::TokenUsage {
+                    input_tokens: 2,
+                    output_tokens: 1,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                }),
+                replay_envelope: None,
+            })
+        })]));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let count = writes.clone();
+        let tool = fn_tool(
+            "apply",
+            "apply",
+            json!({"type":"object"}),
+            TrustTier::HostTrusted,
+            SideEffect::WriteReversible,
+            move |_, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                async { Ok("applied".into()) }
+            },
+        );
+        let error = durable_flow(
+            store.clone(),
+            None,
+            provider.clone(),
+            "default",
+            "cancel",
+            "lead",
+            |ctx| async move {
+                ctx.agent("step", "prompt", vec![tool], GovernancePolicy::default())
+                    .await
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("group_cancelled"), "{error}");
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.recorded_requests().len(), 1);
+        let group = store.get_run_group("default", "cancel").unwrap().unwrap();
+        assert_eq!(group.status, "cancelled");
+        assert_eq!(
+            (group.runs_active, group.runs_executing, group.tokens_used),
+            (0, 0, 3)
+        );
+    }
+}
+
+#[tokio::test]
+async fn durable_flow_accounts_a_failed_terminal_and_allows_an_explicit_retry() {
+    let store: Arc<dyn AgentStore> = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
+    let provider = Arc::new(ReplayProvider::from_results([
+        ProviderTurnResult {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "read".into(),
+                name: "read".into(),
+                arguments: json!({}),
+            }],
+            usage: Some(ds_kernel::TokenUsage {
+                input_tokens: 2,
+                output_tokens: 1,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            }),
+            replay_envelope: None,
+        },
+        ProviderTurnResult {
+            content: "retry".into(),
+            tool_calls: vec![],
+            usage: None,
+            replay_envelope: None,
+        },
+    ]));
+    let spec = AgentSpec::new("worker", provider.clone())
+        .with_max_turns(1)
+        .with_tools([fn_tool(
+            "read",
+            "read",
+            json!({"type":"object"}),
+            TrustTier::HostTrusted,
+            SideEffect::ReadOnly,
+            |_, _| async { Ok("ok".into()) },
+        )]);
+    durable_flow(
+        store.clone(),
+        None,
+        provider,
+        "default",
+        "retry",
+        "lead",
+        |ctx| async move {
+            let failure = ctx
+                .run_spec("step", &spec, "prompt", false)
+                .await
+                .unwrap_err();
+            assert!(failure.to_string().contains("MaxTurns"), "{failure}");
+            let retry = ctx.run_spec("step", &spec, "prompt", false).await?;
+            assert!(!retry.memo_hit);
+            assert_eq!(retry.output, "retry");
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    let group = store.get_run_group("default", "retry").unwrap().unwrap();
+    assert_eq!(
+        (
+            group.runs_started,
+            group.runs_active,
+            group.runs_executing,
+            group.tokens_used
+        ),
+        (2, 0, 0, 3)
+    );
+}
+
+#[tokio::test]
+async fn durable_flow_claims_the_step_before_reaching_the_provider() {
+    let store: Arc<dyn AgentStore> = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (started, gate) = (entered.clone(), release.clone());
+    let provider = Arc::new(ReplayProvider::new([ReplayTurn::Dynamic(Box::new(
+        move |_| {
+            started.notify_one();
+            let gate = gate.clone();
+            Box::pin(async move {
+                gate.notified().await;
+                Ok(ProviderTurnResult {
+                    content: "done".into(),
+                    tool_calls: vec![],
+                    usage: None,
+                    replay_envelope: None,
+                })
+            })
+        },
+    ))]));
+    durable_flow(store.clone(),None,provider.clone(),"default","claim","lead",|ctx| async move {
+        let submit = || ctx.agent("step","prompt",vec![],GovernancePolicy::default());
+        let first = submit();
+        let second = async {
+            entered.notified().await;
+            let result = submit().await;
+            release.notify_one();
+            result
+        };
+        let (first, second) = tokio::time::timeout(Duration::from_secs(3),async {
+            tokio::join!(first,second)
+        }).await.unwrap();
+        assert!(!first?.memo_hit);
+        assert!(matches!(second, Err(ds_sdk::SdkError::Runtime(
+            ds_runtime::RuntimeError::RevisionConflict(ref reason))) if reason=="step_in_progress"));
+        let replay = submit().await?;
+        assert!(replay.memo_hit);
+        assert_eq!(replay.output,"done");
+        Ok(())
+    }).await.unwrap();
+    assert_eq!(provider.recorded_requests().len(), 1);
+    let group = store.get_run_group("default", "claim").unwrap().unwrap();
+    assert_eq!(
+        (group.runs_started, group.runs_active, group.runs_executing),
+        (1, 0, 0)
+    );
+}
+
+#[tokio::test]
+async fn durable_flow_memo_is_scoped_to_the_agent_model_and_execution_policy() {
+    struct Model(&'static str, Arc<AtomicUsize>);
+    #[async_trait]
+    impl ds_sdk::LlmProvider for Model {
+        fn model_id(&self) -> &str {
+            self.0
+        }
+        async fn complete(
+            &self,
+            _: ds_kernel::PreparedRequest,
+        ) -> Result<ProviderTurnResult, ds_sdk::SdkError> {
+            Ok(ProviderTurnResult {
+                content: self.1.fetch_add(1, Ordering::SeqCst).to_string(),
+                tool_calls: vec![],
+                usage: None,
+                replay_envelope: None,
+            })
+        }
+    }
+    let store: Arc<dyn AgentStore> = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let first = Arc::new(Model("m1", calls.clone()));
+    let second = Arc::new(Model("m2", calls.clone()));
+    let base = AgentSpec::new("alice", first.clone());
+    let mut changed_agent = base.clone();
+    changed_agent.id = "bob".into();
+    let mut changed_model = base.clone();
+    changed_model.provider = second;
+    let mut shorter = base.clone();
+    shorter.max_turns = Some(3);
+    let directive = base.clone().with_directives(["review".to_owned()]);
+    let tool = fn_tool(
+        "read",
+        "read",
+        json!({"type":"object"}),
+        TrustTier::HostTrusted,
+        SideEffect::ReadOnly,
+        |_, _| async { Ok("ok".to_owned()) },
+    );
+    let with_tool = base.clone().with_tools([tool.clone()]);
+    let gated = base.clone().with_tools([tool.sensitive()]);
+    let cases = [
+        (base.clone(), false),
+        (changed_agent, false),
+        (changed_model, false),
+        (shorter, false),
+        (directive, false),
+        (with_tool, false),
+        (gated, false),
+        (base, true),
+    ];
+    let total = cases.len();
+    durable_flow(
+        store,
+        None,
+        first,
+        "default",
+        "scope",
+        "lead",
+        |ctx| async move {
+            for (i, (spec, tainted)) in cases.into_iter().enumerate() {
+                let first = ctx.run_spec("key", &spec, "same prompt", tainted).await?;
+                assert!(!first.memo_hit, "case {i} reused a different authority");
+                assert_eq!(first.output, i.to_string());
+                let replay = ctx.run_spec("key", &spec, "same prompt", tainted).await?;
+                assert!(replay.memo_hit);
+                assert_eq!(first.output, replay.output);
+            }
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), total);
 }
 
 #[tokio::test]
@@ -795,6 +1137,122 @@ fn enqueue_outbox(store: &Arc<dyn AgentStore>, agent_id: &str, subject: &str, no
             now_ms,
         })
         .expect("enqueue");
+}
+
+#[tokio::test]
+async fn stale_outbox_worker_cannot_settle_after_takeover() {
+    use ds_sdk::{AlwaysOnWorker, AlwaysOnWorkerOptions};
+
+    for fail in [false, true] {
+        let store: Arc<dyn AgentStore> = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
+        enqueue_outbox(&store, "ops", "pager", 1_000);
+        let mut opts = AlwaysOnWorkerOptions::new(
+            "ops",
+            store.clone(),
+            Arc::new(ReplayProvider::from_results([])),
+        );
+        let peer = store.clone();
+        opts.deliver = Some(Arc::new(move |msg| {
+            let claimed = peer
+                .claim_due_outbox(ds_runtime::ClaimOutboxCmd {
+                    tenant_id: msg.tenant_id,
+                    agent_id: msg.agent_id,
+                    now_ms: msg.not_before_ms,
+                    limit: 1,
+                    claim_ttl_ms: 60_000,
+                })
+                .unwrap();
+            assert_eq!(claimed.len(), 1);
+            Box::pin(async move {
+                if fail {
+                    Err("old delivery failed".into())
+                } else {
+                    Ok(())
+                }
+            })
+        }));
+        let err = AlwaysOnWorker::new(opts)
+            .drain_outbox(Some(1_000))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("stale outbox claim"));
+        let row = &store.list_outbox("default", "ops").unwrap()[0];
+        assert_eq!(row.status, "sending");
+        assert_eq!((row.attempts, row.not_before_ms), (0, 121_000));
+        assert!(
+            store
+                .list_memory_documents("default", "ops", Some(MemorySlot::CommsHistory))
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn model_followup_tools_preserve_host_timers() {
+    use ds_runtime::{MissedPolicy, TimerKind, UpsertTimerCmd};
+    use ds_sdk::{ToolContext, create_always_on_tools};
+    let store = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
+    store
+        .upsert_timer(UpsertTimerCmd {
+            tenant_id: "t".into(),
+            agent_id: "a".into(),
+            kind: TimerKind::Cron,
+            name: "host".into(),
+            cron_expr: Some("0 * * * *".into()),
+            timezone: "UTC".into(),
+            next_fire_at_ms: None,
+            missed_policy: MissedPolicy::Coalesce,
+            payload_json: json!({}),
+            created_by: "host".into(),
+            now_ms: 1_000,
+        })
+        .unwrap();
+    let tools = create_always_on_tools(
+        store.clone(),
+        "t".into(),
+        "a".into(),
+        "r".into(),
+        OutboxPolicy::default(),
+        Arc::new(|| 1_000),
+    );
+    let run = |tool: &str, name: &str, delay: u64| {
+        let t = tools.iter().find(|t| t.schema.name == tool).unwrap();
+        (t.exec)(
+            json!({"name":name,"delay_seconds":delay,"reason":"test"}),
+            ToolContext {
+                run_id: "r".into(),
+                call_id: "c".into(),
+                idempotency_key: None,
+                tainted: false,
+                taint: None,
+            },
+        )
+    };
+    assert!(
+        run("schedule_followup", "overflow", u64::MAX)
+            .await
+            .unwrap_err()
+            .contains("followup timestamp is out of range")
+    );
+    assert!(
+        run("schedule_followup", "host", 60)
+            .await
+            .unwrap_err()
+            .contains("own follow-up timers")
+    );
+    assert_eq!(
+        run("cancel_followup", "host", 60).await.unwrap(),
+        r#"{"cancelled":false}"#
+    );
+    run("schedule_followup", "mine", 60).await.unwrap();
+    assert_eq!(
+        run("cancel_followup", "mine", 60).await.unwrap(),
+        r#"{"cancelled":true}"#
+    );
+    let timers = store.list_timers("t", "a").unwrap();
+    assert_eq!(timers.len(), 1);
+    assert_eq!(timers[0].name, "host");
 }
 
 #[tokio::test]
@@ -1436,4 +1894,75 @@ async fn the_driver_reports_taint_to_the_kernel_after_run_started() {
     assert_eq!(tainted_at.len(), 1, "{kinds:?}");
     let started_at = kinds.iter().position(|k| k == "run_started").unwrap();
     assert!(started_at < tainted_at[0], "{kinds:?}");
+}
+
+#[tokio::test]
+async fn inbox_retry_validates_the_entire_batch_and_keeps_each_goal() {
+    let store = Arc::new(SqliteAgentStore::open_in_memory().unwrap());
+    for goal in ["goal-one", "goal-two"] {
+        store
+            .push_inbox(ds_runtime::PushInboxCmd {
+                tenant_id: "default".into(),
+                agent_id: "ops".into(),
+                source: "user".into(),
+                kind: "event".into(),
+                trigger_trust: None,
+                dedupe_key: None,
+                coalesce_key: Some("batch".into()),
+                priority: 50,
+                payload_json: json!({ "goal": goal }),
+                max_attempts: 5,
+                available_at_ms: 1,
+                now_ms: 1,
+            })
+            .unwrap();
+    }
+    let batch = store
+        .claim_next_wakeup(ds_runtime::ClaimWakeupCmd {
+            tenant_id: "default".into(),
+            agent_id: "ops".into(),
+            worker_id: "w".into(),
+            lease_ms: 10,
+            now_ms: 1,
+            max_coalesced_events: None,
+            max_coalesced_bytes: None,
+            max_coalesced_tokens: None,
+        })
+        .unwrap()
+        .unwrap();
+    let provider = Arc::new(ReplayProvider::new([ReplayTurn::from_fn(|req| {
+        assert!(
+            req.state_turn.find("goal-one").unwrap() < req.state_turn.find("goal-two").unwrap()
+        );
+        Ok(ProviderTurnResult {
+            content: "done".into(),
+            tool_calls: Vec::new(),
+            usage: None,
+            replay_envelope: None,
+        })
+    })]));
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let seen = wakes.clone();
+    let mut opts = ds_sdk::AlwaysOnWorkerOptions::new("ops", store, provider);
+    opts.should_wake = Some(Arc::new(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        true
+    }));
+    let worker = ds_sdk::AlwaysOnWorker::new(opts);
+    let mut foreign = batch.clone();
+    foreign.coalesced_items[0].agent_id = "other".into();
+    assert!(
+        worker
+            .execute_claimed_batch(&foreign, Some(2))
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        worker.execute_claimed_batch(&batch, Some(11)).await,
+        Err(ds_sdk::SdkError::LeaseLost(_))
+    ));
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    assert!(worker.tick_once(Some(12)).await.unwrap().woke);
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert!(!worker.tick_once(Some(13)).await.unwrap().woke);
 }

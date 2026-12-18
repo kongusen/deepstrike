@@ -1,0 +1,25 @@
+{
+  "scope": {"tenant_id":"default","agent_id":"review","run_id":"trace","effect_id":"eff-1"},
+  "model_id": "mock-v1",
+  "request_index": 0,
+  "response_index": 1,
+  "cases": [
+    {"mode":"resend","prior_attempts":0,"action":"send","estimated_retry_tokens":0},
+    {"mode":"resend","prior_attempts":1,"action":"send","estimated_retry_tokens":166},
+    {"mode":"resend","prior_attempts":2,"action":"send","estimated_retry_tokens":332},
+    {"mode":"resend","prior_attempts":1,"total_tokens":19,"max_tokens":350,"error":"model_retry_budget_exceeded"},
+    {"mode":"resend","prior_attempts":1,"total_tokens":19,"max_tokens":351,"action":"send","estimated_retry_tokens":166},
+    {"mode":"idempotent","prior_attempts":1,"action":"send","estimated_retry_tokens":0},
+    {"mode":"lookup","prior_attempts":0,"action":"send","estimated_retry_tokens":0},
+    {"mode":"lookup","prior_attempts":1,"action":"lookup"},
+    {"mode":"lookup","prior_attempts":1,"recovery":"pending","error":"model_request_pending"},
+    {"mode":"lookup","prior_attempts":1,"recovery":"wrong_key","error":"model_attempt_mismatch"},
+    {"mode":"lookup","prior_attempts":1,"recovery":"missing","action":"send","estimated_retry_tokens":0},
+    {"mode":"lookup","prior_attempts":1,"recovery":"completed","action":"recovered"},
+    {"mode":"reconcile","prior_attempts":0,"action":"send","estimated_retry_tokens":0},
+    {"mode":"reconcile","prior_attempts":1,"action":"lookup"},
+    {"mode":"reconcile","prior_attempts":1,"recovery":"pending","error":"model_request_pending"},
+    {"mode":"reconcile","prior_attempts":1,"recovery":"missing","error":"model_request_pending"},
+    {"mode":"reconcile","prior_attempts":1,"recovery":"completed","action":"recovered"}
+  ]
+}

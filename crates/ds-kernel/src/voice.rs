@@ -11,6 +11,7 @@ pub const UPDATE_PLAN_TOOL_NAME: &str = "update_plan";
 pub const READ_RESULT_TOOL_NAME: &str = "read_result";
 pub const SKILL_TOOL_NAME: &str = "skill";
 pub const MEMORY_READ_TOOL_NAME: &str = "memory_read";
+pub const MEMORY_READ_MAX_RESULTS: u64 = 20;
 pub const PROPOSE_MEMORY_TOOL_NAME: &str = "propose_memory";
 
 pub fn is_kernel_meta_tool(name: &str) -> bool {
@@ -110,14 +111,14 @@ pub fn memory_read_tool_schema() -> ToolSchema {
     ToolSchema {
         name: MEMORY_READ_TOOL_NAME.to_string(),
         description:
-            "Read a durable memory record in full by record_id, or search memory by query."
+            "Read a local memory record in full by record_id, or search local memory by query."
                 .to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "record_id": { "type": "string" },
-                "query": { "type": "string" },
-                "top_k": { "type": "integer", "minimum": 1, "maximum": 20 }
+                "record_id": { "type": "string", "minLength": 1 },
+                "query": { "type": "string", "minLength": 1 },
+                "top_k": { "type": "integer", "minimum": 1, "maximum": MEMORY_READ_MAX_RESULTS }
             }
         }),
     }
