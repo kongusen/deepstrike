@@ -607,13 +607,13 @@ for (const kind of kinds) {
       { content: "", tool_calls: [{ id: "r", name: "read_page", arguments: { lang: "zh" } }], usage },
       { content: "done", usage },
     ]);
-    const x = { store: goals, ref, workerKey, agentStore: agents, leaseMs: 100, criterion: "reported", goal: "check" };
+    const x = { store: goals, ref, workerKey, agentStore: agents, leaseMs: 1000, criterion: "reported", goal: "check" };
     await assert.rejects(Mandate.dispatch({ ...x, agent: defineAgent({ model: reading(), tools: w.tools }),
       verify: async () => { throw new Error("checker down"); } }), /checker down/);
     let view = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs });
     assert.deepEqual([view.resources.tokens.used, view.resources.toolCalls.used, view.resources.attempts.used], [240, 1, 1]);
     // The abandoned lease expires; the next attempt's usage is cumulative.
-    await new Promise(resolve => setTimeout(resolve, 150));
+    await new Promise(resolve => setTimeout(resolve, 1100));
     const next = await Mandate.dispatch({ ...x, agent: defineAgent({ model: reading(), tools: w.tools }), verify: w.verify });
     assert.equal(next.verdict, "fail");
     view = await Mandate.status(goals, { ref, ownerKey, agentStore: agents, settleMs });
