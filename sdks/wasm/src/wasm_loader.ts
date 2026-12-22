@@ -25,6 +25,7 @@ export interface WasmExports extends WebAssembly.Exports {
   ds_error_len(): number;
   ds_advance_goal(ptr: number, len: number): number;
   ds_replay_goal(ptr: number, len: number): number;
+  ds_plan_tools(ptr: number, len: number): number;
   ds_kernel_start(cfgPtr: number, cfgLen: number, nowMs: number): number;
   ds_kernel_restore(snapPtr: number, snapLen: number): number;
   ds_kernel_step(handle: number, inPtr: number, inLen: number, nowMs: number): number;
@@ -52,6 +53,13 @@ export class WasmKernelRuntime {
   /** Only for a locked database checkpoint and newly admitted events. */
   advanceGoalCheckpoint(ledger: unknown, checkpoint: unknown): GoalProjection {
     const ok = this.withString(JSON.stringify([ledger, checkpoint]), (p, n) => this.exports.ds_advance_goal(p, n));
+    if (!ok) throw new Error(this.readError());
+    return JSON.parse(this.readResult());
+  }
+
+  /** Host tool dispatch decisions (`tool_gate` in ds-kernel), as in the other SDKs. */
+  planTools(input: unknown): unknown {
+    const ok = this.withString(JSON.stringify(input), (p, n) => this.exports.ds_plan_tools(p, n));
     if (!ok) throw new Error(this.readError());
     return JSON.parse(this.readResult());
   }

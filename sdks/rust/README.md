@@ -12,6 +12,8 @@
   <a href="../../LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT%20%2B%20Commercial-374151?style=for-the-badge&labelColor=111827"></a>
 </p>
 
+> **Experimental.** Built and tested in CI under the same security rules as the primary TypeScript and Python SDKs. Its API may lag behind them or change without migration notes. The Rust core it wraps is not experimental. See [when it becomes primary](../../docs/plans/driver-sinking.md).
+
 `deepstrike-sdk` (imported as `ds_sdk`) is the native async Rust SDK directly wrapping `ds-kernel` and `ds-runtime` on Tokio.
 
 ![Prompt-Cache Context VM and Out-of-Sandbox Security](../../docs/assets/v03-context-security.svg)

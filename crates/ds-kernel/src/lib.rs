@@ -6,6 +6,7 @@ pub mod abi;
 pub mod context;
 pub mod governance;
 pub mod state_machine;
+pub mod tool_gate;
 pub mod voice;
 
 pub use abi::{

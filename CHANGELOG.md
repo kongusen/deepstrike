@@ -15,6 +15,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   calls are journaled. Declare `read_only` on tools that only read. A `businessKey` no longer
   needs an explicit side effect.
 
+- **One taint guard for every SDK.** `ds-kernel` now decides whether an authorized tool call runs,
+  waits for approval or goes to the risk classifier. TypeScript, Python, Rust and WebAssembly
+  execute that plan and no longer carry their own rules. Two gaps close: a hand-built tool with a
+  missing or misspelled side effect or trust tier now fails closed, and a classifier answer other
+  than `allow` always defers. Error texts for unregistered tools, timeouts and unknown outcomes are
+  the same in every SDK, and Python reports timeouts in milliseconds. Upgrade SDKs and native
+  bindings together.
+- **Rust and WebAssembly SDKs are experimental.** TypeScript and Python are the primary SDKs. New
+  features are frozen while host decisions move into the Rust core; see
+  `docs/plans/driver-sinking.md`.
+
 ### Documentation
 
 - **Suite 2 benchmark figures withdrawn from the README.** The cost, pass-rate and cache-hit

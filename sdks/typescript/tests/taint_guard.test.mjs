@@ -405,3 +405,37 @@ test("taint guard: a tool without a declared side effect is gated as irreversibl
   assert.equal((await runAgent(agent(), "Go.")).status, "completed");
   assert.equal(ran, 1);
 });
+
+test("taint guard: a hand-built tool with missing or misspelled metadata fails closed", async () => {
+  for (const metadata of [{}, { trustTier: "host_trusted", sideEffect: "readonly" }]) {
+    let ran = 0;
+    const raw = {
+      schema: { name: "raw", description: "raw", parameters: { type: "object", properties: {} } },
+      ...metadata,
+      execute: async () => { ran += 1; return "ran"; },
+    };
+    const agent = defineAgent({
+      id: "raw",
+      model: new ReplayProvider([{ content: "", tool_calls: [{ id: "r1", name: "raw", arguments: {} }] }]),
+      tools: [raw],
+    });
+    const out = await runAgent(agent, "Go.", { triggerTrust: "untrusted_external" });
+    assert.equal(out.status, "suspended");
+    assert.equal(ran, 0);
+  }
+});
+
+test("a classifier answer that is not a verdict defers the call", async () => {
+  for (const answer of [undefined, {}, { decision: true }, { decision: "allowed" }]) {
+    let ran = 0;
+    const agent = defineAgent({
+      id: "clf",
+      model: new ReplayProvider([{ content: "", tool_calls: [{ id: "k1", name: "look", arguments: {} }] }]),
+      tools: [tool({ name: "look", description: "look", sideEffect: "read_only", execute: async () => { ran += 1; return "x"; } })],
+      governance: { rules: [{ tool_pattern: "look", action: "auto_or_defer" }] },
+      riskClassifier: async () => answer,
+    });
+    assert.equal((await runAgent(agent, "Go.")).status, "suspended");
+    assert.equal(ran, 0);
+  }
+});

@@ -13,7 +13,7 @@ mod goals;
 pub extern "C" fn ds_replay_goal(ptr: *const u8, len: usize) -> u32 {
     let result = unsafe { read_utf8(ptr, len) }
         .and_then(|json| goals::replay_goal_json(&json).map_err(String::from));
-    goal_result(result)
+    json_result(result)
 }
 
 #[unsafe(no_mangle)]
@@ -23,10 +23,17 @@ pub extern "C" fn ds_advance_goal(ptr: *const u8, len: usize) -> u32 {
         let projection = goals::advance_goal(&log, state)?;
         serde_json::to_string(&projection).map_err(|_| "serialization_failed".to_owned())
     });
-    goal_result(result)
+    json_result(result)
 }
 
-fn goal_result(result: Result<String, String>) -> u32 {
+#[unsafe(no_mangle)]
+pub extern "C" fn ds_plan_tools(ptr: *const u8, len: usize) -> u32 {
+    let result = unsafe { read_utf8(ptr, len) }
+        .and_then(|json| ds_kernel::tool_gate::plan_json(&json).map_err(|e| e.to_string()));
+    json_result(result)
+}
+
+fn json_result(result: Result<String, String>) -> u32 {
     STATE.with(|s| {
         let mut state = s.borrow_mut();
         match result {

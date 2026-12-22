@@ -78,21 +78,25 @@ if (!pgSrc.includes("existingArgsHash !== cmd.args_sha256")) {
   fail("INV-08", "packages/store-postgres/src/postgres_store.ts missing tool_effect_journal identity check");
 }
 
-// INV-11: Monotonic Taint across stores and mid-run mcp_external tool calls in all 3 SDKs.
+// INV-11: Monotonic Taint across stores, and one taint guard for every SDK.
 if (!sqliteSrc.includes("runs_and_suspensions.tainted != 0 OR excluded.tainted != 0")) {
   fail("INV-11", "crates/ds-store-sqlite/src/sqlite.rs missing monotonic tainted latch in commit_suspension");
 }
 if (!pgSrc.includes("runs_and_suspensions.tainted OR EXCLUDED.tainted")) {
   fail("INV-11", "packages/store-postgres/src/postgres_store.ts missing monotonic tainted latch in commitSuspension");
 }
-for (const [driverFile, pattern] of [
-  ["sdks/typescript/src/driver.ts", 'def.trustTier === "mcp_external"'],
-  ["sdks/python/deepstrike/driver.py", 'tool_def.trust_tier == "mcp_external"'],
-  ["sdks/rust/src/driver.rs", "TrustTier::McpExternal"],
+// The taint guard and dispatch decisions live in ds-kernel::tool_gate. Drivers must ask for a plan
+// and must not grow their own copy of the rules.
+for (const [driverFile, plan] of [
+  ["sdks/typescript/src/driver.ts", "hostPlanTools("],
+  ["sdks/python/deepstrike/driver.py", "host_plan_tools("],
+  ["sdks/rust/src/driver.rs", "tool_gate::plan_batch("],
+  ["sdks/wasm/src/driver.ts", ".planTools("],
 ]) {
-  if (!read(driverFile).includes(pattern)) {
-    fail("INV-11", `${driverFile} missing dynamic mcp_external taint latch (${pattern})`);
-  }
+  const driver = read(driverFile);
+  if (!driver.includes(plan)) fail("INV-11", `${driverFile} must plan tool calls with '${plan}'`);
+  const guard = driver.match(/["'](?:defer_requested|classifier_timeout|missing_classifier)["']|\bDeferRequested\b/);
+  if (guard) fail("INV-11", `${driverFile} repeats a rule owned by ds-kernel::tool_gate ('${guard[0]}')`);
 }
 
 // INV-14: Terminal Stability — terminal runs & committed effects cannot be overwritten or reverted.

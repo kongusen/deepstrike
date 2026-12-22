@@ -17,7 +17,7 @@ from .attachments import (
     offload_attachments,
     offload_config_attachments,
 )
-from .native import AgentStore, BlobStore, RunKernelHandle, host_plan_memory, host_plan_subagent, now_ms
+from .native import AgentStore, BlobStore, RunKernelHandle, host_plan_memory, host_plan_subagent, host_plan_tools, now_ms
 from .providers import LLMProvider, ModelLookup, RecoveryPolicy, accepts_on_delta, provider_model_id, resolve_recovery
 from .types import RunEvent, RunOutcome
 from .tools import ToolDef, ToolRegistry, format_tool_error, format_tool_output_with_blob
@@ -745,22 +745,33 @@ async def _dispatch_blocking(
 ) -> dict[str, Any]:
     etype = effect["type"]
     if etype == "execute_tools":
-        # Taint is judged per batch: a run tainted at batch start taints every call, and an untrusted
-        # call taints the calls batched with it, whose results would share a context with its output.
-        tainted_at_start = _is_tainted(ctx)
         calls = effect["calls"]
         if ctx.prepare_batch is not None:
             await ctx.prepare_batch([
                 {"id": item["call"]["id"], "name": item["call"]["name"]} for item in calls
             ])
-        untrusted = [_is_untrusted_call(c, ctx) for c in calls]
-        untrusted_count = sum(untrusted)
+        defs = [ctx.tools.get(c["call"]["name"]) for c in calls]
+        gates = host_plan_tools({
+            "op": "batch", "tainted": _is_tainted(ctx), "guard_off": ctx.taint_guard == "off",
+            "classifier": ctx.risk_classifier is not None, "store": ctx.store is not None,
+            "calls": [
+                {
+                    "id": c["call"]["id"], "name": c["call"]["name"],
+                    "requires_risk_check": bool(c.get("requires_risk_check")),
+                    "human_approved": bool(c.get("human_approved")),
+                    "tool": None if d is None else {
+                        "trust_tier": d.trust_tier, "side_effect": d.side_effect,
+                        "sensitive": bool(getattr(d, "sensitive", False)),
+                        "taint_guard_exempt": bool(getattr(d, "taint_guard_exempt", False)),
+                    },
+                }
+                for c, d in zip(calls, defs)
+            ],
+        })
 
         def run(indices: Iterable[int], *, waiting: bool = False) -> Awaitable[list[dict[str, Any]]]:
             return _dispatch_batch(ctx, (
-                _execute_call(
-                    calls[i], ctx, tainted_at_start or untrusted_count - int(untrusted[i]) > 0, waiting=waiting,
-                )
+                _execute_call(calls[i], defs[i], gates[i], ctx, waiting=waiting)
                 for i in indices
             ))
 
@@ -854,109 +865,55 @@ async def _restore_taint(ctx: DriveRunContext, resume_input: Any) -> None:
         ctx.tainted = True
 
 
-def _taint_guard_defer(
-    ctx: DriveRunContext, tool_def: ToolDef, auth_call: dict[str, Any], tainted_at_start: bool
-) -> dict[str, Any] | None:
-    cid = auth_call["call"]["id"]
-    if ctx.taint_guard == "off" or not tainted_at_start or getattr(tool_def, "taint_guard_exempt", False):
-        return None
-    irreversible = tool_def.side_effect == "write_irreversible"
-    if not irreversible and not getattr(tool_def, "sensitive", False):
-        return None
-    # The guard is a floor under every governance verdict, auto_or_defer included: a risk
-    # classifier may tighten it but never loosen it. Only the kernel-marked dispatch of a call a
-    # human approved passes; a later call reusing that id does not.
-    if auth_call.get("human_approved"):
-        return None
-    name = tool_def.schema["name"]
-    what = "has an irreversible effect" if irreversible else "reads sensitive data"
-    return {
-        "kind": "defer_requested",
-        "call_id": cid,
-        "reason": f"Tool '{name}' {what} and this run has processed untrusted content; human approval required",
-        "risk_hint": "tainted_irreversible_write" if irreversible else "tainted_sensitive_read",
+async def _classify_call(ctx: DriveRunContext, call: dict[str, Any], tool_def: ToolDef) -> dict[str, Any] | None:
+    """Run the host's classifier. ds-kernel turns its answer, timeout or error into a deferral or None."""
+    payload = {
+        "run_id": ctx.run_id,
+        "trigger_trust": ctx.trigger_trust,
+        "tainted": _is_tainted(ctx),
+        "tool_name": call["name"],
+        "arguments": call["arguments"],
+        "trust_tier": tool_def.trust_tier,
+        "side_effect": tool_def.side_effect,
+        "sensitive": bool(getattr(tool_def, "sensitive", False)),
     }
-
-
-def _is_untrusted_call(auth_call: dict[str, Any], ctx: DriveRunContext) -> bool:
-    tool_def = ctx.tools.get(auth_call["call"]["name"])
-    return tool_def is not None and tool_def.trust_tier == "mcp_external"
+    base = {"op": "classified", "call_id": call["id"]}
+    classifier = ctx.risk_classifier
+    assert classifier is not None
+    try:
+        if inspect.iscoroutinefunction(classifier):
+            verdict = await asyncio.wait_for(classifier(payload), timeout=ctx.risk_classifier_timeout_s)
+        else:
+            verdict = await asyncio.wait_for(
+                asyncio.to_thread(classifier, payload), timeout=ctx.risk_classifier_timeout_s
+            )
+            if inspect.isawaitable(verdict):
+                verdict = await asyncio.wait_for(verdict, timeout=ctx.risk_classifier_timeout_s)
+        return host_plan_tools({
+            **base, "outcome": "verdict", "decision": verdict.get("decision"),
+            "reason": verdict.get("reason"), "risk_hint": verdict.get("risk_hint"),
+        })
+    except asyncio.TimeoutError:
+        return host_plan_tools({**base, "outcome": "timeout"})
+    except Exception as err:
+        return host_plan_tools({**base, "outcome": "error", "message": str(err)})
 
 
 async def _execute_call(
-    auth_call: dict[str, Any], ctx: DriveRunContext, tainted_at_start: bool = False, *, waiting: bool = False,
+    auth_call: dict[str, Any], tool_def: ToolDef | None, gate: dict[str, Any], ctx: DriveRunContext,
+    *, waiting: bool = False,
 ) -> dict[str, Any]:
+    if gate["action"] == "settle":
+        return gate["result"]
+    if tool_def is None:
+        raise RuntimeError("unplanned_tool_call")
     call = auth_call["call"]
     cid = call["id"]
     name = call["name"]
-    tool_def = ctx.tools.get(name)
-    if tool_def is None:
-        return {
-            "kind": "inline",
-            "call_id": cid,
-            "content": f"Tool '{name}' is not registered",
-            "is_error": True,
-            "error_kind": "recoverable",
-        }
-
-    guarded = _taint_guard_defer(ctx, tool_def, auth_call, tainted_at_start)
-    if guarded is not None:
-        return guarded
-
-    if auth_call.get("requires_risk_check"):
-        if ctx.risk_classifier is None:
-            return {
-                "kind": "defer_requested",
-                "call_id": cid,
-                "reason": "auto_or_defer policy requires risk_classifier (fail-closed)",
-                "risk_hint": "missing_classifier",
-            }
-        try:
-            payload = {
-                "run_id": ctx.run_id,
-                "trigger_trust": ctx.trigger_trust,
-                "tainted": _is_tainted(ctx),
-                "tool_name": name,
-                "arguments": call["arguments"],
-                "trust_tier": tool_def.trust_tier,
-                "side_effect": tool_def.side_effect,
-                "sensitive": bool(getattr(tool_def, "sensitive", False)),
-            }
-            if inspect.iscoroutinefunction(ctx.risk_classifier):
-                verdict = await asyncio.wait_for(
-                    ctx.risk_classifier(payload),
-                    timeout=ctx.risk_classifier_timeout_s,
-                )
-            else:
-                res = await asyncio.wait_for(
-                    asyncio.to_thread(ctx.risk_classifier, payload),
-                    timeout=ctx.risk_classifier_timeout_s,
-                )
-                if inspect.isawaitable(res):
-                    verdict = await asyncio.wait_for(res, timeout=ctx.risk_classifier_timeout_s)
-                else:
-                    verdict = res
-            if verdict.get("decision") != "allow":
-                return {
-                    "kind": "defer_requested",
-                    "call_id": cid,
-                    "reason": verdict.get("reason", "deferred by classifier"),
-                    "risk_hint": verdict.get("risk_hint"),
-                }
-        except asyncio.TimeoutError:
-            return {
-                "kind": "defer_requested",
-                "call_id": cid,
-                "reason": "risk classifier timeout (fail-closed)",
-                "risk_hint": "classifier_timeout",
-            }
-        except Exception as err:
-            return {
-                "kind": "defer_requested",
-                "call_id": cid,
-                "reason": f"risk classifier error (fail-closed): {err}",
-                "risk_hint": "classifier_error",
-            }
+    if gate["action"] == "classify":
+        deferred = await _classify_call(ctx, call, tool_def)
+        if deferred is not None:
+            return deferred
 
     # Checked outside the try below: a stop must abort the run, not become a tool error result.
     if ctx.check_child_authority is not None:
@@ -965,10 +922,8 @@ async def _execute_call(
             await ctx.coordinate_child_execution("waiting")
         else:
             await ctx.check_child_authority()
-        if not tainted_at_start and _is_tainted(ctx):
-            guarded = _taint_guard_defer(ctx, tool_def, auth_call, True)
-            if guarded is not None:
-                return guarded
+        if gate["if_tainted"] and _is_tainted(ctx):
+            return gate["if_tainted"]
     if ctx.ensure_active is not None:
         ctx.ensure_active()
 
@@ -985,10 +940,10 @@ async def _execute_call(
         },
     )
 
-    use_journal = ctx.store is not None and tool_def.side_effect == "write_irreversible"
+    use_journal = gate["journal"]
     idempotency_key = None
     if tool_def.business_key is not None:
-        if tool_def.side_effect != "write_irreversible":
+        if not gate["irreversible"]:
             raise RuntimeError("business_key_requires_write_irreversible")
         if not use_journal or not callable(getattr(ctx.store, "begin_business_effect", None)):
             raise RuntimeError("business_effect_store_required")
@@ -996,7 +951,7 @@ async def _execute_call(
             "op": "business_key", "tenant_id": ctx.tenant_id,
             "business_key": tool_def.business_key(copy.deepcopy(call["arguments"])),
         })
-    elif tool_def.side_effect == "write_irreversible":
+    elif gate["irreversible"]:
         idempotency_key = host_plan_subagent({
             "op": "effect_key", "tenant_id": ctx.tenant_id, "run_id": ctx.run_id, "call_id": cid,
         })
@@ -1008,7 +963,7 @@ async def _execute_call(
             "call_id": cid,
             "tool_name": name,
             "args_sha256": host_plan_subagent({"op": "tool_digest", "arguments": arguments})["digest"],
-            "side_effect": tool_def.side_effect,
+            "side_effect": "write_irreversible",
             "lease": ctx.lease,
             **({"owner_id": ctx.owner_id} if ctx.owner_id is not None else {}),
             "now_ms": ctx.now_fn(),
@@ -1024,7 +979,7 @@ async def _execute_call(
         else:
             outcome = await ctx.store.begin_tool_effect(intent)
         if outcome["status"] == "already_committed":
-            if tool_def.trust_tier == "mcp_external":
+            if gate["taints"]:
                 ctx.tainted = True
             replayed = outcome["result_envelope_json"]
             _emit(
@@ -1055,26 +1010,18 @@ async def _execute_call(
                     "ts_ms": ctx.now_fn(),
                 },
             )
-            return {
-                "kind": "inline",
-                "call_id": cid,
-                "content": (
-                    f"[EFFECT_OUTCOME_UNKNOWN] Tool '{outcome['tool_name']}' (call_id={cid}, "
-                    f"started_at_ms={outcome['started_at_ms']}) was already started before interruption/timeout. "
-                    "Do not retry irreversible side effects without verifying state first."
-                ),
-                "is_error": True,
-                "error_kind": "recoverable",
-            }
+            return host_plan_tools({
+                "op": "in_flight", "call_id": cid, "tool_name": outcome["tool_name"],
+                "started_at_ms": outcome["started_at_ms"],
+            })
 
     # Cancellation can win while the Store acknowledges an irreversible intent.
     # Leave the intent in the journal if execution rights have since been revoked.
     if ctx.check_child_authority is not None:
         if use_journal:
             await ctx.check_child_authority()
-            guarded = _taint_guard_defer(ctx, tool_def, auth_call, _is_tainted(ctx))
-            if guarded is not None:
-                return guarded
+            if gate["if_tainted"] and _is_tainted(ctx):
+                return gate["if_tainted"]
         elif ctx.cancel_event is not None and ctx.cancel_event.is_set():
             raise asyncio.CancelledError
 
@@ -1107,7 +1054,7 @@ async def _execute_call(
 
         if ctx.ensure_active is not None:
             ctx.ensure_active()
-        if tool_def.trust_tier == "mcp_external":
+        if gate["taints"]:
             ctx.tainted = True
 
         if is_child_runs_pending(raw):
@@ -1196,17 +1143,10 @@ async def _execute_call(
                 "ts_ms": ctx.now_fn(),
             },
         )
-        return {
-            "kind": "inline",
-            "call_id": cid,
-            "content": (
-                f"[EFFECT_OUTCOME_UNKNOWN] Tool '{name}' timed out after {timeout_s}s; irreversible outcome is unknown."
-                if use_journal
-                else f"Tool '{name}' timed out after {timeout_s}s"
-            ),
-            "is_error": True,
-            "error_kind": "recoverable",
-        }
+        return host_plan_tools({
+            "op": "timed_out", "call_id": cid, "tool_name": name,
+            "timeout_ms": max(0, round((timeout_s or 0) * 1000)), "journal": use_journal,
+        })
     except (asyncio.CancelledError, DecisionArchiveError):
         raise
     except Exception as err:
@@ -1257,7 +1197,7 @@ async def _execute_call(
         )
         return failed
     finally:
-        if tool_def.trust_tier == "mcp_external":
+        if gate["taints"]:
             ctx.tainted = True
 
 

@@ -130,13 +130,15 @@ console.log(outcome.output);
 | :--- | :--- | :--- |
 | **TypeScript SDK** | `@deepstrike/sdk` | `napi-rs v2` (`ds_native.node`)，`defineAgent` / `AgentRuntime` (`createRuntime`) · [sdks/typescript/README.md](./sdks/typescript/README.md) |
 | **Python SDK** | `deepstrike` | `PyO3 abi3-py310` (`_native.so`)，异步 `@tool`、`define_agent` 与 `AgentRuntime` · [sdks/python/README.md](./sdks/python/README.md) |
-| **Rust SDK** | `deepstrike-sdk` (`use ds_sdk`) | 直连 `ds-kernel` + `ds-runtime` 原生 Tokio 异步 SDK（`AgentSpec`、`AgentRuntime`）· [sdks/rust/README.md](./sdks/rust/README.md) |
-| **WebAssembly SDK** | `@deepstrike/wasm` | 零依赖标准 C-ABI (`3.9 MB` `.wasm`)，`driveWasmRun`，浏览器与边缘可用 · [sdks/wasm/README.md](./sdks/wasm/README.md) |
+| **Rust SDK**（实验性） | `deepstrike-sdk` (`use ds_sdk`) | 直连 `ds-kernel` + `ds-runtime` 原生 Tokio 异步 SDK（`AgentSpec`、`AgentRuntime`）· [sdks/rust/README.md](./sdks/rust/README.md) |
+| **WebAssembly SDK**（实验性） | `@deepstrike/wasm` | 零依赖标准 C-ABI (`3.9 MB` `.wasm`)，`driveWasmRun`，浏览器与边缘可用 · [sdks/wasm/README.md](./sdks/wasm/README.md) |
 | **Egress Proxy** | `@deepstrike/egress-proxy` | 沙箱外 Vault 密钥注入、`403` 走私阻断、响应明文脱敏 · [packages/egress-proxy](./packages/egress-proxy/) |
 | **Postgres & S3 Store** | `@deepstrike/store-postgres` | 11 表 PG DDL、`FOR UPDATE SKIP LOCKED`、AES-GCM S3 加密与 HTTP RPC · [packages/store-postgres](./packages/store-postgres/) |
 | **WorkGraph** | `@deepstrike/workgraph` | 基于 `RunGroup + Step Memo` 的声明式 DAG 调度与 Mermaid 可视化 · [packages/workgraph](./packages/workgraph/) |
 | **CI 双轨门禁** | `@deepstrike/evals` | CI 快速质量门禁（Track A + Track B）· [packages/evals](./packages/evals/) |
 | **Benchmark 体系** | `@deepstrike/benchmarks` | 系统压测、脚本化 A/B 回放、30 天模拟与真实模型 Agent 套件 · [benchmarks/README.md](./benchmarks/README.md) |
+
+TypeScript 和 Python 是主推 SDK。Rust 与 WebAssembly SDK 为实验性：遵守同样的安全规则，但 API 可能滞后，也可能不附迁移说明就变更。所有 SDK 底层的 Rust 内核不是实验性的。目前[冻结新功能](./docs/plans/driver-sinking.md)，集中把宿主决策下沉到内核。
 
 ---
 

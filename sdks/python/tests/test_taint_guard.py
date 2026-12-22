@@ -271,3 +271,26 @@ async def test_undeclared_side_effect_is_gated_as_irreversible_in_tainted_runs()
 
     assert (await run_agent(agent(), "Go."))["status"] == "completed"
     assert ran == ["x"]
+
+
+async def test_classifier_answer_that_is_not_a_verdict_defers_the_call() -> None:
+    ran: list[str] = []
+
+    @tool("look", "look", side_effect="read_only")
+    async def look(_args: dict[str, Any]) -> str:
+        ran.append("x")
+        return "x"
+
+    for answer in (None, {}, {"decision": True}, {"decision": "allowed"}):
+        async def classify(_inp: dict[str, Any], answer: Any = answer) -> Any:
+            return answer
+
+        agent = define_agent(
+            id="clf",
+            model=ReplayProvider([{"content": "", "tool_calls": [{"id": "k1", "name": "look", "arguments": {}}]}]),
+            tools=[look],
+            governance={"rules": [{"tool_pattern": "look", "action": "auto_or_defer"}]},
+            risk_classifier=classify,
+        )
+        assert (await run_agent(agent, "Go."))["status"] == "suspended"
+    assert ran == []

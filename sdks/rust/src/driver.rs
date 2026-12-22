@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use ds_kernel::tool_gate::{
+    self, CallGate, Classified, GateAction, GateBatch, GateCall, ToolFacts,
+};
 use ds_kernel::{
     AuthorizedToolCall, BudgetUsage, CancelReason, EffectEnvelope, HostControlCommand,
     KernelEffect, KernelInput, KernelSnapshot, PreparedRequest, ResourceOpRequest,
@@ -28,7 +31,7 @@ use crate::provider::{DeltaSink, LlmProvider};
 use crate::security::{RiskClassification, RiskClassifier, RiskClassifierInput};
 use crate::subagents::{Execution, SubagentCoordinator};
 use crate::tool::{
-    SideEffect, ToolContext, ToolDef, ToolRegistry, format_tool_output_with_attachments,
+    SideEffect, ToolContext, ToolDef, ToolRegistry, TrustTier, format_tool_output_with_attachments,
     soft_recoverable_error, system_now_ms,
 };
 
@@ -67,38 +70,21 @@ fn restore_taint(
     Ok(())
 }
 
-fn taint_guard_defer(
-    ctx: &DriveRunContext,
-    def: &ToolDef,
-    auth: &AuthorizedToolCall,
-    tainted_at_batch_start: bool,
-) -> Option<ToolResultEnvelope> {
-    if ctx.taint_guard == TaintGuard::Off || !tainted_at_batch_start || def.taint_guard_exempt {
-        return None;
-    }
-    let irreversible = def.side_effect == SideEffect::WriteIrreversible;
-    if !irreversible && !def.sensitive {
-        return None;
-    }
-    // The guard is a floor under every governance verdict, auto_or_defer included: a risk
-    // classifier may tighten it but never loosen it. Only the kernel-marked dispatch of a call a
-    // human approved passes; a later call reusing that id does not.
-    if auth.human_approved {
-        return None;
-    }
-    let (what, hint) = if irreversible {
-        ("has an irreversible effect", "tainted_irreversible_write")
-    } else {
-        ("reads sensitive data", "tainted_sensitive_read")
-    };
-    Some(ToolResultEnvelope::DeferRequested {
-        call_id: auth.call.id.clone(),
-        reason: format!(
-            "Tool '{}' {what} and this run has processed untrusted content; human approval required",
-            def.schema.name
+/// The facts `tool_gate` needs about a registered tool.
+fn tool_facts(def: &ToolDef) -> ToolFacts {
+    ToolFacts {
+        trust_tier: Some(
+            match def.trust_tier {
+                TrustTier::HostTrusted => "host_trusted",
+                TrustTier::Sandboxed => "sandboxed",
+                TrustTier::McpExternal => "mcp_external",
+            }
+            .into(),
         ),
-        risk_hint: Some(hint.into()),
-    })
+        side_effect: Some(side_effect_str(def.side_effect).into()),
+        sensitive: def.sensitive,
+        taint_guard_exempt: def.taint_guard_exempt,
+    }
 }
 
 /// Polled before stepping completed effect inputs back into the kernel so hosts can inject
@@ -1134,23 +1120,23 @@ pub(crate) async fn drive_run_with_cleanup(
                                 .is_some_and(|d| d.side_effect == SideEffect::ReadOnly)
                         });
                     let lt = &live_tainted;
-                    // Taint is judged per batch: a run tainted at batch start taints every call,
-                    // and an untrusted call taints the calls batched with it, whose results would
-                    // share a context with its output.
-                    let tainted_at_start =
-                        lt.load(Ordering::SeqCst) || ctx.trigger_trust == "untrusted_external";
-                    let untrusted: Vec<bool> = calls
-                        .iter()
-                        .map(|c| {
-                            ctx.tools.get(&c.call.name).is_some_and(|d| {
-                                d.trust_tier == crate::tool::TrustTier::McpExternal
+                    let gates = tool_gate::plan_batch(&GateBatch {
+                        tainted: lt.load(Ordering::SeqCst)
+                            || ctx.trigger_trust == "untrusted_external",
+                        guard_off: ctx.taint_guard == TaintGuard::Off,
+                        classifier: ctx.risk_classifier.is_some(),
+                        store: ctx.store.is_some(),
+                        calls: calls
+                            .iter()
+                            .map(|c| GateCall {
+                                id: c.call.id.clone(),
+                                name: c.call.name.clone(),
+                                requires_risk_check: c.requires_risk_check,
+                                human_approved: c.human_approved,
+                                tool: ctx.tools.get(&c.call.name).map(tool_facts),
                             })
-                        })
-                        .collect();
-                    let untrusted_count = untrusted.iter().filter(|u| **u).count();
-                    let tainted_for = move |i: usize| {
-                        tainted_at_start || untrusted_count - usize::from(untrusted[i]) > 0
-                    };
+                            .collect(),
+                    });
                     futs.push(Box::pin(async move {
                         // Finish ordinary work while holding execution. Only a
                         // nested coordinator waiting on descendants can yield.
@@ -1174,13 +1160,13 @@ pub(crate) async fn drive_run_with_cleanup(
                             if let Some(execution) = execution {
                                 execution.yield_to_children(lt)?;
                             }
-                            let tainted_for = &tainted_for;
+                            let gates = &gates;
                             let work = batch.into_iter().map(|(i, call)| async move {
                                 execute_authorized_call(
                                     call,
                                     ctx,
                                     lt,
-                                    tainted_for(i),
+                                    &gates[i],
                                     scope.child_owner,
                                     yielded,
                                 )
@@ -1579,32 +1565,22 @@ async fn execute_authorized_call(
     auth: AuthorizedToolCall,
     ctx: &DriveRunContext,
     live_tainted: &Arc<AtomicBool>,
-    tainted_at_batch_start: bool,
+    gate: &CallGate,
     owner_id: Option<&str>,
     yielded: bool,
 ) -> Result<ToolResultEnvelope, SdkError> {
-    let Some(def) = ctx.tools.get(&auth.call.name).cloned() else {
-        return Ok(soft_recoverable_error(
-            &auth.call.id,
-            format!(
-                "Tool '{}' is not registered in ToolRegistry",
-                auth.call.name
-            ),
-        ));
-    };
-    if let Some(deferred) = taint_guard_defer(ctx, &def, &auth, tainted_at_batch_start) {
-        return Ok(deferred);
+    if let GateAction::Settle { result } = &gate.action {
+        return Ok(result.clone());
     }
     let call = &auth.call;
+    let (Some(def), true) = (
+        ctx.tools.get(&call.name).cloned(),
+        gate.action == GateAction::Execute || ctx.risk_classifier.is_some(),
+    ) else {
+        return Err(SdkError::Other("unplanned_tool_call".into()));
+    };
 
-    if auth.requires_risk_check {
-        let Some(ref clf) = ctx.risk_classifier else {
-            return Ok(ToolResultEnvelope::DeferRequested {
-                call_id: call.id.clone(),
-                reason: "auto_or_defer policy requires risk_classifier (fail-closed)".into(),
-                risk_hint: Some("missing_classifier".into()),
-            });
-        };
+    if let (GateAction::Classify, Some(clf)) = (&gate.action, &ctx.risk_classifier) {
         let input = RiskClassifierInput {
             run_id: ctx.run_id.clone(),
             trigger_trust: ctx.trigger_trust.clone(),
@@ -1615,28 +1591,25 @@ async fn execute_authorized_call(
             side_effect: def.side_effect,
             sensitive: def.sensitive,
         };
-        let deferred = |reason: String, hint: Option<String>| ToolResultEnvelope::DeferRequested {
-            call_id: call.id.clone(),
-            reason,
-            risk_hint: hint,
-        };
-        match tokio::time::timeout(ctx.risk_classifier_timeout, clf.classify(input)).await {
-            Err(_) => {
-                return Ok(deferred(
-                    "risk classifier timeout (fail-closed)".into(),
-                    Some("classifier_timeout".into()),
-                ));
-            }
-            Ok(Err(err)) => {
-                return Ok(deferred(
-                    format!("risk classifier error (fail-closed): {err}"),
-                    Some("classifier_error".into()),
-                ));
-            }
-            Ok(Ok(RiskClassification::Defer { reason, risk_hint })) => {
-                return Ok(deferred(reason, risk_hint));
-            }
-            Ok(Ok(RiskClassification::Allow)) => {}
+        let answer =
+            match tokio::time::timeout(ctx.risk_classifier_timeout, clf.classify(input)).await {
+                Err(_) => Classified::Timeout,
+                Ok(Err(err)) => Classified::Error {
+                    message: err.to_string(),
+                },
+                Ok(Ok(RiskClassification::Defer { reason, risk_hint })) => Classified::Verdict {
+                    decision: Some("defer".into()),
+                    reason: Some(reason),
+                    risk_hint,
+                },
+                Ok(Ok(RiskClassification::Allow)) => Classified::Verdict {
+                    decision: Some("allow".into()),
+                    reason: None,
+                    risk_hint: None,
+                },
+            };
+        if let Some(deferred) = tool_gate::classified(&call.id, answer) {
+            return Ok(deferred);
         }
     }
 
@@ -1655,11 +1628,11 @@ async fn execute_authorized_call(
     );
 
     if check_child_dispatch(ctx, live_tainted, owner_id, yielded)?
-        && let Some(deferred) = taint_guard_defer(ctx, &def, &auth, true)
+        && let Some(deferred) = &gate.if_tainted
     {
-        return Ok(deferred);
+        return Ok(deferred.clone());
     }
-    let use_journal = ctx.store.is_some() && def.side_effect == SideEffect::WriteIrreversible;
+    let use_journal = gate.journal;
     if def.business_key.is_some() && def.side_effect != SideEffect::WriteIrreversible {
         return Err(SdkError::Other(
             "business_key_requires_write_irreversible".into(),
@@ -1700,15 +1673,15 @@ async fn execute_authorized_call(
                     // Recording the intent can block. Permission may have been
                     // revoked before we get to invoke the irreversible tool.
                     if check_child_dispatch(ctx, live_tainted, owner_id, false)?
-                        && let Some(deferred) = taint_guard_defer(ctx, &def, &auth, true)
+                        && let Some(deferred) = &gate.if_tainted
                     {
-                        return Ok(deferred);
+                        return Ok(deferred.clone());
                     }
                 }
                 BeginToolEffectOutcome::AlreadyCommitted {
                     result_envelope_json,
                 } => {
-                    if def.trust_tier == crate::tool::TrustTier::McpExternal {
+                    if gate.taints {
                         live_tainted.store(true, Ordering::SeqCst);
                     }
                     let replayed: ToolResultEnvelope =
@@ -1743,13 +1716,7 @@ async fn execute_authorized_call(
                             ts_ms: (ctx.now_fn)(),
                         },
                     );
-                    return Ok(soft_recoverable_error(
-                        &call.id,
-                        format!(
-                            "[EFFECT_OUTCOME_UNKNOWN] Tool '{tool_name}' (call_id={}, started_at_ms={started_at_ms}) was already started before interruption/timeout. Do not retry irreversible side effects without verifying state first.",
-                            call.id
-                        ),
-                    ));
+                    return Ok(tool_gate::in_flight(&call.id, &tool_name, started_at_ms));
                 }
             }
         }
@@ -1782,7 +1749,7 @@ async fn execute_authorized_call(
     };
 
     ensure_lease_held(ctx)?;
-    if def.trust_tier == crate::tool::TrustTier::McpExternal {
+    if gate.taints {
         live_tainted.store(true, Ordering::SeqCst);
     }
 
@@ -1804,16 +1771,11 @@ async fn execute_authorized_call(
                     ts_ms: (ctx.now_fn)(),
                 },
             );
-            Ok(soft_recoverable_error(
+            Ok(tool_gate::timed_out(
                 &call.id,
-                if use_journal {
-                    format!(
-                        "[EFFECT_OUTCOME_UNKNOWN] Tool '{}' timed out after {ms}ms; irreversible outcome is unknown.",
-                        call.name
-                    )
-                } else {
-                    format!("Tool '{}' timed out after {ms}ms", call.name)
-                },
+                &call.name,
+                ms as u64,
+                use_journal,
             ))
         }
         Ok(Ok(content)) => {

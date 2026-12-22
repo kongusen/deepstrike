@@ -100,6 +100,11 @@ def host_plan_subagent(inp: dict[str, Any]) -> Any:
     return json.loads(_native.host_plan_subagent(json.dumps(inp, allow_nan=False)))
 
 
+def host_plan_tools(inp: dict[str, Any]) -> Any:
+    """Decide what to do with authorized tool calls (``tool_gate`` in ds-kernel)."""
+    return json.loads(_native.host_plan_tools(json.dumps(inp, allow_nan=False)))
+
+
 def host_plan_delivery(inp: dict[str, Any]) -> Any:
     return json.loads(_native.host_plan_delivery(json.dumps(inp, allow_nan=False)))
 

@@ -56,6 +56,7 @@ interface NativeBinding {
   hostPlanMemory(inputJson: string): string;
   hostPlanDelivery(inputJson: string): string;
   hostPlanInbox(inputJson: string): number;
+  hostPlanTools(inputJson: string): string;
   hostPlanWakeup(inputJson: string): string;
   hostPlanApproval(inputJson: string): string;
   hostMergeOutboxPolicy(partialJson: string | null): string;
@@ -633,6 +634,39 @@ export function hostPlanSubagent<K extends keyof SubagentInputs>(
 }
 
 /** Number of additional FIFO events admitted to a fresh inbox batch. */
+/** What to do with one authorized tool call. Decided by `tool_gate` in ds-kernel. */
+export type ToolGate = (
+  | { action: "settle"; result: ToolResultEnvelope }
+  | { action: "classify" | "execute" }
+) & {
+  /** Answer with this instead of running the tool if the run is found tainted after planning. */
+  if_tainted: ToolResultEnvelope | null;
+  /** Running the tool taints the run, whether it succeeds or fails. */
+  taints: boolean;
+  irreversible: boolean;
+  journal: boolean;
+};
+
+export function hostPlanTools(input: {
+  op: "batch"; tainted: boolean; guard_off: boolean; classifier: boolean; store: boolean;
+  calls: Array<{
+    id: string; name: string; requires_risk_check: boolean; human_approved: boolean;
+    tool: { trust_tier: string; side_effect: string; sensitive: boolean; taint_guard_exempt: boolean } | null;
+  }>;
+}): ToolGate[];
+export function hostPlanTools(input: { op: "classified"; call_id: string } & (
+  | { outcome: "verdict"; decision: string; reason?: string; risk_hint?: string }
+  | { outcome: "timeout" }
+  | { outcome: "error"; message: string }
+)): ToolResultEnvelope | null;
+export function hostPlanTools(input:
+  | { op: "timed_out"; call_id: string; tool_name: string; timeout_ms: number; journal: boolean }
+  | { op: "in_flight"; call_id: string; tool_name: string; started_at_ms: number }
+): ToolResultEnvelope;
+export function hostPlanTools(input: unknown): unknown {
+  return JSON.parse(loadNative().hostPlanTools(JSON.stringify(input)));
+}
+
 export function hostPlanInbox(input: {
   primary: InboxEventRecord;
   candidates: InboxEventRecord[];

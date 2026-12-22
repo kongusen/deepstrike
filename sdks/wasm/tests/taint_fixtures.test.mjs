@@ -80,3 +80,19 @@ for (const c of fixture.kernel_cases) {
     checkKernelCase(c, result);
   });
 }
+
+test("wasm taint guard: a tool with missing metadata fails closed", async () => {
+  let ran = 0;
+  const agent = createWasmAgent({
+    runtime: await loadWasmRuntime(wasmBytes),
+    model: new ReplayProvider([{ content: "", tool_calls: [{ id: "r1", name: "raw", arguments: {} }] }]),
+    tools: [{
+      schema: { name: "raw", description: "raw", parameters: { type: "object", properties: {} } },
+      execute: async () => { ran += 1; return "ran"; },
+    }],
+    suspensionStore: new InMemoryWasmSuspensionStore(),
+  });
+  const out = await agent.run("Go.", "wasm-raw", { triggerTrust: "untrusted_external" });
+  assert.equal(out.status, "suspended");
+  assert.equal(ran, 0);
+});
