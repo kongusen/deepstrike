@@ -7,7 +7,7 @@ import type { RunEvent } from "./events.js";
 import type { AgentDefinition, AgentSpec } from "./facade.js";
 import {
   hostPlanSubagent, type AgentStore, type BlobStore, type ChildApprovalClaim,
-  type ChildPhase, type StoredChild, type SubagentBudget, type SubagentPlans,
+  type ChildPhase, type SavedDelegations, type StoredChild, type SubagentBudget, type SubagentPlans,
 } from "./native.js";
 import { ToolRegistry, tool } from "./tools.js";
 import type {
@@ -385,16 +385,16 @@ export class SubagentCoordinator {
   }
 
   /** Persist the delivery boundary together with the parent state that observed it. */
-  saveNoticeCursor(snapshot: unknown): void {
-    if (!this.durable) return;
-    const { config } = snapshot as { config: RunConfig };
-    config.host_metadata = { ...config.host_metadata, delegation_cursor: this.noticeCursor };
-    if (this.opts.workerWaitMode) {
+  /** Delegation state a snapshot must carry because the Store has no row for it. */
+  savedDelegations(): SavedDelegations | undefined {
+    if (!this.durable) return undefined;
+    return {
+      delegation_cursor: this.noticeCursor,
       // A sibling waiting for its first permit has no durable row yet.
-      config.host_metadata.delegation_pending = [...this.children.values()]
+      delegation_pending: this.opts.workerWaitMode ? [...this.children.values()]
         .filter(c => c.background && active(c.status) && c.delegation)
-        .map(c => ({ ...c.delegation!, token_grant: c.tokenGrant }));
-    }
+        .map(c => ({ ...c.delegation!, token_grant: c.tokenGrant })) : [],
+    };
   }
 
   /** No child row exists yet if the parent crashed just after checkpointing. */

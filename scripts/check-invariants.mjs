@@ -117,6 +117,21 @@ for (const [driverFile, handover] of [
   if (latch) fail("INV-11", `${driverFile} keeps its own taint latch ('${latch[0]}')`);
 }
 
+// What a run saves, and when it must be saved first, lives in ds-runtime::run_save. Drivers write the
+// commands it returns and never name a mark or build a follow-up event themselves.
+for (const [driverFile, ...plans] of [
+  ["sdks/typescript/src/driver.ts", 'op: "run_open"', 'op: "run_checkpoint"', 'op: "run_suspend"', 'op: "checkpoint"'],
+  ["sdks/python/deepstrike/driver.py", '"op": "run_open"', '"op": "run_checkpoint"', '"op": "run_suspend"', '"op": "checkpoint"'],
+  ["sdks/rust/src/driver.rs", "run_save::open(", "run_save::Checkpoint {", "run_save::Suspension {", "run_save::Dispatch {"],
+]) {
+  const driver = read(driverFile);
+  for (const plan of plans) {
+    if (!driver.includes(plan)) fail("INV-09", `${driverFile} must plan saved runs with '${plan}'`);
+  }
+  const mark = driver.match(/\bmodel_attempt\b|\bmodel_decision\b(?!_)|\bapproval_claim\b|\bdecision_archive\b(?!_)|\bdelegation_wait_v1\b|follow_up_inbox_events|(?:SaveRunCheckpoint|CommitSuspension)Cmd|["'](?:peer_dispatch|spawn_agent)["']/);
+  if (mark) fail("INV-09", `${driverFile} repeats a rule owned by ds-runtime::run_save ('${mark[0]}')`);
+}
+
 // The built-in rule classifier lives in ds-kernel::risk_rules, with one signature list.
 for (const [file, call] of [
   ["sdks/typescript/src/security.ts", 'op: "risk_rules"'],

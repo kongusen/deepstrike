@@ -44,6 +44,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   survives a crash before the next step. In Rust, `DriveRunContext::taint_cell`,
   `SubagentCoordinator::taint_cell()` and `ToolContext::taint` use `ds_kernel::TaintLatch` instead
   of `Arc<AtomicBool>` (breaking).
+- **One author for checkpoints and suspensions.** `ds_runtime::run_save` now builds both commands,
+  decides when a run must be saved before it dispatches, and reads the saved marks back. TypeScript,
+  Python and Rust no longer carry their own copies. In every SDK an ordinary suspension now drops
+  queued background requests from the snapshot, and a stored child wait without a lease fails with
+  `unleased_child_wait` instead of parking a run nobody would wake. Custom stores receive the same
+  command fields as before. In Rust, `child_wait::finish` takes the saved delegations,
+  `child_wait::dispatch` is private and `subagent::needs_checkpoint` became
+  `run_save::Dispatch::saves_first` (breaking).
 - **Rust and WebAssembly SDKs are experimental.** TypeScript and Python are the primary SDKs. New
   features are frozen while host decisions move into the Rust core; see
   `docs/plans/driver-sinking.md`.

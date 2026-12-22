@@ -564,14 +564,13 @@ class AlwaysOnWorker:
                 calls = route["calls"]
                 results = await asyncio.gather(*(_invoke(call) for call in calls))
                 ensure_active()
-                saved_cfg["host_metadata"] = {
-                    **(saved_cfg.get("host_metadata") or {}),
-                    "delegation_cursor": coordinator.delegation_cursor(),
-                    "delegation_pending": coordinator.pending_backgrounds(),
-                }
                 cmd = host_plan_subagent({
                     "op": "wait_finish", "batch": batch, "loaded": loaded,
                     "outputs": {call["id"]: result for call, result in zip(calls, results)},
+                    "delegations": {
+                        "delegation_cursor": coordinator.delegation_cursor(),
+                        "delegation_pending": coordinator.pending_backgrounds(),
+                    },
                     "tainted": coordinator.tainted, "now_ms": now_fn(),
                 })
                 lease_lost_event.set()

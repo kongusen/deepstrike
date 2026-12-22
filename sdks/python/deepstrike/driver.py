@@ -165,39 +165,40 @@ def check_archive(store: AgentStore | None, saved: dict[str, Any] | None) -> Non
             raise DecisionArchiveError(str(err)) from err
 
 
-def _snapshot(kernel: RunKernelHandle, ctx: DriveRunContext, previous: str | None) -> dict[str, Any]:
-    """Persist the delivered notice prefix with the parent state it affected."""
-    saved = kernel.snapshot()
-    if ctx.trigger_trust == "untrusted_external":
-        config = saved["config"]
-        config["host_metadata"] = {**(config.get("host_metadata") or {}), "trigger_trust": ctx.trigger_trust}
-    if ctx.archive:
-        config = saved["config"]
-        config["host_metadata"] = {**(config.get("host_metadata") or {}), "decision_archive": True}
-    if previous:
-        config = saved["config"]
-        config["host_metadata"] = {**(config.get("host_metadata") or {}), "model_cursor": previous}
+def _marks(ctx: DriveRunContext, previous: str | None) -> dict[str, Any]:
+    """The host facts the runtime saves inside a snapshot."""
+    delegations = None
     if ctx.durable_child_runs and ctx.delegation_cursor is not None:
-        config = saved["config"]
-        config["host_metadata"] = {
-            **(config.get("host_metadata") or {}),
+        delegations = {
             "delegation_cursor": ctx.delegation_cursor(),
+            "delegation_pending": ctx.delegation_pending() if ctx.delegation_pending is not None else [],
         }
-        if ctx.delegation_pending is not None:
-            config["host_metadata"]["delegation_pending"] = ctx.delegation_pending()
-    return saved
+    return {
+        "trigger_trust": ctx.trigger_trust, "archived": ctx.archive, "model_cursor": previous,
+        "delegations": delegations,
+    }
 
 
-def _needs_checkpoint(ctx: DriveRunContext, effects: list[dict[str, Any]]) -> bool:
-    """Whether to checkpoint the kernel before dispatching ``effects``.
+def _writer(ctx: DriveRunContext) -> dict[str, Any]:
+    return {
+        "tenant_id": ctx.tenant_id, "run_id": ctx.run_id, "agent_id": ctx.agent_id,
+        "lease": ctx.lease, "owner_id": ctx.owner_id,
+    }
 
-    A leased run is one the runtime retries if it is interrupted. Before such a run dispatches an
-    irreversible tool, the kernel is checkpointed so the retry re-issues the same calls instead of
-    asking the model again: the tool-effect journal only recognises a call by its id, and a model
-    asked again names its calls anew.
-    """
-    if ctx.store is None:
-        return False
+
+def _plan_save(request: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Ask the runtime for a Store command and put the marks it returns into ``snapshot``."""
+    config = snapshot["config"]
+    plan = host_plan_subagent({**request, "host_metadata": config.get("host_metadata")})
+    if plan["host_metadata"] is not None:
+        config["host_metadata"] = plan["host_metadata"]
+    return {**plan["cmd"], "snapshot": snapshot}
+
+
+def _saves_first(
+    ctx: DriveRunContext, effects: list[dict[str, Any]], *, claim_approval: bool, provider_call: bool,
+) -> bool:
+    """Whether the runtime wants a checkpoint before ``effects`` are dispatched."""
     calls = []
     for env in effects:
         eff = env["effect"]
@@ -208,9 +209,9 @@ def _needs_checkpoint(ctx: DriveRunContext, effects: list[dict[str, Any]]) -> bo
             tool_def = ctx.tools.get(name)
             calls.append((name, tool_def is not None and tool_def.side_effect == "write_irreversible"))
     return host_plan_subagent({
-        "op": "checkpoint", "durable_child": ctx.owner_id is not None,
+        "op": "checkpoint", "stored": ctx.store is not None, "durable_child": ctx.owner_id is not None,
         "leased": ctx.lease is not None, "durable_delegations": bool(ctx.durable_child_runs),
-        "calls": calls,
+        "claim_approval": claim_approval, "provider_call": provider_call, "calls": calls,
     })["save"]
 
 
@@ -233,11 +234,6 @@ async def drive_run(
         else None
     )
 
-    claim_approval = bool(ctx.lease and resume_input and snapshot
-                          and (snapshot.get("config", {}).get("host_metadata") or {}).get("approval_claim"))
-    previous = ((checkpoint or snapshot or {}).get("config", {}).get("host_metadata") or {}).get("model_cursor")
-    replay = None
-    pending = None
     archive = archive_store(ctx.archive, ctx.store, ctx.agent_id)
     check_archive(archive, checkpoint or snapshot)
 
@@ -255,7 +251,17 @@ async def drive_run(
             ctx.ensure_active()
 
     mode, lookup = resolve_recovery(ctx.provider, ctx.recovery)
-    durable = ctx.store is not None and (ctx.owner_id is not None or ctx.lease is not None)
+    opened = host_plan_subagent({
+        "op": "run_open",
+        "mode": "start" if config is not None else "resume" if resume_input is not None else "checkpoint",
+        "stored": ctx.store is not None, "leased": ctx.lease is not None, "durable_child": ctx.owner_id is not None,
+        "host_metadata": ((checkpoint or snapshot or {}).get("config") or {}).get("host_metadata"),
+    })
+    durable = opened["durable"]
+    claim_approval = opened["claim_approval"]
+    previous = opened["model_cursor"]
+    replay = opened["replay"]
+    pending = opened["pending"]
     if config is not None:
         config = await offload_config_attachments(config, ctx.tenant_id, ctx.blob_store)
         kernel, step = RunKernelHandle.start(config, ctx.now_fn())
@@ -274,13 +280,8 @@ async def drive_run(
                     "resolution": resume_input["resolution"],
                 })
     elif checkpoint is not None:
-        metadata = checkpoint["config"].get("host_metadata") or {}
-        if "model_decision" in metadata or "model_attempt" in metadata:
-            host_plan_subagent({"op": "model_attempt_check", "metadata": metadata})
-            metadata = dict(metadata)
-            replay = metadata.pop("model_decision", None)
-            pending = metadata.pop("model_attempt", None)
-            checkpoint = {**checkpoint, "config": {**checkpoint["config"], "host_metadata": metadata}}
+        if opened["host_metadata"] is not None:
+            checkpoint = {**checkpoint, "config": {**checkpoint["config"], "host_metadata": opened["host_metadata"]}}
         kernel = RunKernelHandle.restore(checkpoint)
         ctx.bind_taint(kernel)
         step = kernel.outstanding_effects()
@@ -374,53 +375,26 @@ async def drive_run(
             susp_eff = next((e["effect"] for e in effects if e["effect"]["type"] == "suspend"), None)
             if susp_eff is None:
                 raise RuntimeError("kernel entered suspended phase without Suspend effect")
-            snapshot = _snapshot(kernel, ctx, previous)
-            if ctx.store is not None:
-                kind_obj = susp_eff["kind"]
-                metadata = kind_obj.get("metadata")
-                managed = (
-                    ctx.before_managed_wait is not None and kind_obj["kind"] == "child_runs"
-                    and isinstance(metadata, dict) and "delegation_wait_v1" in metadata
-                )
-                if managed:
+            snapshot = kernel.snapshot()
+            marks = _marks(ctx, previous)
+            stored = ctx.store is not None
+            if host_plan_subagent({
+                "op": "run_hands_off", "kind": susp_eff["kind"], "stored": stored, "leased": ctx.lease is not None,
+            }):
+                if ctx.before_managed_wait is not None:
                     ctx.before_managed_wait()
-                elif ctx.before_commit_suspension is not None:
-                    await ctx.before_commit_suspension()
-                    if ctx.delegation_pending is not None:
-                        # An ordinary suspension cancelled unadmitted work.
-                        snapshot["config"]["host_metadata"].pop("delegation_pending", None)
-                if ctx.ensure_active is not None:
-                    ctx.ensure_active()
-                now = ctx.now_fn()
-                follow_up_events: list[dict[str, Any]] = []
-                if not managed and kind_obj.get("kind") == "child_runs":
-                    follow_up_events = host_plan_subagent({
-                        "op": "peer_dispatch", "tenant_id": ctx.tenant_id,
-                        "suspension_id": susp_eff["suspension_id"], "kind": kind_obj,
-                        "tainted": ctx.tainted, "now_ms": now,
-                    })
-                commit_cmd: dict[str, Any] = {
-                    "tenant_id": ctx.tenant_id,
-                    "run_id": ctx.run_id,
-                    "agent_id": ctx.agent_id,
-                    "lease": ctx.lease,
-                    **({"owner_id": ctx.owner_id} if ctx.owner_id is not None else {}),
-                    "suspension_id": susp_eff["suspension_id"],
-                    "kind": susp_eff["kind"],
-                    "expires_at_ms": susp_eff.get("expires_at_ms"),
-                    "snapshot": snapshot,
-                    "acked_inbox_ids": ctx.acked_inbox_ids or [],
-                    "approval_channel": ctx.approval_channel,
-                    "tainted": ctx.tainted,
-                    "now_ms": now,
-                }
-                if managed:
-                    dispatch = host_plan_subagent({"op": "wait_dispatch", "cmd": commit_cmd})
-                    if dispatch is None:
-                        raise RuntimeError("unleased_child_wait")
-                    follow_up_events.append(dispatch)
-                if follow_up_events:
-                    commit_cmd["follow_up_inbox_events"] = follow_up_events
+            elif stored and ctx.before_commit_suspension is not None:
+                await ctx.before_commit_suspension()
+            if stored and ctx.ensure_active is not None:
+                ctx.ensure_active()
+            commit_cmd = _plan_save({
+                "op": "run_suspend", "writer": _writer(ctx), "stored": stored,
+                "suspension_id": susp_eff["suspension_id"], "kind": susp_eff["kind"],
+                "expires_at_ms": susp_eff.get("expires_at_ms"), "acked_inbox_ids": ctx.acked_inbox_ids or [],
+                "approval_channel": ctx.approval_channel, "tainted": ctx.tainted, "marks": marks,
+                "now_ms": ctx.now_fn(),
+            }, snapshot)
+            if ctx.store is not None:
                 try:
                     await ctx.store.commit_suspension(commit_cmd)
                 except (Exception, asyncio.CancelledError):
@@ -481,15 +455,13 @@ async def drive_run(
                         "op": "model_prepare", "scope": scope, "request": request, "mode": mode, "saved": pending,
                         "model_id": provider_model_id(ctx.provider), "previous_digest": previous,
                     })
-                    # Nothing has been sent yet, so a takeover can rebuild this request from the
-                    # last checkpoint. Save here only to claim an approval; the send is saved later.
-                    if durable and pending is None and claim_approval:
-                        claim_approval = False
-                        await _save_checkpoint(ctx, kernel, previous, attempt=prepared)
                     pending = None
+                if _saves_first(ctx, blocking, claim_approval=claim_approval, provider_call=True):
+                    claim_approval = False
+                    await _save_checkpoint(ctx, kernel, previous, {"attempt": prepared})
                 work = _dispatch_provider(ctx, kernel, scope, request, previous, replay, prepared, durable, lookup)
             else:
-                if (claim_approval or _needs_checkpoint(ctx, blocking)) and ctx.store is not None:
+                if _saves_first(ctx, blocking, claim_approval=claim_approval, provider_call=False):
                     claim_approval = False
                     await _save_checkpoint(ctx, kernel, previous)
                 work = _dispatch_effects(ctx, blocking)
@@ -521,7 +493,7 @@ async def drive_run(
                     "model_id": provider_model_id(ctx.provider), "recorded_at_ms": ctx.now_fn(), "attempt": sent,
                 })
                 if durable and not replay:
-                    await _save_checkpoint(ctx, kernel, previous, receipt)
+                    await _save_checkpoint(ctx, kernel, previous, {"receipt": receipt})
                 if ctx.ensure_active is not None:
                     ctx.ensure_active()
                 if archive is not None:
@@ -568,22 +540,14 @@ async def drive_run(
 
 
 async def _save_checkpoint(
-    ctx: DriveRunContext, kernel: RunKernelHandle, previous: str | None, receipt: dict[str, Any] | None = None,
-    *, attempt: dict[str, Any] | None = None,
+    ctx: DriveRunContext, kernel: RunKernelHandle, previous: str | None, model: dict[str, Any] | None = None,
 ) -> None:
+    """``model`` is ``{"attempt": ...}`` or ``{"receipt": ...}`` when saving for a model request."""
     assert ctx.store is not None
-    snapshot = _snapshot(kernel, ctx, previous)
-    if receipt is not None:
-        config = snapshot["config"]
-        config["host_metadata"] = {**(config.get("host_metadata") or {}), "model_decision": receipt}
-    elif attempt is not None:
-        config = snapshot["config"]
-        config["host_metadata"] = {**(config.get("host_metadata") or {}), "model_attempt": attempt}
-    await ctx.store.save_run_checkpoint({
-        "tenant_id": ctx.tenant_id, "run_id": ctx.run_id, "agent_id": ctx.agent_id,
-        "tainted": ctx.tainted, "snapshot": snapshot, "lease": ctx.lease,
-        **({"owner_id": ctx.owner_id} if ctx.owner_id is not None else {}), "now_ms": ctx.now_fn(),
-    })
+    await ctx.store.save_run_checkpoint(_plan_save({
+        "op": "run_checkpoint", "writer": _writer(ctx), "tainted": ctx.tainted, "marks": _marks(ctx, previous),
+        "model": model, "now_ms": ctx.now_fn(),
+    }, kernel.snapshot()))
 
 
 async def _dispatch_provider(
@@ -657,7 +621,7 @@ async def _dispatch_provider(
 
     kwargs = {"on_delta": on_delta} if ctx.on_event is not None and accepts_on_delta(complete) else {}
     if durable and sent is not None:
-        await _save_checkpoint(ctx, kernel, previous, attempt=sent)
+        await _save_checkpoint(ctx, kernel, previous, {"attempt": sent})
     _emit(ctx, {
         "type": "provider_called", **frame, "ts_ms": ctx.now_fn(),
         **({"attempts": sent["attempts"]} if sent is not None else {}),

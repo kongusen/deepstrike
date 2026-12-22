@@ -8,6 +8,7 @@ use ds_kernel::{
     KernelInput, KernelSnapshot, RunConfig, SuspensionId, SuspensionKind, SuspensionResolution,
     SuspensionSpec, TaintLatch, TurnMessage,
 };
+use ds_runtime::run_save::Delegations;
 use ds_runtime::subagent::{self as sa, Event, Phase};
 use ds_runtime::{
     AcquireGroupSlotCmd, AgentStore, BlobStore, ChildApprovalClaim, ChildRunAuthorityCmd,
@@ -707,7 +708,7 @@ impl SubagentCoordinator {
             .drain(true)
     }
 
-    pub(crate) fn notice_cursor(&self) -> u64 {
+    fn notice_cursor(&self) -> u64 {
         self.dispatch
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -717,9 +718,9 @@ impl SubagentCoordinator {
 
     /// Only requests still waiting to acquire an execution permit lack a
     /// durable row. They travel inside the parent's encoded snapshot.
-    pub(crate) fn save_queued(&self, metadata: &mut Value) {
+    fn queued_requests(&self) -> Vec<Value> {
         if !self.delegation.durable_child_waits {
-            return;
+            return Vec::new();
         }
         let mut queued: Vec<_> = self
             .children
@@ -738,11 +739,14 @@ impl SubagentCoordinator {
             })
             .collect();
         queued.sort_by_key(|(key, _)| *key);
-        if !queued.is_empty() {
-            metadata["delegation_pending"] =
-                Value::Array(queued.into_iter().map(|(_, item)| json!(item)).collect());
-        } else if let Some(metadata) = metadata.as_object_mut() {
-            metadata.remove("delegation_pending");
+        queued.into_iter().map(|(_, item)| json!(item)).collect()
+    }
+
+    /// Delegation state a snapshot must carry because the Store has no row for it.
+    pub(crate) fn saved_delegations(&self) -> Delegations {
+        Delegations {
+            delegation_cursor: Some(self.notice_cursor()),
+            delegation_pending: self.queued_requests(),
         }
     }
 
@@ -836,7 +840,7 @@ impl SubagentCoordinator {
     /// turn. Include inline siblings when restoring the original budget split.
     pub(crate) async fn execute_wait_batch(
         self: &Arc<Self>,
-        snapshot: &mut KernelSnapshot,
+        snapshot: &KernelSnapshot,
         calls: Vec<ds_kernel::ToolCall>,
     ) -> Result<BTreeMap<String, String>, SdkError> {
         self.restore_parent_snapshot(snapshot);
@@ -867,12 +871,6 @@ impl SubagentCoordinator {
         });
         let outputs = crate::driver::join_all_try(calls.collect()).await?;
         self.check_archive()?;
-        self.save_queued(
-            snapshot
-                .config
-                .host_metadata
-                .get_or_insert_with(|| json!({})),
-        );
         Ok(outputs.into_iter().collect())
     }
 

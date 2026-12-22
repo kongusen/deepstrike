@@ -359,6 +359,14 @@ export interface ChildRunAuthority {
 
 type WaitSuspension = NonNullable<Awaited<ReturnType<AgentStore["loadSuspension"]>>>;
 type WaitCommit = Parameters<AgentStore["commitSuspension"]>[0];
+type HostMetadata = Record<string, unknown> | null;
+interface RunWriter { tenant_id: string; run_id: string; agent_id: string; lease?: LeaseToken | null; owner_id?: string }
+/** Delegation state without a Store row: the last notice the parent saw and requests awaiting a permit. */
+export interface SavedDelegations { delegation_cursor?: number; delegation_pending?: unknown[] }
+/** Host facts the runtime saves inside a snapshot, see `run_save.rs`. */
+export interface RunMarks {
+  trigger_trust?: string; archived: boolean; model_cursor?: string; delegations?: SavedDelegations;
+}
 
 interface DecisionScope { tenant_id: string; agent_id: string; run_id: string }
 /** Observed host facts. Contents may include sensitive requests and tool results. */
@@ -438,7 +446,14 @@ interface SubagentInputs {
     existing: DecisionRow | null };
   decision_read: DecisionScope & { head: unknown; rows: DecisionRow[] };
   archive_read: DecisionScope & { trace: DecisionTrace };
-  model_attempt_check: {metadata?: Record<string, unknown> | null};
+  run_open: { mode: "start" | "resume" | "checkpoint"; stored: boolean; leased: boolean; durable_child: boolean;
+    host_metadata?: HostMetadata };
+  run_checkpoint: { writer: RunWriter; tainted: boolean; marks: RunMarks; now_ms: number; host_metadata?: HostMetadata;
+    model?: { attempt: ModelAttempt } | { receipt: ModelDecision["receipt"] } };
+  run_hands_off: { kind: SuspensionKind; stored: boolean; leased: boolean };
+  run_suspend: Pick<WaitCommit, "suspension_id" | "kind" | "acked_inbox_ids" | "approval_channel" | "now_ms"> & {
+    writer: RunWriter; stored: boolean; expires_at_ms?: number | null; tainted: boolean; marks: RunMarks; host_metadata?: HostMetadata;
+  };
   model_prepare: {scope: ModelDecision["receipt"]["scope"]; previous_digest?: string; request: PreparedRequest;
     model_id: string; mode: ModelAttempt["mode"]; saved?: ModelAttempt};
   model_dispatch: {attempt: ModelAttempt; max_tokens?: number | null; total_tokens?: number; recovery?: ModelRecovery};
@@ -465,14 +480,13 @@ interface SubagentInputs {
   approval_checkpoint: { pending: Pick<WaitSuspension, "tenant_id" | "agent_id" | "run_id" | "suspension_id" | "kind" | "expires_at_ms">;
     claim: string; now_ms: number };
   validate_resume: { loaded: WaitSuspension; governance: GovernancePolicy; resolution: SuspensionResolution; now_ms: number };
-  peer_dispatch: { tenant_id: string; suspension_id: string; kind: SuspensionKind; tainted: boolean; now_ms: number };
   peer_reply: { tenant_id: string; peer_reply: unknown; output: string; is_error: boolean; tainted: boolean; now_ms: number };
   wait_batch: { tenant_id: string; agent_id: string; dispatch_lane?: string; batch: WakeupBatch };
   wait_pending: { tenant_id: string; run_id: string; call_id: string; name: string; args: unknown; contracts: Record<string,string> };
-  wait_dispatch: { cmd: WaitCommit };
   wait_checkpoint: { batch: WakeupBatch; checkpoint: RunCheckpoint };
   wait_route: { batch: WakeupBatch; loaded: WaitSuspension | null; contracts: Record<string,string>; now_ms: number };
-  wait_finish: { batch: WakeupBatch; loaded: WaitSuspension; outputs: Record<string,string>; tainted: boolean; now_ms: number };
+  wait_finish: { batch: WakeupBatch; loaded: WaitSuspension; outputs: Record<string,string>;
+    delegations: SavedDelegations; tainted: boolean; now_ms: number };
   capacity: { runs_active: number; max_unfinished?: number | null; runs_executing: number; max_concurrent: number };
   execution_batch: { calls: { name: string; arguments: unknown }[] };
   authority_transition: SubagentInputs["authority"];
@@ -502,6 +516,7 @@ interface SubagentInputs {
   };
   parent_context: { turns: unknown[]; state_turn?: string };
   checkpoint: {
+    stored: boolean; claim_approval: boolean; provider_call: boolean;
     durable_child: boolean; leased: boolean; durable_delegations: boolean; calls: [string, boolean][];
   };
   recovery: { status: string; approval: boolean; has_handler: boolean };
@@ -568,7 +583,11 @@ export interface SubagentPlans {
   decision_append: { entry: DecisionEntry; head: unknown } | null;
   decision_read: DecisionTrace | null;
   archive_read: RunArchive;
-  model_attempt_check: null;
+  run_open: { durable: boolean; claim_approval: boolean; model_cursor: string | null;
+    replay: ModelDecision["receipt"] | null; pending: ModelAttempt | null; host_metadata: Record<string, unknown> | null };
+  run_checkpoint: { cmd: Omit<SaveRunCheckpointCmd, "snapshot">; host_metadata: Record<string, unknown> | null };
+  run_hands_off: boolean;
+  run_suspend: { cmd: Omit<WaitCommit, "snapshot">; host_metadata: Record<string, unknown> | null };
   model_prepare: ModelAttempt;
   model_dispatch: {action:"send"; attempt:ModelAttempt; estimated_retry_tokens:number} | {action:"lookup"}
     | {action:"recovered"; response:ProviderTurnResult};
@@ -588,11 +607,9 @@ export interface SubagentPlans {
   wait_lane: string;
   approval_checkpoint: boolean;
   validate_resume: SuspensionResolution;
-  peer_dispatch: PushInboxInput[];
   peer_reply: PushInboxInput | null;
   wait_batch: boolean;
   wait_pending: [string[], Record<string,unknown>] | null;
-  wait_dispatch: PushInboxInput | null;
   wait_checkpoint: boolean;
   wait_route: {action:"skip" | "ready"} | {action:"dispatch"; calls: Array<{id:string; name:string; arguments:Record<string,unknown>}>};
   wait_finish: WaitCommit;

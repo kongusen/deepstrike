@@ -432,42 +432,42 @@
   },
   {
     "name": "Save provider requests for owned children",
-    "input": {"op": "checkpoint", "durable_child": true, "leased": false, "durable_delegations": false, "calls": []},
+    "input": {"op": "checkpoint", "stored": true, "durable_child": true, "leased": false, "durable_delegations": false, "calls": []},
     "expected": {"save": true}
   },
   {
     "name": "Save an entire parent batch containing a spawn",
-    "input": {"op": "checkpoint", "durable_child": false, "leased": true, "durable_delegations": true, "calls": [["list",false],["spawn_agent",false]]},
+    "input": {"op": "checkpoint", "stored": true, "durable_child": false, "leased": true, "durable_delegations": true, "calls": [["list",false],["spawn_agent",false]]},
     "expected": {"save": true}
   },
   {
     "name": "Save a leased follow-up before dispatch",
-    "input": {"op": "checkpoint", "durable_child": false, "leased": true, "durable_delegations": true, "calls": [["send_to_agent",false]]},
+    "input": {"op": "checkpoint", "stored": true, "durable_child": false, "leased": true, "durable_delegations": true, "calls": [["send_to_agent",false]]},
     "expected": {"save": true}
   },
   {
     "name": "Persist the exact wait set before a leased parent attempts to park",
-    "input": {"op": "checkpoint", "durable_child": false, "leased": true, "durable_delegations": true, "calls": [["wait_agents",false]]},
+    "input": {"op": "checkpoint", "stored": true, "durable_child": false, "leased": true, "durable_delegations": true, "calls": [["wait_agents",false]]},
     "expected": {"save": true}
   },
   {
     "name": "Ordinary reads need no parent checkpoint",
-    "input": {"op": "checkpoint", "durable_child": false, "leased": true, "durable_delegations": true, "calls": [["list",false]]},
+    "input": {"op": "checkpoint", "stored": true, "durable_child": false, "leased": true, "durable_delegations": true, "calls": [["list",false]]},
     "expected": {"save": false}
   },
   {
     "name": "Unleased parents are not automatically retried",
-    "input": {"op": "checkpoint", "durable_child": false, "leased": false, "durable_delegations": true, "calls": [["spawn_agent",false]]},
+    "input": {"op": "checkpoint", "stored": true, "durable_child": false, "leased": false, "durable_delegations": true, "calls": [["spawn_agent",false]]},
     "expected": {"save": false}
   },
   {
     "name": "Opted-out delegations keep their original dispatch",
-    "input": {"op": "checkpoint", "durable_child": false, "leased": true, "durable_delegations": false, "calls": [["spawn_agent",false]]},
+    "input": {"op": "checkpoint", "stored": true, "durable_child": false, "leased": true, "durable_delegations": false, "calls": [["spawn_agent",false]]},
     "expected": {"save": false}
   },
   {
     "name": "Irreversible tools retain checkpointing without delegation",
-    "input": {"op": "checkpoint", "durable_child": false, "leased": true, "durable_delegations": false, "calls": [["publish",true]]},
+    "input": {"op": "checkpoint", "stored": true, "durable_child": false, "leased": true, "durable_delegations": false, "calls": [["publish",true]]},
     "expected": {"save": true}
   },
   {
@@ -921,5 +921,19 @@
   {"name": "A recovered child that yielded starts free so its descendants launch first", "input": {"op": "child_entry", "recovered": {"status": "running", "execution_yielded": true}}, "expected": {"permit_first": false, "admit": false, "source": "stored"}},
   {"name": "A recovered approval without a decision is parked", "input": {"op": "child_entry", "recovered": {"status": "suspended", "suspended": true}}, "expected": {"permit_first": false, "admit": false, "source": "parked"}},
   {"name": "A recovered approval with a consumed decision resumes, holding the execution it reacquired", "input": {"op": "child_entry", "recovered": {"status": "running", "suspended": true, "command": "resolution"}}, "expected": {"permit_first": true, "admit": false, "source": "resume"}},
-  {"name": "A recovered approval with a consumed cancellation settles without driving", "input": {"op": "child_entry", "recovered": {"status": "running", "suspended": true, "command": "cancel"}}, "expected": {"permit_first": true, "admit": false, "source": "cancel"}}
+  {"name": "A recovered approval with a consumed cancellation settles without driving", "input": {"op": "child_entry", "recovered": {"status": "running", "suspended": true, "command": "cancel"}}, "expected": {"permit_first": true, "admit": false, "source": "cancel"}},
+  {"name": "A model request needs no checkpoint before it is sent", "input": {"op": "checkpoint", "stored": true, "leased": true, "durable_child": true, "durable_delegations": false, "provider_call": true, "calls": []}, "expected": {"save": false}},
+  {"name": "An unconsumed approval is claimed before a model request", "input": {"op": "checkpoint", "stored": true, "leased": true, "durable_child": false, "durable_delegations": false, "claim_approval": true, "provider_call": true, "calls": []}, "expected": {"save": true}},
+  {"name": "An unconsumed approval is claimed before an ordinary read", "input": {"op": "checkpoint", "stored": true, "leased": true, "durable_child": false, "durable_delegations": false, "claim_approval": true, "calls": [["list", false]]}, "expected": {"save": true}},
+  {"name": "Nothing is saved without a store", "input": {"op": "checkpoint", "stored": false, "leased": true, "durable_child": false, "durable_delegations": false, "calls": [["publish", true]]}, "expected": {"save": false}},
+  {"name": "A resumed run with an approval claim must consume it", "input": {"op": "run_open", "mode": "resume", "stored": true, "leased": true, "durable_child": false, "host_metadata": {"approval_claim": "x", "model_cursor": "d"}}, "expected": {"durable": true, "claim_approval": true, "model_cursor": "d", "replay": null, "pending": null, "host_metadata": {"approval_claim": "x", "model_cursor": "d"}}},
+  {"name": "A checkpoint already consumed its approval claim", "input": {"op": "run_open", "mode": "checkpoint", "stored": true, "leased": true, "durable_child": false, "host_metadata": {"approval_claim": "x"}}, "expected": {"durable": true, "claim_approval": false, "model_cursor": null, "replay": null, "pending": null, "host_metadata": {"approval_claim": "x"}}},
+  {"name": "A new run ignores marks in the metadata its caller supplied", "input": {"op": "run_open", "mode": "start", "stored": true, "leased": false, "durable_child": false, "host_metadata": {"approval_claim": "x", "model_cursor": "d"}}, "expected": {"durable": false, "claim_approval": false, "model_cursor": null, "replay": null, "pending": null, "host_metadata": {"approval_claim": "x", "model_cursor": "d"}}},
+  {"name": "A checkpoint carries the host facts and keeps the caller's metadata", "input": {"op": "run_checkpoint", "writer": {"tenant_id": "t", "run_id": "r", "agent_id": "a", "lease": {"tenant_id": "t", "agent_id": "a", "worker_id": "w", "generation": 3, "expires_at_ms": 9}}, "tainted": true, "marks": {"trigger_trust": "untrusted_external", "archived": true, "model_cursor": "d", "delegations": {"delegation_cursor": 2, "delegation_pending": [{"goal": "g"}]}}, "host_metadata": {"mine": 1.5}, "now_ms": 7}, "expected": {"cmd": {"tenant_id": "t", "run_id": "r", "agent_id": "a", "tainted": true, "lease": {"tenant_id": "t", "agent_id": "a", "worker_id": "w", "generation": 3, "expires_at_ms": 9}, "now_ms": 7}, "host_metadata": {"mine": 1.5, "trigger_trust": "untrusted_external", "decision_archive": true, "model_cursor": "d", "delegation_cursor": 2, "delegation_pending": [{"goal": "g"}]}}},
+  {"name": "A checkpoint with nothing to mark leaves the metadata empty", "input": {"op": "run_checkpoint", "writer": {"tenant_id": "t", "run_id": "r", "agent_id": "a", "owner_id": "o"}, "tainted": false, "marks": {"trigger_trust": "trusted", "archived": false}, "now_ms": 7}, "expected": {"cmd": {"tenant_id": "t", "run_id": "r", "agent_id": "a", "tainted": false, "lease": null, "owner_id": "o", "now_ms": 7}, "host_metadata": null}},
+  {"name": "A checkpoint drops requests that are no longer pending", "input": {"op": "run_checkpoint", "writer": {"tenant_id": "t", "run_id": "r", "agent_id": "a", "lease": {"tenant_id": "t", "agent_id": "a", "worker_id": "w", "generation": 3, "expires_at_ms": 9}}, "tainted": false, "marks": {"archived": false, "delegations": {"delegation_cursor": 3}}, "host_metadata": {"delegation_cursor": 2, "delegation_pending": [{"goal": "g"}]}, "now_ms": 7}, "expected": {"cmd": {"tenant_id": "t", "run_id": "r", "agent_id": "a", "tainted": false, "lease": {"tenant_id": "t", "agent_id": "a", "worker_id": "w", "generation": 3, "expires_at_ms": 9}, "now_ms": 7}, "host_metadata": {"delegation_cursor": 3}}},
+  {"name": "A leased child wait is handed to the next lease", "input": {"op": "run_hands_off", "kind": {"kind": "child_runs", "call_id": "c", "child_run_ids": ["k"], "wait_mode": "all", "metadata": {"delegation_wait_v1": "digest"}}, "stored": true, "leased": true}, "expected": true},
+  {"name": "An approval drains the children", "input": {"op": "run_hands_off", "kind": {"kind": "approval", "requests": []}, "stored": true, "leased": true}, "expected": false},
+  {"name": "A handed-off wait wakes the child lane and keeps queued requests", "input": {"op": "run_suspend", "writer": {"tenant_id": "t", "run_id": "r", "agent_id": "a", "lease": {"tenant_id": "t", "agent_id": "a", "worker_id": "w", "generation": 3, "expires_at_ms": 9}}, "stored": true, "suspension_id": "s", "kind": {"kind": "child_runs", "call_id": "c", "child_run_ids": ["k"], "wait_mode": "all", "metadata": {"delegation_wait_v1": "digest"}}, "acked_inbox_ids": ["e"], "tainted": false, "marks": {"archived": false, "delegations": {"delegation_pending": [{"goal": "g"}]}}, "now_ms": 7}, "expected": {"cmd": {"tenant_id": "t", "run_id": "r", "agent_id": "a", "lease": {"tenant_id": "t", "agent_id": "a", "worker_id": "w", "generation": 3, "expires_at_ms": 9}, "suspension_id": "s", "kind": {"kind": "child_runs", "call_id": "c", "child_run_ids": ["k"], "wait_mode": "all", "metadata": {"delegation_wait_v1": "digest"}}, "expires_at_ms": null, "acked_inbox_ids": ["e"], "approval_channel": "approval_ui", "tainted": false, "now_ms": 7, "follow_up_inbox_events": [{"tenant_id": "t", "agent_id": "ds:child:e2131a02b900ba5132375eafce4fe66a9bc9f372c59fca3fb482b60f13c163d7", "source": "agent", "kind": "subagent_dispatch", "trigger_trust": "trusted", "dedupe_key": "subagent_dispatch:s", "coalesce_key": null, "priority": 90, "payload_json": {"run_id": "r", "suspension_id": "s"}, "max_attempts": 5, "available_at_ms": 7, "now_ms": 7}]}, "host_metadata": {"delegation_pending": [{"goal": "g"}]}}},
+  {"name": "An ordinary suspension drops queued requests", "input": {"op": "run_suspend", "writer": {"tenant_id": "t", "run_id": "r", "agent_id": "a", "lease": {"tenant_id": "t", "agent_id": "a", "worker_id": "w", "generation": 3, "expires_at_ms": 9}}, "stored": true, "suspension_id": "s", "kind": {"kind": "approval", "requests": []}, "tainted": true, "marks": {"archived": false, "delegations": {"delegation_pending": [{"goal": "g"}]}}, "host_metadata": {"mine": 1}, "now_ms": 7}, "expected": {"cmd": {"tenant_id": "t", "run_id": "r", "agent_id": "a", "lease": {"tenant_id": "t", "agent_id": "a", "worker_id": "w", "generation": 3, "expires_at_ms": 9}, "suspension_id": "s", "kind": {"kind": "approval", "requests": []}, "expires_at_ms": null, "acked_inbox_ids": [], "approval_channel": "approval_ui", "tainted": true, "now_ms": 7}, "host_metadata": {"mine": 1}}}
 ]

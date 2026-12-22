@@ -9,6 +9,7 @@ use ds_kernel::{SuspensionKind, SuspensionResolution, ToolCall, WaitMode};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::run_save::Delegations;
 use crate::subagent::{delegation_id, digest};
 use crate::{CommitSuspensionCmd, LoadedSuspension, PushInboxCmd, RuntimeError, WakeupBatch};
 
@@ -115,17 +116,15 @@ fn event(
     }
 }
 
-pub fn dispatch(cmd: &CommitSuspensionCmd) -> Option<PushInboxCmd> {
-    (cmd.lease.is_some() && managed(&cmd.kind)).then(|| {
-        event(
-            &cmd.tenant_id,
-            &cmd.agent_id,
-            &cmd.run_id,
-            &cmd.suspension_id,
-            DISPATCH,
-            cmd.now_ms,
-        )
-    })
+/// Wakes a worker to run the children of a parent that parked under a lease.
+pub(crate) fn dispatch(
+    tenant: &str,
+    agent: &str,
+    run: &str,
+    suspension: &str,
+    now: u64,
+) -> PushInboxCmd {
+    event(tenant, agent, run, suspension, DISPATCH, now)
 }
 
 #[derive(Debug, Serialize)]
@@ -265,6 +264,7 @@ pub fn finish(
     mut loaded: LoadedSuspension,
     batch: &WakeupBatch,
     outputs: BTreeMap<String, String>,
+    delegations: &Delegations,
     tainted: bool,
     now_ms: u64,
 ) -> Result<CommitSuspensionCmd, RuntimeError> {
@@ -275,6 +275,7 @@ pub fn finish(
     if calls.len() != outputs.len() || calls.iter().any(|c| !outputs.contains_key(&c.id)) {
         return Err(invalid());
     }
+    delegations.mark(&mut loaded.snapshot.config.host_metadata)?;
     loaded
         .snapshot
         .config
