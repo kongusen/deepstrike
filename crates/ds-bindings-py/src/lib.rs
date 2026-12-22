@@ -158,6 +158,11 @@ fn host_plan_subagent(input_json: &str) -> PyResult<String> {
 }
 
 #[pyfunction]
+fn host_plan_tools(input_json: &str) -> PyResult<String> {
+    ds_kernel::tool_gate::plan_json(input_json).map_err(to_py_err)
+}
+
+#[pyfunction]
 fn host_plan_wakeup(input_json: &str) -> PyResult<String> {
     let input: PlanWakeupInput = serde_json::from_str(input_json).map_err(to_py_err)?;
     let plan = plan_wakeup(input).map_err(to_py_err)?;
@@ -800,6 +805,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(host_plan_subagent, m)?)?;
     m.add_function(wrap_pyfunction!(host_plan_delivery, m)?)?;
     m.add_function(wrap_pyfunction!(host_plan_memory, m)?)?;
+    m.add_function(wrap_pyfunction!(host_plan_tools, m)?)?;
     m.add_function(wrap_pyfunction!(host_plan_wakeup, m)?)?;
     m.add_function(wrap_pyfunction!(host_plan_approval, m)?)?;
     m.add_function(wrap_pyfunction!(host_merge_outbox_policy, m)?)?;

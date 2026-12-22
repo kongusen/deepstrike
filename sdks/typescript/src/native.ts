@@ -56,6 +56,7 @@ interface NativeBinding {
   hostPlanMemory(inputJson: string): string;
   hostPlanDelivery(inputJson: string): string;
   hostPlanInbox(inputJson: string): number;
+  hostPlanTools(inputJson: string): string;
   hostPlanWakeup(inputJson: string): string;
   hostPlanApproval(inputJson: string): string;
   hostMergeOutboxPolicy(partialJson: string | null): string;
@@ -425,7 +426,6 @@ interface SubagentInputs {
     existing: DecisionRow | null };
   decision_read: DecisionScope & { head: unknown; rows: DecisionRow[] };
   archive_read: DecisionScope & { trace: DecisionTrace };
-  effect_error: {call_id: string; tool_name: string; error: string; code?: string | null};
   model_attempt_check: {metadata?: Record<string, unknown> | null};
   model_prepare: {scope: ModelDecision["receipt"]["scope"]; previous_digest?: string; request: PreparedRequest;
     model_id: string; mode: ModelAttempt["mode"]; saved?: ModelAttempt};
@@ -556,7 +556,6 @@ export interface SubagentPlans {
   decision_append: { entry: DecisionEntry; head: unknown } | null;
   decision_read: DecisionTrace | null;
   archive_read: RunArchive;
-  effect_error: import("./types.js").ToolResultEnvelope | null;
   model_attempt_check: null;
   model_prepare: ModelAttempt;
   model_dispatch: {action:"send"; attempt:ModelAttempt; estimated_retry_tokens:number} | {action:"lookup"}
@@ -633,6 +632,65 @@ export function hostPlanSubagent<K extends keyof SubagentInputs>(
 }
 
 /** Number of additional FIFO events admitted to a fresh inbox batch. */
+/** What to do with one authorized tool call. Decided by `tool_gate` in ds-kernel. */
+export type ToolGate = (
+  | { action: "settle"; result: ToolResultEnvelope }
+  | { action: "classify" | "execute" }
+) & {
+  /** Answer with this instead of running the tool if the run is found tainted after planning. */
+  if_tainted: ToolResultEnvelope | null;
+  /** Running the tool taints the run, whether it succeeds or fails. */
+  taints: boolean;
+  irreversible: boolean;
+  journal: boolean;
+};
+
+/** How a dispatched call ended. The first two are the journal's answers to the intent. */
+export type CallOutcome =
+  | { outcome: "already_committed"; is_error: boolean }
+  | { outcome: "in_flight_unknown"; started_at_ms: number }
+  | { outcome: "timed_out"; timeout_ms: number }
+  | { outcome: "returned"; is_error: boolean; pending_children: boolean }
+  | { outcome: "failed"; error: string; code?: string; returned: boolean; cancelled: boolean };
+
+export interface ToolSettlement {
+  /** Answer the call with this, or with the host's own envelope when `null`. */
+  result: ToolResultEnvelope | null;
+  /** Close the journaled intent with this status before reporting the call. `null` leaves it alone. */
+  receipt: "committed" | "failed" | null;
+  is_error: boolean;
+  effect_outcome: "proceed" | "already_committed" | "in_flight_unknown" | null;
+  /** Stop the run with the original error. */
+  abort: boolean;
+}
+
+export function hostPlanTools(input: {
+  op: "batch"; tainted: boolean; guard_off: boolean; classifier: boolean; store: boolean;
+  calls: Array<{
+    id: string; name: string; requires_risk_check: boolean; human_approved: boolean;
+    tool: { trust_tier: string; side_effect: string; sensitive: boolean; taint_guard_exempt: boolean } | null;
+  }>;
+}): ToolGate[];
+export function hostPlanTools(input: { op: "classified"; call_id: string } & (
+  | { outcome: "verdict"; decision: string; reason?: string; risk_hint?: string }
+  | { outcome: "timeout" }
+  | { outcome: "error"; message: string }
+)): ToolResultEnvelope | null;
+export function hostPlanTools(input: {
+  op: "risk_rules";
+  rules: { high_risk_tools: string[]; allowed_domains: string[] | null };
+  input: {
+    tool_name: string; arguments: unknown; trigger_trust?: string; tainted: boolean;
+    trust_tier: string; side_effect: string; sensitive: boolean;
+  };
+}): { decision: "allow" } | { decision: "defer"; reason: string; risk_hint: string };
+export function hostPlanTools(input: {
+  op: "settle"; call_id: string; tool_name: string; irreversible: boolean; journal: boolean;
+} & CallOutcome): ToolSettlement;
+export function hostPlanTools(input: unknown): unknown {
+  return JSON.parse(loadNative().hostPlanTools(JSON.stringify(input)));
+}
+
 export function hostPlanInbox(input: {
   primary: InboxEventRecord;
   candidates: InboxEventRecord[];

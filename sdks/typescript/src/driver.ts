@@ -11,7 +11,7 @@ import {
 import type { RunEvent } from "./events.js";
 import type { SubagentCoordinator } from "./subagents.js";
 import type { AgentStore, BlobStore } from "./native.js";
-import { hostPlanMemory, hostPlanSubagent, RunKernelHandle } from "./native.js";
+import { hostPlanMemory, hostPlanSubagent, hostPlanTools, RunKernelHandle, type CallOutcome, type ToolGate } from "./native.js";
 import { formatToolError, formatToolOutputWithBlob, ToolRegistry } from "./tools.js";
 import type {
   AuthorizedToolCall,
@@ -216,31 +216,6 @@ function emit(ctx: DriveRunContext, event: RunEvent): void {
   } catch {
     // Telemetry listeners must not crash agent runs.
   }
-}
-
-function taintGuardDefer(
-  ctx: DriveRunContext,
-  def: ToolDef,
-  authCall: AuthorizedToolCall,
-  taintedForCall: boolean,
-): ToolResultEnvelope | null {
-  const callId = authCall.call.id;
-  if ((ctx.taintGuard ?? "defer") === "off") return null;
-  if (!taintedForCall || def.taintGuardExempt) return null;
-  const irreversible = def.sideEffect === "write_irreversible";
-  if (!irreversible && !def.sensitive) return null;
-  // The guard is a floor under every governance verdict, auto_or_defer included: a risk
-  // classifier may tighten it but never loosen it. Only the kernel-marked dispatch of a call a
-  // human approved passes; a later call reusing that id does not.
-  if (authCall.human_approved) return null;
-  return {
-    kind: "defer_requested",
-    call_id: callId,
-    reason: irreversible
-      ? `Tool '${def.schema.name}' has an irreversible effect and this run has processed untrusted content; human approval required`
-      : `Tool '${def.schema.name}' reads sensitive data and this run has processed untrusted content; human approval required`,
-    risk_hint: irreversible ? "tainted_irreversible_write" : "tainted_sensitive_read",
-  };
 }
 
 function isTainted(ctx: DriveRunContext): boolean {
@@ -809,16 +784,27 @@ async function dispatchBlockingEffect(
     // Classifiers, tool dispatch and child permits can complete out of order.
     // Allocate from the kernel's original call order before any of them run.
     await ctx.coordinator?.prepareBatch(effect.calls.map(({ call }) => ({ id: call.id, name: call.name })));
-    // Taint is judged per batch: a run tainted at batch start taints every call, and an untrusted
-    // call taints the calls batched with it, whose results would share a context with its output.
-    const taintedAtBatchStart = isTainted(ctx);
-    const untrusted = effect.calls.map((c) => ctx.tools.get(c.call.name)?.trustTier === "mcp_external");
-    const untrustedCount = untrusted.filter(Boolean).length;
+    const defs = effect.calls.map(({ call }) => ctx.tools.get(call.name));
+    const gates = hostPlanTools({
+      op: "batch", tainted: isTainted(ctx), guard_off: ctx.taintGuard === "off",
+      classifier: Boolean(ctx.riskClassifier), store: Boolean(ctx.store),
+      calls: effect.calls.map((c, i) => {
+        const def = defs[i];
+        return {
+          id: c.call.id, name: c.call.name,
+          requires_risk_check: Boolean(c.requires_risk_check), human_approved: Boolean(c.human_approved),
+          tool: def ? {
+            trust_tier: def.trustTier, side_effect: def.sideEffect,
+            sensitive: Boolean(def.sensitive), taint_guard_exempt: Boolean(def.taintGuardExempt),
+          } : null,
+        };
+      }),
+    });
     const results: ToolResultEnvelope[] = new Array(effect.calls.length);
     const execute = (waiting: boolean) => gatherEffects(ctx, effect.calls.map(async (c, i) => {
       if (Boolean(waits?.[i]) !== waiting) return;
       results[i] = await executeAuthorizedCall(
-        c, ctx, nowFn, taintedAtBatchStart || untrustedCount - (untrusted[i] ? 1 : 0) > 0,
+        c, defs[i], gates[i], ctx, nowFn,
         ctx.checkChildExecution ? providerSignal : undefined, waiting,
       );
     }));
@@ -861,96 +847,69 @@ async function dispatchBlockingEffect(
   throw new Error(`unexpected blocking effect type: ${effect.type}`);
 }
 
+/** Run the host's classifier. ds-kernel turns its answer, timeout or error into a deferral or `null`. */
+async function classifyCall(
+  ctx: DriveRunContext, call: AuthorizedToolCall["call"], def: ToolDef,
+): Promise<ToolResultEnvelope | null> {
+  const timedOut = Symbol("timeout");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const verdict = await Promise.race([
+      Promise.resolve(ctx.riskClassifier!({
+        runId: ctx.runId,
+        triggerTrust: ctx.triggerTrust ?? "trusted",
+        tainted: isTainted(ctx),
+        toolName: call.name,
+        arguments: call.arguments,
+        trustTier: def.trustTier,
+        sideEffect: def.sideEffect,
+        sensitive: Boolean(def.sensitive),
+      })),
+      new Promise<typeof timedOut>((resolve) => {
+        timer = setTimeout(() => resolve(timedOut), ctx.riskClassifierTimeoutMs ?? 5_000);
+      }),
+    ]);
+    if (verdict === timedOut) return hostPlanTools({ op: "classified", call_id: call.id, outcome: "timeout" });
+    const answer = verdict as Awaited<ReturnType<RiskClassifier>>;
+    return hostPlanTools({
+      op: "classified", call_id: call.id, outcome: "verdict", decision: answer.decision,
+      ...(answer.decision !== "allow" && { reason: answer.reason, risk_hint: answer.riskHint }),
+    });
+  } catch (err) {
+    return hostPlanTools({
+      op: "classified", call_id: call.id, outcome: "error", message: err instanceof Error ? err.message : String(err),
+    });
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function isErrorResult(env: ToolResultEnvelope): boolean {
+  return "is_error" in env && Boolean(env.is_error);
+}
+
 async function executeAuthorizedCall(
-  authCall: AuthorizedToolCall,
+  { call }: AuthorizedToolCall,
+  def: ToolDef | undefined,
+  gate: ToolGate,
   ctx: DriveRunContext,
   nowFn: () => number,
-  taintedForCall: boolean,
   batchSignal?: AbortSignal,
   waiting = false,
 ): Promise<ToolResultEnvelope> {
-  const { call, requires_risk_check } = authCall;
+  if (gate.action === "settle") return gate.result;
+  if (!def) throw new Error("unplanned_tool_call");
 
-  const def = ctx.tools.get(call.name);
-  if (!def) {
-    return {
-      kind: "inline",
-      call_id: call.id,
-      content: `Tool '${call.name}' is not registered in ToolRegistry`,
-      is_error: true,
-      error_kind: "recoverable",
-    };
-  }
-
-  const guarded = taintGuardDefer(ctx, def, authCall, taintedForCall);
-  if (guarded) return guarded;
-
-  // Fail-closed Auto-Mode RiskClassifier gate
-  if (requires_risk_check) {
-    if (!ctx.riskClassifier) {
-      return {
-        kind: "defer_requested",
-        call_id: call.id,
-        reason: "auto_or_defer policy requires a riskClassifier (fail-closed)",
-        risk_hint: "missing_classifier",
-      };
-    }
-    const timeoutMs = ctx.riskClassifierTimeoutMs ?? 5_000;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const classificationPromise = Promise.resolve(
-        ctx.riskClassifier({
-          runId: ctx.runId,
-          triggerTrust: ctx.triggerTrust ?? "trusted",
-          tainted: isTainted(ctx),
-          toolName: call.name,
-          arguments: call.arguments,
-          trustTier: def.trustTier,
-          sideEffect: def.sideEffect,
-          sensitive: Boolean(def.sensitive),
-        }),
-      );
-      const verdict = await Promise.race([
-        classificationPromise,
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("__ds_classifier_timeout__")), timeoutMs);
-        }),
-      ]);
-      if (verdict.decision !== "allow") {
-        return {
-          kind: "defer_requested",
-          call_id: call.id,
-          reason: verdict.reason,
-          risk_hint: verdict.riskHint,
-        };
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === "__ds_classifier_timeout__") {
-        return {
-          kind: "defer_requested",
-          call_id: call.id,
-          reason: "risk classifier timeout (fail-closed)",
-          risk_hint: "classifier_timeout",
-        };
-      }
-      return {
-        kind: "defer_requested",
-        call_id: call.id,
-        reason: `risk classifier error (fail-closed): ${msg}`,
-        risk_hint: "classifier_error",
-      };
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-    }
+  if (gate.action === "classify") {
+    const deferred = await classifyCall(ctx, call, def);
+    if (deferred) return deferred;
   }
 
   // Checked outside the try below: a lease stop must abort the run, not become a tool error result.
   ctx.signal?.throwIfAborted();
   if (ctx.checkChildExecution) {
     await checkChildExecution(ctx, batchSignal, waiting);
-    const deferred = taintGuardDefer(ctx, def, authCall, isTainted(ctx));
-    if (deferred) return deferred;
+    if (gate.if_tainted && isTainted(ctx)) return gate.if_tainted;
   }
 
   const startedAt = Date.now();
@@ -963,8 +922,40 @@ async function executeAuthorizedCall(
     tsMs: nowFn(),
   });
 
-  const useJournal = Boolean(ctx.store && def.sideEffect === "write_irreversible");
-  if (def.businessKey && def.sideEffect !== "write_irreversible") {
+  const useJournal = gate.journal;
+  /** Carry out ds-kernel's settlement. `null` means the run must stop with the original error. */
+  const settle = async (outcome: CallOutcome, own?: ToolResultEnvelope): Promise<ToolResultEnvelope | null> => {
+    const plan = hostPlanTools({
+      op: "settle", call_id: call.id, tool_name: call.name, irreversible: gate.irreversible, journal: useJournal, ...outcome,
+    });
+    if (plan.abort) return null;
+    const result = plan.result ?? own;
+    if (!result) throw new Error("unplanned_tool_result");
+    if (plan.receipt) {
+      await ctx.store!.finishToolEffect({
+        tenant_id: ctx.tenantId,
+        run_id: ctx.runId,
+        call_id: call.id,
+        status: plan.receipt,
+        result_envelope_json: result,
+        lease: ctx.lease ?? null,
+        ...(ctx.childOwnerId && { owner_id: ctx.childOwnerId }),
+        now_ms: nowFn(),
+      });
+    }
+    emit(ctx, {
+      type: "tool_end",
+      runId: ctx.runId,
+      callId: call.id,
+      toolName: call.name,
+      isError: plan.is_error,
+      durationMs: Date.now() - startedAt,
+      effectOutcome: plan.effect_outcome ?? undefined,
+      tsMs: nowFn(),
+    });
+    return result;
+  };
+  if (def.businessKey && !gate.irreversible) {
     throw new Error("business_key_requires_write_irreversible");
   }
   if (def.businessKey && (!useJournal || !ctx.store?.beginBusinessEffect)) {
@@ -973,7 +964,7 @@ async function executeAuthorizedCall(
   const business = def.businessKey && hostPlanSubagent({
     op: "business_key", tenant_id: ctx.tenantId, business_key: def.businessKey(structuredClone(call.arguments)),
   });
-  const idempotencyKey = business ?? (def.sideEffect === "write_irreversible"
+  const idempotencyKey = business ?? (gate.irreversible
     ? hostPlanSubagent({ op: "effect_key", tenant_id: ctx.tenantId, run_id: ctx.runId, call_id: call.id })
     : undefined);
   if (useJournal && ctx.store) {
@@ -986,7 +977,7 @@ async function executeAuthorizedCall(
       tool_name: call.name,
       args_sha256: digest,
       ...(legacy && legacy !== digest && { legacy_args_sha256: legacy }),
-      side_effect: def.sideEffect,
+      side_effect: "write_irreversible",
       lease: ctx.lease ?? null,
       ...(ctx.childOwnerId && { owner_id: ctx.childOwnerId }),
       now_ms: nowFn(),
@@ -995,41 +986,12 @@ async function executeAuthorizedCall(
       ? await ctx.store.beginBusinessEffect!({ ...intent, business_key_hash: business })
       : await ctx.store.beginToolEffect(intent);
     if (journalOutcome.status === "already_committed") {
-      if (def.trustTier === "mcp_external") {
-        ctx.tainted = true;
-      }
+      if (gate.taints) ctx.tainted = true;
       const replayed = journalOutcome.result_envelope_json as ToolResultEnvelope;
-      const isErr = "is_error" in replayed ? Boolean(replayed.is_error) : false;
-      emit(ctx, {
-        type: "tool_end",
-        runId: ctx.runId,
-        callId: call.id,
-        toolName: call.name,
-        isError: isErr,
-        durationMs: Date.now() - startedAt,
-        effectOutcome: "already_committed",
-        tsMs: nowFn(),
-      });
-      return replayed;
+      return (await settle({ outcome: journalOutcome.status, is_error: isErrorResult(replayed) }, replayed))!;
     }
-    if (journalOutcome.status === "in_flight_unknown") {
-      emit(ctx, {
-        type: "tool_end",
-        runId: ctx.runId,
-        callId: call.id,
-        toolName: call.name,
-        isError: true,
-        durationMs: Date.now() - startedAt,
-        effectOutcome: "in_flight_unknown",
-        tsMs: nowFn(),
-      });
-      return {
-        kind: "inline",
-        call_id: call.id,
-        content: `[EFFECT_OUTCOME_UNKNOWN] Tool '${journalOutcome.tool_name}' (call_id=${call.id}, started_at_ms=${journalOutcome.started_at_ms}) was already started in an earlier attempt that crashed or timed out before recording completion. Do not retry irreversible actions without verifying external state first.`,
-        is_error: true,
-        error_kind: "recoverable",
-      };
+    if (journalOutcome.status !== "proceed") {
+      return (await settle({ outcome: journalOutcome.status, started_at_ms: journalOutcome.started_at_ms }))!;
     }
   }
 
@@ -1037,8 +999,7 @@ async function executeAuthorizedCall(
   if (ctx.checkChildExecution) {
     if (useJournal) {
       await checkChildExecution(ctx, batchSignal);
-      const deferred = taintGuardDefer(ctx, def, authCall, isTainted(ctx));
-      if (deferred) return deferred;
+      if (gate.if_tainted && isTainted(ctx)) return gate.if_tainted;
     }
     ctx.cancelSignal?.throwIfAborted();
   }
@@ -1080,30 +1041,20 @@ async function executeAuthorizedCall(
     toolReturned = true;
 
     ctx.signal?.throwIfAborted();
-    if (def.trustTier === "mcp_external") {
+    if (gate.taints) {
       ctx.tainted = true;
     }
 
     let env: ToolResultEnvelope;
     if (isChildRunsPending(raw)) {
-      emit(ctx, {
-        type: "tool_end",
-        runId: ctx.runId,
-        callId: call.id,
-        toolName: call.name,
-        isError: false,
-        durationMs: Date.now() - startedAt,
-        tsMs: nowFn(),
-      });
-      return {
+      env = {
         kind: "child_runs_pending",
         call_id: call.id,
         child_run_ids: raw.childRunIds,
         wait_mode: raw.waitMode,
         ...(raw.metadata !== undefined ? { metadata: raw.metadata } : {}),
       };
-    }
-    if (typeof raw === "object" && raw !== null && "__ds_async_pending" in raw) {
+    } else if (typeof raw === "object" && raw !== null && "__ds_async_pending" in raw) {
       const pending = raw as unknown as { external_job_id: string; summary: string };
       env = {
         kind: "async_pending",
@@ -1130,98 +1081,22 @@ async function executeAuthorizedCall(
       );
     }
 
-    if (useJournal && ctx.store) {
-      await ctx.store.finishToolEffect({
-        tenant_id: ctx.tenantId,
-        run_id: ctx.runId,
-        call_id: call.id,
-        status: "committed",
-        result_envelope_json: env,
-        lease: ctx.lease ?? null,
-        ...(ctx.childOwnerId && { owner_id: ctx.childOwnerId }),
-        now_ms: nowFn(),
-      });
-    }
-
-    const isErr = "is_error" in env ? Boolean(env.is_error) : false;
-    emit(ctx, {
-      type: "tool_end",
-      runId: ctx.runId,
-      callId: call.id,
-      toolName: call.name,
-      isError: isErr,
-      durationMs: Date.now() - startedAt,
-      effectOutcome: useJournal ? "proceed" : undefined,
-      tsMs: nowFn(),
-    });
-    return env;
+    return (await settle({
+      outcome: "returned", is_error: isErrorResult(env), pending_children: env.kind === "child_runs_pending",
+    }, env))!;
   } catch (err) {
-    // A successful external call may still fail to serialize or persist its
-    // receipt. Keep the original intent for reconciliation, never write failed.
-    if (err instanceof DecisionArchiveError || ctx.signal?.aborted || (useJournal && toolReturned)) {
-      throw err;
-    }
-    if (timedOut) {
-      emit(ctx, {
-        type: "tool_end",
-        runId: ctx.runId,
-        callId: call.id,
-        toolName: call.name,
-        isError: true,
-        durationMs: Date.now() - startedAt,
-        effectOutcome: useJournal ? "in_flight_unknown" : undefined,
-        tsMs: nowFn(),
-      });
-      return {
-        kind: "inline",
-        call_id: call.id,
-        content: useJournal
-          ? `[EFFECT_OUTCOME_UNKNOWN] Tool '${call.name}' timed out after ${toolTimeoutMs}ms; irreversible outcome is unknown.`
-          : `Tool '${call.name}' timed out after ${toolTimeoutMs}ms`,
-        is_error: true,
-        error_kind: "recoverable",
-      };
-    }
-    const content = formatToolError(err);
+    if (err instanceof DecisionArchiveError || ctx.signal?.aborted) throw err;
     const code = (err as { code?: unknown } | null)?.code;
-    const unknown = idempotencyKey && hostPlanSubagent({
-      op: "effect_error", call_id: call.id, tool_name: call.name, error: content,
-      code: typeof code === "string" ? code : undefined,
-    });
-    const failed: ToolResultEnvelope = unknown || {
-      kind: "inline",
-      call_id: call.id,
-      content,
-      is_error: true,
-      error_kind: "recoverable",
-    };
-    if (useJournal && ctx.store && !ctx.cancelSignal?.aborted && !unknown) {
-      // Recorded with the error, so a retry of this call replays the failure instead of running
-      // the irreversible tool a second time.
-      await ctx.store.finishToolEffect({
-        tenant_id: ctx.tenantId,
-        run_id: ctx.runId,
-        call_id: call.id,
-        status: "failed",
-        result_envelope_json: failed,
-        lease: ctx.lease ?? null,
-        ...(ctx.childOwnerId && { owner_id: ctx.childOwnerId }),
-        now_ms: nowFn(),
-      });
-    }
-    emit(ctx, {
-      type: "tool_end",
-      runId: ctx.runId,
-      callId: call.id,
-      toolName: call.name,
-      isError: true,
-      durationMs: Date.now() - startedAt,
-      effectOutcome: useJournal ? (unknown ? "in_flight_unknown" : "proceed") : undefined,
-      tsMs: nowFn(),
-    });
-    return failed;
+    const settled = await settle(timedOut && !toolReturned
+      ? { outcome: "timed_out", timeout_ms: Math.max(0, Math.round(toolTimeoutMs ?? 0)) }
+      : {
+          outcome: "failed", error: formatToolError(err), code: typeof code === "string" ? code : undefined,
+          returned: toolReturned, cancelled: Boolean(ctx.cancelSignal?.aborted),
+        });
+    if (!settled) throw err;
+    return settled;
   } finally {
-    if (def.trustTier === "mcp_external") {
+    if (gate.taints) {
       ctx.tainted = true;
     }
     if (toolTimer !== undefined) clearTimeout(toolTimer);

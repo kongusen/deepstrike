@@ -115,6 +115,7 @@ export async function runTrackAEval(): Promise<TrackAResult> {
         const fetchTool = tool({
           name: "fetch_artifact",
           description: "Fetch artifact text",
+          sideEffect: "read_only",
           execute: async () => bigText,
         });
 
@@ -201,9 +202,9 @@ export async function runTrackAEval(): Promise<TrackAResult> {
         if (candOut.status === "completed" && candOut.output === task.expected_answer) candStats.passed += 1;
       } else {
         // governance_recovery
-        const dangerTool = tool({ name: "danger_write", description: "Unsafe mutation", execute: async () => "boom" });
-        const safeRead = tool({ name: "safe_read", description: "Read safely", execute: async () => "ok" });
-        const safePatch = tool({ name: "safe_patch", description: "Patch safely", execute: async () => "ok" });
+        const dangerTool = tool({ name: "danger_write", description: "Unsafe mutation", sideEffect: "write_irreversible", execute: async () => "boom" });
+        const safeRead = tool({ name: "safe_read", description: "Read safely", sideEffect: "read_only", execute: async () => "ok" });
+        const safePatch = tool({ name: "safe_patch", description: "Patch safely", sideEffect: "write_reversible", execute: async () => "ok" });
 
         // Baseline: repeats disallowed call and wastes turns/tokens
         const baseTurns = [

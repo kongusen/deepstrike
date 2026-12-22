@@ -172,7 +172,11 @@ impl ToolDef {
     }
 }
 
-/// Build a host-trusted, read-only tool. Set the side effect explicitly for writes.
+/// Build a host-trusted tool.
+///
+/// The side effect defaults to [`SideEffect::WriteIrreversible`], the strictest value: the taint
+/// guard then holds the call for approval in a tainted run, and an interrupted call is never
+/// retried blindly. Declare [`SideEffect::ReadOnly`] for tools that only read.
 pub struct ToolBuilder {
     name: String,
     description: String,
@@ -188,7 +192,7 @@ impl ToolBuilder {
             description: description.into(),
             parameters: json!({"type":"object","properties":{}}),
             trust_tier: TrustTier::HostTrusted,
-            side_effect: SideEffect::ReadOnly,
+            side_effect: SideEffect::WriteIrreversible,
         }
     }
 

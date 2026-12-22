@@ -12,7 +12,7 @@ if (typeof AlwaysOnWorker !== "function" || "AlwaysOnWorker" in sdk || "hostPlan
   throw new Error("unexpected SDK entry points");
 }
 
-const add = tool({ name: "add", description: "Add two numbers.", execute: async ({ x, y }) => String(x + y) });
+const add = tool({ name: "add", description: "Add two numbers.", sideEffect: "read_only", execute: async ({ x, y }) => String(x + y) });
 const provider = new ReplayProvider([
   { content: "", tool_calls: [{ id: "c1", name: "add", arguments: { x: 17, y: 28 } }] },
   (req) => ({ content: req.turns.filter((t) => t.role === "tool")[0].content, tool_calls: [] }),

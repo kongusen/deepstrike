@@ -16,6 +16,7 @@ from deepstrike import ReplayProvider, SqliteAgentStore, define_agent, run_agent
     name="add",
     description="Add two numbers.",
     parameters={"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}},
+    side_effect="read_only",
 )
 async def add(args: dict) -> str:
     return str(args["x"] + args["y"])

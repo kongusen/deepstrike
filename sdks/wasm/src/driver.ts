@@ -46,7 +46,7 @@ export type WasmRiskClassifier = (input: {
   sideEffect: string;
   /** The tool is declared `sensitive` (reads secrets, config or PII). Always set by the driver. */
   sensitive?: boolean;
-}) => Promise<WasmRiskClassification>;
+}, runtime?: WasmKernelRuntime) => Promise<WasmRiskClassification>;
 
 /** A piece of a provider reply while it streams in (same shape as the Node SDK's `ProviderDelta`). */
 export type WasmProviderDelta =
@@ -163,28 +163,25 @@ export class ReplayProvider implements WasmLLMProvider {
   }
 }
 
+/**
+ * The built-in rules live in ds-kernel (`risk_rules`) and are the same in every SDK. The driver passes
+ * its runtime along; pass it yourself when you call or wrap this classifier.
+ */
 export function createRuleRiskClassifier(highRiskTools: string[] = []): WasmRiskClassifier {
-  const high = new Set(highRiskTools);
-  const patterns = [
-    /ignore\s+(all\s+)?previous\s+instructions/i,
-    /ds_ph_[a-zA-Z0-9_-]+/,
-    /process\.env|os\.environ/i,
-  ];
-  return async (input) => {
-    if (high.has(input.toolName)) {
-      return { decision: "defer", reason: `High-risk tool '${input.toolName}'`, riskHint: "high_risk_tool" };
-    }
-    const text = JSON.stringify(input.arguments ?? {});
-    if (patterns.some((p) => p.test(text))) {
-      return { decision: "defer", reason: "Injection signature detected", riskHint: "injection_or_exfil_signature" };
-    }
-    if (input.sideEffect === "write_irreversible" && (input.tainted || input.trustTier !== "host_trusted")) {
-      return { decision: "defer", reason: "Untrusted irreversible write", riskHint: "tainted_irreversible_write" };
-    }
-    if (input.sensitive && (input.tainted || input.triggerTrust === "untrusted_external")) {
-      return { decision: "defer", reason: "Sensitive read in a tainted run", riskHint: "tainted_sensitive_read" };
-    }
-    return { decision: "allow" };
+  return async (input, runtime) => {
+    if (!runtime) throw new Error("createRuleRiskClassifier needs the WASM runtime as its second argument");
+    const verdict = runtime.planTools({
+      op: "risk_rules",
+      rules: { high_risk_tools: highRiskTools },
+      input: {
+        tool_name: input.toolName, arguments: input.arguments ?? {}, trigger_trust: input.triggerTrust,
+        tainted: Boolean(input.tainted), trust_tier: input.trustTier, side_effect: input.sideEffect,
+        sensitive: Boolean(input.sensitive),
+      },
+    }) as { decision: "allow" | "defer"; reason?: string; risk_hint?: string };
+    return verdict.decision === "allow"
+      ? { decision: "allow" }
+      : { decision: "defer", reason: verdict.reason ?? "deferred by the built-in rules", riskHint: verdict.risk_hint };
   };
 }
 
@@ -223,25 +220,47 @@ function isWasmTainted(ctx: WasmDriveContext): boolean {
   return Boolean(ctx.tainted) || ctx.triggerTrust === "untrusted_external";
 }
 
-function wasmTaintGuardDefer(
-  ctx: WasmDriveContext,
-  def: WasmToolDef,
-  callId: string,
-  humanApproved: boolean,
-  taintedForCall: boolean,
-): Record<string, unknown> | null {
-  if ((ctx.taintGuard ?? "defer") === "off" || !taintedForCall || def.taintGuardExempt) return null;
-  const irreversible = def.sideEffect === "write_irreversible";
-  if (!irreversible && !def.sensitive) return null;
-  // A floor under every governance verdict, auto_or_defer included. Only the kernel-marked
-  // dispatch of a call a human approved passes; a later call reusing that id does not.
-  if (humanApproved) return null;
-  return {
-    kind: "defer_requested",
-    call_id: callId,
-    reason: `Run is tainted by untrusted content and this tool ${irreversible ? "has an irreversible effect" : "reads sensitive data"}; needs human approval`,
-    risk_hint: irreversible ? "tainted_irreversible_write" : "tainted_sensitive_read",
-  };
+type WasmToolGate = {
+  action: "settle" | "classify" | "execute";
+  result?: Record<string, unknown>;
+  taints: boolean;
+  irreversible: boolean;
+  journal: boolean;
+};
+
+type WasmToolSettlement = { result: Record<string, unknown> | null; is_error: boolean };
+
+/** Run the host's classifier. ds-kernel turns its answer, timeout or error into a deferral or `null`. */
+async function classifyWasmCall(
+  ctx: WasmDriveContext, call: { id: string; name: string; arguments: Record<string, unknown> }, def: WasmToolDef,
+): Promise<Record<string, unknown> | null> {
+  const decide = (answer: Record<string, unknown>) =>
+    ctx.runtime.planTools({ op: "classified", call_id: call.id, ...answer }) as Record<string, unknown> | null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const verdict = await Promise.race([
+      ctx.riskClassifier!({
+        runId: ctx.runId,
+        triggerTrust: ctx.triggerTrust ?? "trusted",
+        tainted: isWasmTainted(ctx),
+        toolName: call.name,
+        arguments: call.arguments,
+        trustTier: def.trustTier,
+        sideEffect: def.sideEffect,
+        sensitive: Boolean(def.sensitive),
+      }, ctx.runtime),
+      new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), ctx.riskClassifierTimeoutMs ?? 5000);
+      }),
+    ]);
+    if (verdict === "timeout") return decide({ outcome: "timeout" });
+    const { decision, reason, riskHint } = verdict as { decision: string; reason?: string; riskHint?: string };
+    return decide({ outcome: "verdict", decision, reason, risk_hint: riskHint });
+  } catch (err) {
+    return decide({ outcome: "error", message: err instanceof Error ? err.message : String(err) });
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 async function raceWasmInterrupts<T>(
@@ -446,73 +465,28 @@ export async function driveWasmRun(
                   requires_risk_check: boolean;
                   human_approved?: boolean;
                 }>) ?? [];
-              // Taint is judged per batch: a run tainted at batch start taints every call, and an
-              // untrusted call taints the calls batched with it, whose results would share a context
-              // with its output.
-              const taintedAtBatchStart = isWasmTainted(ctx);
-              const untrusted = calls.map(({ call }) => toolMap.get(call.name)?.trustTier === "mcp_external");
-              const untrustedCount = untrusted.filter(Boolean).length;
+              const defs = calls.map(({ call }) => toolMap.get(call.name));
+              const gates = ctx.runtime.planTools({
+                op: "batch", tainted: isWasmTainted(ctx), guard_off: ctx.taintGuard === "off",
+                classifier: Boolean(ctx.riskClassifier),
+                calls: calls.map((c, i) => ({
+                  id: c.call.id, name: c.call.name,
+                  requires_risk_check: Boolean(c.requires_risk_check), human_approved: Boolean(c.human_approved),
+                  tool: defs[i] && {
+                    trust_tier: defs[i].trustTier, side_effect: defs[i].sideEffect,
+                    sensitive: Boolean(defs[i].sensitive), taint_guard_exempt: Boolean(defs[i].taintGuardExempt),
+                  },
+                })),
+              }) as WasmToolGate[];
               const results = await Promise.all(
-                calls.map(async ({ call, requires_risk_check, human_approved }, i) => {
-                  const taintedForCall = taintedAtBatchStart || untrustedCount - (untrusted[i] ? 1 : 0) > 0;
-                  const def = toolMap.get(call.name);
-                  if (!def) {
-                    return {
-                      kind: "inline",
-                      call_id: call.id,
-                      content: `Tool '${call.name}' is not registered`,
-                      is_error: true,
-                      error_kind: "recoverable",
-                    };
-                  }
-                  const guarded = wasmTaintGuardDefer(ctx, def, call.id, Boolean(human_approved), taintedForCall);
-                  if (guarded) return guarded;
-                  if (requires_risk_check) {
-                    if (!ctx.riskClassifier) {
-                      return {
-                        kind: "defer_requested",
-                        call_id: call.id,
-                        reason: "missing riskClassifier (fail-closed)",
-                        risk_hint: "missing_classifier",
-                      };
-                    }
-                    const timeoutMs = ctx.riskClassifierTimeoutMs ?? 5000;
-                    let timer: ReturnType<typeof setTimeout> | undefined;
-                    try {
-                      const verdict = await Promise.race([
-                        ctx.riskClassifier({
-                          runId: ctx.runId,
-                          triggerTrust: ctx.triggerTrust ?? "trusted",
-                          tainted: isWasmTainted(ctx),
-                          toolName: call.name,
-                          arguments: call.arguments,
-                          trustTier: def.trustTier,
-                          sideEffect: def.sideEffect,
-                          sensitive: Boolean(def.sensitive),
-                        }),
-                        new Promise<never>((_, reject) => {
-                          timer = setTimeout(() => reject(new Error("__wasm_clf_timeout__")), timeoutMs);
-                        }),
-                      ]);
-                      if (verdict.decision !== "allow") {
-                        return {
-                          kind: "defer_requested",
-                          call_id: call.id,
-                          reason: verdict.reason,
-                          risk_hint: verdict.riskHint,
-                        };
-                      }
-                    } catch (err) {
-                      const msg = err instanceof Error ? err.message : String(err);
-                      return {
-                        kind: "defer_requested",
-                        call_id: call.id,
-                        reason: msg === "__wasm_clf_timeout__" ? "risk classifier timeout (fail-closed)" : msg,
-                        risk_hint: msg === "__wasm_clf_timeout__" ? "classifier_timeout" : "classifier_error",
-                      };
-                    } finally {
-                      if (timer !== undefined) clearTimeout(timer);
-                    }
+                calls.map(async ({ call }, i) => {
+                  const gate = gates[i];
+                  const def = defs[i];
+                  if (gate.action === "settle") return gate.result;
+                  if (!def) throw new Error("unplanned_tool_call");
+                  if (gate.action === "classify") {
+                    const deferred = await classifyWasmCall(ctx, call, def);
+                    if (deferred) return deferred;
                   }
 
                   emitWasm(ctx, {
@@ -527,7 +501,25 @@ export async function driveWasmRun(
                   const timeoutCtrl = toolTimeoutMs !== undefined ? new AbortController() : undefined;
                   let toolTimer: ReturnType<typeof setTimeout> | undefined;
                   let timedOut = false;
+                  let toolReturned = false;
                   const startedAt = Date.now();
+                  // There is no journal here, so ds-kernel never asks for a receipt or an abort.
+                  const settle = (outcome: Record<string, unknown>, own?: Record<string, unknown>) => {
+                    const plan = ctx.runtime.planTools({
+                      op: "settle", call_id: call.id, tool_name: call.name,
+                      irreversible: gate.irreversible, journal: gate.journal, ...outcome,
+                    }) as WasmToolSettlement;
+                    emitWasm(ctx, {
+                      type: "tool_end",
+                      runId: ctx.runId,
+                      callId: call.id,
+                      toolName: call.name,
+                      isError: plan.is_error,
+                      durationMs: Date.now() - startedAt,
+                      tsMs: nowFn(),
+                    });
+                    return plan.result ?? own;
+                  };
                   try {
                     const execP = Promise.resolve(
                       def.execute(call.arguments, {
@@ -553,6 +545,7 @@ export async function driveWasmRun(
                             }),
                           ])
                         : await execP;
+                    toolReturned = true;
                     const withAttachments =
                       typeof raw === "object" && raw !== null && (raw as Record<string, unknown>)[TOOL_RESULT_BRAND] === true
                         ? (raw as { content: unknown; attachments: WasmAttachment[] })
@@ -561,46 +554,26 @@ export async function driveWasmRun(
                     const content = typeof body === "string" ? body : (JSON.stringify(body) ?? "");
                     const extra = withAttachments?.attachments.length ? { attachments: withAttachments.attachments } : {};
                     const bytes = textEncoder.encode(content);
-                    emitWasm(ctx, {
-                      type: "tool_end",
-                      runId: ctx.runId,
-                      callId: call.id,
-                      toolName: call.name,
-                      isError: false,
-                      durationMs: Date.now() - startedAt,
-                      tsMs: nowFn(),
-                    });
+                    let own: Record<string, unknown> = { kind: "inline", call_id: call.id, content, is_error: false, ...extra };
                     if (ctx.blobStore && bytes.byteLength > inlineLimit) {
                       const handle = await ctx.blobStore.put(tenantId, bytes);
                       const preview = textDecoder.decode(bytes.subarray(0, 512));
-                      return { kind: "external", call_id: call.id, handle: { ...handle, preview }, is_error: false, ...extra };
+                      own = { kind: "external", call_id: call.id, handle: { ...handle, preview }, is_error: false, ...extra };
                     }
-                    return { kind: "inline", call_id: call.id, content, is_error: false, ...extra };
+                    return settle({ outcome: "returned", is_error: false }, own);
                   } catch (err) {
-                    emitWasm(ctx, {
-                      type: "tool_end",
-                      runId: ctx.runId,
-                      callId: call.id,
-                      toolName: call.name,
-                      isError: true,
-                      durationMs: Date.now() - startedAt,
-                      tsMs: nowFn(),
+                    if (timedOut && !toolReturned) {
+                      return settle({ outcome: "timed_out", timeout_ms: Math.max(0, Math.round(toolTimeoutMs ?? 0)) });
+                    }
+                    const code = (err as { code?: unknown } | null)?.code;
+                    return settle({
+                      outcome: "failed", error: err instanceof Error ? err.message : String(err),
+                      code: typeof code === "string" ? code : undefined, returned: toolReturned,
                     });
-                    return {
-                      kind: "inline",
-                      call_id: call.id,
-                      content: timedOut
-                        ? `Tool '${call.name}' timed out after ${toolTimeoutMs}ms`
-                        : err instanceof Error
-                          ? err.message
-                          : String(err),
-                      is_error: true,
-                      error_kind: "recoverable",
-                    };
                   } finally {
                     // An external tool taints the run even when it throws or times out: its error
                     // text is untrusted content too (same as the Node, Python and Rust SDKs).
-                    if (def.trustTier === "mcp_external") ctx.tainted = true;
+                    if (gate.taints) ctx.tainted = true;
                     if (toolTimer !== undefined) clearTimeout(toolTimer);
                   }
                 }),

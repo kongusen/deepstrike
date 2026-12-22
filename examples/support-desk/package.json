@@ -1,0 +1,12 @@
+{
+  "name": "support-desk-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p ../../sdks/typescript && tsc -p .",
+    "demo": "npm run build && node dist/demo.js",
+    "test": "npm run build && node --test support_desk.test.mjs",
+    "demo:py": "PYTHONPATH=../../sdks/python:python python3.12 python/demo.py",
+    "test:py": "PYTHONPATH=../../sdks/python:../../sdks/python/.venv/lib/python3.11/site-packages:python python3.12 -m pytest python/test_support_desk.py -v"
+  }
+}

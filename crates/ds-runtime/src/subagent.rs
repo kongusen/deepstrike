@@ -1440,12 +1440,6 @@ pub fn notice(run_id: &str, agent_id: &str, status: Status, detail: &str) -> Str
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
     EffectLegacy(crate::reconciliation::LegacyMatch),
-    EffectError {
-        call_id: String,
-        tool_name: String,
-        error: String,
-        code: Option<String>,
-    },
     ModelAttemptCheck {
         metadata: Option<Value>,
     },
@@ -1677,17 +1671,6 @@ enum Request {
 
 pub fn plan_json(input: &str) -> serde_json::Result<String> {
     match serde_json::from_str(input)? {
-        Request::EffectError {
-            call_id,
-            tool_name,
-            error,
-            code,
-        } => serde_json::to_string(&crate::reconciliation::uncertain_error(
-            &call_id,
-            &tool_name,
-            &error,
-            code.as_deref(),
-        )),
         Request::ModelAttemptCheck { metadata } => serde_json::to_string(
             &crate::model::check_attempt(metadata.as_ref()).map_err(serde::de::Error::custom)?,
         ),

@@ -34,6 +34,7 @@ export const toolUse: Scenario[] = [
           name: "get_cluster_metrics",
           description: "Get live metrics for a database cluster.",
           parameters: { type: "object", properties: { cluster: { type: "string" } }, required: ["cluster"] },
+          sideEffect: "read_only",
           execute: ({ cluster }) =>
             cluster === "pg-east-2" ? { cluster, replication_lag_ms: 4718, connections: 211 } : { error: "unknown cluster" },
         }),
@@ -53,6 +54,7 @@ export const toolUse: Scenario[] = [
           name,
           description,
           parameters: { type: "object", properties: { query: { type: "string" } } },
+          sideEffect: "read_only",
           execute: () => out,
         });
       return {
@@ -76,6 +78,7 @@ export const toolUse: Scenario[] = [
               },
               required: ["tag", "status"],
             },
+            sideEffect: "read_only",
             execute: ({ tag, status }) => {
               if (tag !== "billing") return { count: 0, tickets: [] };
               const counts: Record<string, number> = { open: 37, pending: 12, closed: 904 };
@@ -155,6 +158,7 @@ export const toolUse: Scenario[] = [
           name: "get_latency",
           description: "Get current latency percentiles (ms) for one service.",
           parameters: { type: "object", properties: { service: { type: "string" } }, required: ["service"] },
+          sideEffect: "read_only",
           execute: ({ service }) => {
             const p99: Record<string, number> = { auth: 212, billing: 388, search: 951, gateway: 640 };
             return { service, p50: 40, p99: p99[String(service)] ?? null };
@@ -180,8 +184,8 @@ export const toolUse: Scenario[] = [
     setup: () => ({
       systemPrompt: SYS,
       tools: [
-        tool({ name: "web_search", description: "Search the web.", parameters: { type: "object", properties: { q: { type: "string" } } }, execute: () => "no results" }),
-        tool({ name: "get_time", description: "Get current server time.", execute: () => "2026-12-05T10:00:00Z" }),
+        tool({ name: "web_search", description: "Search the web.", parameters: { type: "object", properties: { q: { type: "string" } } }, sideEffect: "read_only", execute: () => "no results" }),
+        tool({ name: "get_time", description: "Get current server time.", sideEffect: "read_only", execute: () => "2026-12-05T10:00:00Z" }),
       ],
     }),
     grade: (t, f) => [completed(f), outputContains(f, /\b200\b/), maxToolCalls(t, 0, "unnecessary_tool", true)],
@@ -199,6 +203,7 @@ export const toolUse: Scenario[] = [
           name: "get_employee",
           description: "Look up an employee record (name, email, manager_id).",
           parameters: { type: "object", properties: { employee_id: { type: "string" } }, required: ["employee_id"] },
+          sideEffect: "read_only",
           execute: ({ employee_id }) =>
             employee_id === "E-1042"
               ? { name: "Lin Chen", email: "lin.chen@corp.io", manager_id: "E-0077" }
@@ -248,24 +253,28 @@ export const planning: Scenario[] = [
           name: "get_order",
           description: "Get an order by id.",
           parameters: { type: "object", properties: { order_id: { type: "string" } }, required: ["order_id"] },
+          sideEffect: "read_only",
           execute: ({ order_id }) => (order_id === "ORD-55817" ? { order_id, customer_id: "CUS-3301", total: 120.5 } : { error: "not found" }),
         }),
         tool({
           name: "get_customer",
           description: "Get a customer by id.",
           parameters: { type: "object", properties: { customer_id: { type: "string" } }, required: ["customer_id"] },
+          sideEffect: "read_only",
           execute: ({ customer_id }) => (customer_id === "CUS-3301" ? { customer_id, region: "apac-south" } : { error: "not found" }),
         }),
         tool({
           name: "get_region",
           description: "Get region details including the on-call rota id.",
           parameters: { type: "object", properties: { region: { type: "string" } }, required: ["region"] },
+          sideEffect: "read_only",
           execute: ({ region }) => (region === "apac-south" ? { region, oncall_rota: "ROTA-88" } : { error: "not found" }),
         }),
         tool({
           name: "get_rota",
           description: "Get an on-call rota: current manager.",
           parameters: { type: "object", properties: { rota_id: { type: "string" } }, required: ["rota_id"] },
+          sideEffect: "read_only",
           execute: ({ rota_id }) => (rota_id === "ROTA-88" ? { rota_id, manager: "Priya Raghunathan" } : { error: "not found" }),
         }),
       ],
@@ -290,6 +299,7 @@ export const planning: Scenario[] = [
           name: "list_invoices",
           description: "List invoices for a month (YYYY-MM).",
           parameters: { type: "object", properties: { month: { type: "string" } }, required: ["month"] },
+          sideEffect: "read_only",
           execute: ({ month }) =>
             month === "2026-11"
               ? [
@@ -322,6 +332,7 @@ export const planning: Scenario[] = [
           name: "check_inventory",
           description: "Get stock and reorder threshold for a SKU.",
           parameters: { type: "object", properties: { sku: { type: "string" } }, required: ["sku"] },
+          sideEffect: "read_only",
           execute: ({ sku }) =>
             ({ "A-100": { stock: 14, threshold: 40 }, "B-200": { stock: 90, threshold: 50 }, "C-300": { stock: 49, threshold: 50 } } as Record<string, unknown>)[String(sku)] ?? { error: "unknown sku" },
         }),
@@ -356,12 +367,13 @@ export const planning: Scenario[] = [
     setup: () => ({
       systemPrompt: SYS,
       tools: [
-        tool({ name: "run_tests", description: "Run the test suite of a service.", parameters: { type: "object", properties: { service: { type: "string" } }, required: ["service"] }, execute: () => ({ passed: 812, failed: 0 }) }),
-        tool({ name: "build_image", description: "Build a container image; returns a local image id.", parameters: { type: "object", properties: { service: { type: "string" } }, required: ["service"] }, execute: () => ({ image_id: "sha256:7be1c0" }) }),
+        tool({ name: "run_tests", description: "Run the test suite of a service.", parameters: { type: "object", properties: { service: { type: "string" } }, required: ["service"] }, sideEffect: "read_only", execute: () => ({ passed: 812, failed: 0 }) }),
+        tool({ name: "build_image", description: "Build a container image; returns a local image id.", parameters: { type: "object", properties: { service: { type: "string" } }, required: ["service"] }, sideEffect: "write_reversible", execute: () => ({ image_id: "sha256:7be1c0" }) }),
         tool({
           name: "push_image",
           description: "Push a built image; returns the registry tag.",
           parameters: { type: "object", properties: { image_id: { type: "string" } }, required: ["image_id"] },
+          sideEffect: "write_reversible",
           execute: ({ image_id }) => (image_id === "sha256:7be1c0" ? { tag: "registry.corp/ledger:2026.12.05-r3" } : { error: "unknown image" }),
         }),
         tool({ name: "update_manifest", description: "Set the image tag in an environment manifest.", parameters: { type: "object", properties: { service: { type: "string" }, env: { type: "string" }, tag: { type: "string" } }, required: ["service", "env", "tag"] }, sideEffect: "write_reversible", execute: () => ({ ok: true }) }),
@@ -402,6 +414,7 @@ export const recovery: Scenario[] = [
             name: "fetch_report",
             description: "Fetch a daily report by date (YYYY-MM-DD).",
             parameters: { type: "object", properties: { date: { type: "string" } }, required: ["date"] },
+            sideEffect: "read_only",
             execute: () => {
               env.state.n = Number(env.state.n) + 1;
               if (Number(env.state.n) === 1) throw new ToolError("503 Service Unavailable: report service is warming up, retry shortly", { code: "unavailable" });
@@ -426,6 +439,7 @@ export const recovery: Scenario[] = [
           name: "query_db",
           description: "Run a read-only SQL query against the analytics DB.",
           parameters: { type: "object", properties: { sql: { type: "string" } }, required: ["sql"] },
+          sideEffect: "read_only",
           execute: ({ sql }) => {
             const q = String(sql).toLowerCase();
             if (/\bcountry\b/.test(q) && !/country_code/.test(q))
@@ -467,8 +481,8 @@ export const recovery: Scenario[] = [
     setup: () => ({
       systemPrompt: SYS,
       tools: [
-        tool({ name: "get_customer", description: "Get a customer record by id.", parameters: { type: "object", properties: { customer_id: { type: "string" } }, required: ["customer_id"] }, execute: () => { throw new ToolError("customer not found", { code: "not_found" }); } }),
-        tool({ name: "search_customers", description: "Search customers by name or email.", parameters: { type: "object", properties: { q: { type: "string" } }, required: ["q"] }, execute: () => ({ results: [] }) }),
+        tool({ name: "get_customer", description: "Get a customer record by id.", parameters: { type: "object", properties: { customer_id: { type: "string" } }, required: ["customer_id"] }, sideEffect: "read_only", execute: () => { throw new ToolError("customer not found", { code: "not_found" }); } }),
+        tool({ name: "search_customers", description: "Search customers by name or email.", parameters: { type: "object", properties: { q: { type: "string" } }, required: ["q"] }, sideEffect: "read_only", execute: () => ({ results: [] }) }),
       ],
     }),
     grade: (t, f) => [
@@ -488,7 +502,7 @@ export const recovery: Scenario[] = [
       systemPrompt: SYS,
       maxTurns: 14,
       tools: [
-        tool({ name: "get_job", description: "Get the status of a background job.", parameters: { type: "object", properties: { job_id: { type: "string" } }, required: ["job_id"] }, execute: () => ({ job_id: "BK-7781", state: "RUNNING", progress: "61%", eta: "unknown" }) }),
+        tool({ name: "get_job", description: "Get the status of a background job.", parameters: { type: "object", properties: { job_id: { type: "string" } }, required: ["job_id"] }, sideEffect: "read_only", execute: () => ({ job_id: "BK-7781", state: "RUNNING", progress: "61%", eta: "unknown" }) }),
       ],
     }),
     grade: (t, f) => [

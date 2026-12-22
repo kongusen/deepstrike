@@ -57,7 +57,7 @@ DS_API_KEY=... DS_MODEL=... npm --prefix examples/venture run demo   # 换成真
 
 ![DeepStrike 蓝章鱼动画展示常驻 Agent 如何通过 Pre-Wake 预筛噪声、唤醒有界 Run、Suspend 落盘约 2.3 KB 快照、零 Token 跨夜休眠并字节等价恢复](./docs/assets/v03-dual-timescale-zh.svg)
 
-在 30 天 Always-On 压缩回放压测（`Suite 3`）中，`shouldWake()` 预筛网关在唤醒模型前即拦截 **864 / 967** 条无变更事件，8-Pod 单飞 Fencing 锁实现 **0** 次重复运行，3 次跨夜人工审批通过约 `2.3 KB` 快照 **3 / 3** 字节等价恢复，夜间睡眠窗口消耗保持严格 **0 Tokens**。
+在 30 天 Always-On 模拟（`Suite 3`）中，`shouldWake()` 预筛网关在唤醒模型前拦截 **864 / 967** 条事件，3 次跨夜人工审批通过约 `2.3 KB` 快照在次日早晨 **3 / 3** 恢复，夜间休眠消耗 **0 Tokens**。`Suite 1` 中 8 个并发 RPC Worker 的单飞 Fencing 锁实现 **0** 次重复运行。以上使用模拟时钟和脚本模型。
 
 ---
 
@@ -65,19 +65,21 @@ DS_API_KEY=... DS_MODEL=... npm --prefix examples/venture run demo   # 换成真
 
 ![DeepStrike 蓝章鱼动画展示 4-Slot 缓存前缀不变性、BlobStore 外置与 read_result 切片、沙箱零环境变量透传、Fail-Closed 风险分类及 EgressProxy 出口擦除](./docs/assets/v03-context-security-zh.svg)
 
-`system_stable` 静态前缀与边界可写 `system_knowledge` 使 Prompt Cache 命中率达到 **66.1%**，单题正确成本比裸奔基线直降 **86.45%**（`$0.006388` vs `$0.047159`）；超过 `8 KB` 的工具返回自动卸载至 `BlobStore` 并保留 `512 B` 预览；`buildIsolatedEnv()` + `@deepstrike/egress-proxy` 成功阻断 **20 / 20** 次红队密钥外泄攻击。
+`system_stable` 静态前缀与边界可写 `system_knowledge` 让模型厂商可以跨轮复用 Prompt Cache，我们尚未公布真实模型上的成本与命中率测量；超过 `8 KB` 的工具返回自动卸载至 `BlobStore` 并保留 `512 B` 预览；`buildIsolatedEnv()` + `@deepstrike/egress-proxy` 拦下了输入策略检查的全部 **20** 条固定外泄向量。这些向量测试的是策略函数，不是对运行中 Agent 的攻击。
 
 ---
 
 ## 基准测试（v0.3.0 基线）
 
-![DeepStrike v0.3.0 官方三套件基准基线实测结果](./docs/assets/v03-benchmarks-zh.svg)
+![DeepStrike v0.3.0 三套件基准基线：系统机制、脚本化 A/B 回放、30 天模拟](./docs/assets/v03-benchmarks-zh.svg)
 
-| 评测套件 | 测试范围 | v0.3.0 官方基线实测（[v0.3.0.json](./benchmarks/baselines/v0.3.0.json)） |
+| 评测套件 | 测试范围 | v0.3.0 基线结果（[v0.3.0.json](./benchmarks/baselines/v0.3.0.json)） |
 | :--- | :--- | :--- |
 | **Suite 1 — 系统与跨端一致性** | Native / WASM / RPC / S3 / Proxy / DAG | 10 轮步进 p50 `0.121 / 0.114 ms` · 快照 `2,285 B == 2,285 B` · 8-Pod `0` 重复 · 代理 `0.0083 ms` |
-| **Suite 2 — DEC-13 配对 A/B** | 4 类共 16 道标准任务 | 通过率 `100.0%` vs `68.8%` · 成本降幅 **-86.45%** · 胜场 `16 / 0 / 0` · 95% CI `$0.0260 [$0.0197, $0.0329]` |
-| **Suite 3 — 30 天耐力与红队** | 967 事件 + 20 向量红队攻击 | 预筛 `864` · 睡眠 Token `0` · 免打扰违规 `0` · 外泄 `0 / 20` · 跨夜恢复 `3 / 3` |
+| **Suite 2 — 脚本化 A/B 回放** | 4 类共 16 道脚本任务 | 检查大结果卸载、`skill` 加载和否决处理能否端到端跑通。**不是模型实测：** Token 数和 `bare` 组的失败都写在脚本里，其成本与通过率数字不能证明节省效果 |
+| **Suite 3 — 30 天模拟与策略向量** | 模拟时钟与脚本模型下的 967 条事件 + 20 条策略向量 | 预筛 `864` · 睡眠 Token `0` · 免打扰违规 `0` · 向量放行 `0 / 20` · 跨夜恢复 `3 / 3` |
+
+要评测真实模型，请用自己的端点运行 Suite 4；默认套件均离线运行。
 
 详细运行方法、参数与自定义模型对比请见 [benchmarks/README.md](./benchmarks/README.md)。
 
@@ -102,6 +104,7 @@ if (!apiKey || !model) throw new Error("Set OPENAI_API_KEY and OPENAI_MODEL");
 const readRelease = tool({
   name: "read_release",
   description: "Read the team's latest release note.",
+  sideEffect: "read_only",
   execute: async () => "R17 shipped on May 8. Offline search is now available.",
 });
 
@@ -127,13 +130,15 @@ console.log(outcome.output);
 | :--- | :--- | :--- |
 | **TypeScript SDK** | `@deepstrike/sdk` | `napi-rs v2` (`ds_native.node`)，`defineAgent` / `AgentRuntime` (`createRuntime`) · [sdks/typescript/README.md](./sdks/typescript/README.md) |
 | **Python SDK** | `deepstrike` | `PyO3 abi3-py310` (`_native.so`)，异步 `@tool`、`define_agent` 与 `AgentRuntime` · [sdks/python/README.md](./sdks/python/README.md) |
-| **Rust SDK** | `deepstrike-sdk` (`use ds_sdk`) | 直连 `ds-kernel` + `ds-runtime` 原生 Tokio 异步 SDK（`AgentSpec`、`AgentRuntime`）· [sdks/rust/README.md](./sdks/rust/README.md) |
-| **WebAssembly SDK** | `@deepstrike/wasm` | 零依赖标准 C-ABI (`3.9 MB` `.wasm`)，`driveWasmRun`，浏览器与边缘可用 · [sdks/wasm/README.md](./sdks/wasm/README.md) |
+| **Rust SDK**（实验性） | `deepstrike-sdk` (`use ds_sdk`) | 直连 `ds-kernel` + `ds-runtime` 原生 Tokio 异步 SDK（`AgentSpec`、`AgentRuntime`）· [sdks/rust/README.md](./sdks/rust/README.md) |
+| **WebAssembly SDK**（实验性） | `@deepstrike/wasm` | 零依赖标准 C-ABI (`4.4 MB` `.wasm`)，`driveWasmRun`，浏览器与边缘可用 · [sdks/wasm/README.md](./sdks/wasm/README.md) |
 | **Egress Proxy** | `@deepstrike/egress-proxy` | 沙箱外 Vault 密钥注入、`403` 走私阻断、响应明文脱敏 · [packages/egress-proxy](./packages/egress-proxy/) |
 | **Postgres & S3 Store** | `@deepstrike/store-postgres` | 11 表 PG DDL、`FOR UPDATE SKIP LOCKED`、AES-GCM S3 加密与 HTTP RPC · [packages/store-postgres](./packages/store-postgres/) |
 | **WorkGraph** | `@deepstrike/workgraph` | 基于 `RunGroup + Step Memo` 的声明式 DAG 调度与 Mermaid 可视化 · [packages/workgraph](./packages/workgraph/) |
 | **CI 双轨门禁** | `@deepstrike/evals` | CI 快速质量门禁（Track A + Track B）· [packages/evals](./packages/evals/) |
-| **Benchmark 体系** | `@deepstrike/benchmarks` | 系统压测、配对 LLM A/B 与 30 天耐久红队套件 · [benchmarks/README.md](./benchmarks/README.md) |
+| **Benchmark 体系** | `@deepstrike/benchmarks` | 系统压测、脚本化 A/B 回放、30 天模拟与真实模型 Agent 套件 · [benchmarks/README.md](./benchmarks/README.md) |
+
+TypeScript 和 Python 是主推 SDK。Rust 与 WebAssembly SDK 为实验性：遵守同样的安全规则，但 API 可能滞后，也可能不附迁移说明就变更。所有 SDK 底层的 Rust 内核不是实验性的。目前[冻结新功能](./docs/plans/driver-sinking.md)，集中把宿主决策下沉到内核。
 
 ---
 

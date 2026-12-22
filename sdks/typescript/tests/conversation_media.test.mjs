@@ -66,7 +66,7 @@ test("continueFrom carries only visible messages, attachments and trust across f
       tool_calls: [{ id: "q", name: "lookup", arguments: {} }] },
     { content: "42" }, { content: "84" }, { content: "85" },
   ]);
-  const lookup = tool({ name: "lookup", description: "Read", execute: async () => "private result" });
+  const lookup = tool({ name: "lookup", description: "Read", sideEffect: "read_only", execute: async () => "private result" });
   const agent = defineAgent({ id: "chat", model, tools: [lookup] });
   const first = await agent.run("Read", { attachments: [attachment("image/png", PNG)], triggerTrust: "untrusted_external" });
   assert.equal(first.status, "completed");

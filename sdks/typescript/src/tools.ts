@@ -86,6 +86,11 @@ interface ToolOptions<T> {
   name: string;
   description: string;
   trustTier?: TrustTier;
+  /**
+   * What running the tool does to the outside world. Defaults to `"write_irreversible"`, the
+   * strictest value: the taint guard then holds the call for approval in a tainted run, and an
+   * interrupted call is never retried blindly. Declare `"read_only"` for tools that only read.
+   */
   sideEffect?: SideEffect;
   businessKey?: ToolDef["businessKey"];
   sensitive?: boolean;
@@ -111,7 +116,8 @@ export function tool(opts: RawToolOptions): ToolDef;
 export function tool<T>(opts: ValidatedToolOptions<T>): ToolDef;
 export function tool<T>(opts: RawToolOptions | ValidatedToolOptions<T>): ToolDef {
   // A business key binds one irreversible operation. Other tools have no journal to bind.
-  if (opts.businessKey && opts.sideEffect !== "write_irreversible") {
+  const sideEffect = opts.sideEffect ?? "write_irreversible";
+  if (opts.businessKey && sideEffect !== "write_irreversible") {
     throw new Error(`business_key_requires_write_irreversible: ${opts.name}`);
   }
   let parameters: Record<string, unknown>;
@@ -140,7 +146,7 @@ export function tool<T>(opts: RawToolOptions | ValidatedToolOptions<T>): ToolDef
   return {
     schema: { name: opts.name, description: opts.description, parameters },
     trustTier: opts.trustTier ?? "host_trusted",
-    sideEffect: opts.sideEffect ?? "read_only",
+    sideEffect,
     ...(opts.businessKey && { businessKey: opts.businessKey }),
     ...(opts.sensitive ? { sensitive: true } : {}),
     ...(opts.taintGuardExempt ? { taintGuardExempt: true } : {}),

@@ -78,21 +78,43 @@ if (!pgSrc.includes("existingArgsHash !== cmd.args_sha256")) {
   fail("INV-08", "packages/store-postgres/src/postgres_store.ts missing tool_effect_journal identity check");
 }
 
-// INV-11: Monotonic Taint across stores and mid-run mcp_external tool calls in all 3 SDKs.
+// INV-11: Monotonic Taint across stores, and one taint guard for every SDK.
 if (!sqliteSrc.includes("runs_and_suspensions.tainted != 0 OR excluded.tainted != 0")) {
   fail("INV-11", "crates/ds-store-sqlite/src/sqlite.rs missing monotonic tainted latch in commit_suspension");
 }
 if (!pgSrc.includes("runs_and_suspensions.tainted OR EXCLUDED.tainted")) {
   fail("INV-11", "packages/store-postgres/src/postgres_store.ts missing monotonic tainted latch in commitSuspension");
 }
-for (const [driverFile, pattern] of [
-  ["sdks/typescript/src/driver.ts", 'def.trustTier === "mcp_external"'],
-  ["sdks/python/deepstrike/driver.py", 'tool_def.trust_tier == "mcp_external"'],
-  ["sdks/rust/src/driver.rs", "TrustTier::McpExternal"],
+// The taint guard and dispatch decisions live in ds-kernel::tool_gate. Drivers must ask for a plan
+// and must not grow their own copy of the rules.
+for (const [driverFile, ...plans] of [
+  ["sdks/typescript/src/driver.ts", 'op: "batch"', 'op: "settle"'],
+  ["sdks/python/deepstrike/driver.py", '"op": "batch"', '"op": "settle"'],
+  ["sdks/rust/src/driver.rs", "tool_gate::plan_batch(", "tool_gate::settle("],
+  ["sdks/wasm/src/driver.ts", 'op: "batch"', 'op: "settle"'],
 ]) {
-  if (!read(driverFile).includes(pattern)) {
-    fail("INV-11", `${driverFile} missing dynamic mcp_external taint latch (${pattern})`);
+  const driver = read(driverFile);
+  for (const plan of plans) {
+    if (!driver.includes(plan)) fail("INV-11", `${driverFile} must plan tool calls with '${plan}'`);
   }
+  // Settlement: what an ended call means for the journal, its event and its answer.
+  const settlement = driver.match(/["'](?:in_flight_unknown|effect_error|effect_outcome_unknown|recoverable)["']|soft_recoverable_error/);
+  if (settlement) fail("INV-11", `${driverFile} repeats a settlement rule owned by ds-kernel::tool_gate ('${settlement[0]}')`);
+  const guard = driver.match(/["'](?:defer_requested|classifier_timeout|missing_classifier)["']|\bDeferRequested\b/);
+  if (guard) fail("INV-11", `${driverFile} repeats a rule owned by ds-kernel::tool_gate ('${guard[0]}')`);
+}
+
+// The built-in rule classifier lives in ds-kernel::risk_rules, with one signature list.
+for (const [file, call] of [
+  ["sdks/typescript/src/security.ts", 'op: "risk_rules"'],
+  ["sdks/python/deepstrike/security.py", '"op": "risk_rules"'],
+  ["sdks/rust/src/security.rs", "risk_rules::classify("],
+  ["sdks/wasm/src/driver.ts", 'op: "risk_rules"'],
+]) {
+  const source = read(file);
+  if (!source.includes(call)) fail("INV-11", `${file} must classify with '${call}'`);
+  const rule = source.match(/tainted_irreversible_write|tainted_sensitive_read|disallowed_domain|previous.{0,6}instructions|printenv/);
+  if (rule) fail("INV-11", `${file} repeats a rule owned by ds-kernel::risk_rules ('${rule[0]}')`);
 }
 
 // INV-14: Terminal Stability — terminal runs & committed effects cannot be overwritten or reverted.

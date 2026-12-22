@@ -24,6 +24,7 @@ import { defineAgent, OpenAIProvider, runAgent, tool } from "@deepstrike/sdk";
 const readRelease = tool({
   name: "read_release",
   description: "Read the team's latest release note.",
+  sideEffect: "read_only",
   execute: async () => "R17 shipped on May 8. Offline search is now available.",
 });
 
@@ -53,9 +54,14 @@ parameters still work as before.
 ```ts
 const lookup = tool({
   name: "lookup", description: "Read an order", parameters: orderSchema,
+  sideEffect: "read_only",
   execute: ({ orderId }) => readOrder(orderId),
 });
 ```
+
+Declare `sideEffect` on every tool. An undeclared tool counts as `write_irreversible`: in a run
+that has read untrusted content it waits for approval, and an interrupted call is not retried
+blindly. Mark tools that only read as `read_only`.
 
 ## Conversations, Images and Streaming
 
@@ -85,6 +91,7 @@ if (first.status === "completed") {
 const screenshot = tool({
   name: "screenshot",
   description: "Capture the current page.",
+  sideEffect: "read_only",
   execute: async () => toolResult({ content: "Captured.", attachments: [attachment("image/png", await capture())] }),
 });
 

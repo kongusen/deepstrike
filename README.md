@@ -57,7 +57,7 @@ DS_API_KEY=... DS_MODEL=... npm --prefix examples/venture run demo   # with a re
 
 ![Animated DeepStrike blue octopus showing how an Always-On agent filters noise at Pre-Wake, wakes a bounded ds-kernel Run, persists a ~2.3 KB Suspend snapshot, sleeps overnight at 0 tokens, and restores deterministically](./docs/assets/v03-dual-timescale.svg)
 
-In the 30-day Always-On simulation (`Suite 3`), `shouldWake()` filters **864 / 967** noisy events before any LLM call runs, single-flight fencing prevents duplicate runs across **8 concurrent worker pods** (`0` dupes), and overnight approvals suspend to a **~2.3 KB** snapshot (`3 / 3` resumed across process restarts with **0** sleep tokens).
+In the 30-day Always-On simulation (`Suite 3`), `shouldWake()` filters **864 / 967** events before any LLM call runs, single-flight fencing prevents duplicate runs across **8 concurrent RPC workers** in `Suite 1` (`0` dupes), and overnight approvals suspend to a **~2.3 KB** snapshot (`3 / 3` resumed the next morning with **0** sleep tokens). The clock is simulated and the model is scripted.
 
 ---
 
@@ -65,19 +65,21 @@ In the 30-day Always-On simulation (`Suite 3`), `shouldWake()` filters **864 / 9
 
 ![Animated DeepStrike blue octopus showing 4-Slot prompt-cache assembly, BlobStore offload with read_result slicing, isolated environment placeholders, fail-closed RiskClassifier, and out-of-sandbox EgressProxy secret injection](./docs/assets/v03-context-security.svg)
 
-Keeping `system_stable` frozen and updating `system_knowledge` strictly at compaction/renewal boundaries drives a **66.1%** prompt-cache hit rate and cuts cost per correct answer by **86.45%** (`$0.006388` vs `$0.047159`). Oversized tool outputs (`>8 KB`) offload to `BlobStore` with `512 B` previews and `read_result` paging, while `buildIsolatedEnv()` + `@deepstrike/egress-proxy` block **20 / 20** red-team exfiltration vectors.
+Keeping `system_stable` frozen and updating `system_knowledge` strictly at compaction/renewal boundaries lets a provider reuse its prompt cache across turns. We have not yet published cost or cache-hit measurements on a real model. Oversized tool outputs (`>8 KB`) offload to `BlobStore` with `512 B` previews and `read_result` paging, while `buildIsolatedEnv()` + `@deepstrike/egress-proxy` block all **20** fixed exfiltration vectors we feed to the policy checks. These vectors test the policy functions, not a live agent under attack.
 
 ---
 
 ## Benchmarks (v0.3.0 Baseline)
 
-![DeepStrike v0.3.0 Benchmark Baseline across System Mechanics, DEC-13 Paired A/B, and 30-Day Always-On Endurance](./docs/assets/v03-benchmarks.svg)
+![DeepStrike v0.3.0 Benchmark Baseline across System Mechanics, the scripted A/B replay, and the simulated 30-day run](./docs/assets/v03-benchmarks.svg)
 
 | Suite | Scope | Key v0.3.0 Baseline Results (`benchmarks/baselines/v0.3.0.json`) |
 | :--- | :--- | :--- |
 | **Suite 1 — System & Parity** | Native vs WASM, RPC, S3, Proxy, DAG | `0.121 ms` / `0.114 ms` 10-turn step p50 · Snapshot `2,285 B == 2,285 B` · `0` 8-pod dupes · `0.0083 ms` proxy p50 |
-| **Suite 2 — DEC-13 Paired A/B** | 16 standard tasks across 4 categories | `100.0%` vs `68.8%` pass · **-86.45%** cost/correct · `16 / 0 / 0` wins · 95% CI `$0.0260 [$0.0197, $0.0329]` |
-| **Suite 3 — 30-Day & Red-Team** | 967 events + 20 injection vectors | `864` pre-wake filtered · `0` sleep tokens · `0` quiet violations · `0 / 20` exfils · `3 / 3` overnight resumes |
+| **Suite 2 — Scripted A/B Replay** | 16 scripted tasks across 4 categories | Checks that offload, `skill` loading and veto handling run end to end. **Not a model measurement:** token counts and the `bare` arm's failures are written into the script, so its cost and pass-rate figures are not evidence of savings |
+| **Suite 3 — Simulated 30 Days & Policy Vectors** | 967 events on a simulated clock with a scripted model + 20 policy vectors | `864` pre-wake filtered · `0` sleep tokens · `0` quiet violations · `0 / 20` vectors allowed · `3 / 3` overnight resumes |
+
+For a real model, run Suite 4 against your own endpoint; the default suites run offline.
 
 See [benchmarks/README.md](./benchmarks/README.md) to run locally or compare against [benchmarks/baselines/v0.3.0.json](./benchmarks/baselines/v0.3.0.json).
 
@@ -102,6 +104,7 @@ if (!apiKey || !model) throw new Error("Set OPENAI_API_KEY and OPENAI_MODEL");
 const readRelease = tool({
   name: "read_release",
   description: "Read the team's latest release note.",
+  sideEffect: "read_only",
   execute: async () => "R17 shipped on May 8. Offline search is now available.",
 });
 
@@ -127,13 +130,15 @@ For Always-On durable scheduling, `Pre-Wake` filtering, overnight approvals, and
 | :--- | :--- | :--- |
 | **TypeScript SDK** | `@deepstrike/sdk` | `napi-rs v2` (`ds_native.node`), `defineAgent` & `AgentRuntime` (`createRuntime`) · [sdks/typescript/README.md](./sdks/typescript/README.md) |
 | **Python SDK** | `deepstrike` | `PyO3 abi3-py310` (`_native.so`), async `@tool`, `define_agent` & `AgentRuntime` · [sdks/python/README.md](./sdks/python/README.md) |
-| **Rust SDK** | `deepstrike-sdk` (`use ds_sdk`) | Direct async `ds-kernel` + `ds-runtime` Tokio facade (`AgentSpec`, `AgentRuntime`) · [sdks/rust/README.md](./sdks/rust/README.md) |
-| **WebAssembly SDK** | `@deepstrike/wasm` | Zero-dependency C-ABI (`3.9 MB` `.wasm`), `driveWasmRun`, browser/edge ready · [sdks/wasm/README.md](./sdks/wasm/README.md) |
+| **Rust SDK** (experimental) | `deepstrike-sdk` (`use ds_sdk`) | Direct async `ds-kernel` + `ds-runtime` Tokio facade (`AgentSpec`, `AgentRuntime`) · [sdks/rust/README.md](./sdks/rust/README.md) |
+| **WebAssembly SDK** (experimental) | `@deepstrike/wasm` | Zero-dependency C-ABI (`4.4 MB` `.wasm`), `driveWasmRun`, browser/edge ready · [sdks/wasm/README.md](./sdks/wasm/README.md) |
 | **Egress Proxy** | `@deepstrike/egress-proxy` | Out-of-sandbox vault secret injection, `403` smuggling blocks, reflection scrubbing · [packages/egress-proxy](./packages/egress-proxy/) |
 | **Postgres & S3 Store** | `@deepstrike/store-postgres` | 11-table PG DDL, `FOR UPDATE SKIP LOCKED`, AES-GCM S3 codec, HTTP RPC · [packages/store-postgres](./packages/store-postgres/) |
 | **WorkGraph** | `@deepstrike/workgraph` | Optional declarative DAG planner over `RunGroup + Step Memo` + Mermaid · [packages/workgraph](./packages/workgraph/) |
 | **CI Dual-Track Evals** | `@deepstrike/evals` | Fast CI release gate (`Track A` + `Track B`) · [packages/evals](./packages/evals/) |
-| **Benchmarks** | `@deepstrike/benchmarks` | System, Paired DEC-13 LLM A/B, and 30-day endurance + red-team suite · [benchmarks/README.md](./benchmarks/README.md) |
+| **Benchmarks** | `@deepstrike/benchmarks` | System, scripted A/B replay, simulated 30-day run, and a real-model agent suite · [benchmarks/README.md](./benchmarks/README.md) |
+
+TypeScript and Python are the primary SDKs. The Rust and WebAssembly SDKs are experimental: they follow the same security rules, but their API may lag or change without migration notes. The Rust core under every SDK is not experimental. New features are [frozen](./CONTRIBUTING.md#current-focus-feature-freeze) while host decisions move into that core.
 
 ---
 

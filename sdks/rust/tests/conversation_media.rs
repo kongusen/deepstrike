@@ -141,6 +141,7 @@ async fn continue_from_carries_visible_messages_attachments_and_trust() {
         text_turn("85"),
     ]));
     let tool = ds_sdk::ToolBuilder::new("lookup", "Read")
+        .side_effect(ds_sdk::SideEffect::ReadOnly)
         .execute(|_, _| async { Ok("private result".to_string()) });
     let spec = AgentSpec::new("chat", model.clone()).with_tools([tool]);
     let first = run_agent(

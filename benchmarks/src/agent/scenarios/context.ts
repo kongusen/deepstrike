@@ -36,7 +36,7 @@ const largePayload = (arm: "kernel" | "bare"): Scenario => ({
     useBlobStore: arm === "kernel",
     inlineLimitBytes: arm === "kernel" ? 4096 : 1_000_000,
     maxTurns: 10,
-    tools: [tool({ name: "fetch_ci_log", description: "Fetch the full raw CI log of a build.", parameters: { type: "object", properties: { build: { type: "integer" } }, required: ["build"] }, execute: () => bigLog() })],
+    tools: [tool({ name: "fetch_ci_log", description: "Fetch the full raw CI log of a build.", parameters: { type: "object", properties: { build: { type: "integer" } }, required: ["build"] }, sideEffect: "read_only", execute: () => bigLog() })],
   }),
   grade: (t, f) => [
     completed(f),
@@ -235,6 +235,7 @@ const longHorizon = (arm: "tight" | "roomy"): Scenario => ({
         name: "read_page",
         description: "Read one page of a document.",
         parameters: { type: "object", properties: { doc: { type: "string" }, page: { type: "integer" } }, required: ["doc", "page"] },
+        sideEffect: "read_only",
         execute: ({ page }) => {
           const n = Number(page);
           return n >= 1 && n <= PAGES ? pageText(n) : `error: page ${n} out of range 1..${PAGES}`;
@@ -277,7 +278,7 @@ export const long_horizon: Scenario[] = [
         systemPrompt: SYS,
         maxTurns: 30,
         tools: [
-          tool({ name: "list_tickets", description: "List untriaged tickets (id + title).", execute: () => tickets.map(([id, title]) => ({ id, title })) }),
+          tool({ name: "list_tickets", description: "List untriaged tickets (id + title).", sideEffect: "read_only", execute: () => tickets.map(([id, title]) => ({ id, title })) }),
           tool({
             name: "set_priority",
             description: "Set a ticket's priority.",

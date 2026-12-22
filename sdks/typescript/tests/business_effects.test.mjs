@@ -92,10 +92,12 @@ test("a failed original replays its failure for the same business key", async ()
 });
 
 test("a business key requires an irreversible tool", () => {
-  for (const sideEffect of [undefined, "read_only", "write_reversible"]) {
+  for (const sideEffect of ["read_only", "write_reversible"]) {
     assert.throws(
       () => tool({ name: "refund", description: "Refund", sideEffect, businessKey, execute: () => "ok" }),
       /business_key_requires_write_irreversible: refund/,
     );
   }
+  const undeclared = tool({ name: "refund", description: "Refund", businessKey, execute: () => "ok" });
+  assert.equal(undeclared.sideEffect, "write_irreversible");
 });

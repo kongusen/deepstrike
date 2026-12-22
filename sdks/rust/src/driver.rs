@@ -4,6 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use ds_kernel::tool_gate::{
+    self, CallGate, CallOutcome, Classified, GateAction, GateBatch, GateCall, ReceiptStatus,
+    SettledCall, ToolFacts,
+};
 use ds_kernel::{
     AuthorizedToolCall, BudgetUsage, CancelReason, EffectEnvelope, HostControlCommand,
     KernelEffect, KernelInput, KernelSnapshot, PreparedRequest, ResourceOpRequest,
@@ -28,8 +32,8 @@ use crate::provider::{DeltaSink, LlmProvider};
 use crate::security::{RiskClassification, RiskClassifier, RiskClassifierInput};
 use crate::subagents::{Execution, SubagentCoordinator};
 use crate::tool::{
-    SideEffect, ToolContext, ToolDef, ToolRegistry, format_tool_output_with_attachments,
-    soft_recoverable_error, system_now_ms,
+    SideEffect, ToolContext, ToolRegistry, TrustTier, format_tool_output_with_attachments,
+    system_now_ms,
 };
 
 pub type NowFn = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -67,38 +71,26 @@ fn restore_taint(
     Ok(())
 }
 
-fn taint_guard_defer(
-    ctx: &DriveRunContext,
-    def: &ToolDef,
-    auth: &AuthorizedToolCall,
-    tainted_at_batch_start: bool,
-) -> Option<ToolResultEnvelope> {
-    if ctx.taint_guard == TaintGuard::Off || !tainted_at_batch_start || def.taint_guard_exempt {
-        return None;
-    }
-    let irreversible = def.side_effect == SideEffect::WriteIrreversible;
-    if !irreversible && !def.sensitive {
-        return None;
-    }
-    // The guard is a floor under every governance verdict, auto_or_defer included: a risk
-    // classifier may tighten it but never loosen it. Only the kernel-marked dispatch of a call a
-    // human approved passes; a later call reusing that id does not.
-    if auth.human_approved {
-        return None;
-    }
-    let (what, hint) = if irreversible {
-        ("has an irreversible effect", "tainted_irreversible_write")
-    } else {
-        ("reads sensitive data", "tainted_sensitive_read")
-    };
-    Some(ToolResultEnvelope::DeferRequested {
-        call_id: auth.call.id.clone(),
-        reason: format!(
-            "Tool '{}' {what} and this run has processed untrusted content; human approval required",
-            def.schema.name
+/// The facts `tool_gate` needs about a registered tool.
+pub(crate) fn tool_facts(
+    trust_tier: TrustTier,
+    side_effect: SideEffect,
+    sensitive: bool,
+    taint_guard_exempt: bool,
+) -> ToolFacts {
+    ToolFacts {
+        trust_tier: Some(
+            match trust_tier {
+                TrustTier::HostTrusted => "host_trusted",
+                TrustTier::Sandboxed => "sandboxed",
+                TrustTier::McpExternal => "mcp_external",
+            }
+            .into(),
         ),
-        risk_hint: Some(hint.into()),
-    })
+        side_effect: Some(side_effect_str(side_effect).into()),
+        sensitive,
+        taint_guard_exempt,
+    }
 }
 
 /// Polled before stepping completed effect inputs back into the kernel so hosts can inject
@@ -1134,23 +1126,30 @@ pub(crate) async fn drive_run_with_cleanup(
                                 .is_some_and(|d| d.side_effect == SideEffect::ReadOnly)
                         });
                     let lt = &live_tainted;
-                    // Taint is judged per batch: a run tainted at batch start taints every call,
-                    // and an untrusted call taints the calls batched with it, whose results would
-                    // share a context with its output.
-                    let tainted_at_start =
-                        lt.load(Ordering::SeqCst) || ctx.trigger_trust == "untrusted_external";
-                    let untrusted: Vec<bool> = calls
-                        .iter()
-                        .map(|c| {
-                            ctx.tools.get(&c.call.name).is_some_and(|d| {
-                                d.trust_tier == crate::tool::TrustTier::McpExternal
+                    let gates = tool_gate::plan_batch(&GateBatch {
+                        tainted: lt.load(Ordering::SeqCst)
+                            || ctx.trigger_trust == "untrusted_external",
+                        guard_off: ctx.taint_guard == TaintGuard::Off,
+                        classifier: ctx.risk_classifier.is_some(),
+                        store: ctx.store.is_some(),
+                        calls: calls
+                            .iter()
+                            .map(|c| GateCall {
+                                id: c.call.id.clone(),
+                                name: c.call.name.clone(),
+                                requires_risk_check: c.requires_risk_check,
+                                human_approved: c.human_approved,
+                                tool: ctx.tools.get(&c.call.name).map(|def| {
+                                    tool_facts(
+                                        def.trust_tier,
+                                        def.side_effect,
+                                        def.sensitive,
+                                        def.taint_guard_exempt,
+                                    )
+                                }),
                             })
-                        })
-                        .collect();
-                    let untrusted_count = untrusted.iter().filter(|u| **u).count();
-                    let tainted_for = move |i: usize| {
-                        tainted_at_start || untrusted_count - usize::from(untrusted[i]) > 0
-                    };
+                            .collect(),
+                    });
                     futs.push(Box::pin(async move {
                         // Finish ordinary work while holding execution. Only a
                         // nested coordinator waiting on descendants can yield.
@@ -1174,13 +1173,13 @@ pub(crate) async fn drive_run_with_cleanup(
                             if let Some(execution) = execution {
                                 execution.yield_to_children(lt)?;
                             }
-                            let tainted_for = &tainted_for;
+                            let gates = &gates;
                             let work = batch.into_iter().map(|(i, call)| async move {
                                 execute_authorized_call(
                                     call,
                                     ctx,
                                     lt,
-                                    tainted_for(i),
+                                    &gates[i],
                                     scope.child_owner,
                                     yielded,
                                 )
@@ -1579,32 +1578,22 @@ async fn execute_authorized_call(
     auth: AuthorizedToolCall,
     ctx: &DriveRunContext,
     live_tainted: &Arc<AtomicBool>,
-    tainted_at_batch_start: bool,
+    gate: &CallGate,
     owner_id: Option<&str>,
     yielded: bool,
 ) -> Result<ToolResultEnvelope, SdkError> {
-    let Some(def) = ctx.tools.get(&auth.call.name).cloned() else {
-        return Ok(soft_recoverable_error(
-            &auth.call.id,
-            format!(
-                "Tool '{}' is not registered in ToolRegistry",
-                auth.call.name
-            ),
-        ));
-    };
-    if let Some(deferred) = taint_guard_defer(ctx, &def, &auth, tainted_at_batch_start) {
-        return Ok(deferred);
+    if let GateAction::Settle { result } = &gate.action {
+        return Ok(result.clone());
     }
     let call = &auth.call;
+    let (Some(def), true) = (
+        ctx.tools.get(&call.name).cloned(),
+        gate.action == GateAction::Execute || ctx.risk_classifier.is_some(),
+    ) else {
+        return Err(SdkError::Other("unplanned_tool_call".into()));
+    };
 
-    if auth.requires_risk_check {
-        let Some(ref clf) = ctx.risk_classifier else {
-            return Ok(ToolResultEnvelope::DeferRequested {
-                call_id: call.id.clone(),
-                reason: "auto_or_defer policy requires risk_classifier (fail-closed)".into(),
-                risk_hint: Some("missing_classifier".into()),
-            });
-        };
+    if let (GateAction::Classify, Some(clf)) = (&gate.action, &ctx.risk_classifier) {
         let input = RiskClassifierInput {
             run_id: ctx.run_id.clone(),
             trigger_trust: ctx.trigger_trust.clone(),
@@ -1615,28 +1604,25 @@ async fn execute_authorized_call(
             side_effect: def.side_effect,
             sensitive: def.sensitive,
         };
-        let deferred = |reason: String, hint: Option<String>| ToolResultEnvelope::DeferRequested {
-            call_id: call.id.clone(),
-            reason,
-            risk_hint: hint,
-        };
-        match tokio::time::timeout(ctx.risk_classifier_timeout, clf.classify(input)).await {
-            Err(_) => {
-                return Ok(deferred(
-                    "risk classifier timeout (fail-closed)".into(),
-                    Some("classifier_timeout".into()),
-                ));
-            }
-            Ok(Err(err)) => {
-                return Ok(deferred(
-                    format!("risk classifier error (fail-closed): {err}"),
-                    Some("classifier_error".into()),
-                ));
-            }
-            Ok(Ok(RiskClassification::Defer { reason, risk_hint })) => {
-                return Ok(deferred(reason, risk_hint));
-            }
-            Ok(Ok(RiskClassification::Allow)) => {}
+        let answer =
+            match tokio::time::timeout(ctx.risk_classifier_timeout, clf.classify(input)).await {
+                Err(_) => Classified::Timeout,
+                Ok(Err(err)) => Classified::Error {
+                    message: err.to_string(),
+                },
+                Ok(Ok(RiskClassification::Defer { reason, risk_hint })) => Classified::Verdict {
+                    decision: Some("defer".into()),
+                    reason: Some(reason),
+                    risk_hint,
+                },
+                Ok(Ok(RiskClassification::Allow)) => Classified::Verdict {
+                    decision: Some("allow".into()),
+                    reason: None,
+                    risk_hint: None,
+                },
+            };
+        if let Some(deferred) = tool_gate::classified(&call.id, answer) {
+            return Ok(deferred);
         }
     }
 
@@ -1655,11 +1641,57 @@ async fn execute_authorized_call(
     );
 
     if check_child_dispatch(ctx, live_tainted, owner_id, yielded)?
-        && let Some(deferred) = taint_guard_defer(ctx, &def, &auth, true)
+        && let Some(deferred) = &gate.if_tainted
     {
-        return Ok(deferred);
+        return Ok(deferred.clone());
     }
-    let use_journal = ctx.store.is_some() && def.side_effect == SideEffect::WriteIrreversible;
+    let use_journal = gate.journal;
+    // Carry out ds-kernel's settlement. `None` means the run must stop with the original error.
+    let settle = |outcome: CallOutcome, own: Option<ToolResultEnvelope>| {
+        let settled = SettledCall {
+            call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            irreversible: gate.irreversible,
+            journal: use_journal,
+        };
+        let plan = tool_gate::settle(&settled, outcome);
+        if plan.abort {
+            return Ok(None);
+        }
+        let result = plan
+            .result
+            .or(own)
+            .ok_or_else(|| SdkError::Other("unplanned_tool_result".into()))?;
+        if let (Some(receipt), Some(store)) = (plan.receipt, &ctx.store) {
+            store.finish_tool_effect(FinishToolEffectCmd {
+                owner_id: owner_id.map(str::to_owned),
+                tenant_id: ctx.tenant_id.clone(),
+                run_id: ctx.run_id.clone(),
+                call_id: call.id.clone(),
+                status: match receipt {
+                    ReceiptStatus::Committed => ToolEffectStatus::Committed,
+                    ReceiptStatus::Failed => ToolEffectStatus::Failed,
+                },
+                result_envelope_json: Some(serde_json::to_value(&result)?),
+                lease: ctx.lease.clone(),
+                now_ms: (ctx.now_fn)(),
+            })?;
+        }
+        emit_event(
+            ctx,
+            RunEvent::ToolEnd {
+                run_id: ctx.run_id.clone(),
+                call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                is_error: plan.is_error,
+                duration_ms: started.elapsed().as_millis() as u64,
+                effect_outcome: plan.effect_outcome.map(Into::into),
+                ts_ms: (ctx.now_fn)(),
+            },
+        );
+        Ok::<_, SdkError>(Some(result))
+    };
+    let unplanned = || SdkError::Other("unplanned_tool_result".into());
     if def.business_key.is_some() && def.side_effect != SideEffect::WriteIrreversible {
         return Err(SdkError::Other(
             "business_key_requires_write_irreversible".into(),
@@ -1700,56 +1732,26 @@ async fn execute_authorized_call(
                     // Recording the intent can block. Permission may have been
                     // revoked before we get to invoke the irreversible tool.
                     if check_child_dispatch(ctx, live_tainted, owner_id, false)?
-                        && let Some(deferred) = taint_guard_defer(ctx, &def, &auth, true)
+                        && let Some(deferred) = &gate.if_tainted
                     {
-                        return Ok(deferred);
+                        return Ok(deferred.clone());
                     }
                 }
                 BeginToolEffectOutcome::AlreadyCommitted {
                     result_envelope_json,
                 } => {
-                    if def.trust_tier == crate::tool::TrustTier::McpExternal {
+                    if gate.taints {
                         live_tainted.store(true, Ordering::SeqCst);
                     }
                     let replayed: ToolResultEnvelope =
                         serde_json::from_value(result_envelope_json)?;
-                    emit_event(
-                        ctx,
-                        RunEvent::ToolEnd {
-                            run_id: ctx.run_id.clone(),
-                            call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            is_error: envelope_is_error(&replayed),
-                            duration_ms: started.elapsed().as_millis() as u64,
-                            effect_outcome: Some("already_committed".into()),
-                            ts_ms: (ctx.now_fn)(),
-                        },
-                    );
-                    return Ok(replayed);
+                    let is_error = envelope_is_error(&replayed);
+                    return settle(CallOutcome::AlreadyCommitted { is_error }, Some(replayed))?
+                        .ok_or_else(unplanned);
                 }
-                BeginToolEffectOutcome::InFlightUnknown {
-                    tool_name,
-                    started_at_ms,
-                } => {
-                    emit_event(
-                        ctx,
-                        RunEvent::ToolEnd {
-                            run_id: ctx.run_id.clone(),
-                            call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            is_error: true,
-                            duration_ms: started.elapsed().as_millis() as u64,
-                            effect_outcome: Some("in_flight_unknown".into()),
-                            ts_ms: (ctx.now_fn)(),
-                        },
-                    );
-                    return Ok(soft_recoverable_error(
-                        &call.id,
-                        format!(
-                            "[EFFECT_OUTCOME_UNKNOWN] Tool '{tool_name}' (call_id={}, started_at_ms={started_at_ms}) was already started before interruption/timeout. Do not retry irreversible side effects without verifying state first.",
-                            call.id
-                        ),
-                    ));
+                BeginToolEffectOutcome::InFlightUnknown { started_at_ms, .. } => {
+                    return settle(CallOutcome::InFlightUnknown { started_at_ms }, None)?
+                        .ok_or_else(unplanned);
                 }
             }
         }
@@ -1757,7 +1759,6 @@ async fn execute_authorized_call(
 
     // A root worker may lose its lease while the store records the intent.
     ensure_lease_held(ctx)?;
-    let call = auth.call;
     let exec_ctx = ToolContext {
         run_id: ctx.run_id.clone(),
         call_id: call.id.clone(),
@@ -1770,7 +1771,7 @@ async fn execute_authorized_call(
         taint: Some(live_tainted.clone()),
     };
     let timeout = def.timeout.or(ctx.default_tool_timeout);
-    let exec_fut = (def.exec)(call.arguments, exec_ctx);
+    let exec_fut = (def.exec)(call.arguments.clone(), exec_ctx);
     let timed_res = match timeout {
         Some(limit) => {
             let limit = limit.max(Duration::from_millis(1));
@@ -1782,158 +1783,75 @@ async fn execute_authorized_call(
     };
 
     ensure_lease_held(ctx)?;
-    if def.trust_tier == crate::tool::TrustTier::McpExternal {
+    if gate.taints {
         live_tainted.store(true, Ordering::SeqCst);
     }
 
-    match timed_res {
+    let content = match timed_res {
+        Ok(Ok(content)) => content,
+        Ok(Err(error)) => {
+            let failed = CallOutcome::Failed {
+                error,
+                code: None,
+                returned: false,
+                cancelled: false,
+            };
+            return settle(failed, None)?.ok_or_else(unplanned);
+        }
         Err(ms) => {
-            emit_event(
-                ctx,
-                RunEvent::ToolEnd {
-                    run_id: ctx.run_id.clone(),
-                    call_id: call.id.clone(),
-                    tool_name: call.name.clone(),
-                    is_error: true,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    effect_outcome: if use_journal {
-                        Some("in_flight_unknown".into())
-                    } else {
-                        None
-                    },
-                    ts_ms: (ctx.now_fn)(),
-                },
-            );
-            Ok(soft_recoverable_error(
-                &call.id,
-                if use_journal {
-                    format!(
-                        "[EFFECT_OUTCOME_UNKNOWN] Tool '{}' timed out after {ms}ms; irreversible outcome is unknown.",
-                        call.name
-                    )
-                } else {
-                    format!("Tool '{}' timed out after {ms}ms", call.name)
-                },
-            ))
+            let timeout_ms = ms as u64;
+            return settle(CallOutcome::TimedOut { timeout_ms }, None)?.ok_or_else(unplanned);
         }
-        Ok(Ok(content)) => {
-            if let Some((child_run_ids, wait_mode, metadata)) = parse_child_runs_pending(&content) {
-                emit_event(
-                    ctx,
-                    RunEvent::ToolEnd {
-                        run_id: ctx.run_id.clone(),
-                        call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        is_error: false,
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        effect_outcome: None,
-                        ts_ms: (ctx.now_fn)(),
-                    },
-                );
-                return Ok(ToolResultEnvelope::ChildRunsPending {
-                    call_id: call.id,
-                    child_run_ids,
-                    wait_mode,
-                    metadata,
-                });
-            }
-            let (content, attachments) = match parse_tool_result(&content) {
-                Some((content, attachments)) => (
-                    content,
-                    offload_attachments(attachments, &ctx.tenant_id, ctx.blob_store.as_deref())?,
-                ),
-                None => (content, Vec::new()),
+    };
+    match encode_tool_output(&call.id, content, ctx) {
+        Ok(env) => {
+            let outcome = CallOutcome::Returned {
+                is_error: envelope_is_error(&env),
+                pending_children: matches!(env, ToolResultEnvelope::ChildRunsPending { .. }),
             };
-            let env = format_tool_output_with_attachments(
-                &call.id,
-                content,
-                attachments,
-                &ctx.tenant_id,
-                ctx.blob_store.as_deref(),
-                ctx.inline_limit_bytes,
-            );
-            if use_journal {
-                if let Some(ref store) = ctx.store {
-                    store.finish_tool_effect(FinishToolEffectCmd {
-                        owner_id: owner_id.map(str::to_owned),
-                        tenant_id: ctx.tenant_id.clone(),
-                        run_id: ctx.run_id.clone(),
-                        call_id: call.id.clone(),
-                        status: ToolEffectStatus::Committed,
-                        result_envelope_json: Some(serde_json::to_value(&env)?),
-                        lease: ctx.lease.clone(),
-                        now_ms: (ctx.now_fn)(),
-                    })?;
-                }
-            }
-            emit_event(
-                ctx,
-                RunEvent::ToolEnd {
-                    run_id: ctx.run_id.clone(),
-                    call_id: call.id.clone(),
-                    tool_name: call.name.clone(),
-                    is_error: envelope_is_error(&env),
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    effect_outcome: if use_journal {
-                        Some("proceed".into())
-                    } else {
-                        None
-                    },
-                    ts_ms: (ctx.now_fn)(),
-                },
-            );
-            Ok(env)
+            settle(outcome, Some(env))?.ok_or_else(unplanned)
         }
-        Ok(Err(err)) => {
-            let unknown = if def.side_effect == SideEffect::WriteIrreversible {
-                ds_runtime::reconciliation::uncertain_error(&call.id, &call.name, &err, None)
-            } else {
-                None
+        Err(err) => {
+            let failed = CallOutcome::Failed {
+                error: err.to_string(),
+                code: None,
+                returned: true,
+                cancelled: false,
             };
-            let ambiguous = unknown.is_some();
-            let failed = unknown.unwrap_or_else(|| soft_recoverable_error(&call.id, err));
-            if use_journal && !ambiguous {
-                if let Some(ref store) = ctx.store {
-                    // Recorded with the error, so a retry of this call replays the failure
-                    // instead of running the irreversible tool a second time.
-                    store.finish_tool_effect(FinishToolEffectCmd {
-                        owner_id: owner_id.map(str::to_owned),
-                        tenant_id: ctx.tenant_id.clone(),
-                        run_id: ctx.run_id.clone(),
-                        call_id: call.id.clone(),
-                        status: ToolEffectStatus::Failed,
-                        result_envelope_json: Some(serde_json::to_value(&failed)?),
-                        lease: ctx.lease.clone(),
-                        now_ms: (ctx.now_fn)(),
-                    })?;
-                }
-            }
-            emit_event(
-                ctx,
-                RunEvent::ToolEnd {
-                    run_id: ctx.run_id.clone(),
-                    call_id: call.id.clone(),
-                    tool_name: call.name.clone(),
-                    is_error: true,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    effect_outcome: if use_journal {
-                        Some(
-                            if ambiguous {
-                                "in_flight_unknown"
-                            } else {
-                                "proceed"
-                            }
-                            .into(),
-                        )
-                    } else {
-                        None
-                    },
-                    ts_ms: (ctx.now_fn)(),
-                },
-            );
-            Ok(failed)
+            settle(failed, None)?.ok_or(err)
         }
     }
+}
+
+fn encode_tool_output(
+    call_id: &str,
+    content: String,
+    ctx: &DriveRunContext,
+) -> Result<ToolResultEnvelope, SdkError> {
+    if let Some((child_run_ids, wait_mode, metadata)) = parse_child_runs_pending(&content) {
+        return Ok(ToolResultEnvelope::ChildRunsPending {
+            call_id: call_id.into(),
+            child_run_ids,
+            wait_mode,
+            metadata,
+        });
+    }
+    let blob_store = ctx.blob_store.as_deref();
+    let (content, attachments) = match parse_tool_result(&content) {
+        Some((content, attachments)) => (
+            content,
+            offload_attachments(attachments, &ctx.tenant_id, blob_store)?,
+        ),
+        None => (content, Vec::new()),
+    };
+    Ok(format_tool_output_with_attachments(
+        call_id,
+        content,
+        attachments,
+        &ctx.tenant_id,
+        blob_store,
+        ctx.inline_limit_bytes,
+    ))
 }
 
 fn emit_observations<T: serde::Serialize>(

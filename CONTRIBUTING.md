@@ -9,6 +9,23 @@ Thanks for helping improve DeepStrike. This project has a small public surface a
 - Add focused tests for runtime edge cases.
 - Tighten docs around kernel ABI behavior, context compression, governance, or release flow.
 
+## Current Focus: Feature Freeze
+
+New features are frozen while host decisions move from the SDKs into the Rust core. See the
+[plan](docs/plans/driver-sinking.md) for what has moved and what is next.
+
+- **Accepted:** bug and security fixes, moving an SDK decision into `ds-kernel` or `ds-runtime`,
+  tests, docs, and evidence from real use.
+- **Not accepted for now:** new public API, new packages, new stores, new SDK targets.
+- A rule that every SDK must follow goes into the Rust core, once. SDKs run I/O and callbacks.
+
+| SDK | Status | What to expect |
+| --- | --- | --- |
+| TypeScript, Python | Primary | API changes land here first, with migration notes |
+| Rust, WebAssembly | Experimental | Built and tested in CI under the same security rules. API parity may lag, and the API may change without migration notes |
+
+The Rust core (`ds-kernel`, `ds-runtime`) is not experimental: every SDK runs on it.
+
 Open an issue before starting a large feature, public API change, or architecture change.
 
 ## Development Setup

@@ -321,6 +321,7 @@ test("Subagent context modes (inherit_summary, fork_prefix) and memory taint bar
   const prepTool = tool({
     name: "prep",
     description: "prep",
+    sideEffect: "read_only",
     execute: async () => "PREP_CONTEXT_TOKEN",
   });
 
@@ -748,6 +749,7 @@ test("INV-11: calling an mcp_external tool taints the run, blocks propose_memory
       tool({
         name: "child_check",
         description: "Inspect taint",
+        sideEffect: "read_only",
         execute: async (_a, ctx) => {
           seenChild.push(Boolean(ctx.tainted));
           return `tainted=${Boolean(ctx.tainted)}`;
@@ -1524,7 +1526,7 @@ test("A crash before first admission preserves the parent prefix for the entire 
   });
   const tick = (workerId, provider) => new AlwaysOnWorker({
     agentId: "lead", store, workerId, provider, now: () => now,
-    tools: [tool({ name: "lookup", description: "lookup", execute: async () => "original prefix" })],
+    tools: [tool({ name: "lookup", description: "lookup", sideEffect: "read_only", execute: async () => "original prefix" })],
     subagents: [defineAgent({ id: "child", model: child })],
   }).tickOnce();
   const parent = new ReplayProvider([billedTurn(3, "lookup"), {

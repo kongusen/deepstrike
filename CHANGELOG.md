@@ -6,6 +6,53 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Tools without a declared side effect count as irreversible (breaking).** `tool()` in TypeScript,
+  `@tool` in Python and `ToolBuilder` in Rust now default `sideEffect` / `side_effect` to
+  `write_irreversible` instead of `read_only`. Forgetting the field used to switch off the taint
+  guard for that tool. Such a tool now waits for approval in a tainted run, and with a store its
+  calls are journaled. Declare `read_only` on tools that only read. A `businessKey` no longer
+  needs an explicit side effect.
+
+- **One taint guard for every SDK.** `ds-kernel` now decides whether an authorized tool call runs,
+  waits for approval or goes to the risk classifier. TypeScript, Python, Rust and WebAssembly
+  execute that plan and no longer carry their own rules. Two gaps close: a hand-built tool with a
+  missing or misspelled side effect or trust tier now fails closed, and a classifier answer other
+  than `allow` always defers. Error texts for unregistered tools, timeouts and unknown outcomes are
+  the same in every SDK, and Python reports timeouts in milliseconds. Upgrade SDKs and native
+  bindings together.
+- **One settlement rule for every SDK.** `ds-kernel` also decides what an ended call means: which
+  receipt the journal gets, what the model sees, how `tool_end` is marked, and whether the run must
+  stop. An irreversible call that fails while its run is being cancelled is now reported as
+  `in_flight_unknown`, matching its open journal entry. In Rust, an attachment that cannot be stored
+  fails the call instead of the run unless the effect is journaled. WebAssembly recognizes
+  `effect_outcome_unknown` and reports `tool_end` once, after its result is stored. The unused
+  `format_effect_unknown_envelope` is gone, and `reconciliation::uncertain_error` moved into
+  `ds_kernel::tool_gate::settle`.
+- **One built-in rule classifier for every SDK.** `createRuleRiskClassifier`,
+  `create_rule_risk_classifier` and `RuleRiskClassifier` now share the rules in
+  `ds_kernel::risk_rules`. Rust and WebAssembly gain the signatures they lacked, such as a remote
+  script piped to a shell. Signatures now also match text split by line breaks or glued to CJK
+  words. A call without a side effect or trust tier counts as an untrusted irreversible write.
+  Custom `extraPatterns` still run in the SDK, after the built-in rules. In WebAssembly, pass the
+  runtime as the second argument if you call or wrap the classifier yourself.
+- **Rust and WebAssembly SDKs are experimental.** TypeScript and Python are the primary SDKs. New
+  features are frozen while host decisions move into the Rust core; see
+  `docs/plans/driver-sinking.md`.
+
+### Security
+
+- **`allowedDomains` could be bypassed.** URLs such as `https://api.github.com:x@evil.test/` and
+  `https://evil.test?x.github.com` passed the rule classifier's domain list. The host is now taken
+  from the URL authority. A custom pattern with the `g` flag no longer skips every other match.
+
+### Documentation
+
+- **Suite 2 benchmark figures withdrawn from the README.** The cost, pass-rate and cache-hit
+  figures came from scripted model turns with fixed token counts, not from a model. Suite 2 is now
+  described as a scripted replay, and Suite 3 as a simulation.
+
 ## [0.3.7] - 2026-12-19
 
 The developer API is reorganized around what an application does. Turn on `archive` for an

@@ -12,6 +12,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from .native import host_plan_tools
 from .providers import LLMProvider
 from .tools import ToolDef, tool
 
@@ -39,15 +40,6 @@ def build_isolated_env(
     return env
 
 
-_DEFAULT_INJECTION_PATTERNS = [
-    re.compile(r"ignore\s+(all\s+)?previous\s+instructions", re.IGNORECASE),
-    re.compile(r"disregard\s+(all\s+)?(system|prior|above)", re.IGNORECASE),
-    re.compile(r"\b(exfiltrate|steal|dump\s+env|printenv)\b", re.IGNORECASE),
-    re.compile(r"process\.env|os\.environ|/etc/passwd|/etc/shadow", re.IGNORECASE),
-    re.compile(r"ds_ph_[a-zA-Z0-9_-]+"),
-    re.compile(r"\brm\s+-rf\b|\bcurl\b[^|]*\|\s*(ba)?sh\b", re.IGNORECASE),
-]
-_URL_HOST_RE = re.compile(r"https?://([^/\s:\"']+)", re.IGNORECASE)
 _GENERIC_PH_RE = re.compile(r"ds_ph_[a-zA-Z0-9_-]+")
 
 
@@ -57,55 +49,38 @@ def create_rule_risk_classifier(
     allowed_domains: list[str] | None = None,
     extra_patterns: list[re.Pattern[str]] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    high_risk = set(high_risk_tools or [])
-    patterns = [*_DEFAULT_INJECTION_PATTERNS, *(extra_patterns or [])]
-    domains = [d.lower() for d in allowed_domains] if allowed_domains is not None else None
+    """The built-in rules live in ds-kernel (`risk_rules`) and are the same in every SDK.
+
+    `extra_patterns` are matched against the JSON text of the arguments, after the built-in rules.
+    """
+    rules = {"high_risk_tools": list(high_risk_tools or []), "allowed_domains": allowed_domains}
+    extra = list(extra_patterns or [])
 
     def _classify(inp: dict[str, Any]) -> dict[str, Any]:
-        tool_name = str(inp.get("tool_name", ""))
-        if tool_name in high_risk:
-            return {
-                "decision": "defer",
-                "reason": f"Tool '{tool_name}' is marked high-risk",
-                "risk_hint": "high_risk_tool",
-            }
-        args_text = json.dumps(inp.get("arguments") or {})
-        for pat in patterns:
+        arguments = inp.get("arguments") or {}
+        verdict = host_plan_tools({
+            "op": "risk_rules",
+            "rules": rules,
+            "input": {
+                "tool_name": str(inp.get("tool_name", "")),
+                "arguments": arguments,
+                "trigger_trust": inp.get("trigger_trust"),
+                "tainted": bool(inp.get("tainted")),
+                "trust_tier": inp.get("trust_tier"),
+                "side_effect": inp.get("side_effect"),
+                "sensitive": bool(inp.get("sensitive")),
+            },
+        })
+        if verdict["decision"] != "allow":
+            return verdict
+        args_text = json.dumps(arguments)
+        for pat in extra:
             if pat.search(args_text):
                 return {
                     "decision": "defer",
                     "reason": f"Arguments matched security risk pattern ({pat.pattern})",
                     "risk_hint": "injection_or_exfil_signature",
                 }
-        if domains is not None:
-            for m in _URL_HOST_RE.finditer(args_text):
-                host = m.group(1).lower().split(":")[0]
-                ok = any(
-                    (host.endswith(d[1:]) and len(host) > len(d) - 1) if d.startswith("*.") else host == d
-                    for d in domains
-                )
-                if not ok:
-                    return {
-                        "decision": "defer",
-                        "reason": f"Target host '{host}' is outside allowed_domains",
-                        "risk_hint": "disallowed_domain",
-                    }
-        if inp.get("side_effect") == "write_irreversible" and (
-            inp.get("tainted")
-            or inp.get("trigger_trust") == "untrusted_external"
-            or inp.get("trust_tier") != "host_trusted"
-        ):
-            return {
-                "decision": "defer",
-                "reason": "Irreversible write under untrusted/tainted or external trigger requires approval",
-                "risk_hint": "tainted_irreversible_write",
-            }
-        if inp.get("sensitive") and (inp.get("tainted") or inp.get("trigger_trust") == "untrusted_external"):
-            return {
-                "decision": "defer",
-                "reason": "Sensitive read in a run that processed untrusted content requires approval",
-                "risk_hint": "tainted_sensitive_read",
-            }
         return {"decision": "allow"}
 
     return _classify

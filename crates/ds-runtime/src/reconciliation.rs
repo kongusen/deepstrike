@@ -48,30 +48,6 @@ pub fn effect_key(tenant_id: &str, run_id: &str, call_id: &str) -> String {
     digest(json!(["tool-effect-v1", tenant_id, run_id, call_id]))
 }
 
-/// An explicit transport ambiguity must never become a failed receipt. Rust
-/// tools return formatted errors, while other hosts can pass the code directly.
-pub fn uncertain_error(
-    call_id: &str,
-    tool_name: &str,
-    error: &str,
-    code: Option<&str>,
-) -> Option<ds_kernel::ToolResultEnvelope> {
-    const UNKNOWN: &str = "effect_outcome_unknown";
-    let unknown = match code {
-        Some(code) => code == UNKNOWN,
-        None => {
-            serde_json::from_str::<serde_json::Value>(error).is_ok_and(|e| e["code"] == UNKNOWN)
-        }
-    };
-    unknown.then(|| ds_kernel::ToolResultEnvelope::Inline {
-        call_id: call_id.into(),
-        content: format!("[EFFECT_OUTCOME_UNKNOWN] Tool '{tool_name}' could not confirm the external outcome. Verify the receipt before retrying."),
-        is_error: true,
-        error_kind: Some(ds_kernel::ToolErrorKind::Recoverable),
-        attachments: vec![],
-    })
-}
-
 #[derive(Clone, Debug, Serialize)]
 pub struct EffectLookup {
     #[serde(flatten)]

@@ -1979,7 +1979,7 @@ async fn tool_builder_defaults_and_archive_error_code() {
     let lookup =
         ds_sdk::ToolBuilder::new("lookup", "Read").execute(|_, _| async { Ok("found".into()) });
     assert_eq!(lookup.trust_tier, TrustTier::HostTrusted);
-    assert_eq!(lookup.side_effect, SideEffect::ReadOnly);
+    assert_eq!(lookup.side_effect, SideEffect::WriteIrreversible);
     assert_eq!(
         lookup.schema.parameters,
         serde_json::json!({"type":"object","properties":{}})
@@ -1989,6 +1989,36 @@ async fn tool_builder_defaults_and_archive_error_code() {
         .with_archive();
     let error: ds_sdk::DeepStrikeError = spec.run("Read").await.unwrap_err();
     assert_eq!(error.code(), "decision_store_required");
+}
+
+#[tokio::test]
+async fn undeclared_side_effect_is_gated_as_irreversible_in_tainted_runs() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let agent = || {
+        let ran = ran.clone();
+        let mystery =
+            ds_sdk::ToolBuilder::new("mystery", "Side effect not declared").execute(move |_, _| {
+                ran.fetch_add(1, Ordering::SeqCst);
+                async { Ok("ran".into()) }
+            });
+        let script = serde_json::from_value::<Vec<_>>(serde_json::json!([
+            {"content": "", "tool_calls": [{"id": "m1", "name": "mystery", "arguments": {}}]},
+            {"content": "Done.", "tool_calls": []}
+        ]))
+        .unwrap();
+        AgentSpec::new("undeclared", Arc::new(ReplayProvider::from_results(script)))
+            .with_tools([mystery])
+    };
+    let tainted = RunAgentOptions {
+        trigger_trust: "untrusted_external".into(),
+        ..Default::default()
+    };
+    let out = ds_sdk::run_agent(&agent(), "Go.", tainted).await.unwrap();
+    assert!(matches!(out, RunOutcome::Suspended { .. }), "{out:?}");
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    let out = agent().run("Go.").await.unwrap();
+    assert!(matches!(out, RunOutcome::Completed { .. }), "{out:?}");
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -2009,4 +2039,44 @@ fn approval_resolution_rejects_other_suspensions_with_a_code() {
     let error = ds_sdk::approval_resolution(&kind, &input).unwrap_err();
     assert_eq!(error.code(), "not_an_approval");
     assert!(error.to_string().contains("'external_tool'"));
+}
+
+#[tokio::test]
+async fn rule_classifier_shared_cases() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../fixtures/risk_rule_cases.json")).unwrap();
+    let strings = |v: &Value| -> Vec<String> { serde_json::from_value(v.clone()).unwrap() };
+    for case in fixture["cases"].as_array().unwrap() {
+        let mut classifier = RuleRiskClassifier::new();
+        if let Some(tools) = case.get("high_risk_tools") {
+            classifier = classifier.with_high_risk_tools(strings(tools));
+        }
+        if let Some(domains) = case.get("allowed_domains") {
+            classifier = classifier.with_allowed_domains(strings(domains));
+        }
+        let verdict = classifier
+            .classify(RiskClassifierInput {
+                run_id: "r".into(),
+                trigger_trust: case["trigger_trust"].as_str().unwrap_or("trusted").into(),
+                tainted: case["tainted"] == true,
+                tool_name: "act".into(),
+                arguments: case.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                trust_tier: match case["trust_tier"].as_str() {
+                    Some("sandboxed") => TrustTier::Sandboxed,
+                    _ => TrustTier::HostTrusted,
+                },
+                side_effect: match case["side_effect"].as_str() {
+                    Some("write_irreversible") => SideEffect::WriteIrreversible,
+                    _ => SideEffect::ReadOnly,
+                },
+                sensitive: case["sensitive"] == true,
+            })
+            .await
+            .unwrap();
+        let hint = match &verdict {
+            RiskClassification::Allow => None,
+            RiskClassification::Defer { risk_hint, .. } => risk_hint.as_deref(),
+        };
+        assert_eq!(hint, case["hint"].as_str(), "{}", case["name"]);
+    }
 }

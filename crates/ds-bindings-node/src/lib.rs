@@ -250,6 +250,11 @@ pub fn host_plan_subagent(input_json: String) -> Result<String> {
 }
 
 #[napi]
+pub fn host_plan_tools(input_json: String) -> Result<String> {
+    ds_kernel::tool_gate::plan_json(&input_json).map_err(to_napi_err)
+}
+
+#[napi]
 pub fn host_plan_wakeup(input_json: String) -> Result<String> {
     let input: PlanWakeupInput = serde_json::from_str(&input_json).map_err(to_napi_err)?;
     let plan = plan_wakeup(input).map_err(to_napi_err)?;
