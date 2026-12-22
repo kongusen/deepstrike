@@ -152,7 +152,7 @@ def tool(
     description: str | None = None,
     parameters: dict[str, Any] | None = None,
     trust_tier: str = "host_trusted",
-    side_effect: str = "read_only",
+    side_effect: str = "write_irreversible",
     timeout_s: float | None = None,
     sensitive: bool = False,
     taint_guard_exempt: bool = False,
@@ -165,14 +165,18 @@ def tool(
     description: str | None = None,
     parameters: dict[str, Any] | None = None,
     trust_tier: str = "host_trusted",
-    side_effect: str = "read_only",
+    side_effect: str = "write_irreversible",
     timeout_s: float | None = None,
     sensitive: bool = False,
     taint_guard_exempt: bool = False,
     business_key: Callable[[dict[str, Any]], str] | None = None,
 ) -> ToolDef | Callable[[Callable[..., Any]], ToolDef]:
     """Typed parameters define the schema, with or without a name. Pass ``parameters`` or take a
-    single ``args`` dictionary for the explicit API."""
+    single ``args`` dictionary for the explicit API.
+
+    ``side_effect`` defaults to ``"write_irreversible"``, the strictest value: the taint guard then
+    holds the call for approval in a tainted run, and an interrupted call is never retried blindly.
+    Declare ``"read_only"`` for tools that only read."""
     if business_key is not None and side_effect != "write_irreversible":
         raise ValueError(f"business_key_requires_write_irreversible: {name}")
 

@@ -1979,7 +1979,7 @@ async fn tool_builder_defaults_and_archive_error_code() {
     let lookup =
         ds_sdk::ToolBuilder::new("lookup", "Read").execute(|_, _| async { Ok("found".into()) });
     assert_eq!(lookup.trust_tier, TrustTier::HostTrusted);
-    assert_eq!(lookup.side_effect, SideEffect::ReadOnly);
+    assert_eq!(lookup.side_effect, SideEffect::WriteIrreversible);
     assert_eq!(
         lookup.schema.parameters,
         serde_json::json!({"type":"object","properties":{}})
@@ -1989,6 +1989,36 @@ async fn tool_builder_defaults_and_archive_error_code() {
         .with_archive();
     let error: ds_sdk::DeepStrikeError = spec.run("Read").await.unwrap_err();
     assert_eq!(error.code(), "decision_store_required");
+}
+
+#[tokio::test]
+async fn undeclared_side_effect_is_gated_as_irreversible_in_tainted_runs() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let agent = || {
+        let ran = ran.clone();
+        let mystery =
+            ds_sdk::ToolBuilder::new("mystery", "Side effect not declared").execute(move |_, _| {
+                ran.fetch_add(1, Ordering::SeqCst);
+                async { Ok("ran".into()) }
+            });
+        let script = serde_json::from_value::<Vec<_>>(serde_json::json!([
+            {"content": "", "tool_calls": [{"id": "m1", "name": "mystery", "arguments": {}}]},
+            {"content": "Done.", "tool_calls": []}
+        ]))
+        .unwrap();
+        AgentSpec::new("undeclared", Arc::new(ReplayProvider::from_results(script)))
+            .with_tools([mystery])
+    };
+    let tainted = RunAgentOptions {
+        trigger_trust: "untrusted_external".into(),
+        ..Default::default()
+    };
+    let out = ds_sdk::run_agent(&agent(), "Go.", tainted).await.unwrap();
+    assert!(matches!(out, RunOutcome::Suspended { .. }), "{out:?}");
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    let out = agent().run("Go.").await.unwrap();
+    assert!(matches!(out, RunOutcome::Completed { .. }), "{out:?}");
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
 }
 
 #[test]

@@ -254,9 +254,9 @@ test("resume restores the trigger independently of taint acquired during the run
     const agent = defineAgent({
       model: new ReplayProvider([call("fetch"), call("review"), call("inspect"), { content: "done" }]),
       tools: [
-        tool({ name: "fetch", description: "fetch", trustTier: "mcp_external", execute: () => "data" }),
-        tool({ name: "review", description: "review", execute: () => "ok" }),
-        tool({ name: "inspect", description: "inspect", execute: () => "ok" }),
+        tool({ name: "fetch", description: "fetch", sideEffect: "read_only", trustTier: "mcp_external", execute: () => "data" }),
+        tool({ name: "review", description: "review", sideEffect: "read_only", execute: () => "ok" }),
+        tool({ name: "inspect", description: "inspect", sideEffect: "read_only", execute: () => "ok" }),
       ],
       governance: { default_action: "allow", rules: [
         { tool_pattern: "review", action: "defer" }, { tool_pattern: "inspect", action: "auto_or_defer" },

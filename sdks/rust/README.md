@@ -18,11 +18,11 @@
 
 ## Quick Start
 
-Add the workspace crate to `Cargo.toml`. Use `ToolBuilder` to define a read-only tool and attach it to a stateless `AgentSpec`.
+Add the workspace crate to `Cargo.toml`. Use `ToolBuilder` to define a tool and attach it to a stateless `AgentSpec`. Declare its side effect: an undeclared tool counts as `WriteIrreversible`, so it waits for approval in a run that has read untrusted content and is not retried blindly after an interruption.
 
 ```rust
 use std::sync::Arc;
-use ds_sdk::{AgentSpec, OpenAiProvider, ToolBuilder};
+use ds_sdk::{AgentSpec, OpenAiProvider, SideEffect, ToolBuilder};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -32,6 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     let read_release = ToolBuilder::new("read_release", "Read the team's latest release note.")
+        .side_effect(SideEffect::ReadOnly)
         .execute(|_, _| async { Ok("R17 shipped on May 8. Offline search is now available.".into()) });
 
     let spec = AgentSpec::new("brief-editor", provider).with_tools([read_release]);

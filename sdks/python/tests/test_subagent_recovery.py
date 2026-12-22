@@ -482,7 +482,7 @@ async def test_checkpoint_before_first_admission_restores_parent_context(
     path = str(tmp_path / "before-slot.db")
     now = 1_000_000
 
-    @tool("inspect", "Inspect")
+    @tool("inspect", "Inspect", side_effect="read_only")
     async def inspect(_args: dict) -> str:
         return "preflight"
 

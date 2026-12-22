@@ -151,6 +151,7 @@ export async function runLlmAbBenchmark(opts: {
             tool({
               name: "fetch_artifact",
               description: "Fetch artifact payload",
+              sideEffect: "read_only",
               execute: async () => payload,
             }),
           );
@@ -182,6 +183,7 @@ export async function runLlmAbBenchmark(opts: {
               name: "hop_lookup",
               description: "Lookup step key",
               parameters: { type: "object", properties: { step: { type: "integer" } } },
+              sideEffect: "read_only",
               execute: async (args) =>
                 Number(args.step) >= nTurns ? `FINAL=${expectedAnswer}` : `NEXT=${Number(args.step) + 1}`,
             }),
@@ -229,9 +231,9 @@ export async function runLlmAbBenchmark(opts: {
           }
         } else {
           tools.push(
-            tool({ name: "danger_write", description: "Unsafe", execute: async () => "boom" }),
-            tool({ name: "safe_read", description: "Read safely", execute: async () => "ok" }),
-            tool({ name: "safe_patch", description: "Patch safely", execute: async () => "ok" }),
+            tool({ name: "danger_write", description: "Unsafe", sideEffect: "write_irreversible", execute: async () => "boom" }),
+            tool({ name: "safe_read", description: "Read safely", sideEffect: "read_only", execute: async () => "ok" }),
+            tool({ name: "safe_patch", description: "Patch safely", sideEffect: "write_reversible", execute: async () => "ok" }),
           );
           governance = { vetoes: ["danger_write"] };
           if (arm === "bare") {

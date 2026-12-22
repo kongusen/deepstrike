@@ -24,7 +24,7 @@ import os
 from deepstrike import OpenAIProvider, define_agent, run_agent, tool
 
 
-@tool("read_release", "Read the team's latest release note.")
+@tool("read_release", "Read the team's latest release note.", side_effect="read_only")
 async def read_release(args: dict) -> str:
     return "R17 shipped on May 8. Offline search is now available."
 
@@ -49,16 +49,20 @@ asyncio.run(main())
 ## Typed tool inputs
 
 ```python
-@tool
+@tool(side_effect="read_only")
 async def lookup(order_id: str, include_items: bool = False):
     """Read an order."""
     return await read_order(order_id, include_items)
 ```
 
-Use `@tool` or `@tool(side_effect="write_irreversible")` to infer and validate keyword arguments.
+Use `@tool` or `@tool(side_effect="read_only")` to infer and validate keyword arguments.
 The SDK supports strings, numbers, booleans, lists, literals and unions. Defaults make arguments
 optional. A parameter named `ctx` receives the host's `ToolContext`. For other schemas, keep using
 `@tool(name, description, parameters=...)` with a dictionary argument.
+
+Declare `side_effect` on every tool. An undeclared tool counts as `write_irreversible`: in a run
+that has read untrusted content it waits for approval, and an interrupted call is not retried
+blindly. Mark tools that only read as `read_only`.
 
 ## Conversations, Images and Streaming
 
@@ -87,7 +91,7 @@ if first["status"] == "completed":
 
 
 # A tool can return images (or PDFs) next to its text.
-@tool("screenshot", "Capture the current page.")
+@tool("screenshot", "Capture the current page.", side_effect="read_only")
 async def screenshot(args: dict):
     return tool_result("Captured.", [attachment("image/png", await capture())])
 

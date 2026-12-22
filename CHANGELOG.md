@@ -6,6 +6,21 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Tools without a declared side effect count as irreversible (breaking).** `tool()` in TypeScript,
+  `@tool` in Python and `ToolBuilder` in Rust now default `sideEffect` / `side_effect` to
+  `write_irreversible` instead of `read_only`. Forgetting the field used to switch off the taint
+  guard for that tool. Such a tool now waits for approval in a tainted run, and with a store its
+  calls are journaled. Declare `read_only` on tools that only read. A `businessKey` no longer
+  needs an explicit side effect.
+
+### Documentation
+
+- **Suite 2 benchmark figures withdrawn from the README.** The cost, pass-rate and cache-hit
+  figures came from scripted model turns with fixed token counts, not from a model. Suite 2 is now
+  described as a scripted replay, and Suite 3 as a simulation.
+
 ## [0.3.7] - 2026-12-19
 
 The developer API is reorganized around what an application does. Turn on `archive` for an

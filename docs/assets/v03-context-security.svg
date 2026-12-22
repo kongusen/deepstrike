@@ -30,7 +30,7 @@
 <rect x="20" y="274" width="820" height="36" rx="6" fill="#ffffff" stroke="none"/>
 <rect x="20" y="274" width="5" height="36" rx="2" fill="#ccdbef" stroke="none"/>
 <text x="34" y="298" font-size="15" fill="#30577f" font-weight="600" text-anchor="start">Egress · Policy</text>
-<text x="228" y="298" font-size="15.5" fill="#38526c" font-weight="400" text-anchor="start">66.1% cache hit vs 0% in bare baseline</text>
+<text x="228" y="298" font-size="15.5" fill="#38526c" font-weight="400" text-anchor="start">Stable prefix lets the provider reuse its cache</text>
 <rect x="20" y="328" width="820" height="39" rx="9" fill="#143866" stroke="none"/>
 <text x="34" y="354" font-size="17" fill="#f4f9ff" font-weight="600" text-anchor="start">Keeping Slot 1–2 immutable inside boundaries preserves provider KV prompt caches.</text>
 </g><g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="17.5s" repeatCount="indefinite" keyTimes="0;0.2;0.4;0.6;0.8;1" values="0;1;0;0;0;0"/>
@@ -50,7 +50,7 @@
 <rect x="20" y="274" width="820" height="36" rx="6" fill="#ffffff" stroke="none"/>
 <rect x="20" y="274" width="5" height="36" rx="2" fill="#ccdbef" stroke="none"/>
 <text x="34" y="298" font-size="15" fill="#30577f" font-weight="600" text-anchor="start">Egress · Policy</text>
-<text x="228" y="298" font-size="15.5" fill="#38526c" font-weight="400" text-anchor="start">-86.45% cost per correct answer vs bare (DEC-13 A/B)</text>
+<text x="228" y="298" font-size="15.5" fill="#38526c" font-weight="400" text-anchor="start">Only the requested span enters the context</text>
 <rect x="20" y="328" width="820" height="39" rx="9" fill="#143866" stroke="none"/>
 <text x="34" y="354" font-size="17" fill="#f4f9ff" font-weight="600" text-anchor="start">Oversized outputs offload to BlobStore so bloated JSON never wrecks context.</text>
 </g><g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="17.5s" repeatCount="indefinite" keyTimes="0;0.2;0.4;0.6;0.8;1" values="0;0;1;0;0;0"/>

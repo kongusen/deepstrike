@@ -84,3 +84,8 @@ async def test_failed_original_replays_its_failure_for_the_same_business_key():
 def test_business_key_requires_an_irreversible_tool(side_effect):
     with pytest.raises(ValueError, match="business_key_requires_write_irreversible: refund"):
         tool("refund", "Refund", side_effect=side_effect, business_key=lambda a: "x")
+
+
+def test_business_key_accepts_an_undeclared_side_effect():
+    undeclared = tool("refund", "Refund", business_key=lambda a: "x")(lambda args: "ok")
+    assert undeclared.side_effect == "write_irreversible"

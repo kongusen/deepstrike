@@ -55,7 +55,7 @@ async def test_run_agent_continues_from_history() -> None:
 
 
 async def test_continue_from_preserves_visible_messages_attachments_and_trust() -> None:
-    @tool(name="lookup", description="Read")
+    @tool(name="lookup", description="Read", side_effect="read_only")
     async def lookup(_args: dict) -> str:
         return "private result"
 

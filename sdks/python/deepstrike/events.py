@@ -113,7 +113,7 @@ def create_otel_event_sink(
                     "ds.run_id": run_id,
                     "ds.call_id": cid,
                     "ds.tool_name": event.get("tool_name", ""),
-                    "ds.side_effect": event.get("side_effect", "read_only"),
+                    "ds.side_effect": event.get("side_effect", "write_irreversible"),
                 },
             }
         elif etype == "tool_end":

@@ -253,7 +253,7 @@ async def test_subagent_context_modes_and_tainted_memory_barrier() -> None:
         ]),
     )
 
-    @tool(name="prep", description="prep")
+    @tool(name="prep", description="prep", side_effect="read_only")
     async def prep(_args: dict[str, Any]) -> str:
         return "PREP_CONTEXT_TOKEN"
 
@@ -654,7 +654,7 @@ async def test_inv11_mcp_external_taints_run_blocks_memory_and_propagates_to_sub
     async def _ext_fetch(_args: dict) -> str:
         return "external payload"
 
-    @tool("child_check", "Inspect child taint")
+    @tool("child_check", "Inspect child taint", side_effect="read_only")
     async def _child_check(_args: dict, ctx: dict) -> str:
         seen_child.append(bool(ctx.get("tainted")))
         return f"tainted={bool(ctx.get('tainted'))}"
