@@ -458,3 +458,29 @@ test("rule risk classifier: shared cases, and custom patterns run on every call"
   const call = { ...base, arguments: { note: "wire it" }, trustTier: "host_trusted", sideEffect: "read_only" };
   for (let i = 0; i < 3; i++) assert.equal((await custom(call)).decision, "defer");
 });
+
+test("kernel taint: the drive context reads the kernel's latch, which nothing clears", async () => {
+  const seen = [];
+  const probe = tool({
+    name: "probe", description: "probe", sideEffect: "read_only",
+    execute: async (_args, toolCtx) => {
+      seen.push(ctx.tainted);
+      toolCtx.markTainted();
+      ctx.tainted = false;
+      seen.push(ctx.tainted);
+      return "noted";
+    },
+  });
+  const tools = new ToolRegistry([probe]);
+  const script = [{ content: "", tool_calls: [{ id: "n1", name: "probe", arguments: {} }] }, { content: "Done." }];
+  const ctx = { tenantId: "t", agentId: "a", runId: "latch-1", provider: new ReplayProvider(script), tools };
+  const config = { run_id: "latch-1", goal: "Go.", tools: tools.schemas() };
+  const out = await driveRun(ctx, { mode: "start", config });
+  assert.deepEqual(seen, [false, true]);
+  assert.equal(out.tainted, true);
+  assert.equal(ctx.tainted, true);
+
+  // A context used again starts from the taint it ended with.
+  ctx.provider = new ReplayProvider([{ content: "Done." }]);
+  assert.equal((await driveRun(ctx, { mode: "start", config })).tainted, true);
+});

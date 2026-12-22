@@ -203,6 +203,16 @@ impl NativeRunKernel {
     pub fn turn(&self) -> u32 {
         self.inner.turn()
     }
+
+    #[napi]
+    pub fn tainted(&self) -> bool {
+        self.inner.tainted()
+    }
+
+    #[napi]
+    pub fn mark_tainted(&self) {
+        self.inner.mark_tainted();
+    }
 }
 
 #[napi]

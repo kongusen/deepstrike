@@ -294,3 +294,30 @@ async def test_classifier_answer_that_is_not_a_verdict_defers_the_call() -> None
         )
         assert (await run_agent(agent, "Go."))["status"] == "suspended"
     assert ran == []
+
+
+async def test_the_drive_context_reads_the_kernels_latch_which_nothing_clears() -> None:
+    from deepstrike.advanced import DriveRunContext, ToolRegistry, drive_run
+
+    seen: list[bool] = []
+
+    @tool("probe", "probe", side_effect="read_only")
+    async def probe(args: Any, ctx: Any) -> str:
+        seen.append(run_ctx.tainted)
+        ctx["mark_tainted"]()
+        run_ctx.tainted = False
+        seen.append(run_ctx.tainted)
+        return "noted"
+
+    tools = ToolRegistry([probe])
+    script = [{"content": "", "tool_calls": [{"id": "n1", "name": "probe", "arguments": {}}]}, {"content": "Done."}]
+    run_ctx = DriveRunContext(tenant_id="t", agent_id="a", run_id="latch-1", provider=ReplayProvider(script), tools=tools)
+    config = {"run_id": "latch-1", "goal": "Go.", "tools": tools.schemas()}
+    out = await drive_run(run_ctx, config=config)
+    assert seen == [False, True]
+    assert out["tainted"] is True and run_ctx.tainted is True
+
+    # A context used again starts from the taint it ended with.
+    run_ctx.provider = ReplayProvider([{"content": "Done."}])
+    assert (await drive_run(run_ctx, config=config))["tainted"] is True
+    assert DriveRunContext("t", "a", "r", run_ctx.provider, tools).tainted is False

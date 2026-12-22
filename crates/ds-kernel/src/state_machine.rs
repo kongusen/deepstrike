@@ -13,6 +13,7 @@ use crate::context::{Authority, ContextManager, TaskUpdateInput, validate_contex
 use crate::governance::{
     GovernancePipeline, GovernanceVerdict, RepeatFuseOutcome, RepeatFuseState,
 };
+use crate::taint::TaintLatch;
 use crate::voice;
 
 impl TurnSettlementSnapshot {
@@ -399,6 +400,32 @@ impl RunKernel {
         self.turn
     }
 
+    /// Whether untrusted content entered the run, including reports since the last step.
+    pub fn tainted(&self) -> bool {
+        self.ctx.taint().is_set()
+    }
+
+    /// Report that untrusted content entered the run. Allowed at any time, also while effects are
+    /// running. The next step reports it as [`KernelObservation::RunTainted`].
+    pub fn mark_tainted(&self) {
+        self.ctx.taint().mark();
+    }
+
+    /// Let host code that outlives or runs beside this kernel report taint through `latch`.
+    pub fn share_taint(&mut self, latch: TaintLatch) {
+        self.ctx.share_taint(latch);
+    }
+
+    fn record_taint(&mut self) {
+        if self.ctx.record_taint() {
+            self.pending_observations
+                .push(KernelObservation::RunTainted {
+                    turn: self.turn,
+                    source: None,
+                });
+        }
+    }
+
     /// Re-issues the effects a restored kernel is still waiting on, under their original
     /// effect ids and call ids.
     ///
@@ -408,6 +435,7 @@ impl RunKernel {
     /// started. A restored provider checkpoint re-renders the existing turn without
     /// allocating a new effect, charging the prompt again or draining future notices.
     pub fn outstanding_effects(&mut self) -> Result<StepOutput, KernelFault> {
+        self.record_taint();
         if self.replay_provider && self.phase == RunPhase::AwaitingHost {
             if let (Some(id), Some(notices)) = (
                 &self.pending_provider_effect,
@@ -519,6 +547,7 @@ impl RunKernel {
         if self.phase == RunPhase::Terminal {
             return Err(KernelFault::AlreadyTerminal);
         }
+        self.record_taint();
         self.last_now_ms = now_ms;
         self.budget_used.elapsed_ms = now_ms.saturating_sub(self.budget_used.started_at_ms);
 
@@ -608,7 +637,8 @@ impl RunKernel {
                 self.ctx.push_notice(text);
             }
             HostControlCommand::MarkTainted { source } => {
-                if self.ctx.mark_tainted() {
+                self.ctx.taint().mark();
+                if self.ctx.record_taint() {
                     observations.push(KernelObservation::RunTainted {
                         turn: self.turn,
                         source,

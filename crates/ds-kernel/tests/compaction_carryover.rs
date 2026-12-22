@@ -274,3 +274,48 @@ fn findings_from_older_snapshots_restore_as_clean_strings() {
     assert!(s.context.carried_findings.iter().all(|f| !f.tainted));
     assert!(!s.context.carried_findings.is_empty());
 }
+
+fn taint_reports(out: &StepOutput) -> usize {
+    out.observations
+        .iter()
+        .filter(|o| matches!(o, ds_kernel::KernelObservation::RunTainted { .. }))
+        .count()
+}
+
+#[test]
+fn taint_reported_between_steps_counts_at_once_and_is_observed_once() {
+    let (mut kernel, first) = RunKernel::start(config(), 1_000).unwrap();
+    assert!(!kernel.tainted());
+    kernel.mark_tainted();
+    assert!(kernel.tainted());
+
+    // A crash before the next step must not lose the observation.
+    let saved = serde_json::to_value(kernel.snapshot()).unwrap();
+    assert_eq!(saved["context"]["tainted"], true);
+    let mut restored = RunKernel::restore(serde_json::from_value(saved).unwrap()).unwrap();
+    assert!(restored.tainted());
+    assert_eq!(taint_reports(&restored.outstanding_effects().unwrap()), 1);
+    let saved = serde_json::to_value(restored.snapshot()).unwrap();
+    assert!(saved["context"].get("taint_unreported").is_none());
+    let mut again = RunKernel::restore(serde_json::from_value(saved).unwrap()).unwrap();
+    assert!(again.tainted());
+    assert_eq!(taint_reports(&again.outstanding_effects().unwrap()), 0);
+
+    page_turn(&mut kernel, &first, 1, 1_010);
+    assert!(mark_tainted(&mut kernel, 1_020).observations.is_empty());
+}
+
+#[test]
+fn a_shared_latch_keeps_taint_from_either_side() {
+    let latch = ds_kernel::TaintLatch::default();
+    let (mut kernel, _) = RunKernel::start(config(), 1_000).unwrap();
+    kernel.mark_tainted();
+    kernel.share_taint(latch.clone());
+    assert!(latch.is_set());
+
+    let latch = ds_kernel::TaintLatch::default();
+    let (mut kernel, _) = RunKernel::start(config(), 1_000).unwrap();
+    kernel.share_taint(latch.clone());
+    latch.mark();
+    assert!(kernel.tainted());
+}

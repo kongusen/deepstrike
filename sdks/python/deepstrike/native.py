@@ -50,6 +50,14 @@ class RunKernelHandle:
     def turn(self) -> int:
         return self._raw.turn()
 
+    def tainted(self) -> bool:
+        """Whether untrusted content entered the run. The kernel owns this flag; it is never cleared."""
+        return self._raw.tainted()
+
+    def mark_tainted(self) -> None:
+        """Report untrusted content, also while effects are running."""
+        self._raw.mark_tainted()
+
 
 def host_derive_wakeup_run_id(batch: dict[str, Any]) -> str:
     """The run a wakeup drives: stable across retries of the same inbox event."""

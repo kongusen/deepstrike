@@ -32,6 +32,8 @@ export interface WasmExports extends WebAssembly.Exports {
   ds_kernel_snapshot(handle: number): number;
   ds_kernel_phase(handle: number): number;
   ds_kernel_turn(handle: number): number;
+  ds_kernel_tainted(handle: number): number;
+  ds_kernel_mark_tainted(handle: number): void;
   ds_kernel_free(handle: number): void;
 }
 
@@ -105,6 +107,7 @@ export async function loadWasmRuntime(bytes: ArrayBuffer | Uint8Array): Promise<
 
 export class WasmRunKernelHandle {
   private freed = false;
+  private endedTainted = false;
 
   private constructor(
     private readonly rt: WasmKernelRuntime,
@@ -160,8 +163,20 @@ export class WasmRunKernelHandle {
     return this.rt.raw.ds_kernel_turn(this.handle);
   }
 
+  /** Whether untrusted content entered the run. Still answers after `free`. */
+  tainted(): boolean {
+    return this.freed ? this.endedTainted : this.rt.raw.ds_kernel_tainted(this.handle) !== 0;
+  }
+
+  /** Report untrusted content, also while effects are running. */
+  markTainted(): void {
+    if (this.freed) this.endedTainted = true;
+    else this.rt.raw.ds_kernel_mark_tainted(this.handle);
+  }
+
   free(): void {
     if (!this.freed) {
+      this.endedTainted = this.tainted();
       this.freed = true;
       this.rt.raw.ds_kernel_free(this.handle);
     }
