@@ -59,6 +59,10 @@ export interface DriveRunContext {
   maxRunWallMs?: number;
   onEvent?: (event: RunEvent) => void;
   triggerTrust?: "trusted" | "untrusted_external";
+  /**
+   * Set it to start the run tainted. From then on the kernel owns the flag: reading this property
+   * asks the kernel, setting it reports taint, and nothing clears it.
+   */
   tainted?: boolean;
   /**
    * Taint guard. With `"defer"` (the default), once a run is tainted (untrusted trigger, or an
@@ -218,13 +222,17 @@ function emit(ctx: DriveRunContext, event: RunEvent): void {
   }
 }
 
-function isTainted(ctx: DriveRunContext): boolean {
-  return Boolean(ctx.tainted) || ctx.triggerTrust === "untrusted_external";
-}
-
-/** Folds an untrusted trigger into `ctx.tainted`, so every later read of the flag agrees. */
-function latchTaint(ctx: DriveRunContext): void {
-  if (isTainted(ctx)) ctx.tainted = true;
+/** Hand the run's taint to the kernel (INV-11). `ctx.tainted` reads and reports to it from here on. */
+function bindTaint(ctx: DriveRunContext, kernel: RunKernelHandle): void {
+  if (ctx.tainted || ctx.triggerTrust === "untrusted_external") kernel.markTainted();
+  Object.defineProperty(ctx, "tainted", {
+    configurable: true,
+    enumerable: true,
+    get: () => kernel.tainted(),
+    set: (tainted: unknown) => {
+      if (tainted) kernel.markTainted();
+    },
+  });
 }
 
 /**
@@ -233,14 +241,9 @@ function latchTaint(ctx: DriveRunContext): void {
  */
 async function restoreTaint(ctx: DriveRunContext, input: unknown): Promise<void> {
   const resolved = input as { type?: string; suspension_id?: string } | null;
-  if (isTainted(ctx) || !ctx.store || resolved?.type !== "suspension_resolved" || !resolved.suspension_id) return;
+  if (ctx.tainted || !ctx.store || resolved?.type !== "suspension_resolved" || !resolved.suspension_id) return;
   const record = await ctx.store.loadSuspension(ctx.tenantId, resolved.suspension_id);
   if (record?.tainted) ctx.tainted = true;
-}
-
-/** The kernel snapshot records taint (INV-11), so a resume needs no store to stay tainted. */
-function latchSnapshotTaint(ctx: DriveRunContext, snapshot: unknown): void {
-  if ((snapshot as { context?: { tainted?: boolean } } | null)?.context?.tainted) ctx.tainted = true;
 }
 
 export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode): Promise<RunOutcome> {
@@ -287,28 +290,10 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     if (receipt) snapshot.config.host_metadata = { ...snapshot.config.host_metadata, model_decision: receipt };
     if (attempt) snapshot.config.host_metadata = { ...snapshot.config.host_metadata, model_attempt: attempt };
     await ctx.store!.saveRunCheckpoint({
-      tenant_id: ctx.tenantId, run_id: ctx.runId, agent_id: ctx.agentId, tainted: isTainted(ctx),
+      tenant_id: ctx.tenantId, run_id: ctx.runId, agent_id: ctx.agentId, tainted: Boolean(ctx.tainted),
       snapshot, lease: ctx.lease ?? null, ...(ctx.childOwnerId && { owner_id: ctx.childOwnerId }), now_ms: nowFn(),
     });
   };
-  latchTaint(ctx);
-  // Forward the host's taint latch to the kernel before it records another turn, so findings
-  // carried from tainted turns are kept apart from the model's own conclusions.
-  // Its observations ride on the next step, so they are emitted after `run_started`.
-  let kernelTainted = false;
-  let taintObservations: StepOutput["observations"] = [];
-  const syncKernelTaint = (): void => {
-    if (kernelTainted || !isTainted(ctx)) return;
-    kernelTainted = true;
-    taintObservations = kernel.step({ type: "host_control", cmd: "mark_tainted" }, nowFn()).observations;
-  };
-  const withTaintObservations = (s: StepOutput): StepOutput => {
-    if (taintObservations.length === 0) return s;
-    const merged = { ...s, observations: [...taintObservations, ...s.observations] };
-    taintObservations = [];
-    return merged;
-  };
-
   // Consume a leased approval before any resumed effect, including a read or provider call.
   let claimApproval = startOrResume.mode === "resume" && Boolean(ctx.lease) &&
     Boolean((startOrResume.snapshot as { config?: { host_metadata?: { approval_claim?: string } } })?.config?.host_metadata?.approval_claim);
@@ -316,13 +301,13 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     const config = await offloadConfigAttachments(startOrResume.config, ctx.tenantId, ctx.blobStore);
     const started = RunKernelHandle.start(config, nowFn());
     kernel = started.kernel;
+    bindTaint(ctx, kernel);
     step = started.initialStep;
   } else if (startOrResume.mode === "resume") {
     kernel = RunKernelHandle.restore(startOrResume.snapshot);
-    latchSnapshotTaint(ctx, startOrResume.snapshot);
+    bindTaint(ctx, kernel);
     await restoreTaint(ctx, startOrResume.input);
-    syncKernelTaint();
-    step = withTaintObservations(kernel.step(startOrResume.input, nowFn()));
+    step = kernel.step(startOrResume.input, nowFn());
     if (archive) {
       const saved = startOrResume.snapshot as {turn_settlement?: {active_suspension?: SuspensionSpec}};
       const suspension = saved.turn_settlement?.active_suspension;
@@ -343,9 +328,8 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
       snapshot = { ...stored, config: { ...stored.config, host_metadata: rest } };
     }
     kernel = RunKernelHandle.restore(snapshot);
-    latchSnapshotTaint(ctx, snapshot);
-    syncKernelTaint();
-    step = withTaintObservations(kernel.outstandingEffects());
+    bindTaint(ctx, kernel);
+    step = kernel.outstandingEffects();
   }
 
   emit(ctx, {
@@ -425,7 +409,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
       });
       const result = { runId: ctx.runId, output: term.output, reason: term.reason, usage: term.usage };
       return status === "completed"
-        ? { ...result, status, messages: kernel.conversationMessages(), tainted: isTainted(ctx) }
+        ? { ...result, status, messages: kernel.conversationMessages(), tainted: Boolean(ctx.tainted) }
         : { ...result, status };
     }
 
@@ -450,7 +434,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
         const followUpEvents = !handoff && spec.kind.kind === "child_runs"
           ? hostPlanSubagent({
               op: "peer_dispatch", tenant_id: ctx.tenantId, suspension_id: spec.suspension_id,
-              kind: spec.kind, tainted: isTainted(ctx), now_ms: now,
+              kind: spec.kind, tainted: Boolean(ctx.tainted), now_ms: now,
             })
           : [];
         const cmd: Parameters<AgentStore["commitSuspension"]>[0] = {
@@ -466,7 +450,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
           acked_inbox_ids: ctx.ackedInboxIds ?? [],
           approval_channel: ctx.approvalChannel ?? "approval_ui",
           ...(followUpEvents.length > 0 ? { follow_up_inbox_events: followUpEvents } : {}),
-          tainted: isTainted(ctx),
+          tainted: Boolean(ctx.tainted),
           now_ms: now,
         };
         if (handoff) {
@@ -612,9 +596,8 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
       }
     }
 
-    syncKernelTaint();
     for (const input of raced.inputs) {
-      step = withTaintObservations(kernel.step(input, nowFn()));
+      step = kernel.step(input, nowFn());
     }
   }
 }
@@ -786,7 +769,7 @@ async function dispatchBlockingEffect(
     await ctx.coordinator?.prepareBatch(effect.calls.map(({ call }) => ({ id: call.id, name: call.name })));
     const defs = effect.calls.map(({ call }) => ctx.tools.get(call.name));
     const gates = hostPlanTools({
-      op: "batch", tainted: isTainted(ctx), guard_off: ctx.taintGuard === "off",
+      op: "batch", tainted: Boolean(ctx.tainted), guard_off: ctx.taintGuard === "off",
       classifier: Boolean(ctx.riskClassifier), store: Boolean(ctx.store),
       calls: effect.calls.map((c, i) => {
         const def = defs[i];
@@ -858,7 +841,7 @@ async function classifyCall(
       Promise.resolve(ctx.riskClassifier!({
         runId: ctx.runId,
         triggerTrust: ctx.triggerTrust ?? "trusted",
-        tainted: isTainted(ctx),
+        tainted: Boolean(ctx.tainted),
         toolName: call.name,
         arguments: call.arguments,
         trustTier: def.trustTier,
@@ -909,7 +892,7 @@ async function executeAuthorizedCall(
   ctx.signal?.throwIfAborted();
   if (ctx.checkChildExecution) {
     await checkChildExecution(ctx, batchSignal, waiting);
-    if (gate.if_tainted && isTainted(ctx)) return gate.if_tainted;
+    if (gate.if_tainted && ctx.tainted) return gate.if_tainted;
   }
 
   const startedAt = Date.now();
@@ -999,7 +982,7 @@ async function executeAuthorizedCall(
   if (ctx.checkChildExecution) {
     if (useJournal) {
       await checkChildExecution(ctx, batchSignal);
-      if (gate.if_tainted && isTainted(ctx)) return gate.if_tainted;
+      if (gate.if_tainted && ctx.tainted) return gate.if_tainted;
     }
     ctx.cancelSignal?.throwIfAborted();
   }
@@ -1019,7 +1002,7 @@ async function executeAuthorizedCall(
         callId: call.id,
         ...(idempotencyKey && { idempotencyKey }),
         signal: merged.signal,
-        tainted: isTainted(ctx),
+        tainted: Boolean(ctx.tainted),
         markTainted: () => {
           ctx.tainted = true;
         },
@@ -1155,7 +1138,7 @@ async function executeResourceOp(
         });
         decision = { accepted: d.accepted, persist: d.persist, record_id: d.recordId, message: d.message };
       }
-      const { persist, ...plan } = hostPlanMemory({ op: "proposal", tainted: isTainted(ctx), decision });
+      const { persist, ...plan } = hostPlanMemory({ op: "proposal", tainted: Boolean(ctx.tainted), decision });
       const result = { op: "memory_proposed", call_id: op.call_id, ...plan };
       if (!persist) return result;
       if (!ctx.store) return { op: "error", call_id: op.call_id, message: "AgentStore not configured" };

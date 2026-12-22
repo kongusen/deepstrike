@@ -453,7 +453,8 @@ pub enum HostControlCommand {
         text: String,
     },
     /// Untrusted content entered the run (a tool result, notice, peer reply or trigger). Taint is
-    /// monotonic and the command idempotent: hosts may send it whenever their own latch is set.
+    /// monotonic and the command idempotent. Host code without the kernel at hand uses this; a driver
+    /// calls [`crate::RunKernel::mark_tainted`].
     MarkTainted {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,

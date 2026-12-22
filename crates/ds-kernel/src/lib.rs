@@ -7,6 +7,7 @@ pub mod context;
 pub mod governance;
 pub mod risk_rules;
 pub mod state_machine;
+mod taint;
 pub mod tool_gate;
 pub mod voice;
 
@@ -24,3 +25,4 @@ pub use abi::{
 };
 pub use ds_tokenizer::count_tokens;
 pub use state_machine::RunKernel;
+pub use taint::TaintLatch;

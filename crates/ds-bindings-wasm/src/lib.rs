@@ -273,6 +273,27 @@ pub extern "C" fn ds_kernel_turn(handle: u32) -> u32 {
     })
 }
 
+/// An unknown handle counts as tainted.
+#[unsafe(no_mangle)]
+pub extern "C" fn ds_kernel_tainted(handle: u32) -> u32 {
+    STATE.with(|s| {
+        s.borrow()
+            .kernels
+            .get(&handle)
+            .is_none_or(|k| k.tainted())
+            .into()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ds_kernel_mark_tainted(handle: u32) {
+    STATE.with(|s| {
+        if let Some(k) = s.borrow().kernels.get(&handle) {
+            k.mark_tainted();
+        }
+    });
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ds_kernel_free(handle: u32) {
     STATE.with(|s| {

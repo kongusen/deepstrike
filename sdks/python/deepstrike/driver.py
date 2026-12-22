@@ -6,7 +6,7 @@ import hashlib
 import inspect
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass
 from typing import Any, Awaitable, Callable, Iterable, Literal, cast
 
 from .errors import DeepStrikeError
@@ -66,7 +66,9 @@ class DriveRunContext:
     max_run_wall_s: float | None = None
     on_event: Callable[[RunEvent], None] | None = None
     trigger_trust: str = "trusted"
-    tainted: bool = False
+    # Set it to start the run tainted. From then on the kernel owns the flag: reading it asks the
+    # kernel, setting it reports taint, and nothing clears it.
+    tainted: InitVar[bool] = False
     # Taint guard: with "defer" (default), once the run is tainted every write_irreversible or
     # sensitive tool call is suspended for human approval. "off" leaves gating to governance.
     taint_guard: str = "defer"
@@ -104,6 +106,32 @@ class DriveRunContext:
     # Publish all admitted child outcomes before sealing a recorded parent.
     before_archive_terminal: Callable[[], Awaitable[None]] | None = None
     check_child_archive: Callable[[], None] | None = None
+
+    def __post_init__(self, tainted: bool) -> None:
+        self._tainted = bool(tainted)
+        self._kernel: RunKernelHandle | None = None
+
+    def _get_tainted(self) -> bool:
+        return self._tainted if self._kernel is None else self._kernel.tainted()
+
+    def _set_tainted(self, tainted: bool) -> None:
+        if not tainted:
+            return
+        self._tainted = True
+        if self._kernel is not None:
+            self._kernel.mark_tainted()
+
+    def bind_taint(self, kernel: RunKernelHandle) -> None:
+        """Hand the run's taint to the kernel (INV-11)."""
+        if self.tainted or self.trigger_trust == "untrusted_external":
+            kernel.mark_tainted()
+        self._kernel = kernel
+
+
+# Assigned here because a dataclass field and a property cannot share a name in the class body.
+DriveRunContext.tainted = property(  # type: ignore[assignment]
+    DriveRunContext._get_tainted, DriveRunContext._set_tainted
+)
 
 
 class DecisionArchiveError(DeepStrikeError):
@@ -205,10 +233,6 @@ async def drive_run(
         else None
     )
 
-    # Fold an untrusted trigger into ``ctx.tainted`` so every later read of the flag agrees.
-    if _is_tainted(ctx):
-        ctx.tainted = True
-
     claim_approval = bool(ctx.lease and resume_input and snapshot
                           and (snapshot.get("config", {}).get("host_metadata") or {}).get("approval_claim"))
     previous = ((checkpoint or snapshot or {}).get("config", {}).get("host_metadata") or {}).get("model_cursor")
@@ -232,16 +256,15 @@ async def drive_run(
 
     mode, lookup = resolve_recovery(ctx.provider, ctx.recovery)
     durable = ctx.store is not None and (ctx.owner_id is not None or ctx.lease is not None)
-    taint_sync = _KernelTaintSync(ctx)
     if config is not None:
         config = await offload_config_attachments(config, ctx.tenant_id, ctx.blob_store)
         kernel, step = RunKernelHandle.start(config, ctx.now_fn())
+        ctx.bind_taint(kernel)
     elif snapshot is not None and resume_input is not None:
         kernel = RunKernelHandle.restore(snapshot)
-        _latch_snapshot_taint(ctx, snapshot)
+        ctx.bind_taint(kernel)
         await _restore_taint(ctx, resume_input)
-        taint_sync.sync(kernel)
-        step = taint_sync.merge(kernel.step(resume_input, ctx.now_fn()))
+        step = kernel.step(resume_input, ctx.now_fn())
         if archive is not None:
             active = (snapshot.get("turn_settlement") or {}).get("active_suspension") or {}
             kind = active.get("kind") or {}
@@ -259,9 +282,8 @@ async def drive_run(
             pending = metadata.pop("model_attempt", None)
             checkpoint = {**checkpoint, "config": {**checkpoint["config"], "host_metadata": metadata}}
         kernel = RunKernelHandle.restore(checkpoint)
-        _latch_snapshot_taint(ctx, checkpoint)
-        taint_sync.sync(kernel)
-        step = taint_sync.merge(kernel.outstanding_effects())
+        ctx.bind_taint(kernel)
+        step = kernel.outstanding_effects()
     else:
         raise ValueError("must provide config, (snapshot + resume_input) or checkpoint")
 
@@ -344,7 +366,7 @@ async def drive_run(
                 "output": done.get("output", ""),
                 "reason": reason,
                 "usage": done.get("usage"),
-                **({"messages": kernel.conversation_messages(), "tainted": _is_tainted(ctx)}
+                **({"messages": kernel.conversation_messages(), "tainted": ctx.tainted}
                    if status == "completed" else {}),
             }
 
@@ -375,7 +397,7 @@ async def drive_run(
                     follow_up_events = host_plan_subagent({
                         "op": "peer_dispatch", "tenant_id": ctx.tenant_id,
                         "suspension_id": susp_eff["suspension_id"], "kind": kind_obj,
-                        "tainted": bool(ctx.tainted), "now_ms": now,
+                        "tainted": ctx.tainted, "now_ms": now,
                     })
                 commit_cmd: dict[str, Any] = {
                     "tenant_id": ctx.tenant_id,
@@ -389,7 +411,7 @@ async def drive_run(
                     "snapshot": snapshot,
                     "acked_inbox_ids": ctx.acked_inbox_ids or [],
                     "approval_channel": ctx.approval_channel,
-                    "tainted": bool(ctx.tainted),
+                    "tainted": ctx.tainted,
                     "now_ms": now,
                 }
                 if managed:
@@ -541,9 +563,8 @@ async def drive_run(
                         {"type": "kernel_observation", "run_id": ctx.run_id, "observation": obs, "ts_ms": ctx.now_fn()},
                     )
 
-        taint_sync.sync(kernel)
         for inp in inputs:
-            step = taint_sync.merge(kernel.step(inp, ctx.now_fn()))
+            step = kernel.step(inp, ctx.now_fn())
 
 
 async def _save_checkpoint(
@@ -560,7 +581,7 @@ async def _save_checkpoint(
         config["host_metadata"] = {**(config.get("host_metadata") or {}), "model_attempt": attempt}
     await ctx.store.save_run_checkpoint({
         "tenant_id": ctx.tenant_id, "run_id": ctx.run_id, "agent_id": ctx.agent_id,
-        "tainted": bool(ctx.tainted), "snapshot": snapshot, "lease": ctx.lease,
+        "tainted": ctx.tainted, "snapshot": snapshot, "lease": ctx.lease,
         **({"owner_id": ctx.owner_id} if ctx.owner_id is not None else {}), "now_ms": ctx.now_fn(),
     })
 
@@ -752,7 +773,7 @@ async def _dispatch_blocking(
             ])
         defs = [ctx.tools.get(c["call"]["name"]) for c in calls]
         gates = host_plan_tools({
-            "op": "batch", "tainted": _is_tainted(ctx), "guard_off": ctx.taint_guard == "off",
+            "op": "batch", "tainted": ctx.tainted, "guard_off": ctx.taint_guard == "off",
             "classifier": ctx.risk_classifier is not None, "store": ctx.store is not None,
             "calls": [
                 {
@@ -815,48 +836,10 @@ async def _dispatch_blocking(
     raise RuntimeError(f"unexpected effect type: {etype}")
 
 
-def _is_tainted(ctx: DriveRunContext) -> bool:
-    return bool(ctx.tainted) or ctx.trigger_trust == "untrusted_external"
-
-
-def _latch_snapshot_taint(ctx: DriveRunContext, snapshot: Any) -> None:
-    """The kernel snapshot records taint (INV-11), so a resume needs no store to stay tainted."""
-    context = snapshot.get("context") if isinstance(snapshot, dict) else None
-    if isinstance(context, dict) and context.get("tainted"):
-        ctx.tainted = True
-
-
-class _KernelTaintSync:
-    """Forwards the host's taint latch to the kernel before it records another turn.
-
-    The kernel then keeps findings carried from tainted turns apart from the model's own
-    conclusions. The resulting observations ride on the next step, after ``run_started``.
-    """
-
-    def __init__(self, ctx: DriveRunContext) -> None:
-        self._ctx = ctx
-        self._sent = False
-        self._observations: list[Any] = []
-
-    def sync(self, kernel: Any) -> None:
-        if self._sent or not _is_tainted(self._ctx):
-            return
-        self._sent = True
-        out = kernel.step({"type": "host_control", "cmd": "mark_tainted"}, self._ctx.now_fn())
-        self._observations = list(out.get("observations") or [])
-
-    def merge(self, step: dict[str, Any]) -> dict[str, Any]:
-        if not self._observations:
-            return step
-        merged = {**step, "observations": self._observations + list(step.get("observations") or [])}
-        self._observations = []
-        return merged
-
-
 async def _restore_taint(ctx: DriveRunContext, resume_input: Any) -> None:
     """Taint is monotonic (INV-11): a resumed run stays tainted even when the caller didn't pass
     ``trigger_trust``/``tainted`` again. The suspension record kept the flag when the run parked."""
-    if _is_tainted(ctx) or ctx.store is None or not isinstance(resume_input, dict):
+    if ctx.tainted or ctx.store is None or not isinstance(resume_input, dict):
         return
     if resume_input.get("type") != "suspension_resolved" or not resume_input.get("suspension_id"):
         return
@@ -870,7 +853,7 @@ async def _classify_call(ctx: DriveRunContext, call: dict[str, Any], tool_def: T
     payload = {
         "run_id": ctx.run_id,
         "trigger_trust": ctx.trigger_trust,
-        "tainted": _is_tainted(ctx),
+        "tainted": ctx.tainted,
         "tool_name": call["name"],
         "arguments": call["arguments"],
         "trust_tier": tool_def.trust_tier,
@@ -922,7 +905,7 @@ async def _execute_call(
             await ctx.coordinate_child_execution("waiting")
         else:
             await ctx.check_child_authority()
-        if gate["if_tainted"] and _is_tainted(ctx):
+        if gate["if_tainted"] and ctx.tainted:
             return gate["if_tainted"]
     if ctx.ensure_active is not None:
         ctx.ensure_active()
@@ -1034,7 +1017,7 @@ async def _execute_call(
     if ctx.check_child_authority is not None:
         if use_journal:
             await ctx.check_child_authority()
-            if gate["if_tainted"] and _is_tainted(ctx):
+            if gate["if_tainted"] and ctx.tainted:
                 return gate["if_tainted"]
         elif ctx.cancel_event is not None and ctx.cancel_event.is_set():
             raise asyncio.CancelledError
@@ -1054,7 +1037,7 @@ async def _execute_call(
                 "run_id": ctx.run_id,
                 "call_id": cid,
                 **({"idempotency_key": idempotency_key} if idempotency_key else {}),
-                "tainted": _is_tainted(ctx),
+                "tainted": ctx.tainted,
                 # A tool whose result carries untrusted content (a tainted sub-agent's output)
                 # calls this so the taint reaches the calling run (INV-11).
                 "mark_tainted": _mark_tainted,

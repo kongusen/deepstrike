@@ -11,6 +11,7 @@ use crate::abi::{
     ToolCall, ToolSchema, TurnMessage, attachments_tokens,
 };
 use crate::governance::GovernancePipeline;
+use crate::taint::TaintLatch;
 use crate::voice;
 
 static TOKENIZER: OnceLock<Tokenizer> = OnceLock::new();
@@ -492,6 +493,9 @@ pub struct ContextSnapshot {
     /// Monotonic (INV-11): set once the host reports untrusted content entered the run.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tainted: bool,
+    /// `tainted` was set after the last step, so its observation is still due after a restore.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taint_unreported: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -520,7 +524,9 @@ pub struct ContextManager {
     notices: Vec<String>,
     compression_history: Vec<String>,
     carried_findings: Vec<CarriedFinding>,
+    /// The taint the current step works with; follows `taint_latch` between steps.
     tainted: bool,
+    taint_latch: TaintLatch,
     memory_writes_enabled: bool,
     has_memory_store: bool,
     last_knowledge_budget_alert_gen: Option<String>,
@@ -557,6 +563,7 @@ impl ContextManager {
             compression_history: Vec::new(),
             carried_findings: Vec::new(),
             tainted: false,
+            taint_latch: TaintLatch::default(),
             memory_writes_enabled,
             has_memory_store: !memory_index.is_empty() || memory_writes_enabled,
             last_knowledge_budget_alert_gen: None,
@@ -597,7 +604,8 @@ impl ContextManager {
             notices: snap.notices,
             compression_history: snap.compression_history,
             carried_findings: snap.carried_findings,
-            tainted: snap.tainted,
+            tainted: snap.tainted && !snap.taint_unreported,
+            taint_latch: TaintLatch::new(snap.tainted),
             memory_writes_enabled,
             has_memory_store: has_memory_index || memory_writes_enabled,
             last_knowledge_budget_alert_gen: snap.last_knowledge_budget_alert_gen,
@@ -620,17 +628,26 @@ impl ContextManager {
             compression_history: self.compression_history.clone(),
             carried_findings: self.carried_findings.clone(),
             last_knowledge_budget_alert_gen: self.last_knowledge_budget_alert_gen.clone(),
-            tainted: self.tainted,
+            tainted: self.taint_latch.is_set(),
+            taint_unreported: self.taint_latch.is_set() && !self.tainted,
         }
     }
 
-    pub fn tainted(&self) -> bool {
-        self.tainted
+    pub fn taint(&self) -> &TaintLatch {
+        &self.taint_latch
     }
 
-    /// Latch taint. Returns `true` only when this call flipped it.
-    pub fn mark_tainted(&mut self) -> bool {
-        !std::mem::replace(&mut self.tainted, true)
+    /// Use the host's latch from now on. Taint on either side survives.
+    pub fn share_taint(&mut self, latch: TaintLatch) {
+        if self.taint_latch.is_set() {
+            latch.mark();
+        }
+        self.taint_latch = latch;
+    }
+
+    /// Take over what the latch says. Returns `true` only when this call flipped it.
+    pub fn record_taint(&mut self) -> bool {
+        self.taint_latch.is_set() && !std::mem::replace(&mut self.tainted, true)
     }
 
     pub fn notes_enabled(&self) -> bool {

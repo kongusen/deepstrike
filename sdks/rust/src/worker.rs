@@ -1,7 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ds_kernel::{GovernancePolicy, RunConfig, SkillMetadata, SuspensionKind};
@@ -953,7 +952,7 @@ impl AlwaysOnWorker {
         let taint_cell = coordinator
             .as_ref()
             .map(|c| c.taint_cell())
-            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+            .unwrap_or_default();
         let ctx = DriveRunContext {
             taint_cell: Some(taint_cell.clone()),
             tenant_id: tenant_id.clone(),
@@ -1012,7 +1011,7 @@ impl AlwaysOnWorker {
         Ok(Some((
             crate::archive::finish(&ctx, out)?,
             host_metadata,
-            taint_cell.load(Ordering::SeqCst),
+            taint_cell.is_set(),
         )))
     }
 }

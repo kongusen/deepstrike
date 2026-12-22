@@ -197,7 +197,10 @@ export interface WasmDriveContext {
   riskClassifierTimeoutMs?: number;
   /** `"untrusted_external"` taints the run from its first turn. */
   triggerTrust?: "trusted" | "untrusted_external";
-  /** Set once an `mcp_external` result is ingested; monotonic for the run (INV-11). */
+  /**
+   * Set it to start the run tainted. From then on the kernel owns the flag: reading this property
+   * asks the kernel, setting it reports taint, and nothing clears it (INV-11).
+   */
   tainted?: boolean;
   /**
    * Taint guard (same semantics as the Node SDK). With `"defer"` (the default), once the run is
@@ -216,8 +219,17 @@ export interface WasmDriveContext {
   }) => Array<Record<string, unknown>> | null | undefined | Promise<Array<Record<string, unknown>> | null | undefined>;
 }
 
-function isWasmTainted(ctx: WasmDriveContext): boolean {
-  return Boolean(ctx.tainted) || ctx.triggerTrust === "untrusted_external";
+/** Hand the run's taint to the kernel (INV-11). `ctx.tainted` reads and reports to it from here on. */
+function bindTaint(ctx: WasmDriveContext, kernel: WasmRunKernelHandle): void {
+  if (ctx.tainted || ctx.triggerTrust === "untrusted_external") kernel.markTainted();
+  Object.defineProperty(ctx, "tainted", {
+    configurable: true,
+    enumerable: true,
+    get: () => kernel.tainted(),
+    set: (tainted: unknown) => {
+      if (tainted) kernel.markTainted();
+    },
+  });
 }
 
 type WasmToolGate = {
@@ -242,7 +254,7 @@ async function classifyWasmCall(
       ctx.riskClassifier!({
         runId: ctx.runId,
         triggerTrust: ctx.triggerTrust ?? "trusted",
-        tainted: isWasmTainted(ctx),
+        tainted: Boolean(ctx.tainted),
         toolName: call.name,
         arguments: call.arguments,
         trustTier: def.trustTier,
@@ -319,40 +331,20 @@ export async function driveWasmRun(
 
   let kernel: WasmRunKernelHandle;
   let step: Record<string, unknown>;
-  // Fold an untrusted trigger into `ctx.tainted`, so every later read of the flag agrees.
-  if (isWasmTainted(ctx)) ctx.tainted = true;
-  // Forward the taint latch to the kernel before it records another turn, so findings carried
-  // from tainted turns stay apart from the model's own. Observations ride on the next step.
-  let kernelTainted = false;
-  let taintObservations: unknown[] = [];
-  const syncKernelTaint = (): void => {
-    if (kernelTainted || !isWasmTainted(ctx)) return;
-    kernelTainted = true;
-    const s = kernel.step({ type: "host_control", cmd: "mark_tainted" }, nowFn());
-    taintObservations = (s.observations as unknown[]) ?? [];
-  };
-  const withTaintObservations = (s: Record<string, unknown>): Record<string, unknown> => {
-    if (taintObservations.length === 0) return s;
-    const merged = { ...s, observations: [...taintObservations, ...((s.observations as unknown[]) ?? [])] };
-    taintObservations = [];
-    return merged;
-  };
   if (mode.mode === "start") {
     const started = WasmRunKernelHandle.start(ctx.runtime, mode.config, nowFn());
     kernel = started.kernel;
+    bindTaint(ctx, kernel);
     step = started.initialStep;
   } else {
     kernel = WasmRunKernelHandle.restore(ctx.runtime, mode.snapshot);
-    // The kernel snapshot records taint (INV-11), so a resume needs no store to stay tainted.
-    const snap = typeof mode.snapshot === "string" ? JSON.parse(mode.snapshot) : mode.snapshot;
-    if ((snap as { context?: { tainted?: boolean } } | null)?.context?.tainted) ctx.tainted = true;
+    bindTaint(ctx, kernel);
     // A resumed run stays tainted even when the caller didn't re-state it.
     const suspId = (mode.input as { suspension_id?: unknown } | null)?.suspension_id;
-    if (!isWasmTainted(ctx) && typeof suspId === "string" && ctx.suspensionStore?.load(suspId)?.tainted) {
+    if (!ctx.tainted && typeof suspId === "string" && ctx.suspensionStore?.load(suspId)?.tainted) {
       ctx.tainted = true;
     }
-    syncKernelTaint();
-    step = withTaintObservations(kernel.step(mode.input, nowFn()));
+    step = kernel.step(mode.input, nowFn());
   }
 
   emitWasm(ctx, { type: "run_started", tenantId, runId: ctx.runId, tsMs: nowFn() });
@@ -391,7 +383,7 @@ export async function driveWasmRun(
             runId: ctx.runId,
             kind: susp.kind as Record<string, unknown>,
             snapshot,
-            tainted: isWasmTainted(ctx),
+            tainted: Boolean(ctx.tainted),
           });
         }
         emitWasm(ctx, {
@@ -408,7 +400,7 @@ export async function driveWasmRun(
           suspensionKind: susp.kind,
           snapshot,
           /** Pass back as `tainted` when resuming without a suspensionStore. */
-          tainted: isWasmTainted(ctx),
+          tainted: Boolean(ctx.tainted),
         };
       }
 
@@ -467,7 +459,7 @@ export async function driveWasmRun(
                 }>) ?? [];
               const defs = calls.map(({ call }) => toolMap.get(call.name));
               const gates = ctx.runtime.planTools({
-                op: "batch", tainted: isWasmTainted(ctx), guard_off: ctx.taintGuard === "off",
+                op: "batch", tainted: Boolean(ctx.tainted), guard_off: ctx.taintGuard === "off",
                 classifier: Boolean(ctx.riskClassifier),
                 calls: calls.map((c, i) => ({
                   id: c.call.id, name: c.call.name,
@@ -526,7 +518,7 @@ export async function driveWasmRun(
                         runId: ctx.runId,
                         callId: call.id,
                         signal: timeoutCtrl?.signal ?? ctx.cancelSignal,
-                        tainted: isWasmTainted(ctx),
+                        tainted: Boolean(ctx.tainted),
                         markTainted: () => {
                           ctx.tainted = true;
                         },
@@ -640,9 +632,8 @@ export async function driveWasmRun(
         }
       }
 
-      syncKernelTaint();
       for (const inp of raced.value) {
-        step = withTaintObservations(kernel.step(inp, nowFn()));
+        step = kernel.step(inp, nowFn());
       }
     }
   } finally {

@@ -1,13 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use ds_kernel::{
     ApprovalDecision, ApprovalRequestItem, BudgetConfig, BudgetUsage, HostControlCommand,
     KernelInput, KernelSnapshot, RunConfig, SuspensionId, SuspensionKind, SuspensionResolution,
-    SuspensionSpec, TurnMessage,
+    SuspensionSpec, TaintLatch, TurnMessage,
 };
 use ds_runtime::subagent::{self as sa, Event, Phase};
 use ds_runtime::{
@@ -298,7 +297,7 @@ impl Execution<'_> {
         self.local.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 
-    pub(crate) fn yield_to_children(&self, taint: &AtomicBool) -> Result<(), SdkError> {
+    pub(crate) fn yield_to_children(&self, taint: &TaintLatch) -> Result<(), SdkError> {
         if self.coordinator.store.is_some() {
             let mut cmd = self.coordinator.authority_cmd(self.run_id, None);
             cmd.execution = Some(sa::ExecutionAction::Yield);
@@ -314,7 +313,7 @@ impl Execution<'_> {
     pub(crate) async fn acquire(
         &self,
         claim: Option<(&ChildApprovalClaim, &SuspensionResolution)>,
-        taint: &AtomicBool,
+        taint: &TaintLatch,
     ) -> Result<(), SdkError> {
         let owner = self.coordinator;
         loop {
@@ -337,7 +336,7 @@ impl Execution<'_> {
                 return Err(SdkError::ChildCancelled);
             }
             if owner.is_tainted() {
-                taint.store(true, Ordering::SeqCst);
+                taint.mark();
             }
             if owner.store.is_none() {
                 return Ok(());
@@ -476,7 +475,7 @@ pub struct SubagentCoordinator {
     pub depth: u32,
     /// Shared with the parent run's `DriveRunContext::taint_cell`: the parent's taint flows to
     /// children it spawns, and a child's taint flows back with its output (INV-11).
-    tainted: Arc<AtomicBool>,
+    tainted: TaintLatch,
     archive: Option<Archive>,
     archive_failure: OnceLock<Arc<RuntimeError>>,
     store: Option<Arc<dyn AgentStore>>,
@@ -545,7 +544,7 @@ impl SubagentCoordinator {
             parent_agent_id: opts.parent_agent_id,
             group_id,
             depth: opts.depth,
-            tainted: Arc::new(AtomicBool::new(opts.tainted)),
+            tainted: TaintLatch::new(opts.tainted),
             archive,
             archive_failure: OnceLock::new(),
             store: opts.store,
@@ -681,16 +680,16 @@ impl SubagentCoordinator {
 
     /// Monotonically mark this coordinator tainted when the parent becomes tainted mid-run (INV-11).
     pub fn mark_tainted(&self) {
-        self.tainted.store(true, Ordering::SeqCst);
+        self.tainted.mark();
     }
 
     pub fn is_tainted(&self) -> bool {
-        self.tainted.load(Ordering::SeqCst)
+        self.tainted.is_set()
     }
 
     /// The taint cell to hand the parent run as `DriveRunContext::taint_cell`, so the parent and
     /// its sub-agents share one monotonic taint flag.
-    pub fn taint_cell(&self) -> Arc<AtomicBool> {
+    pub fn taint_cell(&self) -> TaintLatch {
         self.tainted.clone()
     }
 
@@ -1365,7 +1364,7 @@ impl SubagentCoordinator {
     fn change_execution(
         &self,
         cmd: ChildRunAuthorityCmd,
-        taint: &AtomicBool,
+        taint: &TaintLatch,
     ) -> Result<bool, SdkError> {
         if let Some(guard) = &self.lease_guard {
             guard.check()?;
@@ -1380,7 +1379,7 @@ impl SubagentCoordinator {
                 .child_run_authority(cmd)
                 .map_err(SdkError::ChildAuthority)?;
             if observed.tainted {
-                taint.store(true, Ordering::SeqCst);
+                taint.mark();
                 self.mark_tainted();
             }
             match observed.status.as_str() {
@@ -1399,7 +1398,7 @@ impl SubagentCoordinator {
         &self,
         mut resume: ChildResume,
         pending: &mut Option<ChildApprovalClaim>,
-        taint: &AtomicBool,
+        taint: &TaintLatch,
         execution: &Execution<'_>,
     ) -> Result<DriveMode, SdkError> {
         let acquired = execution
@@ -2265,7 +2264,7 @@ impl SubagentCoordinator {
                 }
 
                 let child_cell = nested_coord.as_ref().map(|nc| nc.taint_cell())
-                    .unwrap_or_else(|| Arc::new(AtomicBool::new(child_tainted)));
+                    .unwrap_or_else(|| TaintLatch::new(child_tainted));
                 let mode = match start_cfg {
                     Some(knowledge) => Some(DriveMode::Start(RunConfig {
                         goal_attachments: Vec::new(),
@@ -2417,7 +2416,7 @@ impl SubagentCoordinator {
                 .await;
                 // The child's output carries whatever taint it picked up back to the parent,
                 // even when the child failed.
-                if child_cell.load(Ordering::SeqCst) {
+                if child_cell.is_set() {
                     self.mark_tainted();
                 }
                 if let Some(cleanup) = cleanup {

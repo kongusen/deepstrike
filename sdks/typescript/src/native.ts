@@ -77,6 +77,8 @@ interface NativeRunKernelRaw {
   outstandingEffectsJson(): string;
   phase(): string;
   turn(): number;
+  tainted(): boolean;
+  markTainted(): void;
 }
 
 interface NativeRuntimeStoreRaw {
@@ -233,6 +235,16 @@ export class RunKernelHandle {
 
   turn(): number {
     return this.raw.turn();
+  }
+
+  /** Whether untrusted content entered the run. The kernel owns this flag; it is never cleared. */
+  tainted(): boolean {
+    return this.raw.tainted();
+  }
+
+  /** Report untrusted content, also while effects are running. The next step reports `run_tainted`. */
+  markTainted(): void {
+    this.raw.markTainted();
   }
 }
 

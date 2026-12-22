@@ -37,6 +37,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   words. A call without a side effect or trust tier counts as an untrusted irreversible write.
   Custom `extraPatterns` still run in the SDK, after the built-in rules. In WebAssembly, pass the
   runtime as the second argument if you call or wrap the classifier yourself.
+- **The kernel owns a run's taint.** Drivers used to keep their own flag and copy it to the kernel
+  between steps. A report now reaches the kernel at once, also while tools are running, so
+  checkpoints and snapshots taken in between carry it. During a run `tainted` on the drive context
+  reads from the kernel, and setting it to false has no effect. The `run_tainted` audit entry
+  survives a crash before the next step. In Rust, `DriveRunContext::taint_cell`,
+  `SubagentCoordinator::taint_cell()` and `ToolContext::taint` use `ds_kernel::TaintLatch` instead
+  of `Arc<AtomicBool>` (breaking).
 - **Rust and WebAssembly SDKs are experimental.** TypeScript and Python are the primary SDKs. New
   features are frozen while host decisions move into the Rust core; see
   `docs/plans/driver-sinking.md`.

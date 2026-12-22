@@ -99,7 +99,7 @@ pub struct ToolContext {
     /// The run's taint when the call started.
     pub tainted: bool,
     /// The run's live taint flag; set it through [`ToolContext::mark_tainted`].
-    pub taint: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub taint: Option<ds_kernel::TaintLatch>,
 }
 
 impl ToolContext {
@@ -107,7 +107,7 @@ impl ToolContext {
     /// (taint is monotonic), as it is after any `mcp_external` tool.
     pub fn mark_tainted(&self) {
         if let Some(ref t) = self.taint {
-            t.store(true, std::sync::atomic::Ordering::SeqCst);
+            t.mark();
         }
     }
 }

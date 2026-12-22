@@ -104,6 +104,19 @@ for (const [driverFile, ...plans] of [
   if (guard) fail("INV-11", `${driverFile} repeats a rule owned by ds-kernel::tool_gate ('${guard[0]}')`);
 }
 
+// The kernel owns a run's taint. Drivers hand it over once and keep no latch of their own.
+for (const [driverFile, handover] of [
+  ["sdks/typescript/src/driver.ts", "bindTaint(ctx, kernel)"],
+  ["sdks/python/deepstrike/driver.py", "ctx.bind_taint(kernel)"],
+  ["sdks/rust/src/driver.rs", ".share_taint("],
+  ["sdks/wasm/src/driver.ts", "bindTaint(ctx, kernel)"],
+]) {
+  const driver = read(driverFile);
+  if (!driver.includes(handover)) fail("INV-11", `${driverFile} must hand the run's taint to the kernel with '${handover}'`);
+  const latch = driver.match(/cmd["']?:\s*["']mark_tainted["']|HostControlCommand::MarkTainted|\bcontext\??\.tainted|taint\w*: &(?:Arc<)?AtomicBool/);
+  if (latch) fail("INV-11", `${driverFile} keeps its own taint latch ('${latch[0]}')`);
+}
+
 // The built-in rule classifier lives in ds-kernel::risk_rules, with one signature list.
 for (const [file, call] of [
   ["sdks/typescript/src/security.ts", 'op: "risk_rules"'],

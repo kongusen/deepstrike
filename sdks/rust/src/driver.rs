@@ -12,7 +12,7 @@ use ds_kernel::{
     AuthorizedToolCall, BudgetUsage, CancelReason, EffectEnvelope, HostControlCommand,
     KernelEffect, KernelInput, KernelSnapshot, PreparedRequest, ResourceOpRequest,
     ResourceOpResult, RunConfig, RunKernel, RunPhase, StepOutput, SuspensionKind, SuspensionSpec,
-    TerminationReason, ToolResultEnvelope,
+    TaintLatch, TerminationReason, ToolResultEnvelope,
 };
 use ds_runtime::model::{self, Attempt, Dispatch, Receipt, RecoveryMode};
 use ds_runtime::{
@@ -53,9 +53,9 @@ pub enum TaintGuard {
 fn restore_taint(
     ctx: &DriveRunContext,
     input: &KernelInput,
-    live_tainted: &AtomicBool,
+    live_tainted: &TaintLatch,
 ) -> Result<(), SdkError> {
-    if live_tainted.load(Ordering::SeqCst) || ctx.trigger_trust == "untrusted_external" {
+    if live_tainted.is_set() || ctx.trigger_trust == "untrusted_external" {
         return Ok(());
     }
     let (Some(store), KernelInput::SuspensionResolved { suspension_id, .. }) = (&ctx.store, input)
@@ -66,7 +66,7 @@ fn restore_taint(
         .load_suspension(&ctx.tenant_id, &suspension_id.0)?
         .is_some_and(|s| s.tainted)
     {
-        live_tainted.store(true, Ordering::SeqCst);
+        live_tainted.mark();
     }
     Ok(())
 }
@@ -346,7 +346,7 @@ pub struct DriveRunContext {
     /// The run's live taint flag. When set, the driver uses this cell instead of a private one,
     /// so the caller can read the taint the run ended with, and a sub-agent coordinator sharing
     /// the cell taints its parent when a tainted child's output comes back (INV-11).
-    pub taint_cell: Option<Arc<AtomicBool>>,
+    pub taint_cell: Option<TaintLatch>,
     /// Taint guard: see [`TaintGuard`].
     pub taint_guard: TaintGuard,
     pub lease: Option<LeaseToken>,
@@ -482,43 +482,6 @@ fn suspension_kind_str(kind: &SuspensionKind) -> &'static str {
     }
 }
 
-/// Forwards the host's taint latch to the kernel before it records another turn, so findings
-/// carried from tainted turns stay apart from the model's own conclusions. The observations it
-/// produces ride on the next step, after `run_started`.
-struct KernelTaintSync {
-    sent: bool,
-    observations: Vec<ds_kernel::KernelObservation>,
-}
-
-impl KernelTaintSync {
-    fn sync(
-        &mut self,
-        kernel: &mut RunKernel,
-        live_tainted: &AtomicBool,
-        now_ms: u64,
-    ) -> Result<(), SdkError> {
-        if self.sent || !live_tainted.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        self.sent = true;
-        let out = kernel.step(
-            KernelInput::HostControl(HostControlCommand::MarkTainted { source: None }),
-            now_ms,
-        )?;
-        self.observations = out.observations;
-        Ok(())
-    }
-
-    fn merge(&mut self, mut step: StepOutput) -> StepOutput {
-        if !self.observations.is_empty() {
-            let mut obs = std::mem::take(&mut self.observations);
-            obs.append(&mut step.observations);
-            step.observations = obs;
-        }
-        step
-    }
-}
-
 pub async fn drive_run(ctx: &DriveRunContext, mode: DriveMode) -> Result<RunOutcome, SdkError> {
     let out = drive_run_with_cleanup(ctx, mode, &mut None, DriveScope::default()).await;
     crate::archive::finish(ctx, out)
@@ -600,12 +563,9 @@ pub(crate) async fn drive_run_with_cleanup(
             .ok_or_else(|| SdkError::Other("invalid host_metadata".into()))?
             .insert("decision_archive".into(), Value::Bool(true));
     }
-    let live_tainted = ctx
-        .taint_cell
-        .clone()
-        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let live_tainted = ctx.taint_cell.clone().unwrap_or_default();
     if ctx.tainted || ctx.trigger_trust == "untrusted_external" {
-        live_tainted.store(true, Ordering::SeqCst);
+        live_tainted.mark();
     }
     let wall_deadline = ctx
         .max_run_wall
@@ -618,10 +578,6 @@ pub(crate) async fn drive_run_with_cleanup(
         })
         .transpose()?;
 
-    let mut taint_sync = KernelTaintSync {
-        sent: false,
-        observations: Vec::new(),
-    };
     let mut previous = match &mode {
         DriveMode::Resume { snapshot, .. } | DriveMode::Checkpoint(snapshot) => snapshot
             .config
@@ -642,7 +598,9 @@ pub(crate) async fn drive_run_with_cleanup(
     let (mut kernel, mut step): (RunKernel, StepOutput) = match mode {
         DriveMode::Start(mut cfg) => {
             offload_config_attachments(&mut cfg, &ctx.tenant_id, ctx.blob_store.as_deref())?;
-            RunKernel::start(cfg, (ctx.now_fn)())?
+            let (mut k, s) = RunKernel::start(cfg, (ctx.now_fn)())?;
+            k.share_taint(live_tainted.clone());
+            (k, s)
         }
         DriveMode::Resume { snapshot, input } => {
             let resolved = if let Some(log) = &archive
@@ -667,14 +625,10 @@ pub(crate) async fn drive_run_with_cleanup(
             } else {
                 None
             };
-            // The kernel snapshot records taint (INV-11), so a resume needs no store.
-            if snapshot.context.tainted {
-                live_tainted.store(true, Ordering::SeqCst);
-            }
             let mut k = RunKernel::restore(snapshot)?;
+            k.share_taint(live_tainted.clone());
             restore_taint(ctx, &input, &live_tainted)?;
-            taint_sync.sync(&mut k, &live_tainted, (ctx.now_fn)())?;
-            let s = taint_sync.merge(k.step(input, (ctx.now_fn)())?);
+            let s = k.step(input, (ctx.now_fn)())?;
             // A rejected suspension resolution must never become replay evidence.
             if let Some((log, kind, data)) = resolved {
                 ensure_lease_held(ctx)?;
@@ -699,12 +653,9 @@ pub(crate) async fn drive_run_with_cleanup(
                     .map(serde_json::from_value)
                     .transpose()?;
             }
-            if snapshot.context.tainted {
-                live_tainted.store(true, Ordering::SeqCst);
-            }
             let mut k = RunKernel::restore(snapshot)?;
-            taint_sync.sync(&mut k, &live_tainted, (ctx.now_fn)())?;
-            let s = taint_sync.merge(k.outstanding_effects()?);
+            k.share_taint(live_tainted.clone());
+            let s = k.outstanding_effects()?;
             (k, s)
         }
     };
@@ -762,7 +713,7 @@ pub(crate) async fn drive_run_with_cleanup(
                     return Ok(match term.reason {
                         TerminationReason::Completed => RunOutcome::Completed {
                             messages: kernel.conversation_messages(),
-                            tainted: live_tainted.load(Ordering::SeqCst),
+                            tainted: live_tainted.is_set(),
                             run_id: ctx.run_id.clone(),
                             output: term.output,
                             usage: term.usage,
@@ -822,7 +773,7 @@ pub(crate) async fn drive_run_with_cleanup(
             let snapshot = scope.snapshot(&kernel, handoff, previous.as_deref());
             if let Some(ref store) = ctx.store {
                 let now = (ctx.now_fn)();
-                let cur_tainted = live_tainted.load(Ordering::SeqCst);
+                let cur_tainted = live_tainted.is_set();
                 let follow_up_inbox_events =
                     ds_runtime::host_plan::build_suspension_follow_up_inbox_events(
                         &ctx.tenant_id,
@@ -1127,8 +1078,7 @@ pub(crate) async fn drive_run_with_cleanup(
                         });
                     let lt = &live_tainted;
                     let gates = tool_gate::plan_batch(&GateBatch {
-                        tainted: lt.load(Ordering::SeqCst)
-                            || ctx.trigger_trust == "untrusted_external",
+                        tainted: lt.is_set(),
                         guard_off: ctx.taint_guard == TaintGuard::Off,
                         classifier: ctx.risk_classifier.is_some(),
                         store: ctx.store.is_some(),
@@ -1412,10 +1362,9 @@ pub(crate) async fn drive_run_with_cleanup(
         let first = iter
             .next()
             .ok_or_else(|| SdkError::Other("active step produced no blocking effects".into()))?;
-        taint_sync.sync(&mut kernel, &live_tainted, (ctx.now_fn)())?;
-        step = taint_sync.merge(kernel.step(first, (ctx.now_fn)())?);
+        step = kernel.step(first, (ctx.now_fn)())?;
         for inp in iter {
-            step = taint_sync.merge(kernel.step(inp, (ctx.now_fn)())?);
+            step = kernel.step(inp, (ctx.now_fn)())?;
         }
     }
 }
@@ -1424,7 +1373,7 @@ fn save_checkpoint(
     ctx: &DriveRunContext,
     kernel: &RunKernel,
     scope: DriveScope<'_>,
-    live_tainted: &AtomicBool,
+    live_tainted: &TaintLatch,
     previous: Option<&str>,
     marker: Option<(&str, Value)>,
 ) -> Result<(), SdkError> {
@@ -1444,7 +1393,7 @@ fn save_checkpoint(
             tenant_id: ctx.tenant_id.clone(),
             run_id: ctx.run_id.clone(),
             agent_id: ctx.agent_id.clone(),
-            tainted: live_tainted.load(Ordering::SeqCst),
+            tainted: live_tainted.is_set(),
             snapshot,
             lease: ctx.lease.clone(),
             now_ms: (ctx.now_fn)(),
@@ -1486,7 +1435,7 @@ pub(crate) fn active_flow_taint(
 
 fn check_child_authority(
     ctx: &DriveRunContext,
-    taint: &AtomicBool,
+    taint: &TaintLatch,
     owner_id: Option<&str>,
     yielded: bool,
 ) -> Result<bool, SdkError> {
@@ -1498,7 +1447,7 @@ fn check_child_authority(
     {
         let observed = active_flow_taint(store.as_ref(), &ctx.tenant_id, &lineage.group_id)?;
         if observed {
-            taint.store(true, Ordering::SeqCst);
+            taint.mark();
         }
         return Ok(observed);
     }
@@ -1522,7 +1471,7 @@ fn check_child_authority(
         })
         .map_err(SdkError::ChildAuthority)?;
     if observed.tainted {
-        taint.store(true, Ordering::SeqCst);
+        taint.mark();
     }
     match observed.status.as_str() {
         "running" if !yielded => Ok(observed.tainted),
@@ -1534,7 +1483,7 @@ fn check_child_authority(
 
 fn check_child_dispatch(
     ctx: &DriveRunContext,
-    taint: &AtomicBool,
+    taint: &TaintLatch,
     owner_id: Option<&str>,
     yielded: bool,
 ) -> Result<bool, SdkError> {
@@ -1577,7 +1526,7 @@ fn envelope_is_error(env: &ToolResultEnvelope) -> bool {
 async fn execute_authorized_call(
     auth: AuthorizedToolCall,
     ctx: &DriveRunContext,
-    live_tainted: &Arc<AtomicBool>,
+    live_tainted: &TaintLatch,
     gate: &CallGate,
     owner_id: Option<&str>,
     yielded: bool,
@@ -1597,7 +1546,7 @@ async fn execute_authorized_call(
         let input = RiskClassifierInput {
             run_id: ctx.run_id.clone(),
             trigger_trust: ctx.trigger_trust.clone(),
-            tainted: live_tainted.load(Ordering::SeqCst),
+            tainted: live_tainted.is_set(),
             tool_name: call.name.clone(),
             arguments: call.arguments.clone(),
             trust_tier: def.trust_tier,
@@ -1741,7 +1690,7 @@ async fn execute_authorized_call(
                     result_envelope_json,
                 } => {
                     if gate.taints {
-                        live_tainted.store(true, Ordering::SeqCst);
+                        live_tainted.mark();
                     }
                     let replayed: ToolResultEnvelope =
                         serde_json::from_value(result_envelope_json)?;
@@ -1767,7 +1716,7 @@ async fn execute_authorized_call(
                 ds_runtime::reconciliation::effect_key(&ctx.tenant_id, &ctx.run_id, &call.id)
             })
         }),
-        tainted: live_tainted.load(Ordering::SeqCst),
+        tainted: live_tainted.is_set(),
         taint: Some(live_tainted.clone()),
     };
     let timeout = def.timeout.or(ctx.default_tool_timeout);
@@ -1784,7 +1733,7 @@ async fn execute_authorized_call(
 
     ensure_lease_held(ctx)?;
     if gate.taints {
-        live_tainted.store(true, Ordering::SeqCst);
+        live_tainted.mark();
     }
 
     let content = match timed_res {
@@ -1901,7 +1850,7 @@ fn resource_op_name(op: &ResourceOpRequest) -> &'static str {
 async fn execute_resource_op(
     op: ResourceOpRequest,
     ctx: &DriveRunContext,
-    tainted: &AtomicBool,
+    tainted: &TaintLatch,
     owner_id: Option<&str>,
 ) -> ResourceOpResult {
     match op {
@@ -2042,7 +1991,7 @@ async fn execute_resource_op(
                     }
                 }
             }
-            let plan = ds_runtime::memory::proposal(tainted.load(Ordering::SeqCst), decision);
+            let plan = ds_runtime::memory::proposal(tainted.is_set(), decision);
             if !plan.persist {
                 return ResourceOpResult::MemoryProposed {
                     call_id,

@@ -124,6 +124,23 @@ impl NativeRunKernel {
             .map_err(|_| PyRuntimeError::new_err("kernel mutex poisoned"))?;
         Ok(guard.0.turn())
     }
+
+    fn tainted(&self) -> PyResult<bool> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("kernel mutex poisoned"))?;
+        Ok(guard.0.tainted())
+    }
+
+    fn mark_tainted(&self) -> PyResult<()> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("kernel mutex poisoned"))?;
+        guard.0.mark_tainted();
+        Ok(())
+    }
 }
 
 #[pyfunction]
