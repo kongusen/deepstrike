@@ -6,6 +6,7 @@ import test from "node:test";
 import {
   bootstrapConfidenceInterval,
   compareSummaries,
+  formatSummaryMarkdown,
   runEnduranceBenchmark,
   runLlmAbBenchmark,
   runSystemBenchmarks,
@@ -72,7 +73,15 @@ test("Suite 1-3 offline runs, artifact generation, and regression comparator", a
     worse.system.metrics[0].summary.p95_ms = worse.system.metrics[0].summary.p95_ms * 3 + 5;
     const regressedCmp = compareSummaries(summary, worse, 25);
     assert.equal(regressedCmp.regressed, true);
-    assert.match(readFileSync(join(tempDir, "report.md"), "utf8"), /Suite 1/);
+    const report = readFileSync(join(tempDir, "report.md"), "utf8");
+    assert.match(report, /Suite 1/);
+    // Scripted figures must not read as savings. A real provider still gets them.
+    assert.match(report, /Not a model measurement/);
+    assert.doesNotMatch(report, /Cost Reduction|Cost\/Correct|Bootstrap/);
+    assert.match(sameCmp.markdown, /scripted replay data/);
+    const live = { ...summary, llm_ab: { ...ab.result, provider: "openai", model: "m" } };
+    assert.match(formatSummaryMarkdown(live), /Cost Reduction/);
+    assert.doesNotMatch(compareSummaries(live, live, 25).markdown, /scripted replay data/);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
