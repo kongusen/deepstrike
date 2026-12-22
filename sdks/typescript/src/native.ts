@@ -677,6 +677,14 @@ export function hostPlanTools(input: { op: "classified"; call_id: string } & (
   | { outcome: "error"; message: string }
 )): ToolResultEnvelope | null;
 export function hostPlanTools(input: {
+  op: "risk_rules";
+  rules: { high_risk_tools: string[]; allowed_domains: string[] | null };
+  input: {
+    tool_name: string; arguments: unknown; trigger_trust?: string; tainted: boolean;
+    trust_tier: string; side_effect: string; sensitive: boolean;
+  };
+}): { decision: "allow" } | { decision: "defer"; reason: string; risk_hint: string };
+export function hostPlanTools(input: {
   op: "settle"; call_id: string; tool_name: string; irreversible: boolean; journal: boolean;
 } & CallOutcome): ToolSettlement;
 export function hostPlanTools(input: unknown): unknown {

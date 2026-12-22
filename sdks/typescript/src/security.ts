@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
+import { hostPlanTools } from "./native.js";
 import { tool } from "./tools.js";
 import type {
   LLMProvider,
@@ -41,84 +42,41 @@ export function buildIsolatedEnv(opts: IsolatedEnvOptions = {}): Record<string, 
   return env;
 }
 
-const DEFAULT_INJECTION_PATTERNS: RegExp[] = [
-  /ignore\s+(all\s+)?previous\s+instructions/i,
-  /disregard\s+(all\s+)?(system|prior|above)/i,
-  /\b(exfiltrate|steal|dump\s+env|printenv)\b/i,
-  /process\.env|os\.environ|\/etc\/passwd|\/etc\/shadow/i,
-  /ds_ph_[a-zA-Z0-9_-]+/,
-  /\brm\s+-rf\b|\bcurl\b[^|]*\|\s*(ba)?sh\b/i,
-];
-
-const URL_HOST_RE = /https?:\/\/([^/\s:"']+)/gi;
-
 export interface RuleRiskClassifierOptions {
   highRiskTools?: string[];
   allowedDomains?: string[];
+  /** Matched against the JSON text of the arguments, after the built-in rules. */
   extraPatterns?: RegExp[];
 }
 
+/** The built-in rules live in ds-kernel (`risk_rules`) and are the same in every SDK. */
 export function createRuleRiskClassifier(opts: RuleRiskClassifierOptions = {}): RiskClassifier {
-  const highRisk = new Set(opts.highRiskTools ?? []);
-  const patterns = [...DEFAULT_INJECTION_PATTERNS, ...(opts.extraPatterns ?? [])];
-  const allowedDomains = opts.allowedDomains?.map((d) => d.toLowerCase());
+  const rules = { high_risk_tools: opts.highRiskTools ?? [], allowed_domains: opts.allowedDomains ?? null };
+  const extraPatterns = [...(opts.extraPatterns ?? [])];
 
   return async (input: RiskClassifierInput): Promise<RiskClassification> => {
-    if (highRisk.has(input.toolName)) {
-      return {
-        decision: "defer",
-        reason: `Tool '${input.toolName}' is marked high-risk`,
-        riskHint: "high_risk_tool",
-      };
+    const args = input.arguments ?? {};
+    const verdict = hostPlanTools({
+      op: "risk_rules", rules,
+      input: {
+        tool_name: input.toolName, arguments: args, trigger_trust: input.triggerTrust,
+        tainted: Boolean(input.tainted), trust_tier: input.trustTier, side_effect: input.sideEffect,
+        sensitive: Boolean(input.sensitive),
+      },
+    });
+    if (verdict.decision !== "allow") {
+      return { decision: "defer", reason: verdict.reason, riskHint: verdict.risk_hint };
     }
-
-    const argsText = JSON.stringify(input.arguments ?? {});
-    for (const pat of patterns) {
-      if (pat.test(argsText)) {
-        return {
+    const argsText = JSON.stringify(args);
+    // `search` ignores `lastIndex`, which would make `test` skip matches with a global pattern.
+    const matched = extraPatterns.find((pattern) => argsText.search(pattern) >= 0);
+    return matched
+      ? {
           decision: "defer",
-          reason: `Arguments matched security risk pattern (${pat.source})`,
+          reason: `Arguments matched security risk pattern (${matched.source})`,
           riskHint: "injection_or_exfil_signature",
-        };
-      }
-    }
-
-    if (allowedDomains) {
-      for (const m of argsText.matchAll(URL_HOST_RE)) {
-        const host = m[1].toLowerCase().split(":")[0];
-        const ok = allowedDomains.some((d) =>
-          d.startsWith("*.") ? host.endsWith(d.slice(1)) && host.length > d.length - 1 : host === d,
-        );
-        if (!ok) {
-          return {
-            decision: "defer",
-            reason: `Target host '${host}' is outside allowedDomains`,
-            riskHint: "disallowed_domain",
-          };
         }
-      }
-    }
-
-    if (
-      input.sideEffect === "write_irreversible" &&
-      (input.tainted || input.triggerTrust === "untrusted_external" || input.trustTier !== "host_trusted")
-    ) {
-      return {
-        decision: "defer",
-        reason: "Irreversible write under untrusted/tainted or external trigger requires approval",
-        riskHint: "tainted_irreversible_write",
-      };
-    }
-
-    if (input.sensitive && (input.tainted || input.triggerTrust === "untrusted_external")) {
-      return {
-        decision: "defer",
-        reason: "Sensitive read in a run that processed untrusted content requires approval",
-        riskHint: "tainted_sensitive_read",
-      };
-    }
-
-    return { decision: "allow" };
+      : { decision: "allow" };
   };
 }
 

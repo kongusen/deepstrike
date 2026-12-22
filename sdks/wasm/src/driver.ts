@@ -46,7 +46,7 @@ export type WasmRiskClassifier = (input: {
   sideEffect: string;
   /** The tool is declared `sensitive` (reads secrets, config or PII). Always set by the driver. */
   sensitive?: boolean;
-}) => Promise<WasmRiskClassification>;
+}, runtime?: WasmKernelRuntime) => Promise<WasmRiskClassification>;
 
 /** A piece of a provider reply while it streams in (same shape as the Node SDK's `ProviderDelta`). */
 export type WasmProviderDelta =
@@ -163,28 +163,25 @@ export class ReplayProvider implements WasmLLMProvider {
   }
 }
 
+/**
+ * The built-in rules live in ds-kernel (`risk_rules`) and are the same in every SDK. The driver passes
+ * its runtime along; pass it yourself when you call or wrap this classifier.
+ */
 export function createRuleRiskClassifier(highRiskTools: string[] = []): WasmRiskClassifier {
-  const high = new Set(highRiskTools);
-  const patterns = [
-    /ignore\s+(all\s+)?previous\s+instructions/i,
-    /ds_ph_[a-zA-Z0-9_-]+/,
-    /process\.env|os\.environ/i,
-  ];
-  return async (input) => {
-    if (high.has(input.toolName)) {
-      return { decision: "defer", reason: `High-risk tool '${input.toolName}'`, riskHint: "high_risk_tool" };
-    }
-    const text = JSON.stringify(input.arguments ?? {});
-    if (patterns.some((p) => p.test(text))) {
-      return { decision: "defer", reason: "Injection signature detected", riskHint: "injection_or_exfil_signature" };
-    }
-    if (input.sideEffect === "write_irreversible" && (input.tainted || input.trustTier !== "host_trusted")) {
-      return { decision: "defer", reason: "Untrusted irreversible write", riskHint: "tainted_irreversible_write" };
-    }
-    if (input.sensitive && (input.tainted || input.triggerTrust === "untrusted_external")) {
-      return { decision: "defer", reason: "Sensitive read in a tainted run", riskHint: "tainted_sensitive_read" };
-    }
-    return { decision: "allow" };
+  return async (input, runtime) => {
+    if (!runtime) throw new Error("createRuleRiskClassifier needs the WASM runtime as its second argument");
+    const verdict = runtime.planTools({
+      op: "risk_rules",
+      rules: { high_risk_tools: highRiskTools },
+      input: {
+        tool_name: input.toolName, arguments: input.arguments ?? {}, trigger_trust: input.triggerTrust,
+        tainted: Boolean(input.tainted), trust_tier: input.trustTier, side_effect: input.sideEffect,
+        sensitive: Boolean(input.sensitive),
+      },
+    }) as { decision: "allow" | "defer"; reason?: string; risk_hint?: string };
+    return verdict.decision === "allow"
+      ? { decision: "allow" }
+      : { decision: "defer", reason: verdict.reason ?? "deferred by the built-in rules", riskHint: verdict.risk_hint };
   };
 }
 
@@ -251,7 +248,7 @@ async function classifyWasmCall(
         trustTier: def.trustTier,
         sideEffect: def.sideEffect,
         sensitive: Boolean(def.sensitive),
-      }),
+      }, ctx.runtime),
       new Promise<"timeout">((resolve) => {
         timer = setTimeout(() => resolve("timeout"), ctx.riskClassifierTimeoutMs ?? 5000);
       }),

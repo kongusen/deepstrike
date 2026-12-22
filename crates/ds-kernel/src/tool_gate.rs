@@ -11,6 +11,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::abi::{ToolErrorKind, ToolResultEnvelope};
+use crate::risk_rules::{self, RiskInput, RiskRules};
 
 /// What the host knows about a registered tool.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -404,6 +405,11 @@ enum Request {
         #[serde(flatten)]
         answer: Classified,
     },
+    /// The built-in rule classifier; its verdict still goes through [`classified`].
+    RiskRules {
+        rules: RiskRules,
+        input: RiskInput,
+    },
     Settle {
         #[serde(flatten)]
         call: SettledCall,
@@ -418,6 +424,9 @@ pub fn plan_json(input: &str) -> Result<String, serde_json::Error> {
         Request::Batch(batch) => serde_json::to_string(&plan_batch(&batch)),
         Request::Classified { call_id, answer } => {
             serde_json::to_string(&classified(&call_id, answer))
+        }
+        Request::RiskRules { rules, input } => {
+            serde_json::to_string(&risk_rules::classify(&rules, &input))
         }
         Request::Settle { call, outcome } => serde_json::to_string(&settle(&call, outcome)),
     }

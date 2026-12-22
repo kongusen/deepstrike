@@ -39,7 +39,7 @@
 <rect x="780" y="86" width="5" height="74" rx="2" fill="#2f79d7"/>
 <text x="796" y="110" font-size="15.5" font-weight="700" fill="#102d5d">WASM SDK</text>
 <text x="796" y="130" font-size="12" font-family="Menlo, Consolas, monospace" fill="#2f79d7" font-weight="600">@deepstrike/wasm</text>
-<text x="796" y="149" font-size="12" fill="#38526c">Zero-dep C-ABI · 3.9 MB wasm</text>
+<text x="796" y="149" font-size="12" fill="#38526c">Zero-dep C-ABI · 4.4 MB wasm</text>
 <line x1="898" y1="160" x2="898" y2="188" stroke="#2f79d7" stroke-width="2" marker-end="url(#arr-blue)"/>
 
   <!-- Left Core: ds-kernel -->

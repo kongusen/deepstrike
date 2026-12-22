@@ -104,6 +104,19 @@ for (const [driverFile, ...plans] of [
   if (guard) fail("INV-11", `${driverFile} repeats a rule owned by ds-kernel::tool_gate ('${guard[0]}')`);
 }
 
+// The built-in rule classifier lives in ds-kernel::risk_rules, with one signature list.
+for (const [file, call] of [
+  ["sdks/typescript/src/security.ts", 'op: "risk_rules"'],
+  ["sdks/python/deepstrike/security.py", '"op": "risk_rules"'],
+  ["sdks/rust/src/security.rs", "risk_rules::classify("],
+  ["sdks/wasm/src/driver.ts", 'op: "risk_rules"'],
+]) {
+  const source = read(file);
+  if (!source.includes(call)) fail("INV-11", `${file} must classify with '${call}'`);
+  const rule = source.match(/tainted_irreversible_write|tainted_sensitive_read|disallowed_domain|previous.{0,6}instructions|printenv/);
+  if (rule) fail("INV-11", `${file} repeats a rule owned by ds-kernel::risk_rules ('${rule[0]}')`);
+}
+
 // INV-14: Terminal Stability — terminal runs & committed effects cannot be overwritten or reverted.
 if (!sqliteSrc.includes('prev == "running" || prev == "suspended"') || !sqliteSrc.includes("already in terminal state")) {
   fail("INV-14", "crates/ds-store-sqlite/src/sqlite.rs missing terminal run/effect stability guards");

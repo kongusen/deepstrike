@@ -2040,3 +2040,43 @@ fn approval_resolution_rejects_other_suspensions_with_a_code() {
     assert_eq!(error.code(), "not_an_approval");
     assert!(error.to_string().contains("'external_tool'"));
 }
+
+#[tokio::test]
+async fn rule_classifier_shared_cases() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../fixtures/risk_rule_cases.json")).unwrap();
+    let strings = |v: &Value| -> Vec<String> { serde_json::from_value(v.clone()).unwrap() };
+    for case in fixture["cases"].as_array().unwrap() {
+        let mut classifier = RuleRiskClassifier::new();
+        if let Some(tools) = case.get("high_risk_tools") {
+            classifier = classifier.with_high_risk_tools(strings(tools));
+        }
+        if let Some(domains) = case.get("allowed_domains") {
+            classifier = classifier.with_allowed_domains(strings(domains));
+        }
+        let verdict = classifier
+            .classify(RiskClassifierInput {
+                run_id: "r".into(),
+                trigger_trust: case["trigger_trust"].as_str().unwrap_or("trusted").into(),
+                tainted: case["tainted"] == true,
+                tool_name: "act".into(),
+                arguments: case.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                trust_tier: match case["trust_tier"].as_str() {
+                    Some("sandboxed") => TrustTier::Sandboxed,
+                    _ => TrustTier::HostTrusted,
+                },
+                side_effect: match case["side_effect"].as_str() {
+                    Some("write_irreversible") => SideEffect::WriteIrreversible,
+                    _ => SideEffect::ReadOnly,
+                },
+                sensitive: case["sensitive"] == true,
+            })
+            .await
+            .unwrap();
+        let hint = match &verdict {
+            RiskClassification::Allow => None,
+            RiskClassification::Defer { risk_hint, .. } => risk_hint.as_deref(),
+        };
+        assert_eq!(hint, case["hint"].as_str(), "{}", case["name"]);
+    }
+}

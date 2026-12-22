@@ -32,7 +32,7 @@ use crate::provider::{DeltaSink, LlmProvider};
 use crate::security::{RiskClassification, RiskClassifier, RiskClassifierInput};
 use crate::subagents::{Execution, SubagentCoordinator};
 use crate::tool::{
-    SideEffect, ToolContext, ToolDef, ToolRegistry, TrustTier, format_tool_output_with_attachments,
+    SideEffect, ToolContext, ToolRegistry, TrustTier, format_tool_output_with_attachments,
     system_now_ms,
 };
 
@@ -72,19 +72,24 @@ fn restore_taint(
 }
 
 /// The facts `tool_gate` needs about a registered tool.
-fn tool_facts(def: &ToolDef) -> ToolFacts {
+pub(crate) fn tool_facts(
+    trust_tier: TrustTier,
+    side_effect: SideEffect,
+    sensitive: bool,
+    taint_guard_exempt: bool,
+) -> ToolFacts {
     ToolFacts {
         trust_tier: Some(
-            match def.trust_tier {
+            match trust_tier {
                 TrustTier::HostTrusted => "host_trusted",
                 TrustTier::Sandboxed => "sandboxed",
                 TrustTier::McpExternal => "mcp_external",
             }
             .into(),
         ),
-        side_effect: Some(side_effect_str(def.side_effect).into()),
-        sensitive: def.sensitive,
-        taint_guard_exempt: def.taint_guard_exempt,
+        side_effect: Some(side_effect_str(side_effect).into()),
+        sensitive,
+        taint_guard_exempt,
     }
 }
 
@@ -1134,7 +1139,14 @@ pub(crate) async fn drive_run_with_cleanup(
                                 name: c.call.name.clone(),
                                 requires_risk_check: c.requires_risk_check,
                                 human_approved: c.human_approved,
-                                tool: ctx.tools.get(&c.call.name).map(tool_facts),
+                                tool: ctx.tools.get(&c.call.name).map(|def| {
+                                    tool_facts(
+                                        def.trust_tier,
+                                        def.side_effect,
+                                        def.sensitive,
+                                        def.taint_guard_exempt,
+                                    )
+                                }),
                             })
                             .collect(),
                     });

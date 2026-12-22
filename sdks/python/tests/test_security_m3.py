@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -227,3 +228,20 @@ def test_cross_language_provider_protocol_fixtures() -> None:
         assert [c["arguments"] for c in out["tool_calls"]] == case["expected_arguments"], case["name"]
         if "expected_content" in case:
             assert out["content"] == case["expected_content"], case["name"]
+
+
+def test_rule_classifier_shared_cases() -> None:
+    fixture = Path(__file__).parents[3] / "fixtures" / "risk_rule_cases.json"
+    for case in json.loads(fixture.read_text())["cases"]:
+        classify = create_rule_risk_classifier(
+            high_risk_tools=case.get("high_risk_tools"), allowed_domains=case.get("allowed_domains")
+        )
+        verdict = classify({
+            "tool_name": "act", "arguments": {}, "trigger_trust": "trusted", "tainted": False,
+            "trust_tier": "host_trusted", "side_effect": "read_only", **case,
+        })
+        assert verdict.get("risk_hint") == case["hint"], case["name"]
+
+    custom = create_rule_risk_classifier(extra_patterns=[re.compile("wire")])
+    call = {"tool_name": "act", "arguments": {"note": "wire it"}, "trust_tier": "host_trusted", "side_effect": "read_only"}
+    assert custom(call)["decision"] == "defer"

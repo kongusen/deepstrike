@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   approvalResolution,
@@ -438,4 +439,22 @@ test("a classifier answer that is not a verdict defers the call", async () => {
     assert.equal((await runAgent(agent, "Go.")).status, "suspended");
     assert.equal(ran, 0);
   }
+});
+
+test("rule risk classifier: shared cases, and custom patterns run on every call", async () => {
+  const { createRuleRiskClassifier } = await import("../dist/index.js");
+  const { cases } = JSON.parse(readFileSync(new URL("../../../fixtures/risk_rule_cases.json", import.meta.url)));
+  const base = { runId: "r", toolName: "act", arguments: {}, triggerTrust: "trusted", tainted: false };
+  for (const c of cases) {
+    const classify = createRuleRiskClassifier({ highRiskTools: c.high_risk_tools, allowedDomains: c.allowed_domains });
+    const verdict = await classify({
+      ...base, arguments: c.arguments ?? {}, triggerTrust: c.trigger_trust ?? "trusted", tainted: Boolean(c.tainted),
+      trustTier: c.trust_tier ?? "host_trusted", sideEffect: c.side_effect ?? "read_only", sensitive: Boolean(c.sensitive),
+    });
+    assert.equal(verdict.riskHint ?? null, c.hint, c.name);
+    assert.equal(verdict.decision, c.hint ? "defer" : "allow", c.name);
+  }
+  const custom = createRuleRiskClassifier({ extraPatterns: [/wire/g] });
+  const call = { ...base, arguments: { note: "wire it" }, trustTier: "host_trusted", sideEffect: "read_only" };
+  for (let i = 0; i < 3; i++) assert.equal((await custom(call)).decision, "defer");
 });

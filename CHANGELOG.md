@@ -30,9 +30,22 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `effect_outcome_unknown` and reports `tool_end` once, after its result is stored. The unused
   `format_effect_unknown_envelope` is gone, and `reconciliation::uncertain_error` moved into
   `ds_kernel::tool_gate::settle`.
+- **One built-in rule classifier for every SDK.** `createRuleRiskClassifier`,
+  `create_rule_risk_classifier` and `RuleRiskClassifier` now share the rules in
+  `ds_kernel::risk_rules`. Rust and WebAssembly gain the signatures they lacked, such as a remote
+  script piped to a shell. Signatures now also match text split by line breaks or glued to CJK
+  words. A call without a side effect or trust tier counts as an untrusted irreversible write.
+  Custom `extraPatterns` still run in the SDK, after the built-in rules. In WebAssembly, pass the
+  runtime as the second argument if you call or wrap the classifier yourself.
 - **Rust and WebAssembly SDKs are experimental.** TypeScript and Python are the primary SDKs. New
   features are frozen while host decisions move into the Rust core; see
   `docs/plans/driver-sinking.md`.
+
+### Security
+
+- **`allowedDomains` could be bypassed.** URLs such as `https://api.github.com:x@evil.test/` and
+  `https://evil.test?x.github.com` passed the rule classifier's domain list. The host is now taken
+  from the URL authority. A custom pattern with the `g` flag no longer skips every other match.
 
 ### Documentation
 
