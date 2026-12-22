@@ -3,6 +3,7 @@
 //! The kernel authorizes calls by name. Only the host knows what a tool does (its trust tier and
 //! side effect), so the host passes those facts in and gets back what to do with each call. These
 //! are pure functions: SDKs run the tool, the classifier and the journal, and decide nothing.
+//! [`plan_batch`] decides before a call runs, [`settle`] after it ended.
 //!
 //! Every unknown fails closed. A missing or unrecognized side effect counts as irreversible, a
 //! missing or unrecognized trust tier as untrusted, and any verdict but `allow` as a deferral.
@@ -216,33 +217,164 @@ pub fn classified(call_id: &str, answer: Classified) -> Option<ToolResultEnvelop
     Some(deferred(call_id, reason, hint))
 }
 
-/// The tool overran its limit. A journaled effect may still have happened.
-pub fn timed_out(
-    call_id: &str,
-    tool_name: &str,
-    timeout_ms: u64,
-    journal: bool,
-) -> ToolResultEnvelope {
-    recoverable(
-        call_id,
-        if journal {
-            format!(
-                "[EFFECT_OUTCOME_UNKNOWN] Tool '{tool_name}' timed out after {timeout_ms}ms; irreversible outcome is unknown."
-            )
-        } else {
-            format!("Tool '{tool_name}' timed out after {timeout_ms}ms")
-        },
-    )
+/// The dispatched call being settled.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SettledCall {
+    pub call_id: String,
+    pub tool_name: String,
+    /// Both as planned by [`plan_batch`].
+    pub irreversible: bool,
+    pub journal: bool,
 }
 
-/// The journal holds an intent without a receipt: an earlier attempt may have had its effect.
-pub fn in_flight(call_id: &str, tool_name: &str, started_at_ms: u64) -> ToolResultEnvelope {
-    recoverable(
-        call_id,
-        format!(
-            "[EFFECT_OUTCOME_UNKNOWN] Tool '{tool_name}' (call_id={call_id}, started_at_ms={started_at_ms}) was already started in an earlier attempt that crashed or timed out before recording completion. Do not retry irreversible actions without verifying external state first."
+/// How a dispatched call ended. The first two are the journal's own answers to the intent, under
+/// the names the stores use.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum CallOutcome {
+    /// An earlier attempt left a receipt; the host replays it.
+    AlreadyCommitted { is_error: bool },
+    /// The journal holds an intent without a receipt: an earlier attempt may have had its effect.
+    InFlightUnknown { started_at_ms: u64 },
+    /// The tool overran its limit.
+    TimedOut { timeout_ms: u64 },
+    /// The tool returned and the host encoded its result.
+    Returned {
+        is_error: bool,
+        /// The tool delegated to child runs, so the call is not finished yet.
+        #[serde(default)]
+        pending_children: bool,
+    },
+    Failed {
+        error: String,
+        #[serde(default)]
+        code: Option<String>,
+        /// The tool had already returned: encoding or recording its result failed.
+        #[serde(default)]
+        returned: bool,
+        /// The run was cancelled meanwhile, so the error may only be the interruption.
+        #[serde(default)]
+        cancelled: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptStatus {
+    Committed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Settlement {
+    /// Answer the call with this, or with the host's own envelope when `None`.
+    pub result: Option<ToolResultEnvelope>,
+    /// Close the journaled intent with this status and the answer, before reporting the call.
+    /// `None` leaves the journal alone.
+    pub receipt: Option<ReceiptStatus>,
+    /// Reported on the `tool_end` event.
+    pub is_error: bool,
+    pub effect_outcome: Option<&'static str>,
+    /// Stop the run with the original error and answer nothing.
+    pub abort: bool,
+}
+
+/// Settle a dispatched call. An irreversible effect gets a receipt only when its outcome is
+/// certain; anything else keeps the intent open for reconciliation, so no retry runs it blindly.
+pub fn settle(call: &SettledCall, outcome: CallOutcome) -> Settlement {
+    let SettledCall {
+        call_id, tool_name, ..
+    } = call;
+    let journal = call.journal;
+    let settled = |result, is_error, receipt: Option<ReceiptStatus>, effect: &'static str| {
+        let journaled = journal || effect == REPLAYED;
+        Settlement {
+            result,
+            receipt: receipt.filter(|_| journal),
+            is_error,
+            effect_outcome: journaled.then_some(effect),
+            abort: false,
+        }
+    };
+    let answer = |text: String| Some(recoverable(call_id, text));
+    match outcome {
+        CallOutcome::AlreadyCommitted { is_error } => settled(None, is_error, None, REPLAYED),
+        CallOutcome::InFlightUnknown { started_at_ms } => settled(
+            answer(format!(
+                "[EFFECT_OUTCOME_UNKNOWN] Tool '{tool_name}' (call_id={call_id}, started_at_ms={started_at_ms}) was already started in an earlier attempt that crashed or timed out before recording completion. Do not retry irreversible actions without verifying external state first."
+            )),
+            true,
+            None,
+            UNKNOWN,
         ),
-    )
+        CallOutcome::TimedOut { timeout_ms } => {
+            let text = format!("Tool '{tool_name}' timed out after {timeout_ms}ms");
+            let text = if journal {
+                format!("[EFFECT_OUTCOME_UNKNOWN] {text}; irreversible outcome is unknown.")
+            } else {
+                text
+            };
+            settled(answer(text), true, None, UNKNOWN)
+        }
+        CallOutcome::Returned {
+            pending_children: true,
+            ..
+        } => Settlement {
+            result: None,
+            receipt: None,
+            is_error: false,
+            effect_outcome: None,
+            abort: false,
+        },
+        CallOutcome::Returned { is_error, .. } => {
+            settled(None, is_error, Some(ReceiptStatus::Committed), PROCEED)
+        }
+        // The effect happened but its receipt could not be written. Neither a failed receipt nor
+        // an error the model may retry would be true.
+        CallOutcome::Failed { returned: true, .. } if journal => Settlement {
+            result: None,
+            receipt: None,
+            is_error: true,
+            effect_outcome: Some(UNKNOWN),
+            abort: true,
+        },
+        CallOutcome::Failed { error, code, .. }
+            if call.irreversible && outcome_unknown(&error, code.as_deref()) =>
+        {
+            settled(
+                answer(format!(
+                    "[EFFECT_OUTCOME_UNKNOWN] Tool '{tool_name}' could not confirm the external outcome. Verify the receipt before retrying."
+                )),
+                true,
+                None,
+                UNKNOWN,
+            )
+        }
+        CallOutcome::Failed {
+            error,
+            cancelled: true,
+            ..
+        } => settled(answer(error), true, None, UNKNOWN),
+        // Recorded with the error, so a retry of this call replays the failure instead of running
+        // the irreversible tool a second time.
+        CallOutcome::Failed { error, .. } => {
+            settled(answer(error), true, Some(ReceiptStatus::Failed), PROCEED)
+        }
+    }
+}
+
+const PROCEED: &str = "proceed";
+const REPLAYED: &str = "already_committed";
+const UNKNOWN: &str = "in_flight_unknown";
+
+/// The tool says it cannot tell whether its effect happened. Rust tools return formatted errors,
+/// while other hosts pass the code directly.
+fn outcome_unknown(error: &str, code: Option<&str>) -> bool {
+    const CODE: &str = "effect_outcome_unknown";
+    match code {
+        Some(code) => code == CODE,
+        None => serde_json::from_str::<serde_json::Value>(error).is_ok_and(|e| e["code"] == CODE),
+    }
 }
 
 fn recoverable(call_id: &str, content: String) -> ToolResultEnvelope {
@@ -272,16 +404,11 @@ enum Request {
         #[serde(flatten)]
         answer: Classified,
     },
-    TimedOut {
-        call_id: String,
-        tool_name: String,
-        timeout_ms: u64,
-        journal: bool,
-    },
-    InFlight {
-        call_id: String,
-        tool_name: String,
-        started_at_ms: u64,
+    Settle {
+        #[serde(flatten)]
+        call: SettledCall,
+        #[serde(flatten)]
+        outcome: CallOutcome,
     },
 }
 
@@ -292,16 +419,6 @@ pub fn plan_json(input: &str) -> Result<String, serde_json::Error> {
         Request::Classified { call_id, answer } => {
             serde_json::to_string(&classified(&call_id, answer))
         }
-        Request::TimedOut {
-            call_id,
-            tool_name,
-            timeout_ms,
-            journal,
-        } => serde_json::to_string(&timed_out(&call_id, &tool_name, timeout_ms, journal)),
-        Request::InFlight {
-            call_id,
-            tool_name,
-            started_at_ms,
-        } => serde_json::to_string(&in_flight(&call_id, &tool_name, started_at_ms)),
+        Request::Settle { call, outcome } => serde_json::to_string(&settle(&call, outcome)),
     }
 }

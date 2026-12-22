@@ -3,8 +3,8 @@
 use ds_kernel::{
     ApprovalDecision, Attachment, BudgetConfig, ContextConfig, GovernancePolicy,
     InitialKnowledgeItem, KernelInput, MemoryIndexEntry, PromptBudgetConfig, RepeatFuseConfig,
-    RunConfig, SkillMetadata, SuspensionKind, SuspensionResolution, ToolErrorKind,
-    ToolResultEnvelope, ToolSchema, TurnMessage,
+    RunConfig, SkillMetadata, SuspensionKind, SuspensionResolution, ToolResultEnvelope, ToolSchema,
+    TurnMessage,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -898,18 +898,6 @@ pub fn compute_step_digest(mut input: StepDigestInput) -> String {
         out.push_str(&format!("{b:02x}"));
     }
     out
-}
-
-pub fn format_effect_unknown_envelope(call_id: &str, tool_name: &str) -> ToolResultEnvelope {
-    ToolResultEnvelope::Inline {
-        attachments: Vec::new(),
-        call_id: call_id.to_string(),
-        content: format!(
-            "[EFFECT_OUTCOME_UNKNOWN] Previous attempt crashed or timed out mid-execution for irreversible tool '{tool_name}'. Verify external state before retrying."
-        ),
-        is_error: true,
-        error_kind: Some(ToolErrorKind::Recoverable),
-    }
 }
 
 /// Sanity-check helper so `ClaimWakeupCmd` / `BeginToolEffectCmd` types stay coupled in tests.

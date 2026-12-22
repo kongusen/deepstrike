@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ds_kernel::tool_gate::{
-    self, CallGate, Classified, GateAction, GateBatch, GateCall, ToolFacts,
+    self, CallGate, CallOutcome, Classified, GateAction, GateBatch, GateCall, ReceiptStatus,
+    SettledCall, ToolFacts,
 };
 use ds_kernel::{
     AuthorizedToolCall, BudgetUsage, CancelReason, EffectEnvelope, HostControlCommand,
@@ -32,7 +33,7 @@ use crate::security::{RiskClassification, RiskClassifier, RiskClassifierInput};
 use crate::subagents::{Execution, SubagentCoordinator};
 use crate::tool::{
     SideEffect, ToolContext, ToolDef, ToolRegistry, TrustTier, format_tool_output_with_attachments,
-    soft_recoverable_error, system_now_ms,
+    system_now_ms,
 };
 
 pub type NowFn = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -1633,6 +1634,52 @@ async fn execute_authorized_call(
         return Ok(deferred.clone());
     }
     let use_journal = gate.journal;
+    // Carry out ds-kernel's settlement. `None` means the run must stop with the original error.
+    let settle = |outcome: CallOutcome, own: Option<ToolResultEnvelope>| {
+        let settled = SettledCall {
+            call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            irreversible: gate.irreversible,
+            journal: use_journal,
+        };
+        let plan = tool_gate::settle(&settled, outcome);
+        if plan.abort {
+            return Ok(None);
+        }
+        let result = plan
+            .result
+            .or(own)
+            .ok_or_else(|| SdkError::Other("unplanned_tool_result".into()))?;
+        if let (Some(receipt), Some(store)) = (plan.receipt, &ctx.store) {
+            store.finish_tool_effect(FinishToolEffectCmd {
+                owner_id: owner_id.map(str::to_owned),
+                tenant_id: ctx.tenant_id.clone(),
+                run_id: ctx.run_id.clone(),
+                call_id: call.id.clone(),
+                status: match receipt {
+                    ReceiptStatus::Committed => ToolEffectStatus::Committed,
+                    ReceiptStatus::Failed => ToolEffectStatus::Failed,
+                },
+                result_envelope_json: Some(serde_json::to_value(&result)?),
+                lease: ctx.lease.clone(),
+                now_ms: (ctx.now_fn)(),
+            })?;
+        }
+        emit_event(
+            ctx,
+            RunEvent::ToolEnd {
+                run_id: ctx.run_id.clone(),
+                call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                is_error: plan.is_error,
+                duration_ms: started.elapsed().as_millis() as u64,
+                effect_outcome: plan.effect_outcome.map(Into::into),
+                ts_ms: (ctx.now_fn)(),
+            },
+        );
+        Ok::<_, SdkError>(Some(result))
+    };
+    let unplanned = || SdkError::Other("unplanned_tool_result".into());
     if def.business_key.is_some() && def.side_effect != SideEffect::WriteIrreversible {
         return Err(SdkError::Other(
             "business_key_requires_write_irreversible".into(),
@@ -1686,37 +1733,13 @@ async fn execute_authorized_call(
                     }
                     let replayed: ToolResultEnvelope =
                         serde_json::from_value(result_envelope_json)?;
-                    emit_event(
-                        ctx,
-                        RunEvent::ToolEnd {
-                            run_id: ctx.run_id.clone(),
-                            call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            is_error: envelope_is_error(&replayed),
-                            duration_ms: started.elapsed().as_millis() as u64,
-                            effect_outcome: Some("already_committed".into()),
-                            ts_ms: (ctx.now_fn)(),
-                        },
-                    );
-                    return Ok(replayed);
+                    let is_error = envelope_is_error(&replayed);
+                    return settle(CallOutcome::AlreadyCommitted { is_error }, Some(replayed))?
+                        .ok_or_else(unplanned);
                 }
-                BeginToolEffectOutcome::InFlightUnknown {
-                    tool_name,
-                    started_at_ms,
-                } => {
-                    emit_event(
-                        ctx,
-                        RunEvent::ToolEnd {
-                            run_id: ctx.run_id.clone(),
-                            call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            is_error: true,
-                            duration_ms: started.elapsed().as_millis() as u64,
-                            effect_outcome: Some("in_flight_unknown".into()),
-                            ts_ms: (ctx.now_fn)(),
-                        },
-                    );
-                    return Ok(tool_gate::in_flight(&call.id, &tool_name, started_at_ms));
+                BeginToolEffectOutcome::InFlightUnknown { started_at_ms, .. } => {
+                    return settle(CallOutcome::InFlightUnknown { started_at_ms }, None)?
+                        .ok_or_else(unplanned);
                 }
             }
         }
@@ -1724,7 +1747,6 @@ async fn execute_authorized_call(
 
     // A root worker may lose its lease while the store records the intent.
     ensure_lease_held(ctx)?;
-    let call = auth.call;
     let exec_ctx = ToolContext {
         run_id: ctx.run_id.clone(),
         call_id: call.id.clone(),
@@ -1737,7 +1759,7 @@ async fn execute_authorized_call(
         taint: Some(live_tainted.clone()),
     };
     let timeout = def.timeout.or(ctx.default_tool_timeout);
-    let exec_fut = (def.exec)(call.arguments, exec_ctx);
+    let exec_fut = (def.exec)(call.arguments.clone(), exec_ctx);
     let timed_res = match timeout {
         Some(limit) => {
             let limit = limit.max(Duration::from_millis(1));
@@ -1753,149 +1775,71 @@ async fn execute_authorized_call(
         live_tainted.store(true, Ordering::SeqCst);
     }
 
-    match timed_res {
+    let content = match timed_res {
+        Ok(Ok(content)) => content,
+        Ok(Err(error)) => {
+            let failed = CallOutcome::Failed {
+                error,
+                code: None,
+                returned: false,
+                cancelled: false,
+            };
+            return settle(failed, None)?.ok_or_else(unplanned);
+        }
         Err(ms) => {
-            emit_event(
-                ctx,
-                RunEvent::ToolEnd {
-                    run_id: ctx.run_id.clone(),
-                    call_id: call.id.clone(),
-                    tool_name: call.name.clone(),
-                    is_error: true,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    effect_outcome: if use_journal {
-                        Some("in_flight_unknown".into())
-                    } else {
-                        None
-                    },
-                    ts_ms: (ctx.now_fn)(),
-                },
-            );
-            Ok(tool_gate::timed_out(
-                &call.id,
-                &call.name,
-                ms as u64,
-                use_journal,
-            ))
+            let timeout_ms = ms as u64;
+            return settle(CallOutcome::TimedOut { timeout_ms }, None)?.ok_or_else(unplanned);
         }
-        Ok(Ok(content)) => {
-            if let Some((child_run_ids, wait_mode, metadata)) = parse_child_runs_pending(&content) {
-                emit_event(
-                    ctx,
-                    RunEvent::ToolEnd {
-                        run_id: ctx.run_id.clone(),
-                        call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        is_error: false,
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        effect_outcome: None,
-                        ts_ms: (ctx.now_fn)(),
-                    },
-                );
-                return Ok(ToolResultEnvelope::ChildRunsPending {
-                    call_id: call.id,
-                    child_run_ids,
-                    wait_mode,
-                    metadata,
-                });
-            }
-            let (content, attachments) = match parse_tool_result(&content) {
-                Some((content, attachments)) => (
-                    content,
-                    offload_attachments(attachments, &ctx.tenant_id, ctx.blob_store.as_deref())?,
-                ),
-                None => (content, Vec::new()),
+    };
+    match encode_tool_output(&call.id, content, ctx) {
+        Ok(env) => {
+            let outcome = CallOutcome::Returned {
+                is_error: envelope_is_error(&env),
+                pending_children: matches!(env, ToolResultEnvelope::ChildRunsPending { .. }),
             };
-            let env = format_tool_output_with_attachments(
-                &call.id,
-                content,
-                attachments,
-                &ctx.tenant_id,
-                ctx.blob_store.as_deref(),
-                ctx.inline_limit_bytes,
-            );
-            if use_journal {
-                if let Some(ref store) = ctx.store {
-                    store.finish_tool_effect(FinishToolEffectCmd {
-                        owner_id: owner_id.map(str::to_owned),
-                        tenant_id: ctx.tenant_id.clone(),
-                        run_id: ctx.run_id.clone(),
-                        call_id: call.id.clone(),
-                        status: ToolEffectStatus::Committed,
-                        result_envelope_json: Some(serde_json::to_value(&env)?),
-                        lease: ctx.lease.clone(),
-                        now_ms: (ctx.now_fn)(),
-                    })?;
-                }
-            }
-            emit_event(
-                ctx,
-                RunEvent::ToolEnd {
-                    run_id: ctx.run_id.clone(),
-                    call_id: call.id.clone(),
-                    tool_name: call.name.clone(),
-                    is_error: envelope_is_error(&env),
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    effect_outcome: if use_journal {
-                        Some("proceed".into())
-                    } else {
-                        None
-                    },
-                    ts_ms: (ctx.now_fn)(),
-                },
-            );
-            Ok(env)
+            settle(outcome, Some(env))?.ok_or_else(unplanned)
         }
-        Ok(Err(err)) => {
-            let unknown = if def.side_effect == SideEffect::WriteIrreversible {
-                ds_runtime::reconciliation::uncertain_error(&call.id, &call.name, &err, None)
-            } else {
-                None
+        Err(err) => {
+            let failed = CallOutcome::Failed {
+                error: err.to_string(),
+                code: None,
+                returned: true,
+                cancelled: false,
             };
-            let ambiguous = unknown.is_some();
-            let failed = unknown.unwrap_or_else(|| soft_recoverable_error(&call.id, err));
-            if use_journal && !ambiguous {
-                if let Some(ref store) = ctx.store {
-                    // Recorded with the error, so a retry of this call replays the failure
-                    // instead of running the irreversible tool a second time.
-                    store.finish_tool_effect(FinishToolEffectCmd {
-                        owner_id: owner_id.map(str::to_owned),
-                        tenant_id: ctx.tenant_id.clone(),
-                        run_id: ctx.run_id.clone(),
-                        call_id: call.id.clone(),
-                        status: ToolEffectStatus::Failed,
-                        result_envelope_json: Some(serde_json::to_value(&failed)?),
-                        lease: ctx.lease.clone(),
-                        now_ms: (ctx.now_fn)(),
-                    })?;
-                }
-            }
-            emit_event(
-                ctx,
-                RunEvent::ToolEnd {
-                    run_id: ctx.run_id.clone(),
-                    call_id: call.id.clone(),
-                    tool_name: call.name.clone(),
-                    is_error: true,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    effect_outcome: if use_journal {
-                        Some(
-                            if ambiguous {
-                                "in_flight_unknown"
-                            } else {
-                                "proceed"
-                            }
-                            .into(),
-                        )
-                    } else {
-                        None
-                    },
-                    ts_ms: (ctx.now_fn)(),
-                },
-            );
-            Ok(failed)
+            settle(failed, None)?.ok_or(err)
         }
     }
+}
+
+fn encode_tool_output(
+    call_id: &str,
+    content: String,
+    ctx: &DriveRunContext,
+) -> Result<ToolResultEnvelope, SdkError> {
+    if let Some((child_run_ids, wait_mode, metadata)) = parse_child_runs_pending(&content) {
+        return Ok(ToolResultEnvelope::ChildRunsPending {
+            call_id: call_id.into(),
+            child_run_ids,
+            wait_mode,
+            metadata,
+        });
+    }
+    let blob_store = ctx.blob_store.as_deref();
+    let (content, attachments) = match parse_tool_result(&content) {
+        Some((content, attachments)) => (
+            content,
+            offload_attachments(attachments, &ctx.tenant_id, blob_store)?,
+        ),
+        None => (content, Vec::new()),
+    };
+    Ok(format_tool_output_with_attachments(
+        call_id,
+        content,
+        attachments,
+        &ctx.tenant_id,
+        blob_store,
+        ctx.inline_limit_bytes,
+    ))
 }
 
 fn emit_observations<T: serde::Serialize>(

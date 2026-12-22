@@ -941,6 +941,47 @@ async def _execute_call(
     )
 
     use_journal = gate["journal"]
+
+    async def settle(outcome: dict[str, Any], own: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Carry out ds-kernel's settlement. `None` means the run must stop with the original error."""
+        plan = host_plan_tools({
+            "op": "settle", "call_id": cid, "tool_name": name,
+            "irreversible": gate["irreversible"], "journal": use_journal, **outcome,
+        })
+        if plan["abort"]:
+            return None
+        result = plan["result"] or own
+        if result is None:
+            raise RuntimeError("unplanned_tool_result")
+        if plan["receipt"] is not None:
+            assert ctx.store is not None
+            await ctx.store.finish_tool_effect(
+                {
+                    "tenant_id": ctx.tenant_id,
+                    "run_id": ctx.run_id,
+                    "call_id": cid,
+                    "status": plan["receipt"],
+                    "result_envelope_json": result,
+                    "lease": ctx.lease,
+                    **({"owner_id": ctx.owner_id} if ctx.owner_id is not None else {}),
+                    "now_ms": ctx.now_fn(),
+                }
+            )
+        _emit(
+            ctx,
+            {
+                "type": "tool_end",
+                "run_id": ctx.run_id,
+                "call_id": cid,
+                "tool_name": name,
+                "is_error": plan["is_error"],
+                "duration_ms": int((time.monotonic() - started_mono) * 1000),
+                "effect_outcome": plan["effect_outcome"],
+                "ts_ms": ctx.now_fn(),
+            },
+        )
+        return result
+
     idempotency_key = None
     if tool_def.business_key is not None:
         if not gate["irreversible"]:
@@ -982,38 +1023,11 @@ async def _execute_call(
             if gate["taints"]:
                 ctx.tainted = True
             replayed = outcome["result_envelope_json"]
-            _emit(
-                ctx,
-                {
-                    "type": "tool_end",
-                    "run_id": ctx.run_id,
-                    "call_id": cid,
-                    "tool_name": name,
-                    "is_error": bool(replayed.get("is_error", False)),
-                    "duration_ms": int((time.monotonic() - started_mono) * 1000),
-                    "effect_outcome": "already_committed",
-                    "ts_ms": ctx.now_fn(),
-                },
+            return await settle(
+                {"outcome": outcome["status"], "is_error": bool(replayed.get("is_error", False))}, replayed
             )
-            return replayed
-        if outcome["status"] == "in_flight_unknown":
-            _emit(
-                ctx,
-                {
-                    "type": "tool_end",
-                    "run_id": ctx.run_id,
-                    "call_id": cid,
-                    "tool_name": name,
-                    "is_error": True,
-                    "duration_ms": int((time.monotonic() - started_mono) * 1000),
-                    "effect_outcome": "in_flight_unknown",
-                    "ts_ms": ctx.now_fn(),
-                },
-            )
-            return host_plan_tools({
-                "op": "in_flight", "call_id": cid, "tool_name": outcome["tool_name"],
-                "started_at_ms": outcome["started_at_ms"],
-            })
+        if outcome["status"] != "proceed":
+            return await settle({"outcome": outcome["status"], "started_at_ms": outcome["started_at_ms"]})
 
     # Cancellation can win while the Store acknowledges an irreversible intent.
     # Leave the intent in the journal if execution rights have since been revoked.
@@ -1058,29 +1072,16 @@ async def _execute_call(
             ctx.tainted = True
 
         if is_child_runs_pending(raw):
-            _emit(
-                ctx,
-                {
-                    "type": "tool_end",
-                    "run_id": ctx.run_id,
-                    "call_id": cid,
-                    "tool_name": name,
-                    "is_error": False,
-                    "duration_ms": int((time.monotonic() - started_mono) * 1000),
-                    "ts_ms": ctx.now_fn(),
-                },
-            )
-            env_pending: dict[str, Any] = {
+            env: dict[str, Any] = {
                 "kind": "child_runs_pending",
                 "call_id": cid,
                 "child_run_ids": list(raw["child_run_ids"]),
                 "wait_mode": raw.get("wait_mode", "all"),
             }
             if raw.get("metadata") is not None:
-                env_pending["metadata"] = raw["metadata"]
-            return env_pending
-        if isinstance(raw, dict) and raw.get("__ds_async_pending"):
-            env: dict[str, Any] = {
+                env["metadata"] = raw["metadata"]
+        elif isinstance(raw, dict) and raw.get("__ds_async_pending"):
+            env = {
                 "kind": "async_pending",
                 "call_id": cid,
                 "external_job_id": raw["external_job_id"],
@@ -1100,102 +1101,28 @@ async def _execute_call(
                 cid, raw, ctx.tenant_id, ctx.blob_store, ctx.inline_limit_bytes
             )
 
-        if use_journal and ctx.store is not None:
-            await ctx.store.finish_tool_effect(
-                {
-                    "tenant_id": ctx.tenant_id,
-                    "run_id": ctx.run_id,
-                    "call_id": cid,
-                    "status": "committed",
-                    "result_envelope_json": env,
-                    "lease": ctx.lease,
-                    **({"owner_id": ctx.owner_id} if ctx.owner_id is not None else {}),
-                    "now_ms": ctx.now_fn(),
-                }
-            )
-        _emit(
-            ctx,
+        return await settle(
             {
-                "type": "tool_end",
-                "run_id": ctx.run_id,
-                "call_id": cid,
-                "tool_name": name,
+                "outcome": "returned",
                 "is_error": bool(env.get("is_error", False)),
-                "duration_ms": int((time.monotonic() - started_mono) * 1000),
-                "effect_outcome": "proceed" if use_journal else None,
-                "ts_ms": ctx.now_fn(),
+                "pending_children": env["kind"] == "child_runs_pending",
             },
+            env,
         )
-        return env
-    except asyncio.TimeoutError:
-        if use_journal and tool_returned:
-            raise
-        _emit(
-            ctx,
-            {
-                "type": "tool_end",
-                "run_id": ctx.run_id,
-                "call_id": cid,
-                "tool_name": name,
-                "is_error": True,
-                "duration_ms": int((time.monotonic() - started_mono) * 1000),
-                "effect_outcome": "in_flight_unknown" if use_journal else None,
-                "ts_ms": ctx.now_fn(),
-            },
-        )
-        return host_plan_tools({
-            "op": "timed_out", "call_id": cid, "tool_name": name,
-            "timeout_ms": max(0, round((timeout_s or 0) * 1000)), "journal": use_journal,
-        })
     except (asyncio.CancelledError, DecisionArchiveError):
         raise
     except Exception as err:
-        # Encoding or persisting a receipt can fail after the tool succeeded.
-        # Leave the intent for reconciliation, never replace it with a tool error.
-        if use_journal and tool_returned:
+        if isinstance(err, asyncio.TimeoutError) and not tool_returned:
+            settled = await settle({"outcome": "timed_out", "timeout_ms": max(0, round((timeout_s or 0) * 1000))})
+        else:
+            code = getattr(err, "code", None)
+            settled = await settle({
+                "outcome": "failed", "error": format_tool_error(err), "code": code if isinstance(code, str) else None,
+                "returned": tool_returned,
+            })
+        if settled is None:
             raise
-        content = format_tool_error(err)
-        code = getattr(err, "code", None)
-        unknown = idempotency_key and host_plan_subagent({
-            "op": "effect_error", "call_id": cid, "tool_name": name, "error": content,
-            "code": code if isinstance(code, str) else None,
-        })
-        failed = unknown or {
-            "kind": "inline",
-            "call_id": cid,
-            "content": content,
-            "is_error": True,
-            "error_kind": "recoverable",
-        }
-        if use_journal and ctx.store is not None and not unknown:
-            # Recorded with the error, so a retry of this call replays the failure instead of
-            # running the irreversible tool a second time.
-            await ctx.store.finish_tool_effect(
-                {
-                    "tenant_id": ctx.tenant_id,
-                    "run_id": ctx.run_id,
-                    "call_id": cid,
-                    "status": "failed",
-                    "result_envelope_json": failed,
-                    "lease": ctx.lease,
-                    **({"owner_id": ctx.owner_id} if ctx.owner_id is not None else {}),
-                    "now_ms": ctx.now_fn(),
-                }
-            )
-        _emit(
-            ctx,
-            {
-                "type": "tool_end",
-                "run_id": ctx.run_id,
-                "call_id": cid,
-                "tool_name": name,
-                "is_error": True,
-                "duration_ms": int((time.monotonic() - started_mono) * 1000),
-                "effect_outcome": ("in_flight_unknown" if unknown else "proceed") if use_journal else None,
-                "ts_ms": ctx.now_fn(),
-            },
-        )
-        return failed
+        return settled
     finally:
         if gate["taints"]:
             ctx.tainted = True

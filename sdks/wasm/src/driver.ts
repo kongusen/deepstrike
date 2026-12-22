@@ -227,7 +227,11 @@ type WasmToolGate = {
   action: "settle" | "classify" | "execute";
   result?: Record<string, unknown>;
   taints: boolean;
+  irreversible: boolean;
+  journal: boolean;
 };
+
+type WasmToolSettlement = { result: Record<string, unknown> | null; is_error: boolean };
 
 /** Run the host's classifier. ds-kernel turns its answer, timeout or error into a deferral or `null`. */
 async function classifyWasmCall(
@@ -500,7 +504,25 @@ export async function driveWasmRun(
                   const timeoutCtrl = toolTimeoutMs !== undefined ? new AbortController() : undefined;
                   let toolTimer: ReturnType<typeof setTimeout> | undefined;
                   let timedOut = false;
+                  let toolReturned = false;
                   const startedAt = Date.now();
+                  // There is no journal here, so ds-kernel never asks for a receipt or an abort.
+                  const settle = (outcome: Record<string, unknown>, own?: Record<string, unknown>) => {
+                    const plan = ctx.runtime.planTools({
+                      op: "settle", call_id: call.id, tool_name: call.name,
+                      irreversible: gate.irreversible, journal: gate.journal, ...outcome,
+                    }) as WasmToolSettlement;
+                    emitWasm(ctx, {
+                      type: "tool_end",
+                      runId: ctx.runId,
+                      callId: call.id,
+                      toolName: call.name,
+                      isError: plan.is_error,
+                      durationMs: Date.now() - startedAt,
+                      tsMs: nowFn(),
+                    });
+                    return plan.result ?? own;
+                  };
                   try {
                     const execP = Promise.resolve(
                       def.execute(call.arguments, {
@@ -526,6 +548,7 @@ export async function driveWasmRun(
                             }),
                           ])
                         : await execP;
+                    toolReturned = true;
                     const withAttachments =
                       typeof raw === "object" && raw !== null && (raw as Record<string, unknown>)[TOOL_RESULT_BRAND] === true
                         ? (raw as { content: unknown; attachments: WasmAttachment[] })
@@ -534,44 +557,22 @@ export async function driveWasmRun(
                     const content = typeof body === "string" ? body : (JSON.stringify(body) ?? "");
                     const extra = withAttachments?.attachments.length ? { attachments: withAttachments.attachments } : {};
                     const bytes = textEncoder.encode(content);
-                    emitWasm(ctx, {
-                      type: "tool_end",
-                      runId: ctx.runId,
-                      callId: call.id,
-                      toolName: call.name,
-                      isError: false,
-                      durationMs: Date.now() - startedAt,
-                      tsMs: nowFn(),
-                    });
+                    let own: Record<string, unknown> = { kind: "inline", call_id: call.id, content, is_error: false, ...extra };
                     if (ctx.blobStore && bytes.byteLength > inlineLimit) {
                       const handle = await ctx.blobStore.put(tenantId, bytes);
                       const preview = textDecoder.decode(bytes.subarray(0, 512));
-                      return { kind: "external", call_id: call.id, handle: { ...handle, preview }, is_error: false, ...extra };
+                      own = { kind: "external", call_id: call.id, handle: { ...handle, preview }, is_error: false, ...extra };
                     }
-                    return { kind: "inline", call_id: call.id, content, is_error: false, ...extra };
+                    return settle({ outcome: "returned", is_error: false }, own);
                   } catch (err) {
-                    emitWasm(ctx, {
-                      type: "tool_end",
-                      runId: ctx.runId,
-                      callId: call.id,
-                      toolName: call.name,
-                      isError: true,
-                      durationMs: Date.now() - startedAt,
-                      tsMs: nowFn(),
-                    });
-                    if (timedOut) {
-                      return ctx.runtime.planTools({
-                        op: "timed_out", call_id: call.id, tool_name: call.name,
-                        timeout_ms: Math.max(0, Math.round(toolTimeoutMs ?? 0)), journal: false,
-                      });
+                    if (timedOut && !toolReturned) {
+                      return settle({ outcome: "timed_out", timeout_ms: Math.max(0, Math.round(toolTimeoutMs ?? 0)) });
                     }
-                    return {
-                      kind: "inline",
-                      call_id: call.id,
-                      content: err instanceof Error ? err.message : String(err),
-                      is_error: true,
-                      error_kind: "recoverable",
-                    };
+                    const code = (err as { code?: unknown } | null)?.code;
+                    return settle({
+                      outcome: "failed", error: err instanceof Error ? err.message : String(err),
+                      code: typeof code === "string" ? code : undefined, returned: toolReturned,
+                    });
                   } finally {
                     // An external tool taints the run even when it throws or times out: its error
                     // text is untrusted content too (same as the Node, Python and Rust SDKs).

@@ -11,7 +11,7 @@ import {
 import type { RunEvent } from "./events.js";
 import type { SubagentCoordinator } from "./subagents.js";
 import type { AgentStore, BlobStore } from "./native.js";
-import { hostPlanMemory, hostPlanSubagent, hostPlanTools, RunKernelHandle, type ToolGate } from "./native.js";
+import { hostPlanMemory, hostPlanSubagent, hostPlanTools, RunKernelHandle, type CallOutcome, type ToolGate } from "./native.js";
 import { formatToolError, formatToolOutputWithBlob, ToolRegistry } from "./tools.js";
 import type {
   AuthorizedToolCall,
@@ -884,6 +884,10 @@ async function classifyCall(
   }
 }
 
+function isErrorResult(env: ToolResultEnvelope): boolean {
+  return "is_error" in env && Boolean(env.is_error);
+}
+
 async function executeAuthorizedCall(
   { call }: AuthorizedToolCall,
   def: ToolDef | undefined,
@@ -919,6 +923,38 @@ async function executeAuthorizedCall(
   });
 
   const useJournal = gate.journal;
+  /** Carry out ds-kernel's settlement. `null` means the run must stop with the original error. */
+  const settle = async (outcome: CallOutcome, own?: ToolResultEnvelope): Promise<ToolResultEnvelope | null> => {
+    const plan = hostPlanTools({
+      op: "settle", call_id: call.id, tool_name: call.name, irreversible: gate.irreversible, journal: useJournal, ...outcome,
+    });
+    if (plan.abort) return null;
+    const result = plan.result ?? own;
+    if (!result) throw new Error("unplanned_tool_result");
+    if (plan.receipt) {
+      await ctx.store!.finishToolEffect({
+        tenant_id: ctx.tenantId,
+        run_id: ctx.runId,
+        call_id: call.id,
+        status: plan.receipt,
+        result_envelope_json: result,
+        lease: ctx.lease ?? null,
+        ...(ctx.childOwnerId && { owner_id: ctx.childOwnerId }),
+        now_ms: nowFn(),
+      });
+    }
+    emit(ctx, {
+      type: "tool_end",
+      runId: ctx.runId,
+      callId: call.id,
+      toolName: call.name,
+      isError: plan.is_error,
+      durationMs: Date.now() - startedAt,
+      effectOutcome: plan.effect_outcome ?? undefined,
+      tsMs: nowFn(),
+    });
+    return result;
+  };
   if (def.businessKey && !gate.irreversible) {
     throw new Error("business_key_requires_write_irreversible");
   }
@@ -950,37 +986,12 @@ async function executeAuthorizedCall(
       ? await ctx.store.beginBusinessEffect!({ ...intent, business_key_hash: business })
       : await ctx.store.beginToolEffect(intent);
     if (journalOutcome.status === "already_committed") {
-      if (gate.taints) {
-        ctx.tainted = true;
-      }
+      if (gate.taints) ctx.tainted = true;
       const replayed = journalOutcome.result_envelope_json as ToolResultEnvelope;
-      const isErr = "is_error" in replayed ? Boolean(replayed.is_error) : false;
-      emit(ctx, {
-        type: "tool_end",
-        runId: ctx.runId,
-        callId: call.id,
-        toolName: call.name,
-        isError: isErr,
-        durationMs: Date.now() - startedAt,
-        effectOutcome: "already_committed",
-        tsMs: nowFn(),
-      });
-      return replayed;
+      return (await settle({ outcome: journalOutcome.status, is_error: isErrorResult(replayed) }, replayed))!;
     }
-    if (journalOutcome.status === "in_flight_unknown") {
-      emit(ctx, {
-        type: "tool_end",
-        runId: ctx.runId,
-        callId: call.id,
-        toolName: call.name,
-        isError: true,
-        durationMs: Date.now() - startedAt,
-        effectOutcome: "in_flight_unknown",
-        tsMs: nowFn(),
-      });
-      return hostPlanTools({
-        op: "in_flight", call_id: call.id, tool_name: journalOutcome.tool_name, started_at_ms: journalOutcome.started_at_ms,
-      });
+    if (journalOutcome.status !== "proceed") {
+      return (await settle({ outcome: journalOutcome.status, started_at_ms: journalOutcome.started_at_ms }))!;
     }
   }
 
@@ -1036,24 +1047,14 @@ async function executeAuthorizedCall(
 
     let env: ToolResultEnvelope;
     if (isChildRunsPending(raw)) {
-      emit(ctx, {
-        type: "tool_end",
-        runId: ctx.runId,
-        callId: call.id,
-        toolName: call.name,
-        isError: false,
-        durationMs: Date.now() - startedAt,
-        tsMs: nowFn(),
-      });
-      return {
+      env = {
         kind: "child_runs_pending",
         call_id: call.id,
         child_run_ids: raw.childRunIds,
         wait_mode: raw.waitMode,
         ...(raw.metadata !== undefined ? { metadata: raw.metadata } : {}),
       };
-    }
-    if (typeof raw === "object" && raw !== null && "__ds_async_pending" in raw) {
+    } else if (typeof raw === "object" && raw !== null && "__ds_async_pending" in raw) {
       const pending = raw as unknown as { external_job_id: string; summary: string };
       env = {
         kind: "async_pending",
@@ -1080,91 +1081,20 @@ async function executeAuthorizedCall(
       );
     }
 
-    if (useJournal && ctx.store) {
-      await ctx.store.finishToolEffect({
-        tenant_id: ctx.tenantId,
-        run_id: ctx.runId,
-        call_id: call.id,
-        status: "committed",
-        result_envelope_json: env,
-        lease: ctx.lease ?? null,
-        ...(ctx.childOwnerId && { owner_id: ctx.childOwnerId }),
-        now_ms: nowFn(),
-      });
-    }
-
-    const isErr = "is_error" in env ? Boolean(env.is_error) : false;
-    emit(ctx, {
-      type: "tool_end",
-      runId: ctx.runId,
-      callId: call.id,
-      toolName: call.name,
-      isError: isErr,
-      durationMs: Date.now() - startedAt,
-      effectOutcome: useJournal ? "proceed" : undefined,
-      tsMs: nowFn(),
-    });
-    return env;
+    return (await settle({
+      outcome: "returned", is_error: isErrorResult(env), pending_children: env.kind === "child_runs_pending",
+    }, env))!;
   } catch (err) {
-    // A successful external call may still fail to serialize or persist its
-    // receipt. Keep the original intent for reconciliation, never write failed.
-    if (err instanceof DecisionArchiveError || ctx.signal?.aborted || (useJournal && toolReturned)) {
-      throw err;
-    }
-    if (timedOut) {
-      emit(ctx, {
-        type: "tool_end",
-        runId: ctx.runId,
-        callId: call.id,
-        toolName: call.name,
-        isError: true,
-        durationMs: Date.now() - startedAt,
-        effectOutcome: useJournal ? "in_flight_unknown" : undefined,
-        tsMs: nowFn(),
-      });
-      return hostPlanTools({
-        op: "timed_out", call_id: call.id, tool_name: call.name,
-        timeout_ms: Math.max(0, Math.round(toolTimeoutMs ?? 0)), journal: useJournal,
-      });
-    }
-    const content = formatToolError(err);
+    if (err instanceof DecisionArchiveError || ctx.signal?.aborted) throw err;
     const code = (err as { code?: unknown } | null)?.code;
-    const unknown = idempotencyKey && hostPlanSubagent({
-      op: "effect_error", call_id: call.id, tool_name: call.name, error: content,
-      code: typeof code === "string" ? code : undefined,
-    });
-    const failed: ToolResultEnvelope = unknown || {
-      kind: "inline",
-      call_id: call.id,
-      content,
-      is_error: true,
-      error_kind: "recoverable",
-    };
-    if (useJournal && ctx.store && !ctx.cancelSignal?.aborted && !unknown) {
-      // Recorded with the error, so a retry of this call replays the failure instead of running
-      // the irreversible tool a second time.
-      await ctx.store.finishToolEffect({
-        tenant_id: ctx.tenantId,
-        run_id: ctx.runId,
-        call_id: call.id,
-        status: "failed",
-        result_envelope_json: failed,
-        lease: ctx.lease ?? null,
-        ...(ctx.childOwnerId && { owner_id: ctx.childOwnerId }),
-        now_ms: nowFn(),
-      });
-    }
-    emit(ctx, {
-      type: "tool_end",
-      runId: ctx.runId,
-      callId: call.id,
-      toolName: call.name,
-      isError: true,
-      durationMs: Date.now() - startedAt,
-      effectOutcome: useJournal ? (unknown ? "in_flight_unknown" : "proceed") : undefined,
-      tsMs: nowFn(),
-    });
-    return failed;
+    const settled = await settle(timedOut && !toolReturned
+      ? { outcome: "timed_out", timeout_ms: Math.max(0, Math.round(toolTimeoutMs ?? 0)) }
+      : {
+          outcome: "failed", error: formatToolError(err), code: typeof code === "string" ? code : undefined,
+          returned: toolReturned, cancelled: Boolean(ctx.cancelSignal?.aborted),
+        });
+    if (!settled) throw err;
+    return settled;
   } finally {
     if (gate.taints) {
       ctx.tainted = true;

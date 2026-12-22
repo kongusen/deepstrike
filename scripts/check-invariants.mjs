@@ -87,14 +87,19 @@ if (!pgSrc.includes("runs_and_suspensions.tainted OR EXCLUDED.tainted")) {
 }
 // The taint guard and dispatch decisions live in ds-kernel::tool_gate. Drivers must ask for a plan
 // and must not grow their own copy of the rules.
-for (const [driverFile, plan] of [
-  ["sdks/typescript/src/driver.ts", "hostPlanTools("],
-  ["sdks/python/deepstrike/driver.py", "host_plan_tools("],
-  ["sdks/rust/src/driver.rs", "tool_gate::plan_batch("],
-  ["sdks/wasm/src/driver.ts", ".planTools("],
+for (const [driverFile, ...plans] of [
+  ["sdks/typescript/src/driver.ts", 'op: "batch"', 'op: "settle"'],
+  ["sdks/python/deepstrike/driver.py", '"op": "batch"', '"op": "settle"'],
+  ["sdks/rust/src/driver.rs", "tool_gate::plan_batch(", "tool_gate::settle("],
+  ["sdks/wasm/src/driver.ts", 'op: "batch"', 'op: "settle"'],
 ]) {
   const driver = read(driverFile);
-  if (!driver.includes(plan)) fail("INV-11", `${driverFile} must plan tool calls with '${plan}'`);
+  for (const plan of plans) {
+    if (!driver.includes(plan)) fail("INV-11", `${driverFile} must plan tool calls with '${plan}'`);
+  }
+  // Settlement: what an ended call means for the journal, its event and its answer.
+  const settlement = driver.match(/["'](?:in_flight_unknown|effect_error|effect_outcome_unknown|recoverable)["']|soft_recoverable_error/);
+  if (settlement) fail("INV-11", `${driverFile} repeats a settlement rule owned by ds-kernel::tool_gate ('${settlement[0]}')`);
   const guard = driver.match(/["'](?:defer_requested|classifier_timeout|missing_classifier)["']|\bDeferRequested\b/);
   if (guard) fail("INV-11", `${driverFile} repeats a rule owned by ds-kernel::tool_gate ('${guard[0]}')`);
 }

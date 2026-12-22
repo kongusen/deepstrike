@@ -22,6 +22,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   than `allow` always defers. Error texts for unregistered tools, timeouts and unknown outcomes are
   the same in every SDK, and Python reports timeouts in milliseconds. Upgrade SDKs and native
   bindings together.
+- **One settlement rule for every SDK.** `ds-kernel` also decides what an ended call means: which
+  receipt the journal gets, what the model sees, how `tool_end` is marked, and whether the run must
+  stop. An irreversible call that fails while its run is being cancelled is now reported as
+  `in_flight_unknown`, matching its open journal entry. In Rust, an attachment that cannot be stored
+  fails the call instead of the run unless the effect is journaled. WebAssembly recognizes
+  `effect_outcome_unknown` and reports `tool_end` once, after its result is stored. The unused
+  `format_effect_unknown_envelope` is gone, and `reconciliation::uncertain_error` moved into
+  `ds_kernel::tool_gate::settle`.
 - **Rust and WebAssembly SDKs are experimental.** TypeScript and Python are the primary SDKs. New
   features are frozen while host decisions move into the Rust core; see
   `docs/plans/driver-sinking.md`.

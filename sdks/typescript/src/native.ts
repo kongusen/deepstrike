@@ -426,7 +426,6 @@ interface SubagentInputs {
     existing: DecisionRow | null };
   decision_read: DecisionScope & { head: unknown; rows: DecisionRow[] };
   archive_read: DecisionScope & { trace: DecisionTrace };
-  effect_error: {call_id: string; tool_name: string; error: string; code?: string | null};
   model_attempt_check: {metadata?: Record<string, unknown> | null};
   model_prepare: {scope: ModelDecision["receipt"]["scope"]; previous_digest?: string; request: PreparedRequest;
     model_id: string; mode: ModelAttempt["mode"]; saved?: ModelAttempt};
@@ -557,7 +556,6 @@ export interface SubagentPlans {
   decision_append: { entry: DecisionEntry; head: unknown } | null;
   decision_read: DecisionTrace | null;
   archive_read: RunArchive;
-  effect_error: import("./types.js").ToolResultEnvelope | null;
   model_attempt_check: null;
   model_prepare: ModelAttempt;
   model_dispatch: {action:"send"; attempt:ModelAttempt; estimated_retry_tokens:number} | {action:"lookup"}
@@ -647,6 +645,25 @@ export type ToolGate = (
   journal: boolean;
 };
 
+/** How a dispatched call ended. The first two are the journal's answers to the intent. */
+export type CallOutcome =
+  | { outcome: "already_committed"; is_error: boolean }
+  | { outcome: "in_flight_unknown"; started_at_ms: number }
+  | { outcome: "timed_out"; timeout_ms: number }
+  | { outcome: "returned"; is_error: boolean; pending_children: boolean }
+  | { outcome: "failed"; error: string; code?: string; returned: boolean; cancelled: boolean };
+
+export interface ToolSettlement {
+  /** Answer the call with this, or with the host's own envelope when `null`. */
+  result: ToolResultEnvelope | null;
+  /** Close the journaled intent with this status before reporting the call. `null` leaves it alone. */
+  receipt: "committed" | "failed" | null;
+  is_error: boolean;
+  effect_outcome: "proceed" | "already_committed" | "in_flight_unknown" | null;
+  /** Stop the run with the original error. */
+  abort: boolean;
+}
+
 export function hostPlanTools(input: {
   op: "batch"; tainted: boolean; guard_off: boolean; classifier: boolean; store: boolean;
   calls: Array<{
@@ -659,10 +676,9 @@ export function hostPlanTools(input: { op: "classified"; call_id: string } & (
   | { outcome: "timeout" }
   | { outcome: "error"; message: string }
 )): ToolResultEnvelope | null;
-export function hostPlanTools(input:
-  | { op: "timed_out"; call_id: string; tool_name: string; timeout_ms: number; journal: boolean }
-  | { op: "in_flight"; call_id: string; tool_name: string; started_at_ms: number }
-): ToolResultEnvelope;
+export function hostPlanTools(input: {
+  op: "settle"; call_id: string; tool_name: string; irreversible: boolean; journal: boolean;
+} & CallOutcome): ToolSettlement;
 export function hostPlanTools(input: unknown): unknown {
   return JSON.parse(loadNative().hostPlanTools(JSON.stringify(input)));
 }

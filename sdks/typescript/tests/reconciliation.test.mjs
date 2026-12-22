@@ -155,3 +155,24 @@ test("a delayed dispatch result cannot replace a verified external failure", asy
   assert.equal(result.result_envelope_json.content, "declined");
   assert.equal(result.result_envelope_json.is_error, true);
 });
+
+test("a failure during cancellation keeps the intent open", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  const cancel = new AbortController();
+  const ended = Promise.withResolvers();
+  const publish = tool({
+    name: tool_name, description: "Publish", sideEffect: side_effect,
+    execute: async () => {
+      cancel.abort("user");
+      throw new Error("interrupted");
+    },
+  });
+  const model = new ReplayProvider([{ content: "", tool_calls: [{ id: call_id, name: tool_name, arguments: f.arguments }] }]);
+  const out = await runAgent({ model, tools: [publish] }, "publish", {
+    store, tenantId: tenant_id, runId: run_id, nowMs: 100, signal: cancel.signal,
+    onEvent: (e) => { if (e.type === "tool_end") ended.resolve(e); },
+  });
+  assert.equal(out.status, "cancelled");
+  assert.equal((await ended.promise).effectOutcome, "in_flight_unknown");
+  assert.equal((await listUnresolvedToolEffects(store, { tenantId: tenant_id, runId: run_id })).length, 1);
+});

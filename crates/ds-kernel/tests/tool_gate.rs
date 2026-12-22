@@ -166,23 +166,89 @@ fn only_an_allow_verdict_lets_a_call_run() {
     }
 }
 
+fn settle(journal: bool, mut outcome: Value) -> Value {
+    for (key, value) in [
+        ("op", json!("settle")),
+        ("call_id", json!("c1")),
+        ("tool_name", json!("t")),
+        ("irreversible", json!(true)),
+        ("journal", json!(journal)),
+    ] {
+        outcome[key] = value;
+    }
+    plan(outcome)
+}
+
+fn text(settlement: &Value) -> &str {
+    settlement["result"]["content"].as_str().unwrap()
+}
+
 #[test]
-fn a_journaled_timeout_reports_an_unknown_outcome() {
-    let timeout = |journal: bool| {
-        plan(json!({"op": "timed_out", "call_id": "c1", "tool_name": "t", "timeout_ms": 50, "journal": journal}))
-            ["content"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
-    assert_eq!(timeout(false), "Tool 't' timed out after 50ms");
-    assert!(timeout(true).starts_with("[EFFECT_OUTCOME_UNKNOWN]"));
-    let earlier =
-        plan(json!({"op": "in_flight", "call_id": "c1", "tool_name": "t", "started_at_ms": 7}));
-    assert!(
-        earlier["content"]
-            .as_str()
-            .unwrap()
-            .contains("started_at_ms=7")
+fn a_certain_outcome_closes_the_intent() {
+    let ok = json!({"outcome": "returned", "is_error": false});
+    assert_eq!(
+        settle(true, ok.clone()),
+        json!({"result": null, "receipt": "committed", "is_error": false, "effect_outcome": "proceed", "abort": false})
     );
+    assert_eq!(
+        settle(false, ok),
+        json!({"result": null, "receipt": null, "is_error": false, "effect_outcome": null, "abort": false})
+    );
+    let failed = settle(true, json!({"outcome": "failed", "error": "declined"}));
+    assert_eq!(failed["receipt"], "failed");
+    assert_eq!(failed["effect_outcome"], "proceed");
+    assert_eq!(text(&failed), "declined");
+    let replayed = settle(
+        true,
+        json!({"outcome": "already_committed", "is_error": true}),
+    );
+    assert_eq!(replayed["effect_outcome"], "already_committed");
+    assert_eq!(
+        (&replayed["receipt"], &replayed["is_error"]),
+        (&Value::Null, &json!(true))
+    );
+}
+
+#[test]
+fn an_uncertain_outcome_never_writes_a_receipt() {
+    for outcome in [
+        json!({"outcome": "timed_out", "timeout_ms": 50}),
+        json!({"outcome": "in_flight_unknown", "started_at_ms": 7}),
+        json!({"outcome": "failed", "error": "lost", "code": "effect_outcome_unknown"}),
+        json!({"outcome": "failed", "error": "{\"code\":\"effect_outcome_unknown\"}"}),
+    ] {
+        let settled = settle(true, outcome);
+        assert_eq!(settled["receipt"], Value::Null);
+        assert_eq!(settled["effect_outcome"], "in_flight_unknown");
+        assert!(text(&settled).starts_with("[EFFECT_OUTCOME_UNKNOWN]"));
+    }
+    let cancelled = settle(
+        true,
+        json!({"outcome": "failed", "error": "aborted", "cancelled": true}),
+    );
+    assert_eq!(cancelled["receipt"], Value::Null);
+    assert_eq!(cancelled["effect_outcome"], "in_flight_unknown");
+    let plain = settle(false, json!({"outcome": "timed_out", "timeout_ms": 50}));
+    assert_eq!(text(&plain), "Tool 't' timed out after 50ms");
+}
+
+#[test]
+fn a_lost_receipt_aborts_only_a_journaled_call() {
+    let lost = json!({"outcome": "failed", "error": "disk full", "returned": true});
+    let journaled = settle(true, lost.clone());
+    assert_eq!(journaled["abort"], true);
+    assert_eq!(journaled["receipt"], Value::Null);
+    let plain = settle(false, lost);
+    assert_eq!(plain["abort"], false);
+    assert_eq!(text(&plain), "disk full");
+}
+
+#[test]
+fn a_call_waiting_for_child_runs_stays_open() {
+    let waiting = settle(
+        true,
+        json!({"outcome": "returned", "is_error": false, "pending_children": true}),
+    );
+    assert_eq!(waiting["receipt"], Value::Null);
+    assert_eq!(waiting["effect_outcome"], Value::Null);
 }

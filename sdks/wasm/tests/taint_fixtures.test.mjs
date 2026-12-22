@@ -96,3 +96,31 @@ test("wasm taint guard: a tool with missing metadata fails closed", async () => 
   assert.equal(out.status, "suspended");
   assert.equal(ran, 0);
 });
+
+test("wasm settlement: one tool_end per call, and an unknown outcome is reported as unknown", async () => {
+  const failing = { put: async () => { throw new Error("blob store down"); } };
+  const lost = Object.assign(new Error("lost response"), { code: "effect_outcome_unknown" });
+  for (const [execute, expected] of [
+    [async () => "x".repeat(20_000), /blob store down/],
+    [async () => { throw lost; }, /EFFECT_OUTCOME_UNKNOWN/],
+  ]) {
+    const ends = [];
+    const model = new ReplayProvider([
+      { content: "", tool_calls: [{ id: "s1", name: "send", arguments: {} }] },
+      { content: "done", tool_calls: [] },
+    ]);
+    const agent = createWasmAgent({
+      runtime: await loadWasmRuntime(wasmBytes),
+      model,
+      tools: [{
+        schema: { name: "send", description: "send", parameters: { type: "object", properties: {} } },
+        trustTier: "host_trusted", sideEffect: "write_irreversible", execute,
+      }],
+      blobStore: failing,
+      onEvent: (e) => { if (e.type === "tool_end") ends.push(e.isError); },
+    });
+    assert.equal((await agent.run("Go.", "wasm-settle")).status, "completed");
+    assert.deepEqual(ends, [true]);
+    assert.match(JSON.stringify(model.recordedRequests[1]), expected);
+  }
+});
