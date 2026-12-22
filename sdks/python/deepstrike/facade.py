@@ -843,6 +843,7 @@ class AgentRuntime:
             store=self.store,
             blob_store=self.blob_store,
             provider=agent.model,
+            archive=agent.archive,
             recovery=agent.recovery,
             system_prompt=agent.system_prompt,
             directives=agent.directives,

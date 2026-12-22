@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "ts",
+    "outDir": "dist",
+    "declaration": false,
+    "lib": ["ES2022", "DOM", "ESNext.Disposable"]
+  },
+  "include": ["ts/**/*.ts"]
+}

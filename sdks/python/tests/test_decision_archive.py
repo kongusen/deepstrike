@@ -9,7 +9,9 @@ from deepstrike import (
     ReplayProvider,
     SqliteAgentStore,
     approval_resolution,
+    create_runtime,
     define_agent,
+    open_local_storage,
     read_archive,
     resume_agent,
     run_agent,
@@ -293,3 +295,23 @@ async def test_archive_failure_fences_delegation_until_worker_takeover(tmp_path,
     ]
     assert trace[2]["data"]["output"] == "done"
     assert len(parent.recorded_requests) == 2 and len(child.recorded_requests) == 1
+
+
+async def test_mounted_agent_archives_inbox_wakeups(tmp_path):
+    with open_local_storage(str(tmp_path / "mounted-archive")) as storage:
+        runtime = create_runtime(store=storage.store, blob_store=storage.blob_store)
+        agent = define_agent(
+            id="mounted-reviewer",
+            model=ReplayProvider([{"content": "inbox archived"}]),
+            archive=True,
+        )
+        mounted = runtime.mount(agent)
+        await mounted.push_inbox(source="user", payload={"goal": "Check inbox"})
+        tick = await mounted.tick_once()
+        assert tick["woke"] is True
+        run_id = tick["outcome"]["run_id"]
+        ids = await mounted.list_archives()
+        assert run_id in ids
+        archive = await mounted.read_archive(run_id)
+        assert archive is not None and archive["complete"] is True
+        assert [e["kind"] for e in archive["events"]] == ["model", "terminal"]

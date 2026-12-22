@@ -36,6 +36,7 @@ npm run test:node
 
 npm --prefix examples/venture test
 node --test examples/venture/replay.test.mjs
+npm --prefix examples/support-desk test
 
 if [[ -n "${DEEPSTRIKE_PG_URL:-}" ]]; then
   echo "Running the PostgreSQL store tests (DEEPSTRIKE_PG_URL is set)..."
@@ -52,6 +53,8 @@ echo "Running Python SDK tests..."
 PY_BIN="${DEEPSTRIKE_PYTHON:-$(command -v python3.12 || command -v python3)}"
 PYTHONPATH="$ROOT_DIR/sdks/python:$ROOT_DIR/sdks/python/.venv/lib/python3.11/site-packages" \
   "$PY_BIN" -m pytest sdks/python/tests/ -v
+PYTHONPATH="$ROOT_DIR/sdks/python:$ROOT_DIR/sdks/python/.venv/lib/python3.11/site-packages:$ROOT_DIR/examples/support-desk/python" \
+  "$PY_BIN" -m pytest examples/support-desk/python/test_support_desk.py -v
 
 echo "Running TypeScript → Python → Rust recovery for delegations, RPC, effects, and model decisions..."
 bash scripts/test-subagent-recovery.sh
