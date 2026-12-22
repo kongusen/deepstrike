@@ -4,7 +4,15 @@ All notable changes to DeepStrike are documented here.
 
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.3.8] - 2026-12-23
+
+Tools must now say what they do to the outside world. A tool without a declared side effect counts
+as irreversible: in a run that has read untrusted content it waits for approval. **Declare
+`read_only` on your read tools before you upgrade.** The rules for the taint guard, tool settlement,
+risk signatures, checkpoints and suspensions moved from the SDKs into the Rust core, so every SDK
+decides the same way. TypeScript and Python are the primary SDKs; Rust and WebAssembly are
+experimental. Stored data needs no migration, and runs suspended for approval under 0.3.7 resume.
+See the [migration guide](https://github.com/kongusen/deepstrike/blob/main/docs/migrations/0.3.7-to-0.3.8.md).
 
 ### Changed
 
@@ -66,7 +74,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **Suite 2 benchmark figures withdrawn from the README.** The cost, pass-rate and cache-hit
   figures came from scripted model turns with fixed token counts, not from a model. Suite 2 is now
-  described as a scripted replay, and Suite 3 as a simulation.
+  described as a scripted replay, and Suite 3 as a simulation. The benchmark CLI no longer prints
+  cost, cache-hit or pass-rate comparisons for a scripted run; runs on a real model still show them.
+- **Migration guide** from 0.3.7: `docs/migrations/0.3.7-to-0.3.8.md`.
 
 ## [0.3.7] - 2026-12-19
 

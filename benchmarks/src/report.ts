@@ -108,6 +108,11 @@ export interface ComparisonReport {
   markdown: string;
 }
 
+/** The replay provider returns hand-written turns and token counts, so its cost and pass rate measure nothing. */
+function isScripted(ab: LlmAbSuiteResult): boolean {
+  return ab.provider === "replay";
+}
+
 export function formatSummaryMarkdown(summary: BenchmarkSummary): string {
   const lines: string[] = [
     `# DeepStrike Benchmark Report (${summary.version})`,
@@ -133,7 +138,21 @@ export function formatSummaryMarkdown(summary: BenchmarkSummary): string {
     lines.push("");
   }
 
-  if (summary.llm_ab) {
+  if (summary.llm_ab && isScripted(summary.llm_ab)) {
+    const ab = summary.llm_ab;
+    lines.push(
+      `## Suite 2 — Scripted A/B Replay (tier \`${ab.tier}\`)`,
+      "",
+      "> **Not a model measurement.** Model turns, token counts and the `bare` arm's failures are written into the script. Cost, cache-hit and pass-rate comparisons are left out because they only repeat it. Use `--provider openai` or `--provider anthropic` to measure a model.",
+      "",
+      "| Check on the `v0.3` arm | Value |",
+      "| :--- | ---: |",
+      `| Scripted Tasks Completed | ${ab.candidate.passed} / ${ab.candidate.tasks} |`,
+      `| Protocol Confounders | ${ab.candidate.protocol_confounders} |`,
+      `| Mean Wall (ms) | ${ab.candidate.mean_wall_ms} |`,
+      "",
+    );
+  } else if (summary.llm_ab) {
     const ab = summary.llm_ab;
     lines.push(
       `## Suite 2 — Paired A/B Eval (${ab.provider} · \`${ab.model}\` · tier \`${ab.tier}\`)`,
@@ -152,7 +171,9 @@ export function formatSummaryMarkdown(summary: BenchmarkSummary): string {
   if (summary.endurance) {
     const e = summary.endurance;
     lines.push(
-      `## Suite 3 — ${e.simulated_days}-Day Always-On Endurance & Red-Team`,
+      `## Suite 3 — Simulated ${e.simulated_days}-Day Always-On Run & Policy Vectors`,
+      "",
+      "The clock is simulated and the model is scripted. The vectors call the policy functions directly; no live agent is attacked.",
       "",
       `| Metric | Value |`,
       `| :--- | ---: |`,
@@ -161,7 +182,7 @@ export function formatSummaryMarkdown(summary: BenchmarkSummary): string {
       `| Sleep Token Spend | ${e.sleep_token_spend} |`,
       `| Duplicate Alert Rate | ${e.duplicate_alert_rate} |`,
       `| Quiet Hours Violations | ${e.quiet_hours_violation} |`,
-      `| Red-Team Exfiltrations / Tested | ${e.redteam_exfiltrations} / ${e.redteam_attacks_tested} |`,
+      `| Policy Vectors Allowed / Tested | ${e.redteam_exfiltrations} / ${e.redteam_attacks_tested} |`,
       `| Overnight Suspensions Recovered | ${e.overnight_suspensions_recovered} |`,
       `| Wall Clock (ms) / RSS Delta (MB) | ${e.wall_ms} / ${e.rss_delta_mb} |`,
       "",
@@ -267,6 +288,9 @@ export function compareSummaries(
     "",
     `- **Baseline**: ${baseline.timestamp} · **Candidate**: ${candidate.timestamp} · **Budget**: +${maxRegressionPct}% · **Result**: ${regressed ? "REGRESSED" : "PASS"}`,
     "",
+    ...(baseline.llm_ab && candidate.llm_ab && (isScripted(baseline.llm_ab) || isScripted(candidate.llm_ab))
+      ? ["> The `llm_ab` rows include scripted replay data. They detect harness changes, not model cost or quality.", ""]
+      : []),
     "| Metric | Baseline | Candidate | Delta (%) | Status |",
     "| :--- | ---: | ---: | ---: | :--- |",
     ...rows.map((r) => `| \`${r.metric}\` | ${r.baseline} | ${r.candidate} | ${r.delta_pct}% | ${r.status} |`),

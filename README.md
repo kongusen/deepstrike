@@ -15,7 +15,7 @@
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT%20%2B%20Commercial-374151?style=for-the-badge&labelColor=111827"></a>
 </p>
 
-DeepStrike **v0.3.7** is a **dual-timescale Agent OS microkernel & durable Always-On runtime** powered by a single shared Rust core (`ds-kernel` + `ds-runtime`) and thin SDKs across **TypeScript**, **Python**, **Rust**, and **WebAssembly**.
+DeepStrike **v0.3.8** is a **dual-timescale Agent OS microkernel & durable Always-On runtime** powered by a single shared Rust core (`ds-kernel` + `ds-runtime`) and thin SDKs across **TypeScript**, **Python**, **Rust**, and **WebAssembly**.
 
 - **Axiom 1 — Dual-Timescale Separation (`Run ≠ Agent`)**: Short-lived bounded `Run`s execute in `ds-kernel` (seconds to minutes); long-lived Always-On `Agent`s sleep at **zero tokens** in `ds-runtime` and wake only on actionable events or schedules.
 - **Axiom 2 — Semantics to Model, Mechanics to Kernel, World to Host (`DEC-13`)**: The model writes `note`s, proposes `propose_memory`, and pulls detail via handles (`skill`, `memory_read`, `read_result`). The microkernel stays pure, deterministic, and I/O-free (`wasm32`-clean).
@@ -159,7 +159,7 @@ deepstrike/  (branch: v0.3)
 
 - [Architecture Overview (RFC-000)](./docs/v0.3/RFC-000-architecture-overview.md) · [Run Microkernel (RFC-001)](./docs/v0.3/RFC-001-ds-kernel.md) · [Unified Durable Runtime (RFC-002)](./docs/v0.3/RFC-002-ds-runtime.md)
 - [Thin SDKs & Security Plane (RFC-003)](./docs/v0.3/RFC-003-sdk-and-security.md) · [Dual-Track Evals & Roadmap (RFC-004)](./docs/v0.3/RFC-004-evals-and-roadmap.md) · [Architecture Invariants (`INV-01`..`INV-15`)](./docs/v0.3/ARCHITECTURE-INVARIANTS.md)
-- [Goals & Replay](./docs/v0.3/GOALS.md) · [GoalStore](./docs/v0.3/GOAL-STORE.md) · [Delegation Layer](./docs/v0.3/MANDATE.md) · [Migrating from 0.2.85](./docs/migrations/0.2.85-to-0.3.0.md)
+- [Goals & Replay](./docs/v0.3/GOALS.md) · [GoalStore](./docs/v0.3/GOAL-STORE.md) · [Delegation Layer](./docs/v0.3/MANDATE.md) · [Migrating from 0.3.7](./docs/migrations/0.3.7-to-0.3.8.md) · [from 0.2.85](./docs/migrations/0.2.85-to-0.3.0.md)
 - [Changelog](./CHANGELOG.md) · [Contributing](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md)
 
 ## Quick Offline Build & Verification
