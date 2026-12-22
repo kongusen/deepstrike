@@ -814,13 +814,18 @@ impl AlwaysOnWorker {
             None
         };
         if let Some(calls) = dispatch {
-            let mut loaded = loaded.ok_or_else(|| SdkError::Other("invalid_child_wait".into()))?;
+            let loaded = loaded.ok_or_else(|| SdkError::Other("invalid_child_wait".into()))?;
             let coord = coordinator.ok_or_else(|| SdkError::Other("invalid_child_wait".into()))?;
-            let outputs = coord
-                .execute_wait_batch(&mut loaded.snapshot, calls)
-                .await?;
+            let outputs = coord.execute_wait_batch(&loaded.snapshot, calls).await?;
             lease_guard.check()?;
-            let commit = child_wait::finish(loaded, batch, outputs, coord.is_tainted(), now_fn())?;
+            let commit = child_wait::finish(
+                loaded,
+                batch,
+                outputs,
+                &coord.saved_delegations(),
+                coord.is_tainted(),
+                now_fn(),
+            )?;
             lease_guard.mark_lost("child wait handoff");
             store.commit_suspension(commit)?;
             return Ok(None);

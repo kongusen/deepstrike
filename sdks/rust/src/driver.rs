@@ -15,10 +15,10 @@ use ds_kernel::{
     TaintLatch, TerminationReason, ToolResultEnvelope,
 };
 use ds_runtime::model::{self, Attempt, Dispatch, Receipt, RecoveryMode};
+use ds_runtime::run_save::{self, Marks, ModelMark, OpenMode, Writer};
 use ds_runtime::{
     AgentStore, AuditEventInput, BeginToolEffectCmd, BeginToolEffectOutcome, BlobStore,
-    CommitSuspensionCmd, FinishToolEffectCmd, LeaseToken, MemorySlot, SaveRunCheckpointCmd,
-    ToolEffectStatus, UpsertMemoryCmd,
+    FinishToolEffectCmd, LeaseToken, MemorySlot, ToolEffectStatus, UpsertMemoryCmd,
 };
 use serde_json::{Value, json};
 
@@ -285,18 +285,14 @@ pub enum DriveMode {
     Checkpoint(KernelSnapshot),
 }
 
-/// A leased run is one the runtime retries if it is interrupted. Before such a run dispatches an
-/// irreversible tool, the kernel is checkpointed so the retry re-issues the same calls instead of
-/// asking the model again: the tool-effect journal only recognises a call by its id, and a model
-/// asked again names its calls anew.
-fn needs_checkpoint(
+/// Whether the runtime wants a checkpoint before these effects are dispatched.
+fn saves_first(
     ctx: &DriveRunContext,
     effects: &[EffectEnvelope],
     scope: DriveScope<'_>,
+    claim_approval: bool,
+    provider_call: bool,
 ) -> bool {
-    if ctx.store.is_none() {
-        return false;
-    }
     let calls = effects
         .iter()
         .filter_map(|env| match &env.effect {
@@ -312,12 +308,15 @@ fn needs_checkpoint(
                 .is_some_and(|def| def.side_effect == SideEffect::WriteIrreversible);
             (name, irreversible)
         });
-    ds_runtime::subagent::needs_checkpoint(
-        scope.child_owner.is_some(),
-        ctx.lease.is_some(),
-        scope.coordinator.is_some_and(SubagentCoordinator::durable),
-        calls,
-    )
+    run_save::Dispatch {
+        stored: ctx.store.is_some(),
+        leased: ctx.lease.is_some(),
+        durable_child: scope.child_owner.is_some(),
+        durable_delegations: scope.coordinator.is_some_and(SubagentCoordinator::durable),
+        claim_approval,
+        provider_call,
+    }
+    .saves_first(calls)
 }
 
 pub struct DriveRunContext {
@@ -497,34 +496,33 @@ pub(crate) struct DriveScope<'a> {
 }
 
 impl DriveScope<'_> {
-    fn snapshot(
-        self,
-        kernel: &RunKernel,
-        preserve_queued: bool,
-        previous: Option<&str>,
-    ) -> KernelSnapshot {
-        let mut snapshot = kernel.snapshot();
-        if let Some(previous) = previous {
-            snapshot
-                .config
-                .host_metadata
-                .get_or_insert_with(|| json!({}))["model_cursor"] = previous.into();
+    fn writer(self, ctx: &DriveRunContext) -> Writer {
+        Writer {
+            tenant_id: ctx.tenant_id.clone(),
+            run_id: ctx.run_id.clone(),
+            agent_id: ctx.agent_id.clone(),
+            lease: ctx.lease.clone(),
+            owner_id: self.child_owner.map(str::to_owned),
         }
-        if let Some(coordinator) = self.coordinator {
-            let metadata = snapshot
-                .config
-                .host_metadata
-                .get_or_insert_with(|| json!({}));
-            metadata["delegation_cursor"] = json!(coordinator.notice_cursor());
-            if preserve_queued {
-                coordinator.save_queued(metadata);
-            } else if let Some(metadata) = metadata.as_object_mut() {
-                // An ordinary suspension drained its children. A pending
-                // request from an earlier checkpoint must not resurrect one.
-                metadata.remove("delegation_pending");
-            }
+    }
+
+    /// The host facts the runtime saves inside a snapshot.
+    fn marks(self, ctx: &DriveRunContext, previous: Option<&str>) -> Marks {
+        Marks {
+            trigger_trust: Some(ctx.trigger_trust.clone()),
+            archived: ctx.archive,
+            model_cursor: previous.map(str::to_owned),
+            delegations: self.coordinator.map(SubagentCoordinator::saved_delegations),
         }
-        snapshot
+    }
+}
+
+fn host_metadata(mode: &mut DriveMode) -> &mut Option<Value> {
+    match mode {
+        DriveMode::Start(config) => &mut config.host_metadata,
+        DriveMode::Checkpoint(snapshot) | DriveMode::Resume { snapshot, .. } => {
+            &mut snapshot.config.host_metadata
+        }
     }
 }
 
@@ -542,27 +540,27 @@ pub(crate) async fn drive_run_with_cleanup(
     scope: DriveScope<'_>,
 ) -> Result<RunOutcome, SdkError> {
     let archive = crate::archive::Archive::for_context(ctx)?;
-    let metadata = match &mut mode {
-        DriveMode::Start(config) => &mut config.host_metadata,
-        DriveMode::Checkpoint(snapshot) | DriveMode::Resume { snapshot, .. } => {
-            &mut snapshot.config.host_metadata
-        }
+    let open_mode = match &mode {
+        DriveMode::Start(_) => OpenMode::Start,
+        DriveMode::Resume { .. } => OpenMode::Resume,
+        DriveMode::Checkpoint(_) => OpenMode::Checkpoint,
     };
+    let metadata = host_metadata(&mut mode);
     crate::archive::check_archive(metadata.as_ref(), archive.is_some())?;
-    if ctx.trigger_trust == "untrusted_external" {
-        metadata
-            .get_or_insert_with(|| json!({}))
-            .as_object_mut()
-            .ok_or_else(|| SdkError::Other("invalid host_metadata".into()))?
-            .insert("trigger_trust".into(), json!(ctx.trigger_trust));
-    }
-    if archive.is_some() {
-        metadata
-            .get_or_insert_with(|| json!({}))
-            .as_object_mut()
-            .ok_or_else(|| SdkError::Other("invalid host_metadata".into()))?
-            .insert("decision_archive".into(), Value::Bool(true));
-    }
+    let metadata = metadata.take();
+    let opened = run_save::open(
+        open_mode,
+        ctx.store.is_some(),
+        ctx.lease.is_some(),
+        scope.child_owner.is_some(),
+        metadata,
+    )?;
+    *host_metadata(&mut mode) = opened.host_metadata;
+    let durable_model = opened.durable;
+    let mut claim_approval = opened.claim_approval;
+    let mut previous = opened.model_cursor;
+    let mut replay = opened.replay;
+    let mut pending = opened.pending;
     let live_tainted = ctx.taint_cell.clone().unwrap_or_default();
     if ctx.tainted || ctx.trigger_trust == "untrusted_external" {
         live_tainted.mark();
@@ -578,23 +576,8 @@ pub(crate) async fn drive_run_with_cleanup(
         })
         .transpose()?;
 
-    let mut previous = match &mode {
-        DriveMode::Resume { snapshot, .. } | DriveMode::Checkpoint(snapshot) => snapshot
-            .config
-            .host_metadata
-            .as_ref()
-            .and_then(|m| m["model_cursor"].as_str())
-            .map(str::to_owned),
-        DriveMode::Start(_) => None,
-    };
-    let mut replay: Option<Receipt> = None;
-    let mut pending: Option<Attempt> = None;
     let recovery_mode =
         crate::RecoveryPolicy::resolve(ctx.recovery.as_ref(), ctx.provider.as_ref())?;
-    let durable_model = ctx.store.is_some() && (ctx.lease.is_some() || scope.child_owner.is_some());
-    let mut claim_approval = ctx.lease.is_some()
-        && matches!(&mode, DriveMode::Resume {snapshot, ..}
-        if snapshot.config.host_metadata.as_ref().is_some_and(|m| m.get("approval_claim").is_some()));
     let (mut kernel, mut step): (RunKernel, StepOutput) = match mode {
         DriveMode::Start(mut cfg) => {
             offload_config_attachments(&mut cfg, &ctx.tenant_id, ctx.blob_store.as_deref())?;
@@ -636,23 +619,7 @@ pub(crate) async fn drive_run_with_cleanup(
             }
             (k, s)
         }
-        DriveMode::Checkpoint(mut snapshot) => {
-            model::check_attempt(snapshot.config.host_metadata.as_ref())?;
-            if let Some(metadata) = snapshot
-                .config
-                .host_metadata
-                .as_mut()
-                .and_then(Value::as_object_mut)
-            {
-                replay = metadata
-                    .remove(model::RECEIPT)
-                    .map(serde_json::from_value)
-                    .transpose()?;
-                pending = metadata
-                    .remove(model::ATTEMPT)
-                    .map(serde_json::from_value)
-                    .transpose()?;
-            }
+        DriveMode::Checkpoint(snapshot) => {
             let mut k = RunKernel::restore(snapshot)?;
             k.share_taint(live_tainted.clone());
             let s = k.outstanding_effects()?;
@@ -761,7 +728,8 @@ pub(crate) async fn drive_run_with_cleanup(
 
             // commit_suspension releases the worker's lease. Take the hook
             // before awaiting so a failure or timeout is never drained twice.
-            let handoff = ctx.lease.is_some() && ds_runtime::child_wait::managed(&susp.kind);
+            let handoff =
+                run_save::hands_off(&susp.kind, ctx.store.is_some(), ctx.lease.is_some())?;
             if let Some(cleanup) = cleanup.take() {
                 // A child handoff preserves running rows and queued requests.
                 // Normal suspension still uses the host's cancellation drain.
@@ -770,41 +738,26 @@ pub(crate) async fn drive_run_with_cleanup(
                 }
                 ensure_lease_held(ctx)?;
             }
-            let snapshot = scope.snapshot(&kernel, handoff, previous.as_deref());
+            let marks = scope.marks(ctx, previous.as_deref());
+            let commit = run_save::Suspension {
+                writer: scope.writer(ctx),
+                stored: ctx.store.is_some(),
+                suspension_id: susp.suspension_id.0.clone(),
+                kind: susp.kind.clone(),
+                expires_at_ms: susp.expires_at_ms,
+                acked_inbox_ids: ctx.acked_inbox_ids.clone(),
+                approval_channel: Some(ctx.approval_channel.clone()),
+                tainted: live_tainted.is_set(),
+                marks,
+                now_ms: (ctx.now_fn)(),
+            }
+            .command(kernel.snapshot())?;
+            let snapshot = commit.snapshot.clone();
             if let Some(ref store) = ctx.store {
-                let now = (ctx.now_fn)();
-                let cur_tainted = live_tainted.is_set();
-                let follow_up_inbox_events =
-                    ds_runtime::host_plan::build_suspension_follow_up_inbox_events(
-                        &ctx.tenant_id,
-                        &susp.suspension_id.0,
-                        &susp.kind,
-                        cur_tainted,
-                        now,
-                    );
-                let mut commit = CommitSuspensionCmd {
-                    owner_id: scope.child_owner.map(str::to_owned),
-                    tenant_id: ctx.tenant_id.clone(),
-                    run_id: ctx.run_id.clone(),
-                    agent_id: ctx.agent_id.clone(),
-                    lease: ctx.lease.clone(),
-                    suspension_id: susp.suspension_id.0.clone(),
-                    kind: susp.kind.clone(),
-                    expires_at_ms: susp.expires_at_ms,
-                    snapshot: snapshot.clone(),
-                    acked_inbox_ids: ctx.acked_inbox_ids.clone(),
-                    approval_channel: Some(ctx.approval_channel.clone()),
-                    follow_up_inbox_events,
-                    tainted: cur_tainted,
-                    now_ms: now,
-                };
-                if let Some(event) = ds_runtime::child_wait::dispatch(&commit) {
-                    commit.follow_up_inbox_events.push(event);
-                    // The next lease owns admission and settlement. Interrupt
-                    // local child drivers without cancelling the durable rows.
-                    if let Some(guard) = &ctx.lease_guard {
-                        guard.mark_lost("child wait handoff");
-                    }
+                // The next lease owns admission and settlement. Interrupt
+                // local child drivers without cancelling the durable rows.
+                if handoff && let Some(guard) = &ctx.lease_guard {
+                    guard.mark_lost("child wait handoff");
                 }
                 store.commit_suspension(commit)?;
             }
@@ -855,7 +808,7 @@ pub(crate) async fn drive_run_with_cleanup(
         if (replay.is_some() || pending.is_some()) && !provider_step {
             return Err(SdkError::Other("model_decision_mismatch".into()));
         }
-        if !provider_step && (claim_approval || needs_checkpoint(ctx, &step.effects, scope)) {
+        if !provider_step && saves_first(ctx, &step.effects, scope, claim_approval, false) {
             claim_approval = false;
             save_checkpoint(
                 ctx,
@@ -906,10 +859,7 @@ pub(crate) async fn drive_run_with_cleanup(
                             mode,
                             saved.as_ref(),
                         )?;
-                        // Nothing has been sent yet, so a takeover can rebuild this request from
-                        // the last checkpoint. Save here only to claim an approval; the send
-                        // itself is saved before the provider call.
-                        if durable_model && saved.is_none() && claim_approval {
+                        if saves_first(ctx, &[], scope, claim_approval, true) {
                             claim_approval = false;
                             save_checkpoint(
                                 ctx,
@@ -917,7 +867,7 @@ pub(crate) async fn drive_run_with_cleanup(
                                 scope,
                                 &live_tainted,
                                 previous.as_deref(),
-                                Some((model::ATTEMPT, serde_json::to_value(&prepared)?)),
+                                Some(ModelMark::Attempt(Box::new(prepared.clone()))),
                             )?;
                         }
                         Some(prepared)
@@ -1030,7 +980,7 @@ pub(crate) async fn drive_run_with_cleanup(
                                 scope,
                                 lt,
                                 attempt.previous_digest.as_deref(),
-                                Some((model::ATTEMPT, serde_json::to_value(attempt)?)),
+                                Some(ModelMark::Attempt(Box::new(attempt.clone()))),
                             )?;
                         }
                         emit_event(
@@ -1296,7 +1246,7 @@ pub(crate) async fn drive_run_with_cleanup(
                         scope,
                         &live_tainted,
                         previous.as_deref(),
-                        Some((model::RECEIPT, serde_json::to_value(&receipt)?)),
+                        Some(ModelMark::Receipt(Box::new(receipt.clone()))),
                     )?;
                 }
                 ensure_lease_held(ctx)?;
@@ -1375,29 +1325,17 @@ fn save_checkpoint(
     scope: DriveScope<'_>,
     live_tainted: &TaintLatch,
     previous: Option<&str>,
-    marker: Option<(&str, Value)>,
+    model: Option<ModelMark>,
 ) -> Result<(), SdkError> {
     if let Some(ref store) = ctx.store {
-        let mut snapshot = scope.snapshot(kernel, true, previous);
-        if let Some((name, value)) = marker {
-            let metadata = snapshot
-                .config
-                .host_metadata
-                .get_or_insert_with(|| json!({}))
-                .as_object_mut()
-                .ok_or_else(|| SdkError::Other("invalid host_metadata".into()))?;
-            metadata.insert(name.into(), value);
-        }
-        store.save_run_checkpoint(SaveRunCheckpointCmd {
-            owner_id: scope.child_owner.map(str::to_owned),
-            tenant_id: ctx.tenant_id.clone(),
-            run_id: ctx.run_id.clone(),
-            agent_id: ctx.agent_id.clone(),
+        let checkpoint = run_save::Checkpoint {
+            writer: scope.writer(ctx),
             tainted: live_tainted.is_set(),
-            snapshot,
-            lease: ctx.lease.clone(),
+            marks: scope.marks(ctx, previous),
+            model,
             now_ms: (ctx.now_fn)(),
-        })?;
+        };
+        store.save_run_checkpoint(checkpoint.command(kernel.snapshot())?)?;
     }
     Ok(())
 }

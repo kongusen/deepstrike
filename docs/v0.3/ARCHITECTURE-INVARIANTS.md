@@ -101,7 +101,8 @@ The **15 Invariants (`INV-01` through `INV-15`)** below constitute the binding s
 - An explicit `effect_outcome_unknown` leaves the intent open. The [reconciliation plan](../../crates/ds-runtime/src/reconciliation.rs) binds the external receipt to the original intent under the journal lock. Pending evidence leaves it untouched. Identical evidence is idempotent and conflicting terminal results fail.
 - **Semantic Contract**: When a leased worker saves a checkpoint before dispatching `write_irreversible` tools and crashes or times out while an entry is in `intent` status, `begin_tool_effect` returns `InFlightUnknown` on worker retry. Drivers report `[EFFECT_OUTCOME_UNKNOWN]` as a recoverable error so the model or host reconciles (`listUnresolvedToolEffects` / `resolveToolEffect`) instead of re-executing the external side effect blindly. Failed irreversible calls with a recorded `result_envelope_json` replay that failure (`AlreadyCommitted`) rather than re-running.
 - **Forbidden Crossing**: Automatically re-executing an `InFlightUnknown` or already-recorded-failed `write_irreversible` tool call.
-- **Enforcement**: `begin_tool_effect`, `save_run_checkpoint`, and driver `use_journal` handling across TS/Python/Rust.
+- [`run_save.rs`](../../crates/ds-runtime/src/run_save.rs) decides when a run must be saved before it dispatches, what the checkpoint and suspension commands contain, and what a new driver reads back. A saved model request or response is handed over once and is never copied into a later snapshot. Drivers write the returned commands and hold no copy of the rules.
+- **Enforcement**: `begin_tool_effect`, `save_run_checkpoint`, `run_save`, and driver `use_journal` handling across TS/Python/Rust.
 - **Verification**: `crash_recovery` suites across Rust, TypeScript, and Python.
 
 ### `INV-10` · Single Consumption (UTXO-Style Rights)

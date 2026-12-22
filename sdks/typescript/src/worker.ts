@@ -401,10 +401,10 @@ export class AlwaysOnWorker {
         return [call.id, output] as const;
       }));
       guard.signal.throwIfAborted();
-      coordinator.saveNoticeCursor(snapshot);
+      const delegations = coordinator.savedDelegations() ?? {};
       coordinator.handOff();
       await this.opts.store.commitSuspension(hostPlanSubagent({
-        op: "wait_finish", batch, loaded, outputs: Object.fromEntries(entries), tainted: coordinator.tainted, now_ms: clock(),
+        op: "wait_finish", batch, loaded, outputs: Object.fromEntries(entries), delegations, tainted: coordinator.tainted, now_ms: clock(),
       }));
       return true;
     } finally {

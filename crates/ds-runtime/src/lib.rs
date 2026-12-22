@@ -21,6 +21,7 @@ pub mod outbox;
 pub mod reconciliation;
 pub mod resolution;
 pub mod rpc;
+pub mod run_save;
 pub mod store;
 pub mod subagent;
 pub mod types;

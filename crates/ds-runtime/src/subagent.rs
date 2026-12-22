@@ -164,23 +164,6 @@ pub fn effect_claim(
     Ok(claim_id)
 }
 
-/// A durable child can change processes between any two effects. Its worker
-/// parent must pin the entire dispatch batch before the first child is admitted.
-pub fn needs_checkpoint<'a>(
-    durable_child: bool,
-    leased: bool,
-    durable_delegations: bool,
-    mut calls: impl Iterator<Item = (&'a str, bool)>,
-) -> bool {
-    durable_child
-        || leased
-            && calls.any(|(name, irreversible)| {
-                irreversible
-                    || durable_delegations
-                        && matches!(name, "spawn_agent" | "send_to_agent" | "wait_agents")
-            })
-}
-
 /// During tool settlement the provider's prefix remains in the kernel context.
 /// Reuse it even when a crash preceded the first group-slot transaction.
 fn prefix(turns: &[ds_kernel::context::TurnUnit]) -> Vec<ds_kernel::TurnMessage> {
@@ -1440,8 +1423,27 @@ pub fn notice(run_id: &str, agent_id: &str, status: Status, detail: &str) -> Str
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
     EffectLegacy(crate::reconciliation::LegacyMatch),
-    ModelAttemptCheck {
-        metadata: Option<Value>,
+    RunOpen {
+        mode: crate::run_save::OpenMode,
+        stored: bool,
+        leased: bool,
+        durable_child: bool,
+        host_metadata: Option<Value>,
+    },
+    RunCheckpoint {
+        #[serde(flatten)]
+        checkpoint: Box<crate::run_save::Checkpoint>,
+        host_metadata: Option<Value>,
+    },
+    RunHandsOff {
+        kind: ds_kernel::SuspensionKind,
+        stored: bool,
+        leased: bool,
+    },
+    RunSuspend {
+        #[serde(flatten)]
+        suspension: Box<crate::run_save::Suspension>,
+        host_metadata: Option<Value>,
     },
     ModelPrepare {
         scope: crate::model::Scope,
@@ -1508,13 +1510,6 @@ enum Request {
         resolution: SuspensionResolution,
         now_ms: u64,
     },
-    PeerDispatch {
-        tenant_id: String,
-        suspension_id: String,
-        kind: ds_kernel::SuspensionKind,
-        tainted: bool,
-        now_ms: u64,
-    },
     PeerReply {
         tenant_id: String,
         peer_reply: Value,
@@ -1552,9 +1547,6 @@ enum Request {
         batch: Box<crate::WakeupBatch>,
         checkpoint: Box<crate::RunCheckpoint>,
     },
-    WaitDispatch {
-        cmd: Box<crate::CommitSuspensionCmd>,
-    },
     WaitRoute {
         batch: Box<crate::WakeupBatch>,
         loaded: Option<Box<crate::LoadedSuspension>>,
@@ -1565,6 +1557,7 @@ enum Request {
         batch: Box<crate::WakeupBatch>,
         loaded: Box<crate::LoadedSuspension>,
         outputs: BTreeMap<String, String>,
+        delegations: crate::run_save::Delegations,
         tainted: bool,
         now_ms: u64,
     },
@@ -1603,9 +1596,8 @@ enum Request {
         state_turn: Option<String>,
     },
     Checkpoint {
-        durable_child: bool,
-        leased: bool,
-        durable_delegations: bool,
+        #[serde(flatten)]
+        dispatch: crate::run_save::Dispatch,
         calls: Vec<(String, bool)>,
     },
     Recovery {
@@ -1671,9 +1663,41 @@ enum Request {
 
 pub fn plan_json(input: &str) -> serde_json::Result<String> {
     match serde_json::from_str(input)? {
-        Request::ModelAttemptCheck { metadata } => serde_json::to_string(
-            &crate::model::check_attempt(metadata.as_ref()).map_err(serde::de::Error::custom)?,
+        Request::RunOpen {
+            mode,
+            stored,
+            leased,
+            durable_child,
+            host_metadata,
+        } => serde_json::to_string(
+            &crate::run_save::open(mode, stored, leased, durable_child, host_metadata)
+                .map_err(serde::de::Error::custom)?,
         ),
+        Request::RunCheckpoint {
+            checkpoint,
+            host_metadata,
+        } => {
+            let (cmd, host_metadata) = checkpoint
+                .plan(host_metadata)
+                .map_err(serde::de::Error::custom)?;
+            serde_json::to_string(&json!({"cmd": cmd, "host_metadata": host_metadata}))
+        }
+        Request::RunHandsOff {
+            kind,
+            stored,
+            leased,
+        } => serde_json::to_string(
+            &crate::run_save::hands_off(&kind, stored, leased).map_err(serde::de::Error::custom)?,
+        ),
+        Request::RunSuspend {
+            suspension,
+            host_metadata,
+        } => {
+            let (cmd, host_metadata) = suspension
+                .plan(host_metadata)
+                .map_err(serde::de::Error::custom)?;
+            serde_json::to_string(&json!({"cmd": cmd, "host_metadata": host_metadata}))
+        }
         Request::ModelPrepare {
             scope,
             request,
@@ -1804,19 +1828,6 @@ pub fn plan_json(input: &str) -> serde_json::Result<String> {
                 .map_err(serde::de::Error::custom)?;
             serde_json::to_string(&resolution)
         }
-        Request::PeerDispatch {
-            tenant_id,
-            suspension_id,
-            kind,
-            tainted,
-            now_ms,
-        } => serde_json::to_string(&crate::host_plan::build_suspension_follow_up_inbox_events(
-            &tenant_id,
-            &suspension_id,
-            &kind,
-            tainted,
-            now_ms,
-        )),
         Request::PeerReply {
             tenant_id,
             peer_reply,
@@ -1861,7 +1872,6 @@ pub fn plan_json(input: &str) -> serde_json::Result<String> {
         Request::WaitCheckpoint { batch, checkpoint } => {
             serde_json::to_string(&crate::child_wait::checkpoint_ready(&batch, &checkpoint))
         }
-        Request::WaitDispatch { cmd } => serde_json::to_string(&crate::child_wait::dispatch(&cmd)),
         Request::WaitRoute {
             batch,
             loaded,
@@ -1875,10 +1885,11 @@ pub fn plan_json(input: &str) -> serde_json::Result<String> {
             batch,
             loaded,
             outputs,
+            delegations,
             tainted,
             now_ms,
         } => serde_json::to_string(
-            &crate::child_wait::finish(*loaded, &batch, outputs, tainted, now_ms)
+            &crate::child_wait::finish(*loaded, &batch, outputs, &delegations, tainted, now_ms)
                 .map_err(serde::de::Error::custom)?,
         ),
         Request::Delegation(request) => serde_json::to_string(&request.plan()),
@@ -1918,16 +1929,8 @@ pub fn plan_json(input: &str) -> serde_json::Result<String> {
         Request::ParentContext { turns, state_turn } => serde_json::to_string(
             &json!({"turns": prefix(&turns), "state_turn": state_turn.unwrap_or_default()}),
         ),
-        Request::Checkpoint {
-            durable_child,
-            leased,
-            durable_delegations,
-            calls,
-        } => {
-            let save = needs_checkpoint(
-                durable_child,
-                leased,
-                durable_delegations,
+        Request::Checkpoint { dispatch, calls } => {
+            let save = dispatch.saves_first(
                 calls
                     .iter()
                     .map(|(name, irreversible)| (name.as_str(), *irreversible)),

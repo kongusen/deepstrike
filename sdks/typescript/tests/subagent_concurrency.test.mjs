@@ -146,8 +146,7 @@ test("An interrupted batch reuses its divisor, balance and notice cursor", async
   const left = await background(first, "left");
   await first.waitChildren([left]);
   assert.equal(first.getChild(left).tokenGrant, 5);
-  const snapshot = { config: {} };
-  first.saveNoticeCursor(snapshot);
+  const snapshot = { config: { host_metadata: first.savedDelegations() } };
   assert.equal(snapshot.config.host_metadata.delegation_cursor, 0);
   const second = open([answer("two", 4)]);
   second.restoreParentContext(snapshot);
@@ -161,7 +160,7 @@ test("An interrupted batch reuses its divisor, balance and notice cursor", async
   assert.equal(notices.length, 2);
   assert.match(notices[0].text, /one/);
   assert.match(notices[1].text, /two/);
-  second.saveNoticeCursor(snapshot);
+  snapshot.config.host_metadata = second.savedDelegations();
   const third = open([]);
   third.restoreParentContext(snapshot);
   await third.restoreChildren();
@@ -186,8 +185,7 @@ for (const persistent of [false, true]) {
     assert.equal(parked.status, "suspended");
     assert.equal(coord.getChild(id).tokenGrant, 6);
     if (store) {
-      const snapshot = { config: {} };
-      coord.saveNoticeCursor(snapshot);
+      const snapshot = { config: { host_metadata: coord.savedDelegations() } };
       coord = open();
       coord.restoreParentContext(snapshot);
       await coord.restoreChildren();

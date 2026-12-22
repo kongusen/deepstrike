@@ -11,7 +11,7 @@ import {
 import type { RunEvent } from "./events.js";
 import type { SubagentCoordinator } from "./subagents.js";
 import type { AgentStore, BlobStore } from "./native.js";
-import { hostPlanMemory, hostPlanSubagent, hostPlanTools, RunKernelHandle, type CallOutcome, type ToolGate } from "./native.js";
+import { hostPlanMemory, hostPlanSubagent, hostPlanTools, RunKernelHandle, type CallOutcome, type RunMarks, type ToolGate } from "./native.js";
 import { formatToolError, formatToolOutputWithBlob, ToolRegistry } from "./tools.js";
 import type {
   AuthorizedToolCall,
@@ -124,14 +124,10 @@ export type DriveRunMode =
   /** Restore a checkpoint and re-issue the effects it was about to dispatch. */
   | { mode: "checkpoint"; snapshot: unknown };
 
-/**
- * A leased run is one the runtime retries if it is interrupted. Before such a run dispatches an
- * irreversible tool, the kernel is checkpointed so the retry re-issues the same calls instead of
- * asking the model again: the tool-effect journal only recognises a call by its id, and a model
- * asked again names its calls anew.
- */
-function needsCheckpoint(ctx: DriveRunContext, effects: StepOutput["effects"]): boolean {
-  if (!ctx.store) return false;
+/** Whether the runtime wants a checkpoint before these effects are dispatched. */
+function savesFirst(
+  ctx: DriveRunContext, effects: StepOutput["effects"], claim_approval: boolean, provider_call: boolean,
+): boolean {
   const calls: [string, boolean][] = [];
   for (const { effect } of effects) {
     if (effect.type !== "execute_tools") continue;
@@ -140,8 +136,8 @@ function needsCheckpoint(ctx: DriveRunContext, effects: StepOutput["effects"]): 
     }
   }
   return hostPlanSubagent({
-    op: "checkpoint", durable_child: Boolean(ctx.childOwnerId), leased: Boolean(ctx.lease),
-    durable_delegations: Boolean(ctx.checkpointDelegations), calls,
+    op: "checkpoint", stored: Boolean(ctx.store), durable_child: Boolean(ctx.childOwnerId), leased: Boolean(ctx.lease),
+    durable_delegations: Boolean(ctx.checkpointDelegations), claim_approval, provider_call, calls,
   }).save;
 }
 
@@ -252,10 +248,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     ctx.maxRunWallMs !== undefined ? Date.now() + Math.max(1, ctx.maxRunWallMs) : undefined;
   let kernel: RunKernelHandle;
   let step: StepOutput;
-  let replay: ModelDecision["receipt"] | undefined;
-  let pending: ModelAttempt | undefined;
   const { mode, lookup } = resolveRecovery(ctx.provider, ctx.recovery);
-  const durable = Boolean(ctx.store && (ctx.lease || ctx.childOwnerId));
   const archive = ctx.archive ? archiveStore(ctx.store, ctx.agentId) : undefined;
   const append = async (kind: string, data: unknown) => {
     ctx.signal?.throwIfAborted();
@@ -272,31 +265,38 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     const { config } = startOrResume.snapshot as { config: RunConfig };
     hostPlanSubagent({ op: "archive_check", metadata: config.host_metadata, enabled: Boolean(archive) });
   }
-  let previous = startOrResume.mode === "start" ? undefined
-    : (startOrResume.snapshot as {config: RunConfig}).config.host_metadata?.model_cursor as string | undefined;
+  const saved = startOrResume.mode === "start" ? undefined : startOrResume.snapshot as { config: RunConfig };
+  const opened = hostPlanSubagent({
+    op: "run_open", mode: startOrResume.mode, stored: Boolean(ctx.store), leased: Boolean(ctx.lease),
+    durable_child: Boolean(ctx.childOwnerId), host_metadata: saved?.config.host_metadata,
+  });
+  const { durable } = opened;
+  let previous = opened.model_cursor ?? undefined;
+  let replay = opened.replay ?? undefined;
+  let pending = opened.pending ?? undefined;
+  let claimApproval = opened.claim_approval;
+  const writer = () => ({
+    tenant_id: ctx.tenantId, run_id: ctx.runId, agent_id: ctx.agentId, lease: ctx.lease, owner_id: ctx.childOwnerId,
+  });
+  /** The kernel state, and the host facts the runtime saves inside it. */
   const takeSnapshot = () => {
     const snapshot = kernel.snapshot() as RunSnapshot;
-    ctx.coordinator?.saveNoticeCursor(snapshot);
     ctx.onInterruptedUsage?.(snapshot.budget_used);
-    if (ctx.triggerTrust === "untrusted_external") {
-      snapshot.config.host_metadata = { ...snapshot.config.host_metadata, trigger_trust: ctx.triggerTrust };
-    }
-    if (previous) snapshot.config.host_metadata = { ...snapshot.config.host_metadata, model_cursor: previous };
-    if (archive) snapshot.config.host_metadata = { ...snapshot.config.host_metadata, decision_archive: true };
-    return snapshot;
+    const marks: RunMarks = {
+      trigger_trust: ctx.triggerTrust, archived: Boolean(archive), model_cursor: previous,
+      delegations: ctx.coordinator?.savedDelegations(),
+    };
+    return { snapshot, marks };
   };
-  const saveCheckpoint = async (receipt?: ModelDecision["receipt"], attempt?: ModelAttempt) => {
-    const snapshot = takeSnapshot();
-    if (receipt) snapshot.config.host_metadata = { ...snapshot.config.host_metadata, model_decision: receipt };
-    if (attempt) snapshot.config.host_metadata = { ...snapshot.config.host_metadata, model_attempt: attempt };
-    await ctx.store!.saveRunCheckpoint({
-      tenant_id: ctx.tenantId, run_id: ctx.runId, agent_id: ctx.agentId, tainted: Boolean(ctx.tainted),
-      snapshot, lease: ctx.lease ?? null, ...(ctx.childOwnerId && { owner_id: ctx.childOwnerId }), now_ms: nowFn(),
+  const saveCheckpoint = async (model?: { attempt: ModelAttempt } | { receipt: ModelDecision["receipt"] }) => {
+    const { snapshot, marks } = takeSnapshot();
+    const { cmd, host_metadata } = hostPlanSubagent({
+      op: "run_checkpoint", writer: writer(), tainted: Boolean(ctx.tainted), marks, model, now_ms: nowFn(),
+      host_metadata: snapshot.config.host_metadata,
     });
+    if (host_metadata) snapshot.config.host_metadata = host_metadata;
+    await ctx.store!.saveRunCheckpoint({ ...cmd, snapshot });
   };
-  // Consume a leased approval before any resumed effect, including a read or provider call.
-  let claimApproval = startOrResume.mode === "resume" && Boolean(ctx.lease) &&
-    Boolean((startOrResume.snapshot as { config?: { host_metadata?: { approval_claim?: string } } })?.config?.host_metadata?.approval_claim);
   if (startOrResume.mode === "start") {
     const config = await offloadConfigAttachments(startOrResume.config, ctx.tenantId, ctx.blobStore);
     const started = RunKernelHandle.start(config, nowFn());
@@ -317,17 +317,9 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
       });
     }
   } else {
-    // Never forward a consumed receipt into a later checkpoint or suspension.
-    const stored = startOrResume.snapshot as { config: RunConfig };
-    let snapshot = stored;
-    if (stored.config.host_metadata) {
-      hostPlanSubagent({ op: "model_attempt_check", metadata: stored.config.host_metadata });
-      const { model_decision, model_attempt, ...rest } = stored.config.host_metadata;
-      replay = model_decision as typeof replay;
-      pending = model_attempt as typeof pending;
-      snapshot = { ...stored, config: { ...stored.config, host_metadata: rest } };
-    }
-    kernel = RunKernelHandle.restore(snapshot);
+    kernel = RunKernelHandle.restore(
+      opened.host_metadata ? { ...saved!, config: { ...saved!.config, host_metadata: opened.host_metadata } } : saved!,
+    );
     bindTaint(ctx, kernel);
     step = kernel.outstandingEffects();
   }
@@ -419,47 +411,22 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
         throw new Error("kernel entered suspended phase without Suspend effect");
       }
       const spec = suspEff.effect as { type: "suspend" } & SuspensionSpec;
-      const snapshot = takeSnapshot();
-      if (ctx.store) {
-        const handoff = spec.kind.kind === "child_runs" && !!spec.kind.metadata?.delegation_wait_v1;
-        if (!handoff) {
-          const metadata = (snapshot as { config: RunConfig }).config.host_metadata;
-          if (metadata) delete metadata.delegation_pending;
-        }
-        if (ctx.beforeLeaseRelease) {
-          await ctx.beforeLeaseRelease(handoff);
-          ctx.signal?.throwIfAborted();
-        }
-        const now = nowFn();
-        const followUpEvents = !handoff && spec.kind.kind === "child_runs"
-          ? hostPlanSubagent({
-              op: "peer_dispatch", tenant_id: ctx.tenantId, suspension_id: spec.suspension_id,
-              kind: spec.kind, tainted: Boolean(ctx.tainted), now_ms: now,
-            })
-          : [];
-        const cmd: Parameters<AgentStore["commitSuspension"]>[0] = {
-          tenant_id: ctx.tenantId,
-          run_id: ctx.runId,
-          agent_id: ctx.agentId,
-          lease: ctx.lease ?? null,
-          ...(ctx.childOwnerId && { owner_id: ctx.childOwnerId }),
-          suspension_id: spec.suspension_id,
-          kind: spec.kind,
-          expires_at_ms: spec.expires_at_ms ?? null,
-          snapshot,
-          acked_inbox_ids: ctx.ackedInboxIds ?? [],
-          approval_channel: ctx.approvalChannel ?? "approval_ui",
-          ...(followUpEvents.length > 0 ? { follow_up_inbox_events: followUpEvents } : {}),
-          tainted: Boolean(ctx.tainted),
-          now_ms: now,
-        };
-        if (handoff) {
-          const event = hostPlanSubagent({ op: "wait_dispatch", cmd });
-          if (!event) throw new Error("unleased_child_wait");
-          cmd.follow_up_inbox_events = [event];
-        }
-        await ctx.store.commitSuspension(cmd);
+      const { snapshot, marks } = takeSnapshot();
+      const handoff = hostPlanSubagent({
+        op: "run_hands_off", kind: spec.kind, stored: Boolean(ctx.store), leased: Boolean(ctx.lease),
+      });
+      if (ctx.store && ctx.beforeLeaseRelease) {
+        await ctx.beforeLeaseRelease(handoff);
+        ctx.signal?.throwIfAborted();
       }
+      const { cmd, host_metadata } = hostPlanSubagent({
+        op: "run_suspend", writer: writer(), stored: Boolean(ctx.store), suspension_id: spec.suspension_id, kind: spec.kind,
+        expires_at_ms: spec.expires_at_ms, acked_inbox_ids: ctx.ackedInboxIds ?? [],
+        approval_channel: ctx.approvalChannel, tainted: Boolean(ctx.tainted), marks, now_ms: nowFn(),
+        host_metadata: snapshot.config.host_metadata,
+      });
+      if (host_metadata) snapshot.config.host_metadata = host_metadata;
+      if (ctx.store) await ctx.store.commitSuspension({ ...cmd, snapshot });
       emit(ctx, {
         type: "suspended",
         runId: ctx.runId,
@@ -503,14 +470,11 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
         op: "model_prepare", scope: modelScope(ctx, call.effect_id), request: capture,
         model_id: providerModelId(ctx.provider), previous_digest: previous, mode, saved: pending,
       });
-      // Nothing has been sent yet, so a takeover can rebuild this request from the last
-      // checkpoint. Save here only to claim an approval; the send itself is saved below.
-      if (durable && !pending && claimApproval) await saveCheckpoint(undefined, attempt);
       pending = undefined;
+    }
+    if (savesFirst(ctx, blocking, claimApproval, Boolean(call))) {
       claimApproval = false;
-    } else if (!replay && (claimApproval || needsCheckpoint(ctx, blocking)) && ctx.store) {
-      claimApproval = false;
-      await saveCheckpoint();
+      await saveCheckpoint(attempt && { attempt });
     }
 
     // Let `raceWithInterrupts` settle the race before aborting `providerStop`, so a provider
@@ -519,8 +483,8 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     const work = call && capture && replay
       ? replayProvider(ctx, call.effect_id, capture, replay, providerStop.signal, previous)
       : attempt && capture
-        ? dispatchAttempt(ctx, capture, attempt, lookup, providerStop.signal, nowFn, takeSnapshot, async sent => {
-            if (durable) await saveCheckpoint(undefined, sent);
+        ? dispatchAttempt(ctx, capture, attempt, lookup, providerStop.signal, nowFn, () => takeSnapshot().snapshot, async sent => {
+            if (durable) await saveCheckpoint({ attempt: sent });
             attempt = sent;
           })
         : dispatchStep(blocking, ctx, nowFn, providerStop.signal);
@@ -552,7 +516,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
           op: "model_record", scope: modelScope(ctx, call.effect_id), request: capture, response: turn,
           model_id: providerModelId(ctx.provider), recorded_at_ms: nowFn(), previous_digest: previous, attempt,
         });
-        if (durable && !replay) await saveCheckpoint(receipt);
+        if (durable && !replay) await saveCheckpoint({ receipt });
         ctx.signal?.throwIfAborted();
         if (archive) await append("model", structuredClone({ request: capture, receipt }));
         ctx.signal?.throwIfAborted();
