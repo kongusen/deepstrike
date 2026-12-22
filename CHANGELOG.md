@@ -4,7 +4,7 @@ All notable changes to DeepStrike are documented here.
 
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.3.8] - 2026-12-22
+## [0.3.8] - 2026-12-23
 
 Tools must now say what they do to the outside world. A tool without a declared side effect counts
 as irreversible: in a run that has read untrusted content it waits for approval. **Declare
