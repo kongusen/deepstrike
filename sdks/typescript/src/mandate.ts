@@ -304,7 +304,8 @@ function hostRules(policy: GovernancePolicy, tools: readonly ToolDef[]): Governa
  *
  * Kernel tools follow the same rule, except that `read_result` is allowed unless the terms or a
  * policy say otherwise: it only returns the rest of a result this run already received. No risk
- * classifier sees kernel tools, so `auto_or_defer` means `defer` for them.
+ * classifier sees kernel tools, so the kernel asks a person about an `auto_or_defer` call to one of
+ * the others.
  */
 export function authority(terms: MandateTerms, tools: readonly ToolDef[], ...policies: Array<GovernancePolicy | undefined>): GovernancePolicy {
   const given = policies.filter((p): p is GovernancePolicy => !!p);
@@ -327,7 +328,7 @@ export function authority(terms: MandateTerms, tools: readonly ToolDef[], ...pol
     if (host.has(name)) continue;
     const { action } = rule(name, sideEffect, name === "read_result" ? "allow" : "deny");
     // The default already denies the rest.
-    if (action !== "deny") rules.push({ tool_pattern: name, action: action === "auto_or_defer" ? "defer" : action });
+    if (action !== "deny") rules.push({ tool_pattern: name, action });
   }
   return {
     default_action: "deny", rules, hide_denied_tools: true,

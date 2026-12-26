@@ -897,7 +897,19 @@ impl RunKernel {
                 continue;
             }
 
-            let verdict = self.governance.evaluate(&call, self.last_now_ms);
+            let verdict = match self.governance.evaluate(&call, self.last_now_ms) {
+                // The host's classifier only sees host tools, so nobody would check this call.
+                // `read_result` returns the rest of a result the run already has.
+                GovernanceVerdict::AutoOrDefer { .. }
+                    if voice::is_kernel_meta_tool(&call.name)
+                        && call.name != voice::READ_RESULT_TOOL_NAME =>
+                {
+                    GovernanceVerdict::Defer {
+                        reason: voice::unclassified_kernel_tool_reason(&call.name),
+                    }
+                }
+                verdict => verdict,
+            };
             if !matches!(verdict, GovernanceVerdict::Allow) {
                 observations.push(KernelObservation::ToolGated {
                     turn: self.turn,

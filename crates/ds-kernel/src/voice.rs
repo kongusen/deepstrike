@@ -197,6 +197,12 @@ pub fn governance_denied_message(reason: &str) -> String {
     format!("tool call denied by governance: {reason}")
 }
 
+pub fn unclassified_kernel_tool_reason(name: &str) -> String {
+    format!(
+        "tool '{name}' requires human approval: no risk classifier sees kernel tools (fail-closed)"
+    )
+}
+
 pub fn approval_denied_message(responder: &str, reason: Option<&str>) -> String {
     match reason {
         Some(r) => format!("approval denied by {responder}: {r}"),

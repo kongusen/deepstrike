@@ -1841,3 +1841,70 @@ fn the_last_turn_says_so_once_and_still_refuses_tool_calls() {
     let (_, only) = RunKernel::start(cfg, 1_000).unwrap();
     assert!(!provider_request(&only).state_turn.contains(last));
 }
+
+#[test]
+fn auto_or_defer_asks_a_person_about_kernel_tools_no_classifier_sees() {
+    let call = |id: &str, name: &str, arguments| ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments,
+    };
+    let mut cfg = closed_config(&[]);
+    cfg.governance.default_action = PermissionAction::AutoOrDefer;
+    cfg.governance.rules.clear();
+    let (mut kernel, first) = RunKernel::start(cfg, 1_000).unwrap();
+    let next = externalize(&mut kernel, &first);
+    let parked = kernel
+        .step(
+            KernelInput::ProviderTurn {
+                effect_id: first_provider_effect_id(&next),
+                turn: ProviderTurnResult {
+                    content: String::new(),
+                    tool_calls: vec![
+                        call("skill", "skill", json!({ "name": "review" })),
+                        call("memory", "memory_read", json!({ "query": "q" })),
+                        call("rest", "read_result", json!({ "call_id": "big" })),
+                        call("note", "note", json!({ "action": "upsert", "id": "n", "kind": "state", "content": "c" })),
+                    ],
+                    usage: None,
+                    replay_envelope: None,
+                },
+            },
+            1_030,
+        )
+        .unwrap();
+    let KernelEffect::Suspend(spec) = &parked.effects[0].effect else {
+        panic!("expected a suspension, got {:?}", parked.effects);
+    };
+    let SuspensionKind::Approval { requests } = &spec.kind else {
+        panic!("expected an approval");
+    };
+    let asked: Vec<&str> = requests.iter().map(|r| r.call_id.as_str()).collect();
+    assert_eq!(asked, ["skill", "memory"]);
+
+    let resumed = kernel
+        .step(
+            KernelInput::SuspensionResolved {
+                suspension_id: spec.suspension_id.clone(),
+                resolution: SuspensionResolution::Approval {
+                    decisions: vec![ApprovalDecision {
+                        call_id: "skill".into(),
+                        approved: true,
+                        responder: "Lin".into(),
+                        reason: None,
+                    }],
+                    abort_turn_on_deny: false,
+                },
+            },
+            1_040,
+        )
+        .unwrap();
+    let ops: Vec<&KernelEffect> = resumed.effects.iter().map(|e| &e.effect).collect();
+    assert!(matches!(
+        ops[..],
+        [
+            KernelEffect::ResourceOp(ResourceOpRequest::ReadSkillBody { .. }),
+            KernelEffect::ResourceOp(ResourceOpRequest::ReadPayloadPage { .. })
+        ]
+    ));
+}
