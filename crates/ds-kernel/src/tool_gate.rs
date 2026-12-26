@@ -97,6 +97,8 @@ pub struct CallGate {
     pub irreversible: bool,
     /// Record the intent before running the tool and its receipt afterwards.
     pub journal: bool,
+    /// Calls of one stage may run together. A stage starts when every earlier one has finished.
+    pub stage: usize,
 }
 
 /// Decide a whole batch at once. A run tainted at batch start taints every call, and an untrusted
@@ -104,10 +106,12 @@ pub struct CallGate {
 pub fn plan_batch(batch: &GateBatch) -> Vec<CallGate> {
     let taints = |c: &GateCall| c.tool.as_ref().is_some_and(ToolFacts::taints);
     let untrusted = batch.calls.iter().filter(|c| taints(c)).count();
+    let stages = stages(&batch.calls);
     batch
         .calls
         .iter()
-        .map(|call| {
+        .zip(stages)
+        .map(|(call, stage)| {
             let Some(tool) = &call.tool else {
                 return CallGate {
                     action: GateAction::Settle {
@@ -120,6 +124,7 @@ pub fn plan_batch(batch: &GateBatch) -> Vec<CallGate> {
                     taints: false,
                     irreversible: false,
                     journal: false,
+                    stage,
                 };
             };
             let if_tainted = (!batch.guard_off)
@@ -146,7 +151,31 @@ pub fn plan_batch(batch: &GateBatch) -> Vec<CallGate> {
                 taints: tool.taints(),
                 irreversible: tool.irreversible(),
                 journal: batch.store && tool.irreversible(),
+                stage,
             }
+        })
+        .collect()
+}
+
+/// An approved irreversible call runs alone, in the order the model proposed. The rest of its turn
+/// waited for the same answer, so a read beside it would otherwise race with the write and might
+/// report the state before or after it.
+fn stages(calls: &[GateCall]) -> Vec<usize> {
+    let (mut stage, mut occupied) = (0, false);
+    calls
+        .iter()
+        .map(|call| {
+            let alone =
+                call.human_approved && call.tool.as_ref().is_some_and(ToolFacts::irreversible);
+            if alone && occupied {
+                stage += 1;
+            }
+            let own = stage;
+            if alone {
+                stage += 1;
+            }
+            occupied = !alone;
+            own
         })
         .collect()
 }

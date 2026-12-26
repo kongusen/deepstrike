@@ -34,6 +34,7 @@ import type {
   SubagentPolicy,
   SuspendedOutcome,
   SuspensionResolution,
+  SuspensionSpec,
   ToolDef,
   TurnMessage,
   WakeupBatch,
@@ -76,6 +77,13 @@ export interface AgentSpec {
   riskClassifierTimeoutMs?: number;
   /** Taint guard; see `DriveRunContext.taintGuard`. Default `"defer"`. */
   taintGuard?: "defer" | "off";
+  /**
+   * How long a person has to answer an approval of this agent's own runs. Unset waits forever.
+   * After that an answer is refused with `suspension_expired`. A started runtime then continues a
+   * mounted agent's run by itself, and the calls that waited fail with a timeout. For other runs,
+   * resume with `{ kind: "timed_out", reason }`. Runs of this agent as a sub-agent do not expire.
+   */
+  approvalTimeoutMs?: number;
   defaultToolTimeoutMs?: number;
   maxRunWallMs?: number;
   onEvent?: (event: RunEvent) => void;
@@ -202,6 +210,7 @@ function runContext(
     riskClassifier: spec.riskClassifier,
     riskClassifierTimeoutMs: spec.riskClassifierTimeoutMs,
     taintGuard: spec.taintGuard,
+    approvalTimeoutMs: spec.approvalTimeoutMs,
     defaultToolTimeoutMs: opts?.defaultToolTimeoutMs ?? spec.defaultToolTimeoutMs,
     maxRunWallMs: opts?.maxRunWallMs ?? spec.maxRunWallMs,
     onEvent,
@@ -417,7 +426,6 @@ export async function resumeAgent(
   agent: AgentDefinition | AgentSpec,
   ...args: ResumeArgs<Omit<RunAgentOptions, "runId" | "continueFrom" | "history">>
 ): Promise<RunOutcome> {
-  const { id, spec } = unwrapSpec(agent);
   const [input] = args;
   let resolution: SuspensionResolution;
   let opts: Omit<RunAgentOptions, "runId"> | undefined;
@@ -429,6 +437,21 @@ export async function resumeAgent(
     resolution = "kind" in choice ? choice : approvalResolution(args[0].suspensionKind, choice);
     opts = args[2];
   }
+  const expiry = (input.snapshot as { turn_settlement?: { active_suspension?: SuspensionSpec } })
+    .turn_settlement?.active_suspension?.expires_at_ms;
+  if (expiry != null && (opts?.nowMs ?? Date.now()) >= expiry && resolution.kind !== "timed_out") {
+    throw new DeepStrikeError("suspension_expired",
+      'suspension_expired: the answer came too late. Resume with { kind: "timed_out", reason } instead.');
+  }
+  return resumeAnswered(agent, { ...input, resolution }, opts);
+}
+
+/** Resume with an answer already checked against the suspension's deadline. */
+export async function resumeAnswered(
+  agent: AgentDefinition | AgentSpec, input: ResumeAgentInput, opts?: Omit<RunAgentOptions, "runId">,
+): Promise<RunOutcome> {
+  const { id, spec } = unwrapSpec(agent);
+  const { resolution } = input;
   const snapshot = input.snapshot as { run_id: string; config: { host_metadata?: {
     trigger_trust?: string;
     delegation_lineage?: { group_id: string; depth: number };
@@ -670,6 +693,7 @@ export class AgentRuntime {
       riskClassifier: spec.riskClassifier,
       riskClassifierTimeoutMs: spec.riskClassifierTimeoutMs,
       taintGuard: spec.taintGuard,
+    approvalTimeoutMs: spec.approvalTimeoutMs,
       defaultToolTimeoutMs: spec.defaultToolTimeoutMs,
       maxRunWallMs: spec.maxRunWallMs,
       maxTurns: spec.maxTurns,

@@ -782,6 +782,7 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
         skills: input.skills,
         tools: input.tools,
         offload_results: false,
+        approval_timeout_ms: None,
         exposure_baseline: None,
         governance: input.governance,
         repeat_fuse: RepeatFuseConfig::default(),

@@ -102,6 +102,8 @@ export interface AlwaysOnWorkerOptions {
   riskClassifierTimeoutMs?: number;
   /** Taint guard; see `DriveRunContext.taintGuard`. Default `"defer"`. */
   taintGuard?: "defer" | "off";
+  /** See `AgentSpec.approvalTimeoutMs`. */
+  approvalTimeoutMs?: number;
   defaultToolTimeoutMs?: number;
   maxRunWallMs?: number;
   maxTurns?: number;
@@ -573,6 +575,7 @@ export class AlwaysOnWorker {
           riskClassifier: this.opts.riskClassifier,
           riskClassifierTimeoutMs: this.opts.riskClassifierTimeoutMs,
           taintGuard: this.opts.taintGuard,
+          approvalTimeoutMs: this.opts.approvalTimeoutMs,
           defaultToolTimeoutMs: this.opts.defaultToolTimeoutMs,
           maxRunWallMs: this.opts.maxRunWallMs,
           onEvent: this.opts.onEvent,

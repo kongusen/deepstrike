@@ -71,6 +71,8 @@ export interface DriveRunContext {
    * leaves gating to governance rules and the risk classifier.
    */
   taintGuard?: "defer" | "off";
+  /** How long a person has to answer an approval of this run. Unset waits forever. */
+  approvalTimeoutMs?: number;
   lease?: LeaseToken | null;
   ackedInboxIds?: string[];
   approvalChannel?: string;
@@ -299,7 +301,10 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
   };
   if (startOrResume.mode === "start") {
     const config = await offloadConfigAttachments(startOrResume.config, ctx.tenantId, ctx.blobStore);
-    const started = RunKernelHandle.start({ ...config, offload_results: Boolean(ctx.blobStore) }, nowFn());
+    const started = RunKernelHandle.start({
+      ...config, offload_results: Boolean(ctx.blobStore),
+      ...(ctx.approvalTimeoutMs !== undefined && { approval_timeout_ms: ctx.approvalTimeoutMs }),
+    }, nowFn());
     kernel = started.kernel;
     bindTaint(ctx, kernel);
     step = started.initialStep;
@@ -748,13 +753,20 @@ async function dispatchBlockingEffect(
       }),
     });
     const results: ToolResultEnvelope[] = new Array(effect.calls.length);
-    const execute = (waiting: boolean) => gatherEffects(ctx, effect.calls.map(async (c, i) => {
-      if (Boolean(waits?.[i]) !== waiting) return;
-      results[i] = await executeAuthorizedCall(
-        c, defs[i], gates[i], ctx, nowFn,
-        ctx.checkChildExecution ? providerSignal : undefined, waiting,
-      );
-    }));
+    const execute = async (waiting: boolean) => {
+      const own = gates.map((gate, i) => ({ stage: gate.stage, i })).filter(({ i }) => Boolean(waits?.[i]) === waiting);
+      const stages = [...new Set(own.map(c => c.stage))];
+      for (const stage of stages) {
+        // The run may have been cancelled or lost its lease while the previous stage ran.
+        if (stage !== stages[0]) providerSignal.throwIfAborted();
+        await gatherEffects(ctx, own.filter(c => c.stage === stage).map(async ({ i }) => {
+          results[i] = await executeAuthorizedCall(
+            effect.calls[i], defs[i], gates[i], ctx, nowFn,
+            ctx.checkChildExecution ? providerSignal : undefined, waiting,
+          );
+        }));
+      }
+    };
     await execute(false);
     if (waits) {
       providerSignal.throwIfAborted();

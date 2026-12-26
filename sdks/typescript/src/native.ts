@@ -672,6 +672,8 @@ export type ToolGate = (
   taints: boolean;
   irreversible: boolean;
   journal: boolean;
+  /** Calls of one stage may run together; a stage starts when every earlier one has finished. */
+  stage: number;
 };
 
 /** How a dispatched call ended. The first two are the journal's answers to the intent. */

@@ -23,6 +23,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `memory_read` or `propose_memory`, yet a policy that asked for a check let them run. Such a call
   now waits for a person. `read_result` still runs. **If your policy is `auto_or_defer` for every
   tool, add an `allow` rule for the kernel tools your agents should use freely.**
+- **An approved irreversible call runs alone, in the order the model proposed.** The calls that
+  waited in the same turn used to start together with it, so a check could report the state after
+  the write it was meant to precede. A failed check still does not stop the approved call: verify
+  preconditions inside the tool, when it commits.
+
+### Added
+
+- **`approvalTimeoutMs` / `approval_timeout_ms` on `AgentSpec`** (TypeScript and Python) limits how
+  long an approval stays valid. A later answer is refused with `suspension_expired`. A mounted agent
+  then continues by itself and the waiting calls fail; otherwise resume with
+  `{ kind: "timed_out", reason }`. Without it, approvals wait forever, as before.
 
 ### Changed
 

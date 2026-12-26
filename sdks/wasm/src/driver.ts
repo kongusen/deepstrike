@@ -238,6 +238,8 @@ type WasmToolGate = {
   taints: boolean;
   irreversible: boolean;
   journal: boolean;
+  /** Calls of one stage may run together; a stage starts when every earlier one has finished. */
+  stage: number;
 };
 
 type WasmToolSettlement = { result: Record<string, unknown> | null; is_error: boolean };
@@ -471,8 +473,7 @@ export async function driveWasmRun(
                   },
                 })),
               }) as WasmToolGate[];
-              const results = await Promise.all(
-                calls.map(async ({ call }, i) => {
+              const execute = async ({ call }: (typeof calls)[number], i: number) => {
                   const gate = gates[i];
                   const def = defs[i];
                   if (gate.action === "settle") return gate.result;
@@ -569,8 +570,15 @@ export async function driveWasmRun(
                     if (gate.taints) ctx.tainted = true;
                     if (toolTimer !== undefined) clearTimeout(toolTimer);
                   }
-                }),
-              );
+              };
+              const results: unknown[] = new Array(calls.length);
+              for (const stage of new Set(gates.map((g) => g.stage))) {
+                // The run may have been cancelled while the previous stage ran.
+                if (stage > 0) providerSignal.throwIfAborted();
+                await Promise.all(calls.map(async (c, i) => {
+                  if (gates[i].stage === stage) results[i] = await execute(c, i);
+                }));
+              }
               return { type: "tool_results", effect_id: env.effect_id, results };
             }
             if (eff.type === "resource_op") {

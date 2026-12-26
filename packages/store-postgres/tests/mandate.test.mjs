@@ -285,6 +285,23 @@ for (const kind of kinds) {
     assert.deepEqual(w.ran, ["read_page", "open_issue"]);
   });
 
+  test(kind + " / an expired approval only continues as timed out", async t => {
+    const { goals, agents } = await stores(t, kind);
+    const { ref, ownerKey, workerKey } = await issued(goals);
+    const w = world();
+    const agent = defineAgent({ id: "watcher", model: script(), tools: w.tools, approvalTimeoutMs: 300 });
+    const base = { store: goals, ref, workerKey, agent, agentStore: agents, verify: w.verify };
+    const parked = await Mandate.dispatch({ ...base, criterion: "reported", goal: "check" });
+    assert.equal(parked.status, "parked");
+    const { suspensionId } = parked.outcome;
+    await new Promise(r => setTimeout(r, 350));
+    assert.equal(await Mandate.pending(goals, { ref, ownerKey, agentStore: agents }), null);
+    await assert.rejects(Mandate.decide({ ...base, suspensionId, approved: true, responder: "Lin" }), /expired/);
+    const late = await Mandate.resume({ ...base, suspensionId, resolution: { kind: "timed_out", reason: "no answer" } });
+    assert.equal(late.verdict, "fail");
+    assert.deepEqual(w.ran, ["read_page"]);
+  });
+
   test(kind + " / stale approval cannot follow a reused call id into another attempt", async t => {
     const { goals, agents } = await stores(t, kind);
     const { ref, ownerKey, workerKey } = await issued(goals);

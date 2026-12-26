@@ -17,7 +17,7 @@ import { collectDecisions, pendingDecisions, type DecisionKind, type DecisionLev
 import type { RunEvent } from "./events.js";
 import { approvalResolution } from "./tools.js";
 import { waitContracts } from "./subagents.js";
-import { resumeAgent, runAgent, type AgentDefinition, type AgentSpec, type RunAgentOptions } from "./facade.js";
+import { resumeAnswered, runAgent, type AgentDefinition, type AgentSpec, type RunAgentOptions } from "./facade.js";
 import { GoalRuntime } from "./goals.js";
 import type { Decision, Evidence, GoalUsage } from "./goals.js";
 import { effectRunId, type GoalLease, type GoalRef, type GoalStore, type StoredContract } from "./goal_store.js";
@@ -645,11 +645,14 @@ async function continueParked(x: ParkedInput, resolve: (kind: SuspensionKind) =>
     resolution: resolve(suspension.kind), now_ms: Date.now(),
   });
   const { lease, run } = await x.store.unpark(x.ref, x.workerKey, parked, x.leaseMs ?? 60_000);
-  return execute(x, terms, plan, lease, projection.usage, run.usage, !!run.metered, (spec, opts) => resumeAgent(spec,
+  return execute(x, terms, plan, lease, projection.usage, run.usage, !!run.metered, (spec, opts) => resumeAnswered(spec,
     { runId: run.runId, snapshot: suspension.snapshot, suspensionId, resolution }, opts), run.runId);
 }
 
-/** Continue only the suspension the host actually reviewed. */
+/**
+ * Continue only the suspension the host actually reviewed. After `AgentSpec.approvalTimeoutMs`
+ * only `{ kind: "timed_out", reason }` is accepted: the waiting calls fail and the run goes on.
+ */
 export async function resume(x: ParkedInput & { resolution: SuspensionResolution }) {
   return continueParked(x, () => x.resolution);
 }

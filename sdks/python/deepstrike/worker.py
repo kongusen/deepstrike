@@ -98,6 +98,7 @@ class AlwaysOnWorker:
         risk_classifier: Callable[[dict[str, Any]], Any] | None = None,
         risk_classifier_timeout_s: float = 5.0,
         taint_guard: str = "defer",
+        approval_timeout_ms: int | None = None,
         default_tool_timeout_s: float | None = None,
         max_run_wall_s: float | None = None,
         max_turns: int | None = None,
@@ -150,6 +151,7 @@ class AlwaysOnWorker:
         self._risk_classifier = risk_classifier
         self._risk_classifier_timeout_s = risk_classifier_timeout_s
         self._taint_guard = taint_guard
+        self._approval_timeout_ms = approval_timeout_ms
         self._default_tool_timeout_s = default_tool_timeout_s
         self._max_run_wall_s = max_run_wall_s
         self._max_turns = max_turns
@@ -666,6 +668,7 @@ class AlwaysOnWorker:
                 risk_classifier=self._risk_classifier,
                 risk_classifier_timeout_s=self._risk_classifier_timeout_s,
                 taint_guard=self._taint_guard,
+                approval_timeout_ms=self._approval_timeout_ms,
                 default_tool_timeout_s=self._default_tool_timeout_s,
                 max_run_wall_s=self._max_run_wall_s,
                 on_event=self._on_event,

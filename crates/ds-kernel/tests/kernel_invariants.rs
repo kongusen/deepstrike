@@ -51,6 +51,7 @@ fn base_config() -> RunConfig {
             tool_schema("dangerous_nuke"),
         ],
         offload_results: false,
+        approval_timeout_ms: None,
         exposure_baseline: None,
         governance: GovernancePolicy {
             default_action: PermissionAction::Allow,
@@ -1907,4 +1908,82 @@ fn auto_or_defer_asks_a_person_about_kernel_tools_no_classifier_sees() {
             KernelEffect::ResourceOp(ResourceOpRequest::ReadPayloadPage { .. })
         ]
     ));
+}
+
+/// Suspend on `search` then `send_email`, where only the email needs an approval.
+fn suspend_on_second_call(config: RunConfig) -> (RunKernel, ds_kernel::SuspensionSpec) {
+    let (mut kernel, out) = RunKernel::start(config, 1_000).unwrap();
+    let call = |id: &str, name: &str| ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: json!({ "x": "q" }),
+    };
+    let out = kernel
+        .step(
+            KernelInput::ProviderTurn {
+                effect_id: first_provider_effect_id(&out),
+                turn: ProviderTurnResult {
+                    content: String::new(),
+                    tool_calls: vec![call("c_search", "search"), call("c_email", "send_email")],
+                    usage: None,
+                    replay_envelope: None,
+                },
+            },
+            1_010,
+        )
+        .unwrap();
+    match &out.effects[0].effect {
+        KernelEffect::Suspend(spec) => (kernel, spec.clone()),
+        other => panic!("expected Suspend, got {other:?}"),
+    }
+}
+
+#[test]
+fn approved_calls_are_dispatched_in_the_order_the_model_proposed() {
+    let (mut kernel, spec) = suspend_on_second_call(base_config());
+    assert_eq!(spec.expires_at_ms, None);
+    let out = kernel
+        .step(
+            KernelInput::SuspensionResolved {
+                suspension_id: spec.suspension_id,
+                resolution: SuspensionResolution::Approval {
+                    decisions: vec![ApprovalDecision {
+                        call_id: "c_email".into(),
+                        approved: true,
+                        responder: "bob".into(),
+                        reason: None,
+                    }],
+                    abort_turn_on_deny: false,
+                },
+            },
+            1_020,
+        )
+        .unwrap();
+    let ids: Vec<_> = out
+        .effects
+        .iter()
+        .flat_map(|e| match &e.effect {
+            KernelEffect::ExecuteTools { calls } => {
+                calls.iter().map(|c| c.call.id.clone()).collect()
+            }
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(ids, ["c_search", "c_email"]);
+}
+
+#[test]
+fn an_approval_carries_its_deadline_and_a_zero_timeout_is_refused() {
+    let config = |ms| RunConfig {
+        approval_timeout_ms: Some(ms),
+        ..base_config()
+    };
+    assert!(RunKernel::start(config(0), 1_000).is_err());
+    let (kernel, spec) = suspend_on_second_call(config(500));
+    assert_eq!(spec.expires_at_ms, Some(1_510));
+    let saved = serde_json::to_value(kernel.snapshot()).unwrap();
+    assert_eq!(
+        saved["turn_settlement"]["active_suspension"]["expires_at_ms"],
+        1_510
+    );
 }
