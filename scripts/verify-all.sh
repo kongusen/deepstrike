@@ -37,6 +37,8 @@ npm run test:node
 npm --prefix examples/venture test
 node --test examples/venture/replay.test.mjs
 npm --prefix examples/support-desk test
+npm --prefix examples/ontology-agent test
+for f in examples/ontology-agent/tests/compare-*.mjs; do node "$f"; done
 
 if [[ -n "${DEEPSTRIKE_PG_URL:-}" ]]; then
   echo "Running the PostgreSQL store tests (DEEPSTRIKE_PG_URL is set)..."
