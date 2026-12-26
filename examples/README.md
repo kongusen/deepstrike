@@ -4,6 +4,7 @@
 | --- | --- |
 | 只用根入口串起流式分诊、自愈工具错误、`continueFrom` 多轮、细粒度审批、Always-On 收件箱与分页归档审计（TS + Python 双实现） | [Support Desk · 电商客服值班台](support-desk/README.md) |
 | 把花钱的活交给 Agent：从 0 粉起号、$50 开店。开局权限最小，凭平台数字逐级解锁，小额免审、大额审批，注入和越权一律拦下 | [Venture · 开局一把弓](venture/README.md) |
+| 用同一批小店对照领域知识、审批恢复后重查和广告预测，复算支付流水与研究数据 | [Ontology Agent · 框架适应性实验](ontology-agent/README.md) |
 | 核对不同 SDK 的回放结论 | [Goals 共享协议](../docs/v0.3/GOALS.md) |
 
 ## 准备
@@ -17,6 +18,7 @@ npm --prefix examples/support-desk run demo              # Support Desk (TypeScr
 npm --prefix examples/support-desk run demo:py           # Support Desk (Python)
 npm --prefix examples/venture run demo                  # X 账号，30 天延时回放
 npm --prefix examples/venture run demo -- --world shop  # 无人小店
+npm --prefix examples/ontology-agent run demo           # 默认离线，显式 --real 才用真实模型
 ```
 
-示例无需 Docker、网络或发布凭据。配置 `DS_API_KEY` 和 `DS_MODEL` 后，示例会改用真实模型，见 [Support Desk](support-desk/README.md#切换真实模型) 与 [Venture](venture/README.md#运行)。
+示例默认可离线运行。配置 `DS_API_KEY` 和 `DS_MODEL` 后，[Support Desk](support-desk/README.md#切换真实模型) 与 [Venture](venture/README.md#运行) 会改用真实模型。Ontology Agent 还需要显式传入 `--real`。

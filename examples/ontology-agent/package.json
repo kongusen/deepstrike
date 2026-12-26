@@ -1,0 +1,12 @@
+{
+  "name": "ontology-agent-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p ../../sdks/typescript && tsc -p .",
+    "demo": "npm run build && node dist/demo.js",
+    "experiment": "npm run build && node dist/experiment.js",
+    "test": "npm run build && node --test tests/*.test.mjs",
+    "mcp:check": "npm run build && node dist/mcp.js"
+  }
+}
