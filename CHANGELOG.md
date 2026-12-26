@@ -34,6 +34,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   long an approval stays valid. A later answer is refused with `suspension_expired`. A mounted agent
   then continues by itself and the waiting calls fail; otherwise resume with
   `{ kind: "timed_out", reason }`. Without it, approvals wait forever, as before.
+- **`effects` on `failed` and `cancelled` outcomes** (TypeScript and Python) lists the irreversible
+  calls of the run that were committed or whose outcome is unknown. A run can fail after it paid,
+  and `listUnresolvedToolEffects` does not show committed calls. It needs a store. See
+  [recovery receipts](docs/v0.3/RECOVERY-RECEIPTS.md).
 
 ### Changed
 

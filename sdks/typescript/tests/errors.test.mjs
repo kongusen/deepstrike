@@ -4,12 +4,14 @@ import { createServer } from "node:http";
 import test from "node:test";
 import {
   AnthropicProvider,
+  createRuntime,
   defineAgent,
   GeminiProvider,
   OpenAIProvider,
   ProviderError,
   ReplayProvider,
   runAgent,
+  SqliteAgentStore,
   tool,
   ToolError,
 } from "../dist/index.js";
@@ -324,4 +326,36 @@ test("local storage closes once, lets submitted calls finish and surfaces stable
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("a failed run lists the irreversible calls it already made", async () => {
+  const make = (name, sideEffect, execute) => tool({ name, description: name, sideEffect, execute });
+  const agent = () => defineAgent({ id: "payer", maxTurns: 2, taintGuard: "off",
+    tools: [
+      make("read", "read_only", async () => "ok"),
+      make("pay", "write_irreversible", async () => "paid"),
+      make("reject", "write_irreversible", async () => { throw new Error("card declined"); }),
+      make("wire", "write_irreversible", async () => {
+        throw new ToolError("lost response", { code: "effect_outcome_unknown" });
+      }),
+    ],
+    model: new ReplayProvider([{ content: "", tool_calls:
+      ["read", "pay", "reject", "wire"].map(name => ({ id: name, name, arguments: {} })) },
+      { content: "", tool_calls: [{ id: "again", name: "read", arguments: {} }] }]) });
+  const run = store => createRuntime({ store }).run(agent(), "Pay");
+  const outcome = await run(SqliteAgentStore.openInMemory());
+  assert.equal(outcome.status, "failed");
+  assert.equal(outcome.reason, "max_turns");
+  assert.deepEqual(outcome.effects.toSorted((a, b) => a.callId.localeCompare(b.callId)), [
+    { callId: "pay", toolName: "pay", status: "committed" },
+    { callId: "wire", toolName: "wire", status: "unresolved" },
+  ]);
+
+  // Unknown is not the same as none, and never hides how the run ended.
+  const broken = SqliteAgentStore.openInMemory();
+  broken.listToolEffects = async () => { throw new Error("disk"); };
+  const blind = await run(broken);
+  assert.equal(blind.reason, "max_turns");
+  assert.ok(!("effects" in blind));
+  assert.ok(!("effects" in await runAgent(agent(), "Pay")));
 });

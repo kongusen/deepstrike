@@ -217,6 +217,22 @@ def _saves_first(
     })["save"]
 
 
+async def _stopped_effects(ctx: DriveRunContext) -> dict[str, Any]:
+    """What a stopped run already did. The run has ended either way, so an unreadable journal is no error."""
+    lister = getattr(ctx.store, "list_tool_effects", None)
+    if lister is None:
+        return {}
+    try:
+        rows = await lister({"tenant_id": ctx.tenant_id, "run_id": ctx.run_id, "limit": 1000})
+    except Exception:
+        return {}
+    return {"effects": [
+        {"call_id": r["call_id"], "tool_name": r["tool_name"],
+         "status": "committed" if r["status"] == "committed" else "unresolved"}
+        for r in rows if r["status"] != "failed"
+    ]}
+
+
 async def drive_run(
     ctx: DriveRunContext,
     *,
@@ -347,7 +363,10 @@ async def drive_run(
                         "ts_ms": ctx.now_fn(),
                     },
                 )
-                return {"status": "failed", "run_id": ctx.run_id, "reason": "missing complete effect"}
+                return {
+                    "status": "failed", "run_id": ctx.run_id, "reason": "missing complete effect",
+                    **await _stopped_effects(ctx),
+                }
             reason = done["reason"]
             status = "completed" if reason == "completed" else ("cancelled" if reason == "cancelled" else "failed")
             if archive is not None:
@@ -373,7 +392,7 @@ async def drive_run(
                 "reason": reason,
                 "usage": done.get("usage"),
                 **({"messages": kernel.conversation_messages(), "tainted": ctx.tainted}
-                   if status == "completed" else {}),
+                   if status == "completed" else await _stopped_effects(ctx)),
             }
 
         if phase == "suspended":

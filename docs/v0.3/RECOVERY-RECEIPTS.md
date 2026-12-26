@@ -53,6 +53,33 @@ const status = await reconcileToolEffect(store, intent, async query => {
 - 同一个调用再次进入时会读到已确认的结果。对账不会自动重启已完成的 Run。跨系统的一次性业务执行仍依赖外部系统的幂等支持。
 - 老版本根任务可能用语言特有的编码计算参数摘要。迁移后只有历史记录允许匹配旧摘要，用于报告未知结果或复用已有回执。旧摘要不能授权再次发送。自行实现的 Store 需在同一事务内核验回执和意图，Rust 可实现 `begin_tool_effect_with_legacy` 兼容历史摘要。
 
+### Run 停下时已经发生的操作
+
+`failed` 和 `cancelled` 只说明 Run 没有完成，不代表副作用已撤销。例如付款成功后轮数用尽，Run 仍以 `max_turns` 失败。配置了 Store 时，TypeScript 和 Python 的这两种结果带有 `effects`，按发生顺序列出本次 Run 的不可逆调用：
+
+| `effects` | 含义 | 宿主的处理 |
+| --- | --- | --- |
+| `committed` | 工具已报告成功 | 重跑任务前先确认，避免用新 Run 重复执行 |
+| `unresolved` | 调用已开始，结果未知 | 按上文对账 |
+| 空数组 | 没有已生效或结果未知的不可逆调用 | 无 |
+| 字段缺失 | 没有 Store，或 Store 无法读取日志 | 向外部系统查证 |
+
+- 只包含本次 Run 自己的调用，不含子 Run。确定失败的调用也不列出。最多返回最早的 1000 条。
+- 取消信号、租约丢失或宿主异常会让 Run 直接抛错，此时没有 `outcome`。请用 `store.listToolEffects({ tenant_id, run_id })`（Python 为 `list_tool_effects`）查询。
+- `listUnresolvedToolEffects` 只返回结果未知的调用，查不到已提交的付款。
+
+各类记录回答的问题不同：
+
+| 需要知道 | 读取 |
+| --- | --- |
+| 哪些不可逆操作已经发生 | 工具日志，即 `effects` 或 `listToolEffects` |
+| 工具执行的先后和结果 | `tool_started`、`tool_finished` 事件；事后审计用[决策存档](DECISION-REPLAY.md) |
+| 接着对话 | `completed` 结果的 `messages`。上下文可能已压缩，不能当作审计记录 |
+
+### 审批之后的执行条件
+
+获批的不可逆调用单独执行：模型排在它前面的调用先完成，排在后面的等它结束。这只保证顺序。前面的检查失败不会阻止已批准的调用，等待审批期间外部状态也可能改变。余额、订单状态等前提必须由工具在提交时校验，最好和写入放在外部系统的同一个事务里。
+
 ## 跨实例 RPC 重试
 
 数据库服务各副本使用同一数据库、schema、编解码器和密钥配置。TypeScript 的 `RemoteRpcAgentStore` 为可重试的单次调用复用传输键。要跨客户端重启恢复，在首次发送前持久化操作 ID 和原始请求，重试时用 `idempotencyKey` 或 HTTP `Idempotency-Key` 传回同一个 ID。保留原来的时间戳。相同租户、方法、键下的不同请求返回 `409 idempotency_conflict`。SQLite 的原子接口为 TypeScript `rpcOnce` 和 Python、Rust `rpc_once`。

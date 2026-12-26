@@ -26,7 +26,7 @@ export type {
   InitialKnowledgeItem, LLMProvider, MemoryIndexEntry, MemoryProposal, MemoryProposalDecision,
   MemoryProposalHandler, OutboxMessageRecord, OutboxPolicy, PermissionAction, PreparedRequest,
   ProviderCallOptions, ProviderDelta, ProviderTurnResult, RecoveryPolicy, RiskClassification, RiskClassifier,
-  RiskClassifierInput, RunLineage, RunOutcome, RunSnapshot, SideEffect, SkillMetadata, SubagentContextMode,
+  RiskClassifierInput, RunEffect, RunLineage, RunOutcome, RunSnapshot, SideEffect, SkillMetadata, SubagentContextMode,
   SubagentMemoryPolicy, SubagentPolicy, SuspendedOutcome, SuspensionKind, SuspensionResolution,
   TokenUsage, ToolCall, ToolDef, ToolExecutionContext, ToolSchema, TrustTier, TurnMessage, WakeupBatch,
 } from "./types.js";

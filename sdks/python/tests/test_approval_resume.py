@@ -8,6 +8,7 @@ from deepstrike import (
     DeepStrikeError,
     ReplayProvider,
     SqliteAgentStore,
+    ToolError,
     approval_resolution,
     create_runtime,
     define_agent,
@@ -324,3 +325,33 @@ async def test_mounted_run_continues_when_its_approval_expires():
     done = await mounted.tick_once(int(time.time() * 1000) + 61_000)
     assert done["outcome"]["status"] == "completed"
     assert "refund:start" not in log
+
+
+async def test_failed_run_lists_the_irreversible_calls_it_already_made():
+    def make(name: str, effect: str, error: Exception | None = None):
+        @tool(name=name, description=name, side_effect=effect)
+        def _run(_: dict) -> str:
+            if error is not None:
+                raise error
+            return "ok"
+
+        return _run
+
+    def agent():
+        return define_agent(
+            id="payer", max_turns=2, taint_guard="off",
+            tools=[make("read", "read_only"), make("pay", "write_irreversible"),
+                   make("reject", "write_irreversible", RuntimeError("card declined")),
+                   make("wire", "write_irreversible", ToolError("lost", code="effect_outcome_unknown"))],
+            model=ReplayProvider([{"content": "", "tool_calls": [
+                {"id": n, "name": n, "arguments": {}} for n in ("read", "pay", "reject", "wire")]},
+                {"content": "", "tool_calls": [{"id": "again", "name": "read", "arguments": {}}]}]),
+        )
+
+    outcome = await create_runtime(store=SqliteAgentStore.open_in_memory()).run(agent(), "Pay")
+    assert (outcome["status"], outcome["reason"]) == ("failed", "max_turns")
+    assert sorted(outcome["effects"], key=lambda e: e["call_id"]) == [
+        {"call_id": "pay", "tool_name": "pay", "status": "committed"},
+        {"call_id": "wire", "tool_name": "wire", "status": "unresolved"},
+    ]
+    assert "effects" not in await run_agent(agent(), "Pay")
