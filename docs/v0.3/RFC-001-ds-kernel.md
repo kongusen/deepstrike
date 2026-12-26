@@ -117,8 +117,8 @@ parked_calls     = Vec<ToolCall>
    - **K2**：知识占用超过 `knowledge_budget_ratio`（默认 0.25）时，在边界淘汰最旧的**非 pinned、非 active skill** 条目。
    - **K3**：Skill 激活携带 `lease_turns`，到期在边界自动卸载知识条目并收回其临时工具。
 3. **Skill 防提权公式**：
-   `ExposedTools = ((BaseTools ∪ ActiveSkillTools) \ DeniedOrVetoed) ∪ KernelMetaTools`。Skill 永远无法激活被 `Deny` 或 `Veto` 封禁的工具。
-4. **`read_result_offered` 单调性**：一旦出现 `ExternalHandle` 并暴露过 `read_result`，本轮 Run 内即使全部换入也不再从工具列表撤回，保证后续 `offset` 分页可用且不破缓存。
+   `ExposedTools = ((BaseTools ∪ ActiveSkillTools) \ DeniedOrVetoed) ∪ (KernelMetaTools \ DeniedOrVetoed)`。`note` 与 `update_plan` 不经过治理，始终提供。Skill 永远无法激活被 `Deny` 或 `Veto` 封禁的工具。
+4. **`read_result_offered` 单调性**：宿主有 BlobStore 且 Run 带工具时，驱动设置 `offload_results`，从第一轮就提供 `read_result`；否则在首次出现 `ExternalHandle` 时提供。一旦提供，本轮 Run 内即使全部换入也不再从工具列表撤回，保证后续 `offset` 分页可用且不破缓存。
 5. **机械压缩**：严格遵循 `target_after_compress < micro < collapse < auto < renewal`；`notes` 永不压缩；`Renewal` 不拆分工具调用与结果。
 
 ---

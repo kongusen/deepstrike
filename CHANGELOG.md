@@ -4,6 +4,34 @@ All notable changes to DeepStrike are documented here.
 
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Kernel tools a policy denies are no longer offered.** `read_result`, `skill`, `memory_read` and
+  `propose_memory` were listed even when governance refused every call to them. They are now hidden
+  like denied host tools, unless `hide_denied_tools` is off, and the preview of a stored result no
+  longer points to `read_result` when the run cannot call it. Runs started by an earlier version
+  keep their tool list until they end, so in-flight model requests still match their receipts.
+- **A mandate can grant kernel tools.** `Mandate.authority` only made rules for host tools, so a
+  delegated run could never read the rest of a large result, and listing a kernel tool in the terms
+  did nothing. `read_result` is now allowed unless the terms or a policy restrict it. `skill`,
+  `memory_read` and `propose_memory` need an entry in the terms; `auto_or_defer` means `defer` for
+  them. **Check your terms before you upgrade:** an entry for one of these tools now takes effect.
+  Runs parked under 0.3.8 can still be answered and keep the policy they were parked with.
+
+### Changed
+
+- **`read_result` is offered from the first turn** when the run has tools and a blob store. It used
+  to appear with the first stored result, which changed the tool list and invalidated the
+  provider's prompt cache mid-run. Each request carries one more small tool schema.
+- **The last turn `max_turns` allows now says so.** The model is told that further tool calls will
+  not run, and to state first whether the task is unfinished. A run that used to end with
+  `max_turns` may therefore end `completed` with a partial report. Check results with a verifier,
+  not with the status alone.
+- `context_prepared` observations carry `tools_hash`, which shows when a changed tool list
+  invalidated the cached prefix.
+
 ## [0.3.8] - 2026-12-23
 
 Tools must now say what they do to the outside world. A tool without a declared side effect counts

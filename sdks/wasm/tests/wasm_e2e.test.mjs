@@ -30,7 +30,11 @@ test("WASM SDK multi-turn BlobStore offload and read_result slicing", async () =
   };
 
   const provider = new ReplayProvider([
-    { content: "", tool_calls: [{ id: "wc1", name: "fetch_blob", arguments: {} }] },
+    (req) => {
+      // Offered from the first turn: a tool list that changes mid-run breaks the prompt cache.
+      assert.ok(req.tools.some((t) => t.name === "read_result"));
+      return { content: "", tool_calls: [{ id: "wc1", name: "fetch_blob", arguments: {} }] };
+    },
     (req) => {
       assert.ok(req.tools.some((t) => t.name === "read_result"));
       return { content: "", tool_calls: [{ id: "wc2", name: "read_result", arguments: { call_id: "wc1", offset: 0, limit: 16 } }] };

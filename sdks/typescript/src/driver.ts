@@ -299,7 +299,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
   };
   if (startOrResume.mode === "start") {
     const config = await offloadConfigAttachments(startOrResume.config, ctx.tenantId, ctx.blobStore);
-    const started = RunKernelHandle.start(config, nowFn());
+    const started = RunKernelHandle.start({ ...config, offload_results: Boolean(ctx.blobStore) }, nowFn());
     kernel = started.kernel;
     bindTaint(ctx, kernel);
     step = started.initialStep;

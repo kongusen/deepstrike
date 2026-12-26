@@ -581,6 +581,7 @@ pub(crate) async fn drive_run_with_cleanup(
     let (mut kernel, mut step): (RunKernel, StepOutput) = match mode {
         DriveMode::Start(mut cfg) => {
             offload_config_attachments(&mut cfg, &ctx.tenant_id, ctx.blob_store.as_deref())?;
+            cfg.offload_results = ctx.blob_store.is_some();
             let (mut k, s) = RunKernel::start(cfg, (ctx.now_fn)())?;
             k.share_taint(live_tainted.clone());
             (k, s)

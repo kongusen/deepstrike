@@ -781,6 +781,7 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
         memory_writes_enabled: !effective_tainted,
         skills: input.skills,
         tools: input.tools,
+        offload_results: false,
         exposure_baseline: None,
         governance: input.governance,
         repeat_fuse: RepeatFuseConfig::default(),

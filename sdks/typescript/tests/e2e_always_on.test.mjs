@@ -57,7 +57,6 @@ test("L0/L1 defineAgent + runAgent with BlobStore offload + read_result + fail-c
         tool_calls: [{ id: "c1", name: "fetch_log", arguments: {} }],
       },
       (req) => {
-        // `read_result` MUST appear once big output was externalized
         assert.ok(req.tools.some((t) => t.name === "read_result"));
         return {
           content: "",
@@ -81,6 +80,9 @@ test("L0/L1 defineAgent + runAgent with BlobStore offload + read_result + fail-c
     const res = await runAgent(agent, "Inspect the log", { blobStore });
     assert.equal(res.status, "completed");
     assert.equal(res.output, "Read slice ok.");
+    // Offered from the first turn: a tool list that changes mid-run breaks the prompt cache.
+    const [opening, ...later] = provider.recordedRequests.map((r) => r.tools);
+    for (const list of later) assert.deepEqual(list, opening);
 
     // Fail-closed classifier test (classifier throws -> suspends instead of executing!)
     let ranDangerous = false;

@@ -37,6 +37,7 @@ fn config() -> RunConfig {
             description: "Read a page".into(),
             parameters: json!({"type": "object", "properties": {"page": {"type": "integer"}}}),
         }],
+        offload_results: false,
         exposure_baseline: None,
         governance: GovernancePolicy::default(),
         repeat_fuse: RepeatFuseConfig::default(),

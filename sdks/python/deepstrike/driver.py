@@ -264,6 +264,7 @@ async def drive_run(
     pending = opened["pending"]
     if config is not None:
         config = await offload_config_attachments(config, ctx.tenant_id, ctx.blob_store)
+        config = {**config, "offload_results": ctx.blob_store is not None}
         kernel, step = RunKernelHandle.start(config, ctx.now_fn())
         ctx.bind_taint(kernel)
     elif snapshot is not None and resume_input is not None:

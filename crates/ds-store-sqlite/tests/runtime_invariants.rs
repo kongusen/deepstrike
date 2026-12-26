@@ -529,6 +529,7 @@ fn atomic_commit_suspension_with_real_ds_kernel_and_codec_roundtrip() {
             description: "Deploy".into(),
             parameters: json!({"type": "object"}),
         }],
+        offload_results: false,
         exposure_baseline: None,
         governance: GovernancePolicy {
             default_action: PermissionAction::Allow,
@@ -1560,6 +1561,7 @@ fn kernel_awaiting_charge(run_id: &str) -> (RunKernel, Vec<ds_kernel::EffectEnve
             description: "Charge a card".into(),
             parameters: json!({"type": "object"}),
         }],
+        offload_results: false,
         exposure_baseline: None,
         governance: GovernancePolicy::default(),
         repeat_fuse: Default::default(),

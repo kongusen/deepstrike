@@ -363,6 +363,7 @@ pub async fn run_agent(
         memory_writes_enabled: opts.memory_writes_enabled.unwrap_or(false),
         skills: Vec::new(),
         tools: Vec::new(),
+        offload_results: false,
         exposure_baseline: None,
         governance: spec.governance.clone(),
         repeat_fuse: Default::default(),

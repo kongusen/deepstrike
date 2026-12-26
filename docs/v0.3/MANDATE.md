@@ -99,6 +99,8 @@ await Mandate.terminate(goals, { ref, ownerKey, reason: "cancelled", agentStore:
 
 `authority(terms, tools, ...policies)` 对每个工具取条款和所有给定策略中最严格的一项。严格程度从低到高依次为 `allow`、`auto_or_defer`、`defer`、`deny`。默认动作是 `deny`，宿主策略里的否决、限频和参数约束原样保留。`dispatch` 和 `resume` 会把 Agent 自带的 `governance` 也纳入取严。
 
+- 内核工具同样受条款约束。`read_result` 默认放行，因为它只能读取本次 Run 已经取得的结果；条款或任一策略可以收紧它，默认动作为 `deny` 的宿主策略需要显式列出它。`skill`、`memory_read` 和 `propose_memory` 必须写进条款才可用。风险分类器看不到内核工具，所以对它们写 `auto_or_defer` 等同于 `defer`。被拒绝的内核工具不会出现在模型的工具列表里。
+- 由 0.3.8 或更早版本挂起的 Run 按挂起时保存的策略继续，不会获得新增的内核工具授权。
 - 宿主传入的 `governance` 只要比条款宽松，就以 `exceeds_mandate` 拒绝，并且在领取之前拒绝，不消耗派发次数。
 - 带子 Agent 的 Agent 不能派发（`subagents_not_delegable`），因为子 Run 按各自的配置执行，不在委托书的授权范围内。
 - 每次工具调用之前都会核对账本中的租约。停止、撤销或改版一旦提交，下一次工具调用就不会开始。已经发出的请求无法撤回，与 `runEffect` 的边界相同。

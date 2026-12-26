@@ -146,8 +146,20 @@ pub fn memory_index_line(id: &str, name: &str, kind: &str, summary: &str) -> Str
     format!("[MEMORY id={id} name={name} kind={kind}] {summary}")
 }
 
-pub fn external_result_preview(call_id: &str, byte_len: u64, preview: &str) -> String {
+/// `readable` is false when the run's policy denies `read_result`: the preview must not send the
+/// model to a tool it cannot use.
+pub fn external_result_preview(
+    call_id: &str,
+    byte_len: u64,
+    preview: &str,
+    readable: bool,
+) -> String {
     let preview_bytes = preview.len();
+    if !readable {
+        return format!(
+            "[externalized result call_id={call_id} total_bytes={byte_len} preview_bytes={preview_bytes}; the rest cannot be read in this run, so request a narrower result if you need more]\n{preview}"
+        );
+    }
     format!(
         "[externalized result call_id={call_id} total_bytes={byte_len} preview_bytes={preview_bytes}; use read_result(call_id=\"{call_id}\", offset={preview_bytes}, limit=4096) to read more]\n{preview}"
     )
@@ -202,6 +214,11 @@ pub fn repeat_fuse_final_report_notice(streak: u32) -> String {
     format!(
         "Repeat fuse terminated tool execution after {streak} identical turns without progress. Provide a concise final report of what was completed and what blocked you; tools are now disabled."
     )
+}
+
+/// Shown with the last request `budget.max_turns` allows: tool calls answering it never run.
+pub fn last_turn_notice() -> String {
+    "This is the last turn of this run: tool calls in your reply will not run. Give your final answer now. If the task is not finished, say so first, then list what was completed and what remains.".to_string()
 }
 
 pub fn compression_summary_line(
