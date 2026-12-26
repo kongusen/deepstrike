@@ -6,6 +6,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.9] - 2026-12-26
+
+Kernel tools now follow the same policies and mandates as your own tools, approved writes run alone
+and in order, and a run that fails says what it already did. **Before you upgrade, check two things:
+mandate terms that name `read_result`, `skill`, `memory_read` or `propose_memory` now take effect,
+and an `auto_or_defer` policy that covers `skill`, `memory_read` or `propose_memory` now waits for a
+person.** Stored data needs no migration, and runs parked under 0.3.8 resume. Upgrade SDKs and native
+bindings together. Rust code that builds `RunConfig` field by field must add
+`offload_results` and `approval_timeout_ms`.
+
 ### Fixed
 
 - **Kernel tools a policy denies are no longer offered.** `read_result`, `skill`, `memory_read` and
@@ -16,9 +26,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **A mandate can grant kernel tools.** `Mandate.authority` only made rules for host tools, so a
   delegated run could never read the rest of a large result, and listing a kernel tool in the terms
   did nothing. `read_result` is now allowed unless the terms or a policy restrict it. `skill`,
-  `memory_read` and `propose_memory` need an entry in the terms. **Check your terms before you upgrade:** an entry for one of these tools now takes effect.
-  Runs parked under 0.3.8 can still be answered and keep the policy they were parked with.
-
+  `memory_read` and `propose_memory` need an entry in the terms. **Check your terms before you
+  upgrade:** an entry for one of these tools now takes effect. Runs parked under 0.3.8 can still be
+  answered and keep the policy they were parked with.
 - **`auto_or_defer` no longer lets kernel tools run unchecked.** No risk classifier sees `skill`,
   `memory_read` or `propose_memory`, yet a policy that asked for a check let them run. Such a call
   now waits for a person. `read_result` still runs. **If your policy is `auto_or_defer` for every

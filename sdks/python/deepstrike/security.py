@@ -251,7 +251,7 @@ class McpStdioClient:
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "deepstrike-v3-py", "version": "0.3.8"},
+                "clientInfo": {"name": "deepstrike-v3-py", "version": "0.3.9"},
             },
         )
         proc = await self._ensure_started()
