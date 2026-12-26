@@ -142,8 +142,8 @@ test("kernel tools follow the terms: read_result by default, the others only whe
   assert.deepEqual(of(), { read_result: "allow" });
   assert.deepEqual(of({ skill: "allow", memory_read: "defer", read_result: "defer" }),
     { read_result: "defer", memory_read: "defer", skill: "allow" });
-  // No classifier judges a kernel tool, so a person does.
-  assert.deepEqual(of({ skill: "auto_or_defer" }), { read_result: "allow", skill: "defer" });
+  // The kernel turns this into an approval: no classifier judges a kernel tool.
+  assert.deepEqual(of({ skill: "auto_or_defer" }), { read_result: "allow", skill: "auto_or_defer" });
   assert.deepEqual(of({ propose_memory: "allow" }, { maxSideEffect: "read_only" }), { read_result: "allow" });
   assert.deepEqual(of({ skill: "allow" }, {}, { vetoes: ["read_result"], rules: [{ tool_pattern: "skill", action: "deny" }] }), {});
   // A host tool that takes the name is governed as the host tool it is.
