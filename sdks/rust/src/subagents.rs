@@ -2276,6 +2276,7 @@ impl SubagentCoordinator {
                         memory_writes_enabled: context.memory_writes_enabled,
                         skills: Vec::new(),
                         tools: registry.schemas(),
+                        offload_results: false,
                         exposure_baseline: None,
                         governance: spec.governance.clone(),
                         repeat_fuse: Default::default(),

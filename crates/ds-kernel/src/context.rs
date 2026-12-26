@@ -34,6 +34,11 @@ pub fn count_tokens(text: &str) -> u32 {
         .count(text)
 }
 
+/// Changes whenever the tool list sent to the provider changes, in content or order.
+pub fn tools_hash(tools: &[ToolSchema]) -> String {
+    sha256_hex(serde_json::to_string(tools).unwrap_or_default().as_bytes())
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -490,6 +495,10 @@ pub struct ContextSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub carried_findings: Vec<CarriedFinding>,
     pub last_knowledge_budget_alert_gen: Option<String>,
+    /// Kernel tools the policy denies are hidden, like host tools. False in snapshots written
+    /// before this rule: their requests must render as recorded, or replaying one is refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub governed_kernel_tools: bool,
     /// Monotonic (INV-11): set once the host reports untrusted content entered the run.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tainted: bool,
@@ -519,6 +528,7 @@ pub struct ContextManager {
     notes: NotesStore,
     handles: BTreeMap<String, ExternalHandle>,
     read_result_offered: bool,
+    governed_kernel_tools: bool,
     skill_catalog: SkillCatalog,
     active_skills: BTreeMap<String, ActiveSkill>,
     notices: Vec<String>,
@@ -557,6 +567,7 @@ impl ContextManager {
             task_state: TaskState::new(goal, directives),
             handles: BTreeMap::new(),
             read_result_offered: false,
+            governed_kernel_tools: true,
             skill_catalog: SkillCatalog::new(skills),
             active_skills: BTreeMap::new(),
             notices: Vec::new(),
@@ -599,6 +610,7 @@ impl ContextManager {
             notes: snap.notes,
             handles: snap.handles,
             read_result_offered: snap.read_result_offered,
+            governed_kernel_tools: snap.governed_kernel_tools,
             skill_catalog: SkillCatalog::new(skills),
             active_skills: snap.active_skills,
             notices: snap.notices,
@@ -623,6 +635,7 @@ impl ContextManager {
             notes: self.notes.clone(),
             handles: self.handles.clone(),
             read_result_offered: self.read_result_offered,
+            governed_kernel_tools: self.governed_kernel_tools,
             active_skills: self.active_skills.clone(),
             notices: self.notices.clone(),
             compression_history: self.compression_history.clone(),
@@ -686,6 +699,11 @@ impl ContextManager {
 
     pub fn register_handle(&mut self, call_id: String, handle: ExternalHandle) {
         self.handles.insert(call_id, handle);
+        self.offer_read_result();
+    }
+
+    /// Offer `read_result` for the rest of the run.
+    pub fn offer_read_result(&mut self) {
         self.read_result_offered = true;
     }
 
@@ -1056,7 +1074,7 @@ impl ContextManager {
         let baseline_set: Option<BTreeSet<&str>> =
             exposure_baseline.map(|list| list.iter().map(String::as_str).collect());
 
-        // Exposed = ((Baseline or Ceiling) ∪ ActiveSkillAllowed) ∩ Ceiling \ StaticDeniedOrVetoed ∪ KernelMetaTools
+        // Exposed = ((Baseline or Ceiling) ∪ ActiveSkillAllowed) ∩ Ceiling \ StaticDeniedOrVetoed ∪ (KernelMetaTools \ StaticDeniedOrVetoed)
         let mut out: BTreeMap<String, ToolSchema> = BTreeMap::new();
         for tool in base_tools {
             if governance.hide_denied_tools && governance.denies_tool(&tool.name) {
@@ -1071,7 +1089,13 @@ impl ContextManager {
             out.insert(tool.name.clone(), tool.clone());
         }
 
-        // Kernel meta-tools
+        // Kernel meta-tools. `note` and `update_plan` only touch the run's own state and are not
+        // governed. The others are, so one the policy always denies must not be offered.
+        let hidden = |name: &str| {
+            self.governed_kernel_tools
+                && governance.hide_denied_tools
+                && governance.denies_tool(name)
+        };
         if self.notes.is_enabled() {
             let s = voice::note_tool_schema(self.memory_writes_enabled);
             out.entry(s.name.clone()).or_insert(s);
@@ -1079,18 +1103,20 @@ impl ContextManager {
         let plan_schema = voice::update_plan_tool_schema();
         out.entry(plan_schema.name.clone()).or_insert(plan_schema);
 
-        if self.read_result_offered {
+        if self.read_result_offered && !hidden(voice::READ_RESULT_TOOL_NAME) {
             let s = voice::read_result_tool_schema();
             out.entry(s.name.clone()).or_insert(s);
         }
-        if let Some(skill_schema) = self.skill_catalog.build_tool_schema() {
+        if let Some(skill_schema) = self.skill_catalog.build_tool_schema()
+            && !hidden(voice::SKILL_TOOL_NAME)
+        {
             out.entry(skill_schema.name.clone()).or_insert(skill_schema);
         }
-        if self.has_memory_store {
+        if self.has_memory_store && !hidden(voice::MEMORY_READ_TOOL_NAME) {
             let s = voice::memory_read_tool_schema();
             out.entry(s.name.clone()).or_insert(s);
         }
-        if self.memory_writes_enabled {
+        if self.memory_writes_enabled && !hidden(voice::PROPOSE_MEMORY_TOOL_NAME) {
             let s = voice::propose_memory_tool_schema();
             out.entry(s.name.clone()).or_insert(s);
         }

@@ -1137,6 +1137,7 @@ impl DurableFlowContext {
                     memory_writes_enabled: false,
                     skills: Vec::new(),
                     tools: registry.schemas(),
+                    offload_results: false,
                     exposure_baseline: None,
                     governance,
                     repeat_fuse: Default::default(),

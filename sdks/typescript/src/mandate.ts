@@ -287,24 +287,48 @@ function resolve(policy: GovernancePolicy, tool: string): PermissionAction {
   return policy.default_action ?? "allow";
 }
 
+/** Kernel tools that pass governance. They have no `ToolDef`, so their side effects are listed here. */
+const kernelTools: Record<string, ToolDef["sideEffect"]> = {
+  read_result: "read_only", memory_read: "read_only", skill: "read_only", propose_memory: "write_reversible",
+};
+
+/** `policy` without rules for kernel tools, as mandates issued runs up to 0.3.8. */
+function hostRules(policy: GovernancePolicy, tools: readonly ToolDef[]): GovernancePolicy {
+  const host = new Set(tools.map(t => t.schema.name));
+  return { ...policy, rules: policy.rules!.filter(r => host.has(r.tool_pattern) || !Object.hasOwn(kernelTools, r.tool_pattern)) };
+}
+
 /**
  * Governance for one run: for each tool, the strictest of the mandate and every given
  * policy. Unlisted tools are denied. Vetoes, rate limits and constraints carry over.
+ *
+ * Kernel tools follow the same rule, except that `read_result` is allowed unless the terms or a
+ * policy say otherwise: it only returns the rest of a result this run already received. No risk
+ * classifier sees kernel tools, so `auto_or_defer` means `defer` for them.
  */
 export function authority(terms: MandateTerms, tools: readonly ToolDef[], ...policies: Array<GovernancePolicy | undefined>): GovernancePolicy {
   const given = policies.filter((p): p is GovernancePolicy => !!p);
   const cap = terms.authority.maxSideEffect;
-  const rules = tools.map(def => {
-    const name = def.schema.name;
-    if (!toolName(name)) fail("invalid_tool_name");
-    let action: PermissionAction = Object.hasOwn(terms.authority.tools, name) ? terms.authority.tools[name] : "deny";
-    if (cap && sideEffects.indexOf(def.sideEffect) > sideEffects.indexOf(cap)) action = "deny";
+  const rule = (name: string, sideEffect: ToolDef["sideEffect"], unlisted: PermissionAction) => {
+    let action: PermissionAction = Object.hasOwn(terms.authority.tools, name) ? terms.authority.tools[name] : unlisted;
+    if (cap && sideEffects.indexOf(sideEffect) > sideEffects.indexOf(cap)) action = "deny";
     for (const p of given) {
       const other = resolve(p, name);
       if (strictness[other] > strictness[action]) action = other;
     }
     return { tool_pattern: name, action };
+  };
+  const rules = tools.map(def => {
+    if (!toolName(def.schema.name)) fail("invalid_tool_name");
+    return rule(def.schema.name, def.sideEffect, "deny");
   });
+  const host = new Set(tools.map(t => t.schema.name));
+  for (const [name, sideEffect] of Object.entries(kernelTools)) {
+    if (host.has(name)) continue;
+    const { action } = rule(name, sideEffect, name === "read_result" ? "allow" : "deny");
+    // The default already denies the rest.
+    if (action !== "deny") rules.push({ tool_pattern: name, action: action === "auto_or_defer" ? "defer" : action });
+  }
   return {
     default_action: "deny", rules, hide_denied_tools: true,
     vetoes: given.flatMap(p => p.vetoes ?? []),
@@ -377,12 +401,16 @@ function planDispatch(x: DispatchInput, terms: MandateTerms) {
   const tools = spec.tools ?? [];
   if (x.governance) assertWithin(terms, tools, x.governance);
   const governance = authority(terms, tools, spec.governance, x.governance);
-  // A priced call must pass the spending cap before it can reach a person.
-  const asking = new Set(governance.rules!.filter(r => r.action === "defer" && terms.authority.spend?.[r.tool_pattern])
+  // A priced call must pass the spending cap before it can reach a person. Kernel tools have no
+  // price and no classifier, so theirs stays at `defer`.
+  const asking = new Set(governance.rules!.filter(r => r.action === "defer" && terms.authority.spend?.[r.tool_pattern] &&
+    tools.some(t => t.schema.name === r.tool_pattern))
     .map(r => r.tool_pattern));
   const runGovernance: GovernancePolicy = { ...governance,
     rules: governance.rules!.map(r => asking.has(r.tool_pattern) ? { ...r, action: "auto_or_defer" } : r) };
-  const contract = waitContracts([{ ...spec, id, governance }])[id];
+  // Kernel tool rules stay out of the digest, so a run parked by 0.3.8 can still be answered.
+  // `validate_resume` compares the full governance with the one saved in the snapshot.
+  const contract = waitContracts([{ ...spec, id, governance: hostRules(governance, tools) }])[id];
   const binding = [contract, Boolean(x.price), Boolean(spec.riskClassifier)];
   const resumeDigest = (kind: SuspensionKind) => sha(canonical(["mandate-resume-v1", binding, kind]));
   return { id, spec, tools, asking, runGovernance, resumeDigest };
@@ -607,8 +635,12 @@ async function continueParked(x: ParkedInput, resolve: (kind: SuspensionKind) =>
     fail("resume_contract_changed");
   // Only consume the observed generation after validating the entire result.
   // Invalid input leaves the original round available for the responder.
+  const saved = (suspension.snapshot as { config: { governance?: GovernancePolicy } }).config.governance;
+  const bare = hostRules(plan.runGovernance, plan.tools);
+  // A run parked by 0.3.8 or earlier has no rules for kernel tools. It continues without them.
+  const governance = saved?.rules?.length === bare.rules!.length ? bare : plan.runGovernance;
   const resolution = hostPlanSubagent({
-    op: "validate_resume", loaded: suspension, governance: plan.runGovernance,
+    op: "validate_resume", loaded: suspension, governance,
     resolution: resolve(suspension.kind), now_ms: Date.now(),
   });
   const { lease, run } = await x.store.unpark(x.ref, x.workerKey, parked, x.leaseMs ?? 60_000);

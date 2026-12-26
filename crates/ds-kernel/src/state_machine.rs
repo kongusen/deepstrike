@@ -227,6 +227,9 @@ impl RunKernel {
             config.skills.clone(),
         );
         ctx.set_goal_attachments(config.goal_attachments.clone());
+        if config.offload_results && !config.tools.is_empty() {
+            ctx.offer_read_result();
+        }
         let issued_call_ids: BTreeSet<String> = config
             .history
             .iter()
@@ -1189,8 +1192,12 @@ impl RunKernel {
                 is_error,
                 attachments,
             } => {
-                let preview =
-                    voice::external_result_preview(&call_id, handle.byte_len, &handle.preview);
+                let preview = voice::external_result_preview(
+                    &call_id,
+                    handle.byte_len,
+                    &handle.preview,
+                    !self.governance.denies_tool(voice::READ_RESULT_TOOL_NAME),
+                );
                 self.ctx.register_handle(call_id.clone(), handle.clone());
                 settlement.settled.insert(
                     call_id.clone(),
@@ -1693,6 +1700,11 @@ impl RunKernel {
 
         self.turn += 1;
         self.budget_used.turns_used = self.turn;
+        // `check_hard_budget_before_tools` refuses the tool calls of this turn.
+        if allow_tools && self.turn >= self.config.budget.max_turns && !self.config.tools.is_empty()
+        {
+            self.ctx.push_notice(voice::last_turn_notice());
+        }
 
         let req = self.ctx.render_request(
             self.turn,
@@ -1716,6 +1728,7 @@ impl RunKernel {
             kernel_text_tokens: req.kernel_text_tokens,
             system_stable_hash: req.fingerprint.system_stable_hash.clone(),
             system_knowledge_hash: req.fingerprint.system_knowledge_hash.clone(),
+            tools_hash: crate::context::tools_hash(&req.tools),
         });
 
         let eff_id = self.alloc_effect_id();

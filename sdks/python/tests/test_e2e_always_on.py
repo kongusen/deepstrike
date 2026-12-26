@@ -73,9 +73,14 @@ def test_l1_blob_offload_read_result_and_fail_closed_classifier():
                 assert "HEADER:AAAAAAAA" in tool_msgs[-1]["content"]
                 return {"content": "Read slice ok.", "tool_calls": []}
 
+            def turn1(req: dict) -> dict:
+                # Offered from the first turn: a tool list that changes mid-run breaks the prompt cache.
+                assert any(t["name"] == "read_result" for t in req["tools"])
+                return {"content": "", "tool_calls": [{"id": "c1", "name": "fetch_log", "arguments": {}}]}
+
             provider = ReplayProvider(
                 [
-                    {"content": "", "tool_calls": [{"id": "c1", "name": "fetch_log", "arguments": {}}]},
+                    turn1,
                     turn2,
                     turn3,
                 ]

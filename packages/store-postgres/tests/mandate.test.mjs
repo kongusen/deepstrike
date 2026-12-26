@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import pg from "pg";
-import { approvalResolution, defineAgent, readArchive, ReplayProvider, SqliteAgentStore, tool } from "@deepstrike/sdk";
+import { approvalResolution, defineAgent, openLocalStorage, readArchive, ReplayProvider, SqliteAgentStore, tool } from "@deepstrike/sdk";
 import { goalKey, SqliteGoalStore } from "@deepstrike/sdk/goals/store";
 import * as Mandate from "@deepstrike/sdk/mandate";
 import { PostgresAgentStore, PostgresGoalStore } from "../dist/index.js";
@@ -117,7 +117,7 @@ test("authority narrows: unlisted and over-cap tools are denied, a looser host p
   const { tools } = world();
   const derived = Mandate.authority(terms, tools, { default_action: "allow", rules: [{ tool_pattern: "read_*", action: "defer" }] });
   assert.deepEqual(derived.rules.map(r => [r.tool_pattern, r.action]),
-    [["read_page", "defer"], ["open_issue", "defer"], ["deploy", "deny"]]);
+    [["read_page", "defer"], ["open_issue", "defer"], ["deploy", "deny"], ["read_result", "defer"]]);
   assert.equal(derived.default_action, "deny");
   const capped = Mandate.authority({ ...terms, authority: { ...terms.authority, maxSideEffect: "read_only" } }, tools);
   assert.equal(capped.rules.find(r => r.tool_pattern === "open_issue").action, "deny");
@@ -132,6 +132,86 @@ test("authority narrows: unlisted and over-cap tools are denied, a looser host p
     governance: { default_action: "allow" } }), /exceeds_mandate/);
   // A refused configuration spends no attempt.
   assert.equal((await goals.read(ref, ownerKey)).projection.used, 0);
+});
+
+test("kernel tools follow the terms: read_result by default, the others only when listed", () => {
+  const { tools } = world();
+  const of = (extra = {}, limits = {}, ...policies) => Object.fromEntries(Mandate.authority({ ...terms,
+    authority: { tools: { ...terms.authority.tools, ...extra }, ...limits } }, tools, ...policies).rules
+    .filter(r => !tools.some(t => t.schema.name === r.tool_pattern)).map(r => [r.tool_pattern, r.action]));
+  assert.deepEqual(of(), { read_result: "allow" });
+  assert.deepEqual(of({ skill: "allow", memory_read: "defer", read_result: "defer" }),
+    { read_result: "defer", memory_read: "defer", skill: "allow" });
+  // No classifier judges a kernel tool, so a person does.
+  assert.deepEqual(of({ skill: "auto_or_defer" }), { read_result: "allow", skill: "defer" });
+  assert.deepEqual(of({ propose_memory: "allow" }, { maxSideEffect: "read_only" }), { read_result: "allow" });
+  assert.deepEqual(of({ skill: "allow" }, {}, { vetoes: ["read_result"], rules: [{ tool_pattern: "skill", action: "deny" }] }), {});
+  // A host tool that takes the name is governed as the host tool it is.
+  const own = tool({ name: "read_result", description: "host tool", sideEffect: "read_only", execute: () => "" });
+  assert.deepEqual(Mandate.authority(terms, [own]).rules, [{ tool_pattern: "read_result", action: "deny" }]);
+});
+
+test("a delegated run can read the rest of a stored result", async t => {
+  const { goals, agents, root } = await stores(t, "sqlite");
+  const { ref, workerKey } = await issued(goals);
+  const { blobStore, close } = openLocalStorage(join(root, "local"));
+  t.after(close);
+  const page = tool({ name: "read_page", description: "Read a page", sideEffect: "read_only",
+    execute: () => "a".repeat(9000) + "tail" });
+  const model = new ReplayProvider([
+    { content: "", tool_calls: [{ id: "big", name: "read_page", arguments: {} }], usage },
+    { content: "", tool_calls: [{ id: "rest", name: "read_result", arguments: { call_id: "big", offset: 9000, limit: 4 } }], usage },
+    { content: "read it all", usage },
+  ]);
+  const done = await Mandate.dispatch({ store: goals, ref, workerKey, agentStore: agents, criterion: "reported",
+    goal: "read", agent: defineAgent({ model, tools: [page] }), options: { blobStore },
+    verify: async () => ({ verdict: "pass", evidence: Buffer.from("-") }) });
+  assert.equal(done.outcome.status, "completed");
+  const last = model.recordedRequests.at(-1).turns.at(-1);
+  assert.equal(last.is_error, false);
+  assert.match(last.content, /tail/);
+});
+
+test("a kernel tool that needs approval keeps needing it when the terms also price it", async t => {
+  const { goals, agents, root } = await stores(t, "sqlite");
+  const { ref, workerKey } = await issued(goals, "team", { ...terms, authority: {
+    tools: { read_page: "allow", read_result: "defer" }, spend: { read_result: { cap: 1 } } } });
+  const { blobStore, close } = openLocalStorage(join(root, "local"));
+  t.after(close);
+  const page = tool({ name: "read_page", description: "Read a page", sideEffect: "read_only", execute: () => "a".repeat(9000) });
+  const model = new ReplayProvider([
+    { content: "", tool_calls: [{ id: "big", name: "read_page", arguments: {} }], usage },
+    { content: "", tool_calls: [{ id: "rest", name: "read_result", arguments: { call_id: "big" } }], usage },
+  ]);
+  const parked = await Mandate.dispatch({ store: goals, ref, workerKey, agentStore: agents, criterion: "reported",
+    goal: "read", agent: defineAgent({ model, tools: [page] }), options: { blobStore },
+    verify: async () => ({ verdict: "pass", evidence: Buffer.from("-") }) });
+  assert.equal(parked.status, "parked");
+});
+
+test("a run parked before kernel tools had rules is still answered, under its own policy", async t => {
+  const { goals, agents } = await stores(t, "sqlite");
+  const { ref, workerKey } = await issued(goals);
+  const w = world();
+  const base = { store: goals, ref, workerKey, agentStore: agents, verify: w.verify };
+  const agent = defineAgent({ id: "watcher", model: script(), tools: w.tools });
+  const parked = await Mandate.dispatch({ ...base, agent, criterion: "reported", goal: "check" });
+  // What 0.3.8 stored: no rule for a kernel tool.
+  const old = { loadSuspension: async (...args) => {
+    const s = structuredClone(await agents.loadSuspension(...args));
+    const { governance } = s.snapshot.config;
+    governance.rules = governance.rules.filter(r => r.tool_pattern !== "read_result");
+    return s;
+  } };
+  const agentStore = new Proxy(agents, { get: (target, key) => {
+    const value = old[key] ?? target[key];
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  const answer = { suspensionId: parked.outcome.suspensionId, approved: true, responder: "Lin" };
+  const looser = defineAgent({ id: "watcher", model: script(), tools: w.tools, governance: { vetoes: ["open_issue"] } });
+  await assert.rejects(Mandate.decide({ ...base, ...answer, agentStore, agent: looser }), /resume_contract_changed/);
+  assert.equal((await Mandate.decide({ ...base, ...answer, agentStore, agent })).verdict, "pass");
+  assert.deepEqual(w.ran, ["read_page", "open_issue"]);
 });
 
 for (const kind of kinds) {

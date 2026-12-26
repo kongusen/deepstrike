@@ -50,6 +50,7 @@ fn base_config() -> RunConfig {
             tool_schema("send_email"),
             tool_schema("dangerous_nuke"),
         ],
+        offload_results: false,
         exposure_baseline: None,
         governance: GovernancePolicy {
             default_action: PermissionAction::Allow,
@@ -1627,4 +1628,216 @@ fn restored_provider_reissues_exact_request_without_charging_or_draining_new_not
             .outstanding_effects()
             .is_err()
     );
+}
+
+fn provider_request(out: &StepOutput) -> &ds_kernel::PreparedRequest {
+    out.effects
+        .iter()
+        .find_map(|e| match &e.effect {
+            KernelEffect::CallProvider(r) => Some(r),
+            _ => None,
+        })
+        .expect("expected CallProvider effect")
+}
+
+fn tool_names(out: &StepOutput) -> Vec<String> {
+    provider_request(out)
+        .tools
+        .iter()
+        .map(|t| t.name.clone())
+        .collect()
+}
+
+fn reported_tools_hash(out: &StepOutput) -> String {
+    out.observations
+        .iter()
+        .find_map(|o| match o {
+            KernelObservation::ContextPrepared { tools_hash, .. } => Some(tools_hash.clone()),
+            _ => None,
+        })
+        .expect("expected ContextPrepared observation")
+}
+
+/// Answer the pending request with one `search` call, whose result the host stored externally.
+fn externalize(kernel: &mut RunKernel, prior: &StepOutput) -> StepOutput {
+    let called = kernel
+        .step(
+            KernelInput::ProviderTurn {
+                effect_id: first_provider_effect_id(prior),
+                turn: ProviderTurnResult {
+                    content: String::new(),
+                    tool_calls: vec![search("big", "logs")],
+                    usage: None,
+                    replay_envelope: None,
+                },
+            },
+            1_010,
+        )
+        .unwrap();
+    kernel
+        .step(
+            KernelInput::ToolResults {
+                effect_id: called.effects[0].effect_id.clone(),
+                results: vec![ToolResultEnvelope::External {
+                    attachments: Vec::new(),
+                    call_id: "big".into(),
+                    handle: ExternalHandle {
+                        blob_ref: "blob://default/abc".into(),
+                        sha256: "abc".into(),
+                        byte_len: 50_000,
+                        preview: "line1".into(),
+                    },
+                    is_error: false,
+                }],
+            },
+            1_020,
+        )
+        .unwrap()
+}
+
+/// Everything denied except `search`, as a mandate's policy does.
+fn closed_config(extra: &[(&str, PermissionAction)]) -> RunConfig {
+    let mut cfg = base_config();
+    cfg.offload_results = true;
+    cfg.governance.default_action = PermissionAction::Deny;
+    cfg.governance.vetoes.clear();
+    cfg.governance.rules = [("search", PermissionAction::Allow)]
+        .iter()
+        .chain(extra)
+        .map(|(name, action)| PermissionRule {
+            tool_pattern: name.to_string(),
+            action: *action,
+        })
+        .collect();
+    cfg
+}
+
+#[test]
+fn kernel_tools_the_policy_denies_are_never_offered_or_advertised() {
+    let governed = ["read_result", "skill", "memory_read", "propose_memory"];
+    let (mut kernel, first) = RunKernel::start(closed_config(&[]), 1_000).unwrap();
+    // `note` and `update_plan` do not pass governance, so they stay.
+    assert_eq!(tool_names(&first), ["note", "search", "update_plan"]);
+    let next = externalize(&mut kernel, &first);
+    assert_eq!(tool_names(&next), ["note", "search", "update_plan"]);
+    let Some(TurnMessage::Tool { content, .. }) = provider_request(&next).turns.last() else {
+        panic!("expected a tool result");
+    };
+    assert!(content.contains("total_bytes=50000") && content.ends_with("line1"));
+    assert!(!content.contains("read_result"), "{content}");
+
+    // Whatever the policy lets the model propose is offered, including tools a person approves.
+    for name in governed {
+        for action in [PermissionAction::Allow, PermissionAction::Defer] {
+            let (_, out) = RunKernel::start(closed_config(&[(name, action)]), 1_000).unwrap();
+            let offered = tool_names(&out);
+            for tool in governed {
+                assert_eq!(offered.iter().any(|t| t == tool), tool == name, "{tool}");
+            }
+        }
+    }
+
+    // A host that shows denied tools sees them refused, as before.
+    let mut shown = closed_config(&[]);
+    shown.governance.hide_denied_tools = false;
+    let (_, out) = RunKernel::start(shown, 1_000).unwrap();
+    assert!(
+        governed
+            .iter()
+            .all(|g| tool_names(&out).iter().any(|t| t == g))
+    );
+}
+
+/// A recorded request is digested whole. A snapshot written before denied kernel tools were
+/// hidden must render the request its receipt was made for.
+#[test]
+fn snapshots_from_before_the_rule_keep_offering_denied_kernel_tools() {
+    let (kernel, first) = RunKernel::start(closed_config(&[]), 1_000).unwrap();
+    let mut saved = serde_json::to_value(kernel.snapshot()).unwrap();
+    assert_eq!(
+        saved["context"]
+            .as_object_mut()
+            .unwrap()
+            .remove("governed_kernel_tools"),
+        Some(json!(true))
+    );
+    let mut old = RunKernel::restore(serde_json::from_value(saved).unwrap()).unwrap();
+    let replay = old.outstanding_effects().unwrap();
+    let names = tool_names(&replay);
+    assert!(names.iter().any(|t| t == "skill") && names.iter().any(|t| t == "memory_read"));
+    let mut current = RunKernel::restore(kernel.snapshot()).unwrap();
+    assert_eq!(
+        current.outstanding_effects().unwrap().effects,
+        first.effects
+    );
+}
+
+#[test]
+fn a_host_that_stores_results_keeps_one_tool_list_for_the_whole_run() {
+    for offload_results in [true, false] {
+        let mut cfg = base_config();
+        cfg.offload_results = offload_results;
+        let (mut kernel, first) = RunKernel::start(cfg, 1_000).unwrap();
+        let next = externalize(&mut kernel, &first);
+        assert!(tool_names(&next).iter().any(|t| t == "read_result"));
+        assert_eq!(
+            reported_tools_hash(&first) == reported_tools_hash(&next),
+            offload_results
+        );
+        assert_eq!(
+            provider_request(&first).tools == provider_request(&next).tools,
+            offload_results
+        );
+    }
+    // Without host tools there is no result to store.
+    let mut bare = base_config();
+    bare.offload_results = true;
+    bare.tools.clear();
+    let (_, out) = RunKernel::start(bare, 1_000).unwrap();
+    assert!(!tool_names(&out).iter().any(|t| t == "read_result"));
+}
+
+#[test]
+fn the_last_turn_says_so_once_and_still_refuses_tool_calls() {
+    let last = "This is the last turn of this run";
+    let mut cfg = base_config();
+    cfg.budget.max_turns = 2;
+    cfg.offload_results = true;
+    let (mut kernel, first) = RunKernel::start(cfg.clone(), 1_000).unwrap();
+    assert!(!provider_request(&first).state_turn.contains(last));
+    let next = externalize(&mut kernel, &first);
+    let request = provider_request(&next);
+    assert_eq!(request.state_turn.matches(last).count(), 1);
+    // The tool list, and with it the provider's cached prefix, stays as it was.
+    assert_eq!(request.tools, provider_request(&first).tools);
+    let mut restored = RunKernel::restore(kernel.snapshot()).unwrap();
+    assert_eq!(
+        restored.outstanding_effects().unwrap().effects,
+        next.effects
+    );
+
+    let ended = kernel
+        .step(
+            KernelInput::ProviderTurn {
+                effect_id: first_provider_effect_id(&next),
+                turn: ProviderTurnResult {
+                    content: String::new(),
+                    tool_calls: vec![search("late", "more")],
+                    usage: None,
+                    replay_envelope: None,
+                },
+            },
+            1_030,
+        )
+        .unwrap();
+    assert!(ended.effects.iter().any(|e| matches!(
+        &e.effect,
+        KernelEffect::Complete(t) if t.reason == TerminationReason::MaxTurns
+    )));
+
+    // A run without tools has nothing to wrap up.
+    cfg.budget.max_turns = 1;
+    cfg.tools.clear();
+    let (_, only) = RunKernel::start(cfg, 1_000).unwrap();
+    assert!(!provider_request(&only).state_turn.contains(last));
 }

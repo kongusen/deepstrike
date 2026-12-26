@@ -563,6 +563,11 @@ pub enum KernelObservation {
         kernel_text_tokens: u32,
         system_stable_hash: String,
         system_knowledge_hash: String,
+        /// SHA-256 of the tool list sent with this request. Providers put tools before the system
+        /// prompt, so a change here invalidates the whole cached prefix. It is reported here and
+        /// not in [`PrefixFingerprint`], which recorded request digests cover.
+        #[serde(default)]
+        tools_hash: String,
     },
     ToolGated {
         turn: u32,
@@ -907,6 +912,11 @@ pub struct RunConfig {
     pub skills: Vec<SkillMetadata>,
     #[serde(default)]
     pub tools: Vec<ToolSchema>,
+    /// The host stores oversized tool results, so `read_result` is offered from the first turn.
+    /// Adding it at the first stored result would change the tool list, and with it the prompt
+    /// cache prefix, in the middle of the run. SDK drivers set this when they have a blob store.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offload_results: bool,
     /// Optional pre-skill baseline tool names. When `Some`, only tools in
     /// `(baseline ∪ active_skills.allowed_tools) \ DeniedOrVetoed` are exposed.
     #[serde(default)]

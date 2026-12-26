@@ -228,6 +228,8 @@ export interface RunConfig {
   memory_writes_enabled?: boolean;
   skills?: SkillMetadata[];
   tools?: ToolSchema[];
+  /** Set by the driver when it has a `blobStore`: offers `read_result` from the first turn. */
+  offload_results?: boolean;
   exposure_baseline?: string[];
   governance?: GovernancePolicy;
   repeat_fuse?: { enabled?: boolean; deny_after?: number; terminate_after?: number };

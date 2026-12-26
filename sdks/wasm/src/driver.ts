@@ -332,7 +332,8 @@ export async function driveWasmRun(
   let kernel: WasmRunKernelHandle;
   let step: Record<string, unknown>;
   if (mode.mode === "start") {
-    const started = WasmRunKernelHandle.start(ctx.runtime, mode.config, nowFn());
+    const started = WasmRunKernelHandle.start(ctx.runtime,
+      { ...mode.config, offload_results: Boolean(ctx.blobStore) }, nowFn());
     kernel = started.kernel;
     bindTaint(ctx, kernel);
     step = started.initialStep;

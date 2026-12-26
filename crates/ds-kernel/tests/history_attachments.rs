@@ -25,6 +25,7 @@ fn config(goal: &str) -> RunConfig {
             description: "Take a screenshot.".into(),
             parameters: json!({ "type": "object", "properties": {} }),
         }],
+        offload_results: false,
         exposure_baseline: None,
         governance: Default::default(),
         repeat_fuse: Default::default(),
