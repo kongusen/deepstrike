@@ -2277,6 +2277,7 @@ impl SubagentCoordinator {
                         skills: Vec::new(),
                         tools: registry.schemas(),
                         offload_results: false,
+                        approval_timeout_ms: None,
                         exposure_baseline: None,
                         governance: spec.governance.clone(),
                         repeat_fuse: Default::default(),

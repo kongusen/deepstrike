@@ -1,4 +1,6 @@
+import asyncio
 import json
+import time
 
 import pytest
 
@@ -241,3 +243,84 @@ async def test_stream_result_survives_early_exit_direct_await_and_failure():
     with pytest.raises(ValueError, match="invalid_budget"):
         await failed.outcome()
     assert len(model.recorded_requests) == 2
+
+
+def refund_agent(**extra):
+    """A refund waits for approval between two reads of the same order."""
+    log: list[str] = []
+
+    def make(name: str, effect: str, seconds: float):
+        @tool(name=name, description=name, side_effect=effect)
+        async def _run(_: dict) -> str:
+            log.append(f"{name}:start")
+            await asyncio.sleep(seconds)
+            log.append(f"{name}:end")
+            return "ok"
+
+        return _run
+
+    model = ReplayProvider([
+        {"content": "", "tool_calls": [
+            {"id": "c_before", "name": "check_order", "arguments": {}},
+            {"id": "c_refund", "name": "refund", "arguments": {}},
+            {"id": "c_after", "name": "check_balance", "arguments": {}},
+        ]},
+        {"content": "Done.", "tool_calls": []},
+    ])
+    agent = define_agent(
+        id="refunds", model=model,
+        tools=[make("check_order", "read_only", 0.015), make("refund", "write_irreversible", 0.005),
+               make("check_balance", "read_only", 0.015)],
+        governance={"default_action": "allow", "rules": [{"tool_pattern": "refund", "action": "defer"}]},
+        **extra,
+    )
+    return agent, log, model
+
+
+def yes(parked: dict) -> dict:
+    return approval_resolution(parked["suspension_kind"], approved=True, responder="alice")
+
+
+async def test_approved_write_runs_alone_in_the_proposed_order():
+    agent, log, _ = refund_agent()
+    parked = await run_agent(agent, "Refund")
+    assert log == []
+    assert (await resume_agent(agent, parked, yes(parked)))["status"] == "completed"
+    assert log == ["check_order:start", "check_order:end", "refund:start", "refund:end",
+                   "check_balance:start", "check_balance:end"]
+
+
+async def test_cancelling_an_earlier_read_keeps_the_approved_write_from_starting():
+    agent, log, _ = refund_agent()
+    parked = await run_agent(agent, "Refund")
+    task = asyncio.create_task(resume_agent(agent, parked, yes(parked)))
+    while "check_order:start" not in log:
+        await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    await asyncio.sleep(0.04)
+    assert "refund:start" not in log
+
+
+async def test_late_answer_is_refused_and_the_run_continues_as_timed_out():
+    agent, log, model = refund_agent(approval_timeout_ms=60_000)
+    parked = await run_agent(agent, "Refund")
+    late = int(time.time() * 1000) + 60_001
+    with pytest.raises(DeepStrikeError) as refused:
+        await resume_agent(agent, parked, yes(parked), ts_ms=late)
+    assert refused.value.code == "suspension_expired"
+    assert log == []
+    done = await resume_agent(agent, parked, {"kind": "timed_out", "reason": "nobody answered"}, ts_ms=late)
+    assert done["status"] == "completed"
+    assert "refund:start" not in log
+    assert any("nobody answered" in c for c in tool_messages(model.recorded_requests[-1]))
+
+
+async def test_mounted_run_continues_when_its_approval_expires():
+    agent, log, _ = refund_agent(approval_timeout_ms=60_000, deliver=lambda msg: None)
+    mounted = create_runtime(store=SqliteAgentStore.open_in_memory()).mount(agent)
+    await mounted.push_inbox(source="user", payload={"goal": "Refund"})
+    assert (await mounted.tick_once())["outcome"]["status"] == "suspended"
+    done = await mounted.tick_once(int(time.time() * 1000) + 61_000)
+    assert done["outcome"]["status"] == "completed"
+    assert "refund:start" not in log

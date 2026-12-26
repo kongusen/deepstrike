@@ -26,6 +26,7 @@ fn config(goal: &str) -> RunConfig {
             parameters: json!({ "type": "object", "properties": {} }),
         }],
         offload_results: false,
+        approval_timeout_ms: None,
         exposure_baseline: None,
         governance: Default::default(),
         repeat_fuse: Default::default(),

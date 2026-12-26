@@ -277,3 +277,75 @@ test("approvalResolution names a non-approval suspension with a stable code", ()
     e => e instanceof DeepStrikeError && e.code === "not_an_approval" && /'external_tool'/.test(e.message),
   );
 });
+
+/** A refund waits for approval between two reads of the same order. */
+function refundAgent(extra = {}) {
+  const log = [];
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const read = name => tool({ name, description: name, sideEffect: "read_only",
+    execute: async () => { log.push(name + ":start"); await sleep(15); log.push(name + ":end"); return "ok"; } });
+  const refund = tool({ name: "refund", description: "Refund", sideEffect: "write_irreversible",
+    execute: async () => { log.push("refund:start"); await sleep(5); log.push("refund:end"); return "refunded"; } });
+  const model = new ReplayProvider([
+    { content: "", tool_calls: [
+      { id: "c_before", name: "check_order", arguments: {} },
+      { id: "c_refund", name: "refund", arguments: {} },
+      { id: "c_after", name: "check_balance", arguments: {} },
+    ] },
+    { content: "Done.", tool_calls: [] },
+  ]);
+  const agent = defineAgent({ id: "refunds", model, tools: [read("check_order"), refund, read("check_balance")],
+    governance: { default_action: "allow", rules: [{ tool_pattern: "refund", action: "defer" }] }, ...extra });
+  return { agent, log, model };
+}
+const yes = { approved: true, responder: "alice" };
+
+test("an approved write runs alone, in the order the model proposed", async () => {
+  const { agent, log } = refundAgent();
+  const parked = await runAgent(agent, "Refund");
+  assert.deepEqual(log, []);
+  assert.equal((await resumeAgent(agent, parked, yes)).status, "completed");
+  assert.deepEqual(log, ["check_order:start", "check_order:end", "refund:start", "refund:end",
+    "check_balance:start", "check_balance:end"]);
+});
+
+test("cancelling while an earlier read runs keeps the approved write from starting", async () => {
+  const { agent, log } = refundAgent();
+  const parked = await runAgent(agent, "Refund");
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(), 5);
+  await resumeAgent(agent, parked, yes, { signal: stop.signal }).catch(() => {});
+  await new Promise(r => setTimeout(r, 40));
+  assert.ok(log.includes("check_order:start"));
+  assert.ok(!log.includes("refund:start"), log.join());
+});
+
+test("a late answer is refused and the run continues as timed out", async () => {
+  const { agent, log, model } = refundAgent({ approvalTimeoutMs: 60_000 });
+  const parked = await runAgent(agent, "Refund");
+  const late = { nowMs: Date.now() + 60_001 };
+  await assert.rejects(resumeAgent(agent, parked, yes, late), err => err.code === "suspension_expired");
+  assert.deepEqual(log, []);
+  const done = await resumeAgent(agent, parked, { kind: "timed_out", reason: "nobody answered" }, late);
+  assert.equal(done.status, "completed");
+  assert.ok(!log.includes("refund:start"));
+  assert.ok(toolMessages(model.recordedRequests.at(-1)).some(c => c.includes("nobody answered")));
+
+  const again = refundAgent({ approvalTimeoutMs: 60_000 });
+  await resumeAgent(again.agent, await runAgent(again.agent, "Refund"), yes);
+  assert.ok(again.log.includes("refund:end"));
+  await assert.rejects(runAgent(refundAgent({ approvalTimeoutMs: 0 }).agent, "Refund"), /approval_timeout_ms/);
+});
+
+test("a mounted run continues by itself when its approval expires", async () => {
+  const { agent, log } = refundAgent({ approvalTimeoutMs: 60_000, deliver: async () => {} });
+  const mounted = createRuntime({ store: SqliteAgentStore.openInMemory() }).mount(agent);
+  await mounted.inbox.push({ source: "user", payload: { goal: "Refund" } });
+  const parked = (await mounted.tickOnce()).outcome;
+  assert.equal(parked.status, "suspended");
+  assert.equal((await mounted.tickOnce(Date.now() + 1_000)).woke, false);
+  const later = Date.now() + 61_000;
+  const done = await mounted.tickOnce(later);
+  assert.equal(done.outcome.status, "completed");
+  assert.ok(!log.includes("refund:start"));
+});

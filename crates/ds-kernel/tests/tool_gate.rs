@@ -252,3 +252,32 @@ fn a_call_waiting_for_child_runs_stays_open() {
     assert_eq!(waiting["receipt"], Value::Null);
     assert_eq!(waiting["effect_outcome"], Value::Null);
 }
+
+#[test]
+fn an_approved_irreversible_call_runs_alone_in_the_proposed_order() {
+    let stages = |calls: &[(&str, bool)]| -> Vec<u64> {
+        let calls: Vec<_> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, (effect, approved))| {
+                json!({"id": format!("c{i}"), "name": "t", "human_approved": approved,
+                    "tool": tool("host_trusted", effect)})
+            })
+            .collect();
+        plan(json!({"op": "batch", "tainted": false, "calls": calls}))
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|gate| gate["stage"].as_u64().unwrap())
+            .collect()
+    };
+    let (read, write) = (("read_only", false), ("write_irreversible", true));
+    assert_eq!(stages(&[read, read, write, read, read]), [0, 0, 1, 2, 2]);
+    assert_eq!(stages(&[write, write, read]), [0, 1, 2]);
+    // Without an approval nothing changes: the turn still runs together.
+    assert_eq!(
+        stages(&[read, ("write_irreversible", false), read]),
+        [0, 0, 0]
+    );
+    assert_eq!(stages(&[("read_only", true), read]), [0, 0]);
+}

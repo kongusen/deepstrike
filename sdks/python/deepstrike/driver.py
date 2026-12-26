@@ -72,6 +72,8 @@ class DriveRunContext:
     # Taint guard: with "defer" (default), once the run is tainted every write_irreversible or
     # sensitive tool call is suspended for human approval. "off" leaves gating to governance.
     taint_guard: str = "defer"
+    #: How long a person has to answer an approval of this run. ``None`` waits forever.
+    approval_timeout_ms: int | None = None
     lease: dict[str, Any] | None = None
     acked_inbox_ids: list[str] | None = None
     approval_channel: str = "approval_ui"
@@ -265,6 +267,8 @@ async def drive_run(
     if config is not None:
         config = await offload_config_attachments(config, ctx.tenant_id, ctx.blob_store)
         config = {**config, "offload_results": ctx.blob_store is not None}
+        if ctx.approval_timeout_ms is not None:
+            config["approval_timeout_ms"] = ctx.approval_timeout_ms
         kernel, step = RunKernelHandle.start(config, ctx.now_fn())
         ctx.bind_taint(kernel)
     elif snapshot is not None and resume_input is not None:
@@ -755,11 +759,16 @@ async def _dispatch_blocking(
             ],
         })
 
-        def run(indices: Iterable[int], *, waiting: bool = False) -> Awaitable[list[dict[str, Any]]]:
-            return _dispatch_batch(ctx, (
-                _execute_call(calls[i], defs[i], gates[i], ctx, waiting=waiting)
-                for i in indices
-            ))
+        async def run(indices: Iterable[int], *, waiting: bool = False) -> list[dict[str, Any]]:
+            own = list(indices)
+            done: dict[int, dict[str, Any]] = {}
+            for stage in sorted({gates[i]["stage"] for i in own}):
+                batch = [i for i in own if gates[i]["stage"] == stage]
+                done.update(zip(batch, await _dispatch_batch(ctx, (
+                    _execute_call(calls[i], defs[i], gates[i], ctx, waiting=waiting)
+                    for i in batch
+                ))))
+            return [done[i] for i in own]
 
         if yield_for is None:
             results = await run(range(len(calls)))

@@ -917,6 +917,10 @@ pub struct RunConfig {
     /// cache prefix, in the middle of the run. SDK drivers set this when they have a blob store.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub offload_results: bool,
+    /// How long a person has to answer an approval. `None` waits forever. The kernel only stamps
+    /// the deadline on the suspension; the host refuses late answers and reports the timeout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_timeout_ms: Option<u64>,
     /// Optional pre-skill baseline tool names. When `Some`, only tools in
     /// `(baseline ∪ active_skills.allowed_tools) \ DeniedOrVetoed` are exposed.
     #[serde(default)]

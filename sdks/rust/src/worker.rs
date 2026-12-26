@@ -1138,6 +1138,7 @@ impl DurableFlowContext {
                     skills: Vec::new(),
                     tools: registry.schemas(),
                     offload_results: false,
+                    approval_timeout_ms: None,
                     exposure_baseline: None,
                     governance,
                     repeat_fuse: Default::default(),

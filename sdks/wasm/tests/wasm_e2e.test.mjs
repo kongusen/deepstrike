@@ -583,3 +583,34 @@ test("WASM taint guard: auto_or_defer never weakens the guard for sensitive tool
   assert.equal(out.suspensionKind.requests[0].risk_hint, "tainted_sensitive_read");
   assert.equal(seen.length, 0);
 });
+
+test("WASM: an approved write runs alone, in the order the model proposed", async () => {
+  const log = [];
+  const make = (name, sideEffect) => ({
+    schema: { name, description: name, parameters: { type: "object", properties: {} } },
+    trustTier: "host_trusted", sideEffect,
+    execute: async () => {
+      log.push(name + ":start");
+      await new Promise(r => setTimeout(r, 5));
+      log.push(name + ":end");
+      return "ok";
+    },
+  });
+  const agent = createWasmAgent({
+    runtime: await loadWasmRuntime(wasmBytes),
+    model: new ReplayProvider([
+      { content: "", tool_calls: ["check_order", "refund", "check_balance"].map(name => ({ id: name, name, arguments: {} })) },
+      { content: "Done.", tool_calls: [] },
+    ]),
+    tools: [make("check_order", "read_only"), make("refund", "write_irreversible"), make("check_balance", "read_only")],
+    governance: { rules: [{ tool_pattern: "refund", action: "defer" }] },
+  });
+  const parked = await agent.run("Refund");
+  assert.equal(parked.status, "suspended");
+  const done = await agent.resume({
+    runId: parked.runId, snapshot: parked.snapshot, suspensionId: parked.suspensionId,
+    resolution: { kind: "approval", decisions: [{ call_id: "refund", approved: true, responder: "alice" }], abort_turn_on_deny: false },
+  });
+  assert.equal(done.status, "completed");
+  assert.deepEqual(log, ["check_order", "refund", "check_balance"].flatMap(n => [n + ":start", n + ":end"]));
+});

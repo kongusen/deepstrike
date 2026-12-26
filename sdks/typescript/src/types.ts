@@ -230,6 +230,8 @@ export interface RunConfig {
   tools?: ToolSchema[];
   /** Set by the driver when it has a `blobStore`: offers `read_result` from the first turn. */
   offload_results?: boolean;
+  /** Set by the driver from `AgentSpec.approvalTimeoutMs`. */
+  approval_timeout_ms?: number;
   exposure_baseline?: string[];
   governance?: GovernancePolicy;
   repeat_fuse?: { enabled?: boolean; deny_after?: number; terminate_after?: number };

@@ -38,6 +38,7 @@ fn config() -> RunConfig {
             parameters: json!({"type": "object", "properties": {"page": {"type": "integer"}}}),
         }],
         offload_results: false,
+        approval_timeout_ms: None,
         exposure_baseline: None,
         governance: GovernancePolicy::default(),
         repeat_fuse: RepeatFuseConfig::default(),

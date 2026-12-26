@@ -364,6 +364,7 @@ pub async fn run_agent(
         skills: Vec::new(),
         tools: Vec::new(),
         offload_results: false,
+        approval_timeout_ms: None,
         exposure_baseline: None,
         governance: spec.governance.clone(),
         repeat_fuse: Default::default(),

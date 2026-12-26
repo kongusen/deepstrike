@@ -209,6 +209,11 @@ impl RunKernel {
                 "budget.max_wall_clock_ms must be > 0 when set".into(),
             ));
         }
+        if config.approval_timeout_ms == Some(0) {
+            return Err(KernelFault::InvalidConfig(
+                "approval_timeout_ms must be > 0 when set".into(),
+            ));
+        }
         validate_context_config(&config.context)?;
         for a in &config.goal_attachments {
             a.validate()
@@ -1592,6 +1597,14 @@ impl RunKernel {
         }
 
         if !dispatch_candidates.is_empty() {
+            // Back to the order the model proposed: `tool_gate` runs approved writes in that order.
+            let order: BTreeMap<&String, usize> = settlement
+                .ordered_call_ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (id, i))
+                .collect();
+            dispatch_candidates.sort_by_key(|(call, _)| order.get(&call.id).copied());
             return self.dispatch_or_commit(
                 settlement,
                 dispatch_candidates,
@@ -1614,10 +1627,17 @@ impl RunKernel {
             SuspensionKind::ExternalTool { .. } => "external_tool",
             SuspensionKind::ChildRuns { .. } => "child_runs",
         };
+        let expires_at_ms = match &kind {
+            SuspensionKind::Approval { .. } => self
+                .config
+                .approval_timeout_ms
+                .map(|ms| self.last_now_ms.saturating_add(ms)),
+            _ => None,
+        };
         let spec = SuspensionSpec {
             suspension_id: suspension_id.clone(),
             kind,
-            expires_at_ms: None,
+            expires_at_ms,
         };
         if let Some(ref mut settlement) = self.turn_settlement {
             settlement.active_suspension = Some(spec.clone());

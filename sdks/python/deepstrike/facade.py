@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import time
 import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypedDict
@@ -122,6 +123,7 @@ class AgentSpec:
         risk_classifier: Callable[[dict[str, Any]], Any] | None = None,
         risk_classifier_timeout_s: float = 5.0,
         taint_guard: str = "defer",
+        approval_timeout_ms: int | None = None,
         default_tool_timeout_s: float | None = None,
         max_run_wall_s: float | None = None,
         on_event: Callable[[RunEvent], None] | None = None,
@@ -156,6 +158,12 @@ class AgentSpec:
         self.risk_classifier = risk_classifier
         self.risk_classifier_timeout_s = risk_classifier_timeout_s
         self.taint_guard = taint_guard
+        #: How long a person has to answer an approval of this agent's own runs. ``None`` waits
+        #: forever. After that an answer is refused with ``suspension_expired``. A started runtime
+        #: then continues a mounted agent's run by itself, and the calls that waited fail with a
+        #: timeout. For other runs, resume with ``{"kind": "timed_out", "reason": ...}``. Runs of
+        #: this agent as a sub-agent do not expire.
+        self.approval_timeout_ms = approval_timeout_ms
         self.default_tool_timeout_s = default_tool_timeout_s
         self.max_run_wall_s = max_run_wall_s
         self.on_event = on_event
@@ -226,6 +234,7 @@ def _run_context(
         risk_classifier=agent.risk_classifier,
         risk_classifier_timeout_s=agent.risk_classifier_timeout_s,
         taint_guard=agent.taint_guard,
+        approval_timeout_ms=agent.approval_timeout_ms,
         default_tool_timeout_s=(
             default_tool_timeout_s
             if default_tool_timeout_s is not None
@@ -536,6 +545,13 @@ async def resume_agent(
         raise TypeError("resume_agent requires a suspension and a resolution")
     if snapshot["run_id"] != run_id:
         raise InvalidInput("snapshot belongs to another run", code="snapshot_run_mismatch")
+    expiry = ((snapshot.get("turn_settlement") or {}).get("active_suspension") or {}).get("expires_at_ms")
+    now = ts_ms if ts_ms is not None else int(time.time() * 1000)
+    if expiry is not None and now >= expiry and resolution.get("kind") != "timed_out":
+        raise InvalidInput(
+            'the answer came too late. Resume with {"kind": "timed_out", "reason": ...} instead.',
+            code="suspension_expired",
+        )
     metadata = snapshot["config"].get("host_metadata") or {}
     if metadata.get("trigger_trust") == "untrusted_external":
         trigger_trust = "untrusted_external"
@@ -854,6 +870,7 @@ class AgentRuntime:
             risk_classifier=agent.risk_classifier,
             risk_classifier_timeout_s=agent.risk_classifier_timeout_s,
             taint_guard=agent.taint_guard,
+            approval_timeout_ms=agent.approval_timeout_ms,
             default_tool_timeout_s=agent.default_tool_timeout_s,
             max_run_wall_s=agent.max_run_wall_s,
             max_turns=agent.max_turns,
