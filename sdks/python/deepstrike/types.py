@@ -27,7 +27,23 @@ class _PartialResult(TypedDict, total=False):
     usage: dict[str, int]
 
 
-class StoppedOutcome(_PartialResult):
+class RunEffect(TypedDict):
+    """An irreversible call of a run that stopped before it completed."""
+
+    call_id: str
+    tool_name: str
+    #: ``committed``: the tool reported success. ``unresolved``: it started and its outcome is unknown.
+    status: Literal["committed", "unresolved"]
+
+
+class _StoppedFacts(_PartialResult, total=False):
+    #: Irreversible calls of this run that took effect, or may have: a failed run is not an undone
+    #: one. Oldest first, without calls of sub-agent runs. Absent when nothing is known, because the
+    #: run has no store or the store cannot list its journal.
+    effects: list[RunEffect]
+
+
+class StoppedOutcome(_StoppedFacts):
     status: Literal["cancelled", "failed"]
     run_id: str
     reason: str

@@ -32,6 +32,7 @@ import type {
   RiskClassifier,
   RunConfig,
   RunLineage,
+  RunEffect,
   RunOutcome,
   RunSnapshot,
   StepOutput,
@@ -244,6 +245,19 @@ async function restoreTaint(ctx: DriveRunContext, input: unknown): Promise<void>
   if (record?.tainted) ctx.tainted = true;
 }
 
+/** What a stopped run already did. The run has ended either way, so an unreadable journal is no error. */
+async function stoppedEffects(ctx: DriveRunContext): Promise<{ effects?: RunEffect[] }> {
+  if (!ctx.store?.listToolEffects) return {};
+  try {
+    const rows = await ctx.store.listToolEffects({ tenant_id: ctx.tenantId, run_id: ctx.runId, limit: 1000 });
+    return { effects: rows.filter(r => r.status !== "failed").map(r => ({
+      callId: r.call_id, toolName: r.tool_name, status: r.status === "committed" ? "committed" : "unresolved",
+    })) };
+  } catch {
+    return {};
+  }
+}
+
 export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode): Promise<RunOutcome> {
   const nowFn = ctx.now ?? Date.now;
   const wallDeadline =
@@ -374,6 +388,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
           status: "failed",
           runId: ctx.runId,
           reason: "missing complete effect",
+          ...await stoppedEffects(ctx),
         };
         emit(ctx, {
           type: "run_finished",
@@ -407,7 +422,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
       const result = { runId: ctx.runId, output: term.output, reason: term.reason, usage: term.usage };
       return status === "completed"
         ? { ...result, status, messages: kernel.conversationMessages(), tainted: Boolean(ctx.tainted) }
-        : { ...result, status };
+        : { ...result, status, ...await stoppedEffects(ctx) };
     }
 
     if (step.phase === "suspended") {

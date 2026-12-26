@@ -457,6 +457,15 @@ export interface SuspendedOutcome {
   output?: never;
   usage?: never;
   reason?: never;
+  effects?: never;
+}
+
+/** An irreversible call of a run that stopped before it completed. */
+export interface RunEffect {
+  callId: string;
+  toolName: string;
+  /** `committed`: the tool reported success. `unresolved`: it started and its outcome is unknown. */
+  status: "committed" | "unresolved";
 }
 
 export type RunOutcome = SuspendedOutcome | ({
@@ -465,8 +474,16 @@ export type RunOutcome = SuspendedOutcome | ({
   suspensionKind?: never;
   snapshot?: never;
 } & (
-  | { status: "completed"; output: string; usage: BudgetUsage; reason: string; messages: TurnMessage[]; tainted: boolean }
-  | { status: "failed" | "cancelled"; reason: string; output?: string; usage?: BudgetUsage }
+  | { status: "completed"; output: string; usage: BudgetUsage; reason: string; messages: TurnMessage[]; tainted: boolean; effects?: never }
+  | {
+    status: "failed" | "cancelled"; reason: string; output?: string; usage?: BudgetUsage;
+    /**
+     * Irreversible calls of this run that took effect, or may have: a failed run is not an undone
+     * one. Oldest first, without calls of sub-agent runs. Absent when nothing is known, because the
+     * run has no store or the store cannot list its journal.
+     */
+    effects?: RunEffect[];
+  }
 ));
 
 export type CompletedOutcome = Extract<RunOutcome, { status: "completed" }>;
