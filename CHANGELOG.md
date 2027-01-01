@@ -6,6 +6,18 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A broken MCP server no longer takes the host down or hangs it.** In TypeScript, a command that
+  does not exist, or a server that closed its stdin, crashed the host process with an unhandled
+  `error` event. The call now rejects, and the next call starts a new child. In TypeScript and
+  Python, a server that wrote a lot to stderr blocked until the request timed out. stderr is now
+  always read, and its last 4 KB are added to the error when the child fails. After a restart, call
+  `initialize()` again if the server requires the handshake.
+- **Python `McpStdioClient` no longer times out on valid traffic.** A response line over 64 KiB, or
+  a JSON line that is not an object, stopped the reader. Concurrent first calls started two
+  children and lost a response.
+
 ## [0.3.9] - 2026-12-26
 
 Kernel tools now follow the same policies and mandates as your own tools, approved writes run alone
