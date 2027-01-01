@@ -321,7 +321,7 @@ class McpStdioClient:
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "deepstrike-v3-py", "version": "0.3.9"},
+                "clientInfo": {"name": "deepstrike-v3-py", "version": "0.3.10"},
             },
         )
         # Not _ensure_started(): if the child is already gone, this must not start another one.

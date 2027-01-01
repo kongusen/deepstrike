@@ -6,9 +6,20 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-**Before you upgrade:** the prompt entry for a shared memory document that is not inlined changed from
-`[SHARED_MEMORY … view=summary]` to an index line, `[MEMORY id=shared:<id> …]`. Update code that
-parses it. Upgrade SDKs and native bindings together.
+## [0.3.10] - 2027-01-01
+
+A failed run can queue its own follow-up, memory search finds records that match only part of a
+query, and a broken MCP server no longer takes the host down. **Before you upgrade, check two
+things:**
+
+- **Memory search results come by relevance, not by pin and date,** and the model gets excerpts
+  instead of whole records.
+- **The prompt entry for a shared memory document that is not inlined** changed from
+  `[SHARED_MEMORY … view=summary]` to an index line, `[MEMORY id=shared:<id> …]`. Update code that
+  parses it.
+
+Stored data needs no migration. Upgrade SDKs and native bindings together. Rust code that builds
+`DriveRunContext` field by field must add `shared_memory_agent_id`.
 
 ### Added
 
