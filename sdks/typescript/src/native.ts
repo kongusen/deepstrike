@@ -787,6 +787,13 @@ export function hostPlanMemory(input: {
   record_id: string;
   memory_index?: MemoryIndexEntry[];
 }): { scope: "local" | "shared"; id: string } | { scope: "denied" };
+export function hostPlanMemory(input: {
+  op: "rank";
+  query: string;
+  top_k: number;
+  documents: Array<{ name: string; summary: string; body_markdown: string; pinned: boolean; updated_at_ms: number }>;
+}): number[];
+export function hostPlanMemory(input: { op: "search_view"; query: string; hits: Array<Record<string, unknown>> }): string;
 export function hostPlanMemory(input: unknown): unknown {
   return JSON.parse(loadNative().hostPlanMemory(JSON.stringify(input)));
 }

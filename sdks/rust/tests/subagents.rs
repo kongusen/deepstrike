@@ -2692,10 +2692,13 @@ async fn shared_memory_context_never_advertises_a_colliding_local_id() {
     read_shared.tool_calls[0].arguments = json!({"record_id":"shared:preferences-style"});
     let mut read_unlisted = call_turn("unlisted", "memory_read", 1);
     read_unlisted.tool_calls[0].arguments = json!({"record_id":"shared:preferences-other"});
+    let mut search = call_turn("search", "memory_read", 1);
+    search.tool_calls[0].arguments = json!({"query":"local body"});
     let model = Arc::new(ReplayProvider::from_results([
         read,
         read_shared,
         read_unlisted,
+        search,
         text_turn("done", 1),
     ]));
     let mut opts = ds_sdk::advanced::AlwaysOnWorkerOptions::new("lead", store, model.clone());
@@ -2722,6 +2725,10 @@ async fn shared_memory_context_never_advertises_a_colliding_local_id() {
     );
     assert!(requests[2].turns.iter().any(|t| matches!(
         t, TurnMessage::Tool { content, .. } if content.contains("TEAM_SECRET")
+    )));
+    assert!(requests[4].turns.iter().any(|t| matches!(
+        t, TurnMessage::Tool { content, .. }
+            if content.contains(r#""hits":"#) && content.contains(r#""record_id":"preferences-style""#)
     )));
     assert!(requests[3].turns.iter().any(|t| matches!(
         t, TurnMessage::Tool { content, .. } if content.contains("'shared:preferences-other' not found")

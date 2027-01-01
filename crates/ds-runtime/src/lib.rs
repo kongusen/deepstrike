@@ -15,6 +15,7 @@ pub mod host_plan;
 pub mod inbox;
 pub mod markdown;
 pub mod memory;
+pub mod memory_search;
 pub mod model;
 pub mod model_archive;
 pub mod outbox;

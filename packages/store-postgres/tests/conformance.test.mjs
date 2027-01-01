@@ -450,6 +450,15 @@ async function scenario(store, snapshot, dirs) {
   await step("mem search deploy", () => store.searchMemory(T, "a5", "Deploy", 5));
   await step("mem search top 1", () => store.searchMemory(T, "a5", "deploy", 1));
   await step("mem search literal percent", () => store.searchMemory(T, "a5", "100%_", 5));
+  await step("mem search ranks by matched terms", () => store.searchMemory(T, "a5", "friday deploy", 5));
+  await step("mem search split chinese", async () => {
+    await mem({ slot: "active_tasks", name: "late", summary: "批次", body_markdown: "上游数据晚到", pinned: false, now_ms: 5310 });
+    const hits = await store.searchMemory(T, "a5", "上游晚到", 5);
+    assert.deepEqual(hits.map((d) => d.name), ["late"]);
+    return hits;
+  });
+  await step("mem search bare percent", () => store.searchMemory(T, "a5", "%", 5));
+  await step("mem search empty lists all", () => store.searchMemory(T, "a5", "", 10));
   await step("mem search none", () => store.searchMemory(T, "a5", "zzzz", 5));
   await step("mem docs all", () => store.listMemoryDocuments(T, "a5"));
   await step("mem docs slot", () => store.listMemoryDocuments(T, "a5", "preferences"));

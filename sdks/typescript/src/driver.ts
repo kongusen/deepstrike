@@ -1117,8 +1117,9 @@ async function executeResourceOp(
           ? { op: "memory_content", call_id: op.call_id, content: `[MEMORY id=${op.record_id} name=${doc.name}]\n${doc.body_markdown}` }
           : { op: "error", call_id: op.call_id, message: `Memory '${op.record_id}' not found` };
       }
-      const hits = await ctx.store.searchMemory(ctx.tenantId, ctx.agentId, op.query ?? "", op.top_k);
-      return { op: "memory_content", call_id: op.call_id, content: JSON.stringify(hits) };
+      const query = op.query ?? "";
+      const hits = await ctx.store.searchMemory(ctx.tenantId, ctx.agentId, query, op.top_k);
+      return { op: "memory_content", call_id: op.call_id, content: hostPlanMemory({ op: "search_view", query, hits }) };
     }
     if (op.op === "propose_memory") {
       let decision;

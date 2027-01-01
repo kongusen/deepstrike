@@ -1151,8 +1151,10 @@ async def _execute_resource_op(op: dict[str, Any], ctx: DriveRunContext) -> dict
                     "call_id": cid,
                     "content": f"[MEMORY id={op['record_id']} name={doc['name']}]\n{doc['body_markdown']}",
                 }
-            hits = await ctx.store.search_memory(ctx.tenant_id, ctx.agent_id, op.get("query") or "", op["top_k"])
-            return {"op": "memory_content", "call_id": cid, "content": json.dumps(hits)}
+            query = op.get("query") or ""
+            hits = await ctx.store.search_memory(ctx.tenant_id, ctx.agent_id, query, op["top_k"])
+            view = host_plan_memory({"op": "search_view", "query": query, "hits": hits})
+            return {"op": "memory_content", "call_id": cid, "content": view}
         if kind == "propose_memory":
             decision = None
             if ctx.on_memory_proposal is not None:

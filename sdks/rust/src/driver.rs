@@ -1900,15 +1900,14 @@ async fn execute_resource_op(
                     },
                 }
             } else {
-                match store.search_memory(
-                    &ctx.tenant_id,
-                    &ctx.agent_id,
-                    query.as_deref().unwrap_or(""),
-                    top_k as usize,
-                ) {
+                let query = query.unwrap_or_default();
+                match store.search_memory(&ctx.tenant_id, &ctx.agent_id, &query, top_k as usize) {
                     Ok(hits) => ResourceOpResult::MemoryContent {
                         call_id,
-                        content: serde_json::to_string(&hits).unwrap_or_else(|_| "[]".into()),
+                        content: ds_runtime::memory_search::model_view(
+                            hits.into_iter().map(Into::into),
+                            &query,
+                        ),
                     },
                     Err(err) => ResourceOpResult::Error {
                         call_id,

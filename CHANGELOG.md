@@ -25,6 +25,18 @@ parses it. Upgrade SDKs and native bindings together.
   shared documents is now offered `memory_read`. A delegated run still needs `memory_read` in its
   mandate terms.
 
+### Changed
+
+- **Memory search finds records that match part of a query.** It used to match the whole query as one
+  string, so `上游 晚到` missed `上游晚到`. It now ranks records by the words they contain. Chinese,
+  Japanese and Korean text is matched by pairs of neighbouring characters, and words found in most
+  records weigh less. `%` and `_` are no longer wildcards. SQLite and PostgreSQL rank alike.
+  **Results now come by relevance, not by pin and date,** and can include partial matches. An empty
+  query still lists pinned and recent records.
+- **`memory_read` by query returns excerpts to the model.** Each hit has `record_id`, `name`, `kind`,
+  `summary` and, for a long record, an `excerpt`; the model reads the rest by id. It used to get
+  whole records as a JSON array. `searchMemory` / `search_memory` on the store still returns them.
+
 ### Fixed
 
 - **A broken MCP server no longer takes the host down or hangs it.** In TypeScript, a command that
