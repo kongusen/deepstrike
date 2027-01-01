@@ -110,6 +110,8 @@ pub struct MemoryProposal {
     pub run_id: String,
     pub agent_id: String,
     pub tenant_id: String,
+    /// The run has read untrusted content, so the proposal may repeat it.
+    pub tainted: bool,
 }
 
 /// Host policy decision for a model-proposed memory write.
@@ -338,6 +340,8 @@ pub struct DriveRunContext {
     pub on_event: Option<EventCallback>,
     pub poll_control: Option<ControlPoller>,
     pub on_memory_proposal: Option<MemoryProposalFn>,
+    /// Whose documents a `shared:` id in this run's memory index refers to.
+    pub shared_memory_agent_id: Option<String>,
     pub lineage: Option<RunLineage>,
     pub on_prepared_request: Option<PreparedRequestFn>,
     pub trigger_trust: String,
@@ -381,6 +385,7 @@ impl DriveRunContext {
             on_event: None,
             poll_control: None,
             on_memory_proposal: None,
+            shared_memory_agent_id: None,
             lineage: None,
             on_prepared_request: None,
             trigger_trust: "trusted".to_string(),
@@ -578,6 +583,14 @@ pub(crate) async fn drive_run_with_cleanup(
 
     let recovery_mode =
         crate::RecoveryPolicy::resolve(ctx.recovery.as_ref(), ctx.provider.as_ref())?;
+    let memory_index = match &mode {
+        DriveMode::Start(config) => &config.memory_index,
+        DriveMode::Resume { snapshot, .. } | DriveMode::Checkpoint(snapshot) => {
+            &snapshot.config.memory_index
+        }
+    }
+    .clone();
+    let memory_index = &memory_index;
     let (mut kernel, mut step): (RunKernel, StepOutput) = match mode {
         DriveMode::Start(mut cfg) => {
             offload_config_attachments(&mut cfg, &ctx.tenant_id, ctx.blob_store.as_deref())?;
@@ -1138,7 +1151,8 @@ pub(crate) async fn drive_run_with_cleanup(
                         }
                         let started = Instant::now();
                         check_child_dispatch(ctx, lt, scope.child_owner, false)?;
-                        let result = execute_resource_op(op, ctx, lt, scope.child_owner).await;
+                        let result =
+                            execute_resource_op(op, ctx, lt, scope.child_owner, memory_index).await;
                         let is_error = matches!(
                             result,
                             ResourceOpResult::Error { .. }
@@ -1791,6 +1805,7 @@ async fn execute_resource_op(
     ctx: &DriveRunContext,
     tainted: &TaintLatch,
     owner_id: Option<&str>,
+    memory_index: &[ds_kernel::MemoryIndexEntry],
 ) -> ResourceOpResult {
     match op {
         ResourceOpRequest::ReadPayloadPage {
@@ -1857,12 +1872,22 @@ async fn execute_resource_op(
                 };
             };
             if let Some(rid) = record_id {
-                match store.get_memory(&ctx.tenant_id, &ctx.agent_id, &rid) {
+                use ds_runtime::memory::{ReadScope, read_scope};
+                let found = match (read_scope(&rid, memory_index), &ctx.shared_memory_agent_id) {
+                    (ReadScope::Local { id }, _) => {
+                        store.get_memory(&ctx.tenant_id, &ctx.agent_id, &id)
+                    }
+                    (ReadScope::Shared { id }, Some(owner)) => {
+                        store.get_memory(&ctx.tenant_id, owner, &id)
+                    }
+                    _ => Ok(None),
+                };
+                match found {
                     Ok(Some(doc)) => ResourceOpResult::MemoryContent {
                         call_id,
                         content: format!(
-                            "[MEMORY id={} name={}]\n{}",
-                            doc.id, doc.name, doc.body_markdown
+                            "[MEMORY id={rid} name={}]\n{}",
+                            doc.name, doc.body_markdown
                         ),
                     },
                     Ok(None) => ResourceOpResult::Error {
@@ -1912,6 +1937,7 @@ async fn execute_resource_op(
                     run_id: ctx.run_id.clone(),
                     agent_id: ctx.agent_id.clone(),
                     tenant_id: ctx.tenant_id.clone(),
+                    tainted: tainted.is_set(),
                 };
                 match (handler)(proposal).await {
                     Ok(d) => {

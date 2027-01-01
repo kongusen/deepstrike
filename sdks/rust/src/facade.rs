@@ -550,6 +550,10 @@ fn run_context(
         on_memory_proposal: opts
             .on_memory_proposal
             .or_else(|| spec.on_memory_proposal.clone()),
+        shared_memory_agent_id: spec
+            .delegation
+            .as_ref()
+            .and_then(|d| d.shared_memory_agent_id.clone()),
         lineage: opts.lineage,
         on_prepared_request: opts.on_prepared_request,
         tainted: opts.history_tainted || opts.trigger_trust == "untrusted_external",

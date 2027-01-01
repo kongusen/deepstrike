@@ -23,6 +23,7 @@ import type {
   RecoveryPolicy,
   MemoryIndexEntry,
   MemoryProposalHandler,
+  RunFailedHandler,
   OutboxMessageRecord,
   OutboxPolicy,
   PreparedRequest,
@@ -91,6 +92,12 @@ export interface AgentSpec {
   inlineLimitBytes?: number;
   pollControl?: ControlPoller;
   onMemoryProposal?: MemoryProposalHandler;
+  /**
+   * Also offer `propose_memory` to a mounted agent's runs that start from untrusted content. Needs
+   * `onMemoryProposal`, which must review `proposal.tainted` content: what it accepts is read by
+   * later trusted runs. Without this, only a run tainted after it started can propose. Default `false`.
+   */
+  taintedMemoryProposals?: boolean;
   /** Policy applied when this agent is invoked as a sub-agent. */
   subagentPolicy?: SubagentPolicy;
   /** Declarative sub-agent roster exposed via `spawn_agent` / `send_to_agent` / `wait_agents` / `cancel_agent`. */
@@ -104,6 +111,14 @@ export interface AgentSpec {
   outbox?: Partial<OutboxPolicy>;
   deliver?: (msg: OutboxMessageRecord) => Promise<void>;
   shouldWake?: (batch: WakeupBatch) => Promise<boolean> | boolean;
+  /**
+   * Called when a run of the mounted agent ends as `failed`, for example with `max_turns`. Its
+   * inbox events count as handled either way. Return a follow-up to queue new work in the same
+   * transaction that stores the result. Check `attempt` to stop retrying, and `outcome.effects`
+   * before repeating work. If it throws, nothing is stored and the wakeup is retried. Not called for
+   * cancelled runs, or for requests of another agent, which receives the error itself.
+   */
+  onRunFailed?: RunFailedHandler;
 }
 
 export interface RunAgentOptions {
@@ -220,6 +235,7 @@ function runContext(
     inlineLimitBytes: spec.inlineLimitBytes,
     pollControl: opts?.pollControl ?? spec.pollControl,
     onMemoryProposal: opts?.onMemoryProposal ?? spec.onMemoryProposal,
+    sharedMemoryAgentId: spec.delegation?.sharedMemoryAgentId,
     lineage: opts?.lineage,
     onPreparedRequest: opts?.onPreparedRequest,
     beforeLeaseRelease: opts?.beforeSuspend,
@@ -701,6 +717,7 @@ export class AgentRuntime {
       onEvent: spec.onEvent,
       pollControl: spec.pollControl,
       onMemoryProposal: spec.onMemoryProposal,
+      taintedMemoryProposals: spec.taintedMemoryProposals,
       subagents: spec.subagents,
       delegation: spec.delegation,
       estimateCostUsd: spec.estimateCostUsd ?? spec.delegation?.estimateCostUsd,
@@ -712,6 +729,7 @@ export class AgentRuntime {
         this.notifyWakeup();
       },
       shouldWake: spec.shouldWake,
+      onRunFailed: spec.onRunFailed,
       deliver: spec.deliver,
       maxCoalescedEvents: this.maxCoalescedEvents,
       maxCoalescedBytes: this.maxCoalescedBytes,

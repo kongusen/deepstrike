@@ -46,13 +46,9 @@ def test_subagent_memory_counts_utf8_bytes_and_notices_count_unicode_scalars() -
         "own": [{"id": "1", "slot": "note", "name": "a", "pinned": True, "body_markdown": "🌐" * 4096}],
         "shared": [{"id": "2", "slot": "note", "name": "b", "pinned": True, "body_markdown": "x", "summary": "overflow"}],
     })
-    own, shared = knowledge["initial_knowledge"]
+    [own] = knowledge["initial_knowledge"]
     assert own["key"] == "memory:note:a" and own["pinned"] and own["content"].endswith("🌐" * 4096)
-    assert shared == {
-        "key": "shared_memory:note:b", "pinned": False,
-        "content": "[SHARED_MEMORY name=b kind=note view=summary]\noverflow",
-    }
-    assert knowledge["memory_index"] == []
+    assert knowledge["memory_index"] == [{"id": "shared:2", "name": "b", "kind": "note", "summary": "overflow"}]
     notice = host_plan_subagent({
         "op": "notice", "run_id": "r", "agent_id": "a", "status": "completed", "detail": "🌐" * 601,
     })
@@ -1073,7 +1069,7 @@ async def test_shared_memory_context_never_advertises_a_colliding_local_id() -> 
     await handle.tick_once()
     first, second = model.recorded_requests
     assert first["system_knowledge"].count("id=preferences-style") == 1
-    assert "[SHARED_MEMORY name=style kind=preferences view=summary]\nTEAM_SUMMARY" in first["system_knowledge"]
+    assert "[MEMORY id=shared:preferences-style name=style kind=preferences] TEAM_SUMMARY" in first["system_knowledge"]
     assert "LOCAL_BODY" in next(t["content"] for t in second["turns"] if t["role"] == "tool")
     assert "TEAM_SECRET" not in str(model.recorded_requests)
 

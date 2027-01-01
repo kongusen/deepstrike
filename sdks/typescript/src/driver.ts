@@ -81,6 +81,10 @@ export interface DriveRunContext {
   now?: () => number;
   pollControl?: ControlPoller;
   onMemoryProposal?: MemoryProposalHandler;
+  /** Whose documents a `shared:` id in this run's memory index refers to. */
+  sharedMemoryAgentId?: string;
+  /** Set by `driveRun` from the run's own config: the records this run was told about. */
+  memoryIndex?: RunConfig["memory_index"];
   lineage?: RunLineage;
   onPreparedRequest?: (req: PreparedRequest) => void;
   /**
@@ -282,6 +286,7 @@ export async function driveRun(ctx: DriveRunContext, startOrResume: DriveRunMode
     hostPlanSubagent({ op: "archive_check", metadata: config.host_metadata, enabled: Boolean(archive) });
   }
   const saved = startOrResume.mode === "start" ? undefined : startOrResume.snapshot as { config: RunConfig };
+  ctx.memoryIndex = (startOrResume.mode === "start" ? startOrResume.config : saved!.config).memory_index;
   const opened = hostPlanSubagent({
     op: "run_open", mode: startOrResume.mode, stored: Boolean(ctx.store), leased: Boolean(ctx.lease),
     durable_child: Boolean(ctx.childOwnerId), host_metadata: saved?.config.host_metadata,
@@ -1105,9 +1110,11 @@ async function executeResourceOp(
     if (op.op === "read_memory") {
       if (!ctx.store) return { op: "error", call_id: op.call_id, message: "AgentStore not configured" };
       if (op.record_id) {
-        const doc = await ctx.store.getMemory(ctx.tenantId, ctx.agentId, op.record_id);
+        const scope = hostPlanMemory({ op: "read", record_id: op.record_id, memory_index: ctx.memoryIndex });
+        const owner = scope.scope === "shared" ? ctx.sharedMemoryAgentId : ctx.agentId;
+        const doc = scope.scope === "denied" || !owner ? null : await ctx.store.getMemory(ctx.tenantId, owner, scope.id);
         return doc
-          ? { op: "memory_content", call_id: op.call_id, content: `[MEMORY id=${doc.id} name=${doc.name}]\n${doc.body_markdown}` }
+          ? { op: "memory_content", call_id: op.call_id, content: `[MEMORY id=${op.record_id} name=${doc.name}]\n${doc.body_markdown}` }
           : { op: "error", call_id: op.call_id, message: `Memory '${op.record_id}' not found` };
       }
       const hits = await ctx.store.searchMemory(ctx.tenantId, ctx.agentId, op.query ?? "", op.top_k);
@@ -1126,6 +1133,7 @@ async function executeResourceOp(
           summary: op.summary,
           content: op.content,
           derivedFrom: op.derived_from,
+          tainted: Boolean(ctx.tainted),
         });
         decision = { accepted: d.accepted, persist: d.persist, record_id: d.recordId, message: d.message };
       }

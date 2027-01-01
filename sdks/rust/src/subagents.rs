@@ -2308,6 +2308,7 @@ impl SubagentCoordinator {
                     on_event,
                     poll_control,
                     on_memory_proposal,
+                    shared_memory_agent_id: context.shared_id.clone(),
                     lineage: Some(lineage),
                     on_prepared_request: Some(on_prepared),
                     trigger_trust: if child_tainted {

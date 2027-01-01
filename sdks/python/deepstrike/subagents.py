@@ -1241,6 +1241,7 @@ class SubagentCoordinator:
                     check_child_archive=nested.check_archive if nested is not None else None,
                     poll_control=_merged_poll_control if (nested is not None or spec.poll_control is not None) else None,
                     on_memory_proposal=_taint_mem_guard if child_tainted else spec.on_memory_proposal,
+                    shared_memory_agent_id=context["shared_id"],
                     lineage=lineage,
                     on_prepared_request=_on_prepared,
                 )

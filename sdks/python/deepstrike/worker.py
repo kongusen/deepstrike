@@ -6,6 +6,7 @@ import uuid
 from typing import TYPE_CHECKING, Any, Callable
 
 from .errors import DeepStrikeError
+from .attachments import offload_payload_attachments
 from .driver import DriveRunContext, archive_store, check_archive, drive_run
 from .native import (
     AgentStore,
@@ -22,7 +23,7 @@ from .native import (
 from .providers import LLMProvider, RecoveryPolicy, resolve_recovery
 from .subagents import SubagentCoordinator, create_subagent_tools, has_saved_delegation, wait_contracts
 from .tools import ToolDef, ToolRegistry, create_always_on_tools
-from .types import GovernancePolicy, RunEvent
+from .types import GovernancePolicy, RunEvent, RunFailedHandler
 
 if TYPE_CHECKING:
     from .facade import AgentSpec
@@ -106,12 +107,14 @@ class AlwaysOnWorker:
         on_event: Callable[[RunEvent], None] | None = None,
         poll_control: Callable[[dict[str, Any]], Any] | None = None,
         on_memory_proposal: Callable[[dict[str, Any]], Any] | None = None,
+        tainted_memory_proposals: bool = False,
         subagents: list[AgentSpec] | None = None,
         delegation: dict[str, Any] | None = None,
         estimate_cost_usd: Callable[[dict[str, Any]], float] | None = None,
         shared_memory_agent_id: str | None = None,
         on_child_runs_suspended: Callable[[dict[str, Any]], Any] | None = None,
         on_wakeup_complete: Callable[[dict[str, Any], dict[str, Any]], Any] | None = None,
+        on_run_failed: RunFailedHandler | None = None,
         cancel_event: asyncio.Event | None = None,
         should_wake: Callable[[dict[str, Any]], Any] | None = None,
         deliver: Callable[[dict[str, Any]], Any] | None = None,
@@ -159,6 +162,9 @@ class AlwaysOnWorker:
         self._on_event = on_event
         self._poll_control = poll_control
         self._on_memory_proposal = on_memory_proposal
+        #: See ``AgentSpec.tainted_memory_proposals`` and ``AgentSpec.on_run_failed``.
+        self._tainted_memory_proposals = tainted_memory_proposals
+        self._on_run_failed = on_run_failed
         self._subagents = list(subagents or [])
         self._delegation = delegation
         self._dispatch_lane: str | None = None
@@ -296,7 +302,7 @@ class AlwaysOnWorker:
                     }
                 )
             else:
-                outcome, host_metadata, run_tainted = await self._execute_wakeup(
+                outcome, run_config, run_tainted = await self._execute_wakeup(
                     batch, acked_ids, clock, ensure_lease_held, lease_lost_event, stop_for_child,
                 )
                 if outcome is None:
@@ -321,13 +327,18 @@ class AlwaysOnWorker:
                     # A parked child's final claim can fail while the parent drains.
                     ensure_lease_held()
                     done_ts = clock()
-                    peer_reply = (host_metadata or {}).get("peer_reply")
+                    host_metadata = run_config.get("host_metadata") or {}
+                    peer_reply = host_metadata.get("peer_reply")
                     reply = host_plan_subagent({
                         "op": "peer_reply", "tenant_id": self._tenant_id, "peer_reply": peer_reply,
                         "output": str(outcome.get("output") or outcome.get("reason") or ""),
                         "is_error": outcome["status"] != "completed",
                         "tainted": run_tainted, "now_ms": done_ts,
                     }) if peer_reply else None
+                    follow_up = None
+                    if not peer_reply:
+                        follow_up = await self._failed_run_follow_up(batch, outcome, run_config, run_tainted, clock)
+                        ensure_lease_held()
                     usage = outcome.get("usage") or {}
                     cost_used = 0.0
                     if self._estimate_cost_usd is not None and usage:
@@ -347,8 +358,8 @@ class AlwaysOnWorker:
                         "acked_inbox_ids": acked_ids,
                         "now_ms": done_ts,
                     }
-                    if reply:
-                        complete_cmd["follow_up_inbox_events"] = [reply]
+                    if reply or follow_up:
+                        complete_cmd["follow_up_inbox_events"] = [ev for ev in (reply, follow_up) if ev]
                     await self._store.complete_run(complete_cmd)
                     if self._on_wakeup_complete is not None:
                         r = self._on_wakeup_complete(batch, outcome)
@@ -375,6 +386,32 @@ class AlwaysOnWorker:
             raise
         finally:
             renew_task.cancel()
+
+    async def _failed_run_follow_up(
+        self, batch: dict[str, Any], outcome: dict[str, Any], run_config: dict[str, Any], tainted: bool,
+        clock: Callable[[], int],
+    ) -> dict[str, Any] | None:
+        """Ask the host what to queue in place of a failed run."""
+        if self._on_run_failed is None or outcome["status"] != "failed":
+            return None
+        host_metadata = run_config.get("host_metadata")
+        follow_up = self._on_run_failed({
+            "batch": batch,
+            "outcome": outcome,
+            "goal": run_config["goal"],
+            "attempt": host_plan_subagent({"op": "run_attempt", "host_metadata": host_metadata}),
+            "tainted": tainted,
+        })
+        if inspect.isawaitable(follow_up):
+            follow_up = await follow_up
+        if not follow_up:
+            return None
+        payload = await offload_payload_attachments(follow_up["payload"], self._tenant_id, self._blob_store)
+        return host_plan_subagent({
+            "op": "run_follow_up", "tenant_id": self._tenant_id, "agent_id": self._agent_id,
+            "run_id": outcome["run_id"], "host_metadata": host_metadata,
+            "follow_up": {**follow_up, "payload": payload}, "tainted": tainted, "now_ms": clock(),
+        })
 
     async def drain_outbox(self, now_override: int | None = None) -> int:
         if self._deliver is None:
@@ -591,6 +628,7 @@ class AlwaysOnWorker:
             "directives": self._directives,
             "memory_documents": memory_docs,
             "shared_memory_documents": shared_docs,
+            "tainted_memory_proposals": self._tainted_memory_proposals and self._on_memory_proposal is not None,
             "skills": skills,
             "tools": registry.schemas(),
             "governance": self._governance or {},
@@ -601,17 +639,17 @@ class AlwaysOnWorker:
         plan = host_plan_wakeup(plan_input)
 
         mode: dict[str, Any]
-        host_metadata: dict[str, Any] | None
+        run_config: dict[str, Any]
         if plan["mode"] == "start":
             # Idempotent: a retry after a failure before any checkpoint starts the run over.
             await self._store.create_run(plan["create_run_cmd"])
-            host_metadata = plan["config"].get("host_metadata")
+            run_config = plan["config"]
             mode = {"config": plan["config"]}
         elif plan["mode"] == "resume":
-            host_metadata = (plan["snapshot"].get("config") or {}).get("host_metadata")
+            run_config = plan["snapshot"]["config"]
             mode = {"snapshot": plan["snapshot"], "resume_input": plan["input"]}
         else:
-            host_metadata = (plan["snapshot"].get("config") or {}).get("host_metadata")
+            run_config = plan["snapshot"]["config"]
             mode = {"checkpoint": plan["snapshot"]}
 
         async def _merged_poll(info: dict[str, Any]) -> list[dict[str, Any]]:
@@ -683,6 +721,7 @@ class AlwaysOnWorker:
                 cancel_event=self._cancel_event,
                 poll_control=_merged_poll if (coordinator is not None or self._poll_control is not None) else None,
                 on_memory_proposal=self._on_memory_proposal,
+                shared_memory_agent_id=shared_id,
                 lineage=lineage,
                 on_prepared_request=coordinator.record_parent_request if coordinator is not None else None,
                 before_commit_suspension=(lambda: _drain_children("parent_suspended")) if coordinator is not None else None,
@@ -700,7 +739,7 @@ class AlwaysOnWorker:
                 await coordinator.restore_children(mode.get("checkpoint") or mode.get("snapshot"))
             outcome = await drive_run(run_ctx, **mode)
             # drive_run latches taint on the context; a peer reply carries it back to the requester.
-            return outcome, host_metadata, bool(run_ctx.tainted)
+            return outcome, run_config, bool(run_ctx.tainted)
         finally:
             await _drain_children()
 

@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use ds_kernel::MemoryIndexEntry;
+
 use crate::{MemorySlot, RuntimeError, UpsertMemoryCmd};
 
 /// Keep the old command usable by applications. Delegated drivers additionally
@@ -54,6 +56,31 @@ pub fn proposal(tainted: bool, decision: Option<Decision>) -> ProposalPlan {
             }
             .into()
         }),
+    }
+}
+
+/// Index ids of shared documents carry this prefix, because shared and local ids often collide.
+pub const SHARED_ID_PREFIX: &str = "shared:";
+
+/// Where a `memory_read` by id may look. The model never names the shared agent.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum ReadScope {
+    Local { id: String },
+    Shared { id: String },
+    Denied,
+}
+
+/// A run can open a shared document only if its own index listed it.
+pub fn read_scope(record_id: &str, index: &[MemoryIndexEntry]) -> ReadScope {
+    match record_id.strip_prefix(SHARED_ID_PREFIX) {
+        None => ReadScope::Local {
+            id: record_id.into(),
+        },
+        Some(id) if index.iter().any(|entry| entry.id == record_id) => {
+            ReadScope::Shared { id: id.into() }
+        }
+        Some(_) => ReadScope::Denied,
     }
 }
 
@@ -120,6 +147,11 @@ enum Request {
         decision: Option<Decision>,
     },
     Write(WriteCheck),
+    Read {
+        record_id: String,
+        #[serde(default)]
+        memory_index: Vec<MemoryIndexEntry>,
+    },
 }
 
 pub fn plan_json(input: &str) -> Result<String, serde_json::Error> {
@@ -128,6 +160,10 @@ pub fn plan_json(input: &str) -> Result<String, serde_json::Error> {
         Request::Proposal { tainted, decision } => {
             serde_json::to_string(&proposal(tainted, decision))
         }
+        Request::Read {
+            record_id,
+            memory_index,
+        } => serde_json::to_string(&read_scope(&record_id, &memory_index)),
         Request::Write(check) => {
             let result = match check.validate() {
                 Ok(()) => json!({}),

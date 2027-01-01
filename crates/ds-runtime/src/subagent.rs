@@ -1518,6 +1518,18 @@ enum Request {
         tainted: bool,
         now_ms: u64,
     },
+    RunAttempt {
+        host_metadata: Option<Value>,
+    },
+    RunFollowUp {
+        tenant_id: String,
+        agent_id: String,
+        run_id: String,
+        host_metadata: Option<Value>,
+        follow_up: crate::host_plan::RunFollowUp,
+        tainted: bool,
+        now_ms: u64,
+    },
     WaitQueued {
         tenant_id: String,
         parent_run_id: String,
@@ -1844,6 +1856,29 @@ pub fn plan_json(input: &str) -> serde_json::Result<String> {
             tainted,
             now_ms,
         )),
+        Request::RunAttempt { host_metadata } => {
+            serde_json::to_string(&crate::host_plan::run_attempt(host_metadata.as_ref()))
+        }
+        Request::RunFollowUp {
+            tenant_id,
+            agent_id,
+            run_id,
+            host_metadata,
+            follow_up,
+            tainted,
+            now_ms,
+        } => serde_json::to_string(
+            &crate::host_plan::build_run_follow_up_event(
+                &tenant_id,
+                &agent_id,
+                &run_id,
+                host_metadata.as_ref(),
+                follow_up,
+                tainted,
+                now_ms,
+            )
+            .map_err(serde::de::Error::custom)?,
+        ),
         Request::WaitLane {
             tenant_id,
             agent_id,

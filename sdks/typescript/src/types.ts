@@ -528,6 +528,8 @@ export interface MemoryProposal {
   summary: string;
   content: string;
   derivedFrom?: string[];
+  /** The run has read untrusted content, so the proposal may repeat it. Accepting stores it for trusted runs too. */
+  tainted: boolean;
 }
 
 export interface MemoryProposalDecision {
@@ -541,6 +543,39 @@ export interface MemoryProposalDecision {
 export type MemoryProposalHandler = (
   proposal: MemoryProposal,
 ) => MemoryProposalDecision | Promise<MemoryProposalDecision>;
+
+/** A run of a mounted agent that failed, before its result is stored. */
+export interface FailedRunInfo {
+  /** The events that drove the last stretch of the run. After an approval this is the approval, not the original message. */
+  batch: WakeupBatch;
+  /** `outcome.effects` lists the irreversible calls the run already made. */
+  outcome: Exclude<RunOutcome, { status: "completed" | "suspended" }>;
+  /** What the run was asked to do, also after a resume. Attachments and history are not included. */
+  goal: string;
+  /** 1 for the first run, 2 for the run its follow-up started, and so on. */
+  attempt: number;
+  tainted: boolean;
+}
+
+/** An event to queue for the same agent. It starts a new run. */
+export interface RunFollowUp {
+  /** An object, such as `{ goal }`. The runtime adds `run_retry` to it. */
+  payload: Record<string, unknown>;
+  /** Defaults to `host`. */
+  source?: string;
+  /** Defaults to `event`. */
+  kind?: string;
+  /** A tainted run always queues `untrusted_external`. */
+  triggerTrust?: "trusted" | "untrusted_external";
+  /** Defaults to one follow-up per failed run. */
+  dedupeKey?: string;
+  priority?: number;
+  delayMs?: number;
+}
+
+export type RunFailedHandler = (
+  info: FailedRunInfo,
+) => RunFollowUp | null | undefined | void | Promise<RunFollowUp | null | undefined | void>;
 
 /** A human decision on an approval suspension. */
 export interface ApprovalInput {

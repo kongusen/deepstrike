@@ -87,6 +87,8 @@ class DriveRunContext:
     cancel_reason: str = "user_requested"
     poll_control: Callable[[dict[str, Any]], Any] | None = None
     on_memory_proposal: Callable[[dict[str, Any]], Any] | None = None
+    # Whose documents a "shared:" id in this run's memory index refers to.
+    shared_memory_agent_id: str | None = None
     lineage: dict[str, Any] | None = None
     on_prepared_request: Callable[[dict[str, Any]], Any] | None = None
     # A delegated run must still be authorized when work is dispatched. The check
@@ -112,6 +114,7 @@ class DriveRunContext:
     def __post_init__(self, tainted: bool) -> None:
         self._tainted = bool(tainted)
         self._kernel: RunKernelHandle | None = None
+        self._memory_index: list[dict[str, Any]] = []
 
     def _get_tainted(self) -> bool:
         return self._tainted if self._kernel is None else self._kernel.tainted()
@@ -268,6 +271,8 @@ async def drive_run(
         if ctx.ensure_active is not None:
             ctx.ensure_active()
 
+    run_config = config or (checkpoint or snapshot or {}).get("config") or {}
+    ctx._memory_index = run_config.get("memory_index") or []
     mode, lookup = resolve_recovery(ctx.provider, ctx.recovery)
     opened = host_plan_subagent({
         "op": "run_open",
@@ -1130,13 +1135,21 @@ async def _execute_resource_op(op: dict[str, Any], ctx: DriveRunContext) -> dict
             if ctx.store is None:
                 return {"op": "error", "call_id": cid, "message": "AgentStore not configured"}
             if op.get("record_id"):
-                doc = await ctx.store.get_memory(ctx.tenant_id, ctx.agent_id, op["record_id"])
+                scope = host_plan_memory(
+                    {"op": "read", "record_id": op["record_id"], "memory_index": ctx._memory_index}
+                )
+                owner = ctx.shared_memory_agent_id if scope["scope"] == "shared" else ctx.agent_id
+                doc = (
+                    await ctx.store.get_memory(ctx.tenant_id, owner, scope["id"])
+                    if owner and scope["scope"] != "denied"
+                    else None
+                )
                 if doc is None:
                     return {"op": "error", "call_id": cid, "message": f"Memory '{op['record_id']}' not found"}
                 return {
                     "op": "memory_content",
                     "call_id": cid,
-                    "content": f"[MEMORY id={doc['id']} name={doc['name']}]\n{doc['body_markdown']}",
+                    "content": f"[MEMORY id={op['record_id']} name={doc['name']}]\n{doc['body_markdown']}",
                 }
             hits = await ctx.store.search_memory(ctx.tenant_id, ctx.agent_id, op.get("query") or "", op["top_k"])
             return {"op": "memory_content", "call_id": cid, "content": json.dumps(hits)}
@@ -1154,6 +1167,8 @@ async def _execute_resource_op(op: dict[str, Any], ctx: DriveRunContext) -> dict
                         "summary": op["summary"],
                         "content": op["content"],
                         "derived_from": op.get("derived_from") or [],
+                        # The run has read untrusted content, so the proposal may repeat it.
+                        "tainted": ctx.tainted,
                     }
                 )
                 if inspect.isawaitable(decision):
