@@ -312,7 +312,7 @@ export class McpStdioClient {
     const res = await this.request<Record<string, unknown>>("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "deepstrike-v3", version: "0.3.9" },
+      clientInfo: { name: "deepstrike-v3", version: "0.3.10" },
     });
     // Not ensureStarted(): if the child is already gone, this must not start another one.
     this.connection?.child.stdin.write(
