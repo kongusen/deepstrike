@@ -1,6 +1,7 @@
-"""Follow-ups of failed runs, memory proposals from untrusted wakeups, and shared memory in full."""
+"""Follow-ups of failed runs, memory proposals from untrusted wakeups, shared memory and memory search."""
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -153,3 +154,23 @@ async def test_shared_documents_in_the_index_are_readable_in_full(trust: str) ->
     full, denied = [t["content"] for t in last["turns"] if t["role"] == "tool"]
     assert "TAIL" in full
     assert "not found" in denied
+
+
+async def test_memory_search_ranks_records_and_shows_the_model_excerpts() -> None:
+    store = SqliteAgentStore.open_in_memory()
+    for ts, (name, body) in enumerate([
+        ("late", "x" * 9_000 + "上游数据晚到" + "y" * 9_000 + "TAIL"), ("other", "下游数据正常"),
+    ]):
+        await store.upsert_memory({
+            "tenant_id": "default", "agent_id": "a", "slot": "active_tasks", "name": name, "summary": "s",
+            "body_markdown": body, "pinned": False, "updated_by": "host", "now_ms": ts,
+        })
+    _, model, handle = _mount([_call("memory_read", {"query": "上游 晚到 数据"}), DONE], store=store, max_turns=3)
+    await handle.push_inbox(source="user", payload={"goal": "g"})
+    await handle.tick_once(NOW)
+    view = json.loads(next(t["content"] for t in model.recorded_requests[1]["turns"] if t["role"] == "tool"))
+    assert view["hits"][0]["record_id"] == "active_tasks-late"
+    assert "上游数据晚到" in view["hits"][0]["excerpt"] and "TAIL" not in view["hits"][0]["excerpt"]
+    assert "record_id" in view["note"]
+    full = await store.search_memory("default", "a", "上游晚到", 5)
+    assert full[0]["body_markdown"].endswith("TAIL")

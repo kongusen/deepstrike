@@ -1,4 +1,4 @@
-// Follow-ups of failed runs, memory proposals from untrusted wakeups, and shared memory in full.
+// Follow-ups of failed runs, memory proposals from untrusted wakeups, shared memory and memory search.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createRuntime, defineAgent, ReplayProvider, SqliteAgentStore, tool } from "../dist/index.js";
@@ -196,4 +196,25 @@ test("a delegated run opens the shared overflow it was shown, when its policy al
     assert.equal(child.recordedRequests.length, 2, memoryPolicy);
     assert.equal(JSON.stringify(child.recordedRequests[1].turns).includes("TAIL"), readable, memoryPolicy);
   }
+});
+
+test("memory search ranks records and shows the model excerpts, while hosts get full records", async () => {
+  const store = SqliteAgentStore.openInMemory();
+  const put = (name, body_markdown, now_ms) => store.upsertMemory({
+    tenant_id: "default", agent_id: "a", slot: "active_tasks", name, summary: `${name} summary`, body_markdown,
+    pinned: false, updated_by: "host", now_ms,
+  });
+  await put("late", "x".repeat(9_000) + "上游数据晚到" + "y".repeat(9_000) + "TAIL", 1);
+  await put("other", "下游数据正常", 2);
+  const { model, handle } = mount({ maxTurns: 3 }, [call("memory_read", { query: "上游 晚到 数据" }), done], { store });
+  await handle.inbox.push({ source: "user", payload: { goal: "g" } });
+  await handle.tickOnce(NOW);
+  const { hits, note } = JSON.parse(model.recordedRequests[1].turns.find((t) => t.role === "tool").content);
+  assert.equal(hits[0].record_id, "active_tasks-late");
+  assert.match(hits[0].excerpt, /上游数据晚到/);
+  assert.ok(hits[0].excerpt.length < 500 && !hits[0].excerpt.includes("TAIL"));
+  assert.match(note, /record_id/);
+  const full = await store.searchMemory("default", "a", "上游晚到", 5);
+  assert.match(full[0].body_markdown, /TAIL$/);
+  assert.deepEqual(await store.searchMemory("default", "a", "%", 5), []);
 });

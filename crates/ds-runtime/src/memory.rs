@@ -141,7 +141,7 @@ impl WriteCheck {
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
-enum Request {
+enum Request<'a> {
     Proposal {
         tainted: bool,
         decision: Option<Decision>,
@@ -151,6 +151,16 @@ enum Request {
         record_id: String,
         #[serde(default)]
         memory_index: Vec<MemoryIndexEntry>,
+    },
+    Rank {
+        query: String,
+        top_k: usize,
+        #[serde(borrow)]
+        documents: Vec<crate::memory_search::SearchDoc<'a>>,
+    },
+    SearchView {
+        query: String,
+        hits: Vec<crate::memory_search::Hit>,
     },
 }
 
@@ -164,6 +174,14 @@ pub fn plan_json(input: &str) -> Result<String, serde_json::Error> {
             record_id,
             memory_index,
         } => serde_json::to_string(&read_scope(&record_id, &memory_index)),
+        Request::Rank {
+            query,
+            top_k,
+            documents,
+        } => serde_json::to_string(&crate::memory_search::rank(&documents, &query, top_k)),
+        Request::SearchView { query, hits } => {
+            serde_json::to_string(&crate::memory_search::model_view(hits, &query))
+        }
         Request::Write(check) => {
             let result = match check.validate() {
                 Ok(()) => json!({}),

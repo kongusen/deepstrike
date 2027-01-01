@@ -2401,17 +2401,13 @@ export class PostgresAgentStore implements AgentStore {
   }
 
   async searchMemory(tenantId: string, agentId: string, query: string, topK: number) {
-    // Plain substring match, as SQLite's LIKE without an escape character.
-    const res = await this.pool.query<Record<string, unknown>>(
-      `SELECT ${MEMORY_COLS} FROM memory_documents
-       WHERE tenant_id = $1 AND agent_id = $2 AND deleted_at IS NULL
-         AND (LOWER(name) LIKE $3 ESCAPE '' OR LOWER(summary) LIKE $3 ESCAPE ''
-              OR LOWER(body_markdown) LIKE $3 ESCAPE '')
-       ORDER BY pinned DESC, updated_at DESC, name COLLATE "C" ASC
-       LIMIT $4`,
-      [tenantId, agentId, `%${query.toLowerCase()}%`, topK],
-    );
-    return res.rows.map(mapMemoryRow);
+    // Ranked by ds-runtime, as in SQLite.
+    const docs = await this.listMemoryDocuments(tenantId, agentId);
+    const documents = docs.map((d) => ({
+      name: String(d.name), summary: String(d.summary), body_markdown: String(d.body_markdown),
+      pinned: Boolean(d.pinned), updated_at_ms: Number(d.updated_at_ms),
+    }));
+    return hostPlanMemory({ op: "rank", query, top_k: topK, documents }).map((i) => docs[i]);
   }
 
   async listMemoryDocuments(tenantId: string, agentId: string, slot?: MemorySlot) {

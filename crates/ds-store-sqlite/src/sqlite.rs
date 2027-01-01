@@ -3614,26 +3614,8 @@ impl<C: Deref<Target = SqliteConn> + Send> AgentStore for SqliteAgentStore<C> {
         query: &str,
         top_k: usize,
     ) -> Result<Vec<MemoryDocument>, RuntimeError> {
-        let conn = self.lock_conn()?;
-        let pattern = format!("%{}%", query.to_lowercase());
-        let mut sel = conn.prepare(
-            "SELECT tenant_id, agent_id, id, slot, name, summary, body_markdown,
-                    revision, pinned, source_run_id, updated_by, created_at, updated_at
-             FROM memory_documents
-             WHERE tenant_id = ?1 AND agent_id = ?2 AND deleted_at IS NULL
-               AND (LOWER(name) LIKE ?3 OR LOWER(summary) LIKE ?3 OR LOWER(body_markdown) LIKE ?3)
-             ORDER BY pinned DESC, updated_at DESC, name ASC
-             LIMIT ?4",
-        )?;
-        sel.bind_text(1, tenant_id)?;
-        sel.bind_text(2, agent_id)?;
-        sel.bind_text(3, &pattern)?;
-        sel.bind_i64(4, top_k as i64)?;
-        let mut out = Vec::new();
-        while sel.step_row()? {
-            out.push(read_memory_row(&sel)?);
-        }
-        Ok(out)
+        let docs = self.list_memory_documents(tenant_id, agent_id, None)?;
+        Ok(ds_runtime::memory_search::search(docs, query, top_k))
     }
 
     fn list_memory_documents(
