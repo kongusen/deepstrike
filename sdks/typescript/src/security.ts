@@ -186,13 +186,20 @@ export interface McpToolDescriptor {
   annotations?: { readOnlyHint?: boolean };
 }
 
+const MCP_STDERR_TAIL_CHARS = 4 * 1024;
+/** How long a broken child may take to exit, so that the error can carry its exit code and stderr. */
+const MCP_EXIT_GRACE_MS = 250;
+
+/** One child process with its own waiters, so a late event from an old child cannot touch a new one. */
+interface McpConnection {
+  child: ChildProcessWithoutNullStreams;
+  pending: Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>;
+  fail: (reason: string) => void;
+}
+
 export class McpStdioClient {
-  private child: ChildProcessWithoutNullStreams | null = null;
+  private connection: McpConnection | null = null;
   private nextId = 1;
-  private readonly pending = new Map<
-    number,
-    { resolve: (v: unknown) => void; reject: (e: Error) => void }
-  >();
 
   constructor(
     private readonly opts: {
@@ -204,16 +211,51 @@ export class McpStdioClient {
     },
   ) {}
 
-  private ensureStarted(): ChildProcessWithoutNullStreams {
-    if (this.child) return this.child;
+  private ensureStarted(): McpConnection {
+    if (this.connection) return this.connection;
     const isolatedEnv = buildIsolatedEnv(this.opts.envOptions);
     const child = spawn(this.opts.command, this.opts.args ?? [], {
       cwd: this.opts.cwd,
       env: isolatedEnv,
       stdio: ["pipe", "pipe", "pipe"],
     });
+    const pending: McpConnection["pending"] = new Map();
+    let stderrTail = "";
+    let exitTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const fail = (reason: string) => {
+      clearTimeout(exitTimer);
+      if (this.connection === connection) this.connection = null;
+      const detail = stderrTail.trim();
+      const waiters = [...pending.values()];
+      pending.clear();
+      for (const waiter of waiters) {
+        waiter.reject(new Error(`MCP child ${reason}${detail ? `; stderr: ${detail}` : ""}`));
+      }
+    };
+    /** Stop using the child now, and fail its waiters once it has closed or the grace period ends. */
+    const retire = (reason: string) => {
+      if (this.connection === connection) this.connection = null;
+      exitTimer ??= setTimeout(() => {
+        fail(reason);
+        child.kill("SIGKILL");
+      }, MCP_EXIT_GRACE_MS);
+    };
+    const connection: McpConnection = { child, pending, fail };
+
+    // First, because a failed spawn can leave the child without streams. An 'error' event nobody
+    // listens to would take the host process down.
+    child.on("error", (err) => fail(`failed: ${err.message}`));
+    child.on("exit", (code, signal) => retire(`exited early with ${signal ?? `code ${code}`}`));
+    child.on("close", (code, signal) => fail(`exited early with ${signal ?? `code ${code}`}`));
+    child.stdin.on("error", (err) => retire(`stopped reading its stdin: ${err.message}`));
+    // Always drain stderr: a full pipe blocks the child.
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      stderrTail = (stderrTail + chunk).slice(-MCP_STDERR_TAIL_CHARS);
+    });
 
     const rl = createInterface({ input: child.stdout });
+    rl.on("close", () => retire("closed its stdout"));
     rl.on("line", (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
@@ -224,9 +266,9 @@ export class McpStdioClient {
           error?: { code?: number; message?: string };
         };
         if (typeof msg.id === "number") {
-          const waiter = this.pending.get(msg.id);
+          const waiter = pending.get(msg.id);
           if (waiter) {
-            this.pending.delete(msg.id);
+            pending.delete(msg.id);
             if (msg.error) {
               waiter.reject(new Error(`MCP error ${msg.error.code ?? -1}: ${msg.error.message ?? "unknown"}`));
             } else {
@@ -239,28 +281,20 @@ export class McpStdioClient {
       }
     });
 
-    child.on("exit", (code) => {
-      for (const [, waiter] of this.pending) {
-        waiter.reject(new Error(`MCP child exited early with code ${code}`));
-      }
-      this.pending.clear();
-      this.child = null;
-    });
-
-    this.child = child;
-    return child;
+    this.connection = connection;
+    return connection;
   }
 
   private async request<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
-    const child = this.ensureStarted();
+    const { child, pending } = this.ensureStarted();
     const id = this.nextId++;
     const timeoutMs = this.opts.requestTimeoutMs ?? 5_000;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.pending.delete(id);
+        pending.delete(id);
         reject(new Error(`MCP request '${method}' timed out after ${timeoutMs}ms`));
       }, timeoutMs);
-      this.pending.set(id, {
+      pending.set(id, {
         resolve: (v) => {
           clearTimeout(timer);
           resolve(v as T);
@@ -280,7 +314,8 @@ export class McpStdioClient {
       capabilities: {},
       clientInfo: { name: "deepstrike-v3", version: "0.3.9" },
     });
-    this.ensureStarted().stdin.write(
+    // Not ensureStarted(): if the child is already gone, this must not start another one.
+    this.connection?.child.stdin.write(
       `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} })}\n`,
     );
     return res;
@@ -311,12 +346,15 @@ export class McpStdioClient {
   }
 
   async close(): Promise<void> {
-    if (!this.child) return;
-    const child = this.child;
-    this.child = null;
+    if (!this.connection) return;
+    const { child, fail } = this.connection;
+    fail("was closed by the client");
     child.kill("SIGTERM");
     await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, 250);
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        resolve();
+      }, MCP_EXIT_GRACE_MS);
       child.once("exit", () => {
         clearTimeout(timer);
         resolve();

@@ -165,6 +165,32 @@ def create_composite_risk_classifier(
     return _classify
 
 
+_MCP_STDERR_TAIL_BYTES = 4 * 1024
+# asyncio's default of 64 KiB per line is too small for tool results.
+_MCP_MAX_LINE_BYTES = 64 * 1024 * 1024
+# How long a broken child may take to exit, so that the error can carry its exit code and stderr.
+_MCP_EXIT_GRACE_S = 0.25
+
+
+@dataclass(eq=False)
+class _McpConnection:
+    """One child process with its own waiters, so an old child cannot touch a new one's requests."""
+
+    proc: asyncio.subprocess.Process
+    pending: dict[int, asyncio.Future[Any]] = field(default_factory=dict)
+    stderr_tail: bytes = b""
+    tasks: list[asyncio.Task[None]] = field(default_factory=list)
+
+    def fail(self, reason: str) -> None:
+        detail = self.stderr_tail.decode("utf-8", errors="replace").strip()
+        message = f"MCP child {reason}" + (f"; stderr: {detail}" if detail else "")
+        waiters = list(self.pending.values())
+        self.pending.clear()
+        for fut in waiters:
+            if not fut.done():
+                fut.set_exception(RuntimeError(message))
+
+
 class McpStdioClient:
     def __init__(
         self,
@@ -186,64 +212,108 @@ class McpStdioClient:
             proxy_url=proxy_url,
         )
         self._timeout_s = request_timeout_s
-        self._proc: asyncio.subprocess.Process | None = None
-        self._reader_task: asyncio.Task[None] | None = None
+        self._conn: _McpConnection | None = None
+        self._start_lock = asyncio.Lock()
         self._next_id = 1
-        self._pending: dict[int, asyncio.Future[Any]] = {}
 
-    async def _ensure_started(self) -> asyncio.subprocess.Process:
-        if self._proc is not None and self._proc.returncode is None:
-            return self._proc
-        self._proc = await asyncio.create_subprocess_exec(
-            self._command,
-            *self._args,
-            cwd=self._cwd,
-            env=self._env,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        self._reader_task = asyncio.create_task(self._read_stdout())
-        return self._proc
+    async def _ensure_started(self) -> _McpConnection:
+        # Without the lock, concurrent first calls would each start a child.
+        async with self._start_lock:
+            if self._conn is not None and self._conn.proc.returncode is None:
+                return self._conn
+            proc = await asyncio.create_subprocess_exec(
+                self._command,
+                *self._args,
+                cwd=self._cwd,
+                env=self._env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=_MCP_MAX_LINE_BYTES,
+            )
+            conn = _McpConnection(proc)
+            stderr_task = asyncio.create_task(self._read_stderr(conn))
+            conn.tasks = [stderr_task, asyncio.create_task(self._read_stdout(conn, stderr_task))]
+            self._conn = conn
+            return conn
 
-    async def _read_stdout(self) -> None:
-        assert self._proc is not None and self._proc.stdout is not None
+    def _detach(self, conn: _McpConnection) -> None:
+        if self._conn is conn:
+            self._conn = None
+
+    async def _read_stderr(self, conn: _McpConnection) -> None:
+        """Always drain stderr: a full pipe blocks the child."""
+        assert conn.proc.stderr is not None
+        while chunk := await conn.proc.stderr.read(64 * 1024):
+            conn.stderr_tail = (conn.stderr_tail + chunk)[-_MCP_STDERR_TAIL_BYTES:]
+
+    async def _read_stdout(self, conn: _McpConnection, stderr_task: asyncio.Task[None]) -> None:
+        assert conn.proc.stdout is not None
+        reason = "closed its stdout"
         while True:
-            raw = await self._proc.stdout.readline()
+            try:
+                raw = await conn.proc.stdout.readline()
+            except ValueError:
+                reason = f"sent a line over {_MCP_MAX_LINE_BYTES} bytes"
+                break
             if not raw:
                 break
-            line = raw.decode("utf-8", errors="replace").strip()
-            if not line:
-                continue
             try:
-                msg = json.loads(line)
-            except Exception:
+                msg = json.loads(raw.decode("utf-8", errors="replace"))
+            except ValueError:
                 continue
-            mid = msg.get("id")
-            if isinstance(mid, int) and mid in self._pending:
-                fut = self._pending.pop(mid)
-                if not fut.done():
-                    if msg.get("error"):
-                        fut.set_exception(RuntimeError(f"MCP error: {msg['error']}"))
-                    else:
-                        fut.set_result(msg.get("result"))
-        for fut in self._pending.values():
-            if not fut.done():
-                fut.set_exception(RuntimeError("MCP stdout closed"))
-        self._pending.clear()
+            mid = msg.get("id") if isinstance(msg, dict) else None
+            fut = conn.pending.pop(mid, None) if isinstance(mid, int) else None
+            if fut is not None and not fut.done():
+                if msg.get("error"):
+                    fut.set_exception(RuntimeError(f"MCP error: {msg['error']}"))
+                else:
+                    fut.set_result(msg.get("result"))
+
+        self._detach(conn)
+        try:
+            code = await asyncio.wait_for(conn.proc.wait(), timeout=_MCP_EXIT_GRACE_S)
+            reason = f"exited early with code {code}"
+        except asyncio.TimeoutError:
+            conn.proc.kill()
+        await asyncio.wait({stderr_task}, timeout=_MCP_EXIT_GRACE_S)
+        conn.fail(reason)
 
     async def _request(self, method: str, params: dict[str, Any] | None = None) -> Any:
-        proc = await self._ensure_started()
-        assert proc.stdin is not None
+        conn = await self._ensure_started()
         req_id = self._next_id
         self._next_id += 1
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[Any] = loop.create_future()
-        self._pending[req_id] = fut
-        payload = json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}) + "\n"
-        proc.stdin.write(payload.encode("utf-8"))
-        await proc.stdin.drain()
-        return await asyncio.wait_for(fut, timeout=self._timeout_s)
+        fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        conn.pending[req_id] = fut
+        try:
+            # One deadline for both steps: a child that never reads its stdin blocks the write.
+            return await asyncio.wait_for(
+                self._exchange(conn, {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}, fut),
+                timeout=self._timeout_s,
+            )
+        finally:
+            conn.pending.pop(req_id, None)
+
+    async def _exchange(self, conn: _McpConnection, message: dict[str, Any], fut: asyncio.Future[Any]) -> Any:
+        await self._send(conn, message)
+        return await fut
+
+    async def _send(self, conn: _McpConnection, message: dict[str, Any]) -> None:
+        assert conn.proc.stdin is not None
+        try:
+            conn.proc.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
+            await conn.proc.stdin.drain()
+        except ConnectionError:
+            # Stop using this child. Once it is gone, `_read_stdout` fails the waiters with its
+            # exit code and stderr.
+            self._detach(conn)
+            if conn.proc.returncode is None:
+                asyncio.get_running_loop().call_later(_MCP_EXIT_GRACE_S, self._kill, conn)
+
+    @staticmethod
+    def _kill(conn: _McpConnection) -> None:
+        if conn.proc.returncode is None:
+            conn.proc.kill()
 
     async def initialize(self) -> dict[str, Any]:
         res = await self._request(
@@ -254,11 +324,9 @@ class McpStdioClient:
                 "clientInfo": {"name": "deepstrike-v3-py", "version": "0.3.9"},
             },
         )
-        proc = await self._ensure_started()
-        assert proc.stdin is not None
-        notif = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}) + "\n"
-        proc.stdin.write(notif.encode("utf-8"))
-        await proc.stdin.drain()
+        # Not _ensure_started(): if the child is already gone, this must not start another one.
+        if self._conn is not None:
+            await self._send(self._conn, {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
         return res
 
     async def list_tools(self) -> list[dict[str, Any]]:
@@ -289,17 +357,20 @@ class McpStdioClient:
         return defs
 
     async def close(self) -> None:
-        if self._reader_task is not None:
-            self._reader_task.cancel()
-            self._reader_task = None
-        if self._proc is not None:
-            if self._proc.returncode is None:
-                self._proc.terminate()
-                try:
-                    await asyncio.wait_for(self._proc.wait(), timeout=0.5)
-                except asyncio.TimeoutError:
-                    self._proc.kill()
-            self._proc = None
+        conn, self._conn = self._conn, None
+        if conn is None:
+            return
+        conn.fail("was closed by the client")
+        if conn.proc.returncode is None:
+            conn.proc.terminate()
+            try:
+                await asyncio.wait_for(conn.proc.wait(), timeout=0.5)
+            except asyncio.TimeoutError:
+                self._kill(conn)
+                await conn.proc.wait()
+        for task in conn.tasks:
+            task.cancel()
+        await asyncio.gather(*conn.tasks, return_exceptions=True)
 
 
 def create_sandboxed_exec_tool(
