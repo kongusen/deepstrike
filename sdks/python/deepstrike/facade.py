@@ -15,7 +15,7 @@ elif TYPE_CHECKING:
 
 from .archive import list_archives, read_archive
 from .errors import DeepStrikeError, InvalidInput
-from .types import CompletedOutcome, GovernancePolicy, RunArchive, RunBudget, RunEvent, RunOutcome, SuspendedOutcome, ToolContext
+from .types import CompletedOutcome, GovernancePolicy, RunArchive, RunBudget, RunEvent, RunFailedHandler, RunOutcome, SuspendedOutcome, ToolContext
 
 from .attachments import child_runs_pending, offload_payload_attachments
 from .driver import DriveRunContext, archive_store, check_archive, drive_run
@@ -135,6 +135,8 @@ class AgentSpec:
         should_wake: Callable[[dict[str, Any]], Any] | None = None,
         poll_control: Callable[[dict[str, Any]], Any] | None = None,
         on_memory_proposal: Callable[[dict[str, Any]], Any] | None = None,
+        tainted_memory_proposals: bool = False,
+        on_run_failed: RunFailedHandler | None = None,
         subagent_policy: dict[str, Any] | None = None,
         subagents: list[AgentSpec] | None = None,
         delegation: dict[str, Any] | None = None,
@@ -175,6 +177,18 @@ class AgentSpec:
         self.should_wake = should_wake
         self.poll_control = poll_control
         self.on_memory_proposal = on_memory_proposal
+        #: Also offer ``propose_memory`` to a mounted agent's runs that start from untrusted
+        #: content. Needs ``on_memory_proposal``, which must review proposals whose ``tainted`` is
+        #: true: what it accepts is read by later trusted runs. Without this, only a run tainted
+        #: after it started can propose.
+        self.tainted_memory_proposals = tainted_memory_proposals
+        #: Called when a run of the mounted agent ends as ``failed``, for example with
+        #: ``max_turns``. Its inbox events count as handled either way. Return a ``RunFollowUp`` to
+        #: queue new work in the same transaction that stores the result. Check ``attempt`` to stop
+        #: retrying, and ``outcome["effects"]`` before repeating work. If it raises, nothing is
+        #: stored and the wakeup is retried. Not called for cancelled runs, or for requests of
+        #: another agent, which receives the error itself.
+        self.on_run_failed = on_run_failed
         self.subagent_policy = subagent_policy
         self.subagents = list(subagents or [])
         self.delegation = delegation
@@ -249,6 +263,7 @@ def _run_context(
         cancel_event=cancel_event,
         poll_control=poll_control if poll_control is not None else agent.poll_control,
         on_memory_proposal=on_memory_proposal if on_memory_proposal is not None else agent.on_memory_proposal,
+        shared_memory_agent_id=(agent.delegation or {}).get("shared_memory_agent_id"),
         lineage=lineage,
         on_prepared_request=on_prepared_request,
     )
@@ -878,6 +893,8 @@ class AgentRuntime:
             on_event=agent.on_event,
             poll_control=agent.poll_control,
             on_memory_proposal=agent.on_memory_proposal,
+            tainted_memory_proposals=agent.tainted_memory_proposals,
+            on_run_failed=agent.on_run_failed,
             subagents=agent.subagents,
             delegation=agent.delegation,
             estimate_cost_usd=agent.estimate_cost_usd or (agent.delegation or {}).get("estimate_cost_usd"),

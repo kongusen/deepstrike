@@ -6,6 +6,25 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+**Before you upgrade:** the prompt entry for a shared memory document that is not inlined changed from
+`[SHARED_MEMORY … view=summary]` to an index line, `[MEMORY id=shared:<id> …]`. Update code that
+parses it. Upgrade SDKs and native bindings together.
+
+### Added
+
+- **A failed run can queue a follow-up (TypeScript, Python).** A run that ends as `failed`, for
+  example with `max_turns`, still counts its inbox events as handled. `onRunFailed` /
+  `on_run_failed` receives the outcome, the original goal, the attempt number and the taint. The
+  event it returns is stored in the same transaction as the result. Without the callback nothing
+  changes. Check `outcome.effects` before you repeat work.
+- **Untrusted wakeups can propose memory for review (TypeScript, Python).** Set
+  `taintedMemoryProposals` / `tainted_memory_proposals` together with the proposal callback. It is
+  off by default. Proposals now carry `tainted`, in Rust too.
+- **Shared memory documents can be read in full.** `memory_read` accepts the `shared:<id>` ids in
+  the run's memory index and refuses any other shared id. As a result, a run whose index lists only
+  shared documents is now offered `memory_read`. A delegated run still needs `memory_read` in its
+  mandate terms.
+
 ### Fixed
 
 - **A broken MCP server no longer takes the host down or hangs it.** In TypeScript, a command that

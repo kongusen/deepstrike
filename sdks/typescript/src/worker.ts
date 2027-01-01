@@ -1,3 +1,4 @@
+import { offloadPayloadAttachments } from "./attachments.js";
 import { resolveRecovery } from "./providers.js";
 import { DeepStrikeError } from "./error.js";
 import { randomUUID } from "node:crypto";
@@ -14,6 +15,7 @@ import {
   hostResolveInboxTriggerTrust,
   type AgentStore,
   type BlobStore,
+  type PushInboxInput,
 } from "./native.js";
 import { createSubagentTools, hasDelegations, SubagentCoordinator, waitContracts } from "./subagents.js";
 import { createAlwaysOnTools, ToolRegistry } from "./tools.js";
@@ -28,6 +30,8 @@ import type {
   OutboxPolicy,
   PreparedRequest,
   RiskClassifier,
+  RunConfig,
+  RunFailedHandler,
   RunLineage,
   RunOutcome,
   SkillMetadata,
@@ -111,6 +115,8 @@ export interface AlwaysOnWorkerOptions {
   onEvent?: (event: RunEvent) => void;
   pollControl?: ControlPoller;
   onMemoryProposal?: MemoryProposalHandler;
+  /** See `AgentSpec.taintedMemoryProposals`. */
+  taintedMemoryProposals?: boolean;
   subagents?: Array<AgentDefinition | AgentSpec>;
   delegation?: DelegationPolicy;
   estimateCostUsd?: (usage: Record<string, unknown>) => number;
@@ -123,6 +129,8 @@ export interface AlwaysOnWorkerOptions {
     waitMode: "all" | "any";
   }) => Promise<void> | void;
   onWakeupComplete?: (info: { batch: WakeupBatch; outcome: RunOutcome }) => Promise<void> | void;
+  /** See `AgentSpec.onRunFailed`. */
+  onRunFailed?: RunFailedHandler;
   cancelSignal?: AbortSignal;
   /** Optional 0-token Pre-Wake filter: return false to ack and stay asleep without invoking LLM. */
   shouldWake?: (batch: WakeupBatch) => Promise<boolean> | boolean;
@@ -154,6 +162,13 @@ export class LeaseLostError extends DeepStrikeError {
     super("lease_lost", message, options);
     this.name = "LeaseLostError";
   }
+}
+
+interface ExecutedWakeup {
+  outcome: RunOutcome;
+  goal: string;
+  hostMetadata?: Record<string, unknown>;
+  tainted?: boolean;
 }
 
 export class AlwaysOnWorker {
@@ -286,6 +301,9 @@ export class AlwaysOnWorker {
             this.opts.estimateCostUsd && outcome.usage
               ? Math.max(0, Number(this.opts.estimateCostUsd(outcome.usage) || 0))
               : 0;
+          const followUp = peerReply ? null : await this.failedRunFollowUp(batch, outcome, executed, clock);
+          leaseGuard.signal.throwIfAborted();
+          const followUps = [reply, followUp].filter((ev) => ev !== null);
           await this.opts.store.completeRun({
             tenant_id: this.tenantId,
             run_id: outcome.runId,
@@ -295,7 +313,7 @@ export class AlwaysOnWorker {
             cost_used_usd: costUsedUsd,
             lease,
             acked_inbox_ids: ackedIds,
-            ...(reply ? { follow_up_inbox_events: [reply] } : {}),
+            ...(followUps.length ? { follow_up_inbox_events: followUps } : {}),
             now_ms: doneTs,
           });
           await this.opts.onWakeupComplete?.({ batch, outcome });
@@ -319,6 +337,28 @@ export class AlwaysOnWorker {
     } finally {
       clearInterval(renewTimer);
     }
+  }
+
+  /** Ask the host what to queue in place of a failed run. */
+  private async failedRunFollowUp(
+    batch: WakeupBatch, outcome: RunOutcome, run: ExecutedWakeup, clock: () => number,
+  ): Promise<PushInboxInput | null> {
+    if (!this.opts.onRunFailed || outcome.status !== "failed") return null;
+    const host_metadata = run.hostMetadata;
+    const tainted = Boolean(run.tainted);
+    const followUp = await this.opts.onRunFailed({
+      batch, outcome, goal: run.goal, tainted, attempt: hostPlanSubagent({ op: "run_attempt", host_metadata }),
+    });
+    if (!followUp) return null;
+    return hostPlanSubagent({
+      op: "run_follow_up", tenant_id: this.tenantId, agent_id: this.opts.agentId, run_id: outcome.runId, host_metadata,
+      follow_up: {
+        payload: await offloadPayloadAttachments(followUp.payload, this.tenantId, this.opts.blobStore),
+        source: followUp.source, kind: followUp.kind, trigger_trust: followUp.triggerTrust,
+        dedupe_key: followUp.dedupeKey, priority: followUp.priority, delay_ms: followUp.delayMs,
+      },
+      tainted, now_ms: clock(),
+    });
   }
 
   /** Claim and deliver due outbox messages for this agent. */
@@ -419,7 +459,7 @@ export class AlwaysOnWorker {
     ackedIds: string[],
     nowFn: () => number,
     leaseGuard: AbortController,
-  ): Promise<{ outcome: RunOutcome; hostMetadata?: Record<string, unknown>; tainted?: boolean } | undefined> {
+  ): Promise<ExecutedWakeup | undefined> {
     const { signal } = leaseGuard;
     // Every attempt at this wakeup drives the same run. If an earlier attempt was interrupted
     // after checkpointing, continue from there: its calls keep their ids, so the effect journal
@@ -515,6 +555,7 @@ export class AlwaysOnWorker {
       directives: this.opts.directives ?? [],
       memory_documents: memoryDocs,
       shared_memory_documents: sharedMemoryDocs,
+      tainted_memory_proposals: Boolean(this.opts.taintedMemoryProposals && this.opts.onMemoryProposal),
       skills,
       tools: registry.schemas(),
       governance: this.opts.governance ?? {},
@@ -587,6 +628,7 @@ export class AlwaysOnWorker {
           inlineLimitBytes: this.opts.inlineLimitBytes,
           pollControl: mergedPollControl,
           onMemoryProposal: this.opts.onMemoryProposal,
+          sharedMemoryAgentId: sharedId,
           lineage: lineage?.group_id || payloadObj.group_id
             ? {
                 groupId,
@@ -602,7 +644,8 @@ export class AlwaysOnWorker {
       };
       const outcome = await driveRun(runCtx, mode);
       // driveRun latches taint on the context; a peer reply must carry it back to the requester.
-      return { outcome, hostMetadata, tainted: Boolean(runCtx.tainted) };
+      const { goal } = plan.mode === "start" ? plan.config : (plan.snapshot as { config: RunConfig }).config;
+      return { outcome, goal, hostMetadata, tainted: Boolean(runCtx.tainted) };
     } finally {
       await finishChildren("parent_finished");
     }

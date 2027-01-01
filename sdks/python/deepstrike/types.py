@@ -1,7 +1,7 @@
 """Public dictionaries used by the SDK. Their runtime representation stays JSON-compatible."""
 from __future__ import annotations
 
-from typing import Any, Callable, Literal, TypedDict
+from typing import Any, Awaitable, Callable, Literal, TypedDict, Union
 
 
 class SuspendedOutcome(TypedDict):
@@ -50,6 +50,43 @@ class StoppedOutcome(_StoppedFacts):
 
 
 RunOutcome = CompletedOutcome | StoppedOutcome | SuspendedOutcome
+
+
+class FailedRunInfo(TypedDict):
+    """A run of a mounted agent that failed, before its result is stored."""
+
+    #: The events that drove the last stretch of the run. After an approval this is the approval.
+    batch: dict[str, Any]
+    #: ``effects`` lists the irreversible calls the run already made.
+    outcome: StoppedOutcome
+    #: What the run was asked to do, also after a resume. Attachments and history are not included.
+    goal: str
+    #: 1 for the first run, 2 for the run its follow-up started, and so on.
+    attempt: int
+    tainted: bool
+
+
+class _RunFollowUpOptions(TypedDict, total=False):
+    source: str
+    kind: str
+    trigger_trust: str
+    dedupe_key: str
+    priority: int
+    delay_ms: int
+
+
+class RunFollowUp(_RunFollowUpOptions):
+    """An event to queue for the same agent. It starts a new run.
+
+    ``payload`` is an object such as ``{"goal": ...}``; the runtime adds ``run_retry`` to it.
+    ``source`` defaults to ``host`` and ``kind`` to ``event``. A tainted run always queues
+    ``untrusted_external``. By default a failed run has one follow-up.
+    """
+
+    payload: dict[str, Any]
+
+
+RunFailedHandler = Callable[[FailedRunInfo], Union[RunFollowUp, None, Awaitable[Union[RunFollowUp, None]]]]
 
 
 class _EventFields(TypedDict, total=False):

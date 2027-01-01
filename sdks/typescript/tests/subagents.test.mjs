@@ -40,15 +40,11 @@ test("Subagent pins share one UTF-8 budget and completed notices count Unicode s
     own: [{ id: "1", slot: "note", name: "a", pinned: true, body_markdown: "🌐".repeat(4096) }],
     shared: [{ id: "2", slot: "note", name: "b", pinned: true, body_markdown: "x", summary: "overflow" }],
   });
-  assert.equal(knowledge.initial_knowledge.length, 2);
-  const [own, shared] = knowledge.initial_knowledge;
+  assert.equal(knowledge.initial_knowledge.length, 1);
+  const [own] = knowledge.initial_knowledge;
   assert.equal(own.key, "memory:note:a");
   assert.ok(own.pinned && own.content.endsWith("🌐".repeat(4096)));
-  assert.deepEqual(shared, {
-    key: "shared_memory:note:b", pinned: false,
-    content: "[SHARED_MEMORY name=b kind=note view=summary]\noverflow",
-  });
-  assert.deepEqual(knowledge.memory_index, []);
+  assert.deepEqual(knowledge.memory_index, [{ id: "shared:2", name: "b", kind: "note", summary: "overflow" }]);
   const notice = hostPlanSubagent({
     op: "notice", run_id: "r", agent_id: "a", status: "completed", detail: "🌐".repeat(601),
   });
@@ -1147,7 +1143,7 @@ test("Shared memory context never advertises a local read handle for a different
   await handle.tickOnce();
   const [first, second] = model.recordedRequests;
   assert.equal(first.system_knowledge.match(/id=preferences-style/g)?.length, 1);
-  assert.match(first.system_knowledge, /\[SHARED_MEMORY name=style kind=preferences view=summary\]\nTEAM_SUMMARY/);
+  assert.match(first.system_knowledge, /\[MEMORY id=shared:preferences-style name=style kind=preferences\] TEAM_SUMMARY/);
   assert.match(second.turns.find(t => t.role === "tool").content, /LOCAL_BODY/);
   assert.doesNotMatch(JSON.stringify(model.recordedRequests), /TEAM_SECRET/);
 });

@@ -43,5 +43,20 @@
     "name": "concurrent create loses",
     "input": { "op": "write", "slot": "active_tasks", "model": true, "pinned": false, "current_pinned": false, "current_revision": 1, "expected_revision": 0 },
     "expected": { "conflict": "expected revision 0, found 1" }
+  },
+  {
+    "name": "plain ids read the agent's own namespace",
+    "input": { "op": "read", "record_id": "preferences-style", "memory_index": [{ "id": "shared:preferences-style", "name": "style", "kind": "preferences", "summary": "s" }] },
+    "expected": { "scope": "local", "id": "preferences-style" }
+  },
+  {
+    "name": "a listed shared document is readable",
+    "input": { "op": "read", "record_id": "shared:preferences-style", "memory_index": [{ "id": "shared:preferences-style", "name": "style", "kind": "preferences", "summary": "s" }] },
+    "expected": { "scope": "shared", "id": "preferences-style" }
+  },
+  {
+    "name": "an unlisted shared document is not readable",
+    "input": { "op": "read", "record_id": "shared:instructions-secret", "memory_index": [{ "id": "shared:preferences-style", "name": "style", "kind": "preferences", "summary": "s" }] },
+    "expected": { "scope": "denied" }
   }
 ]

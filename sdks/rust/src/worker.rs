@@ -718,15 +718,15 @@ impl AlwaysOnWorker {
 
         // Only a run that starts from scratch needs memory and skills for its prompt.
         let fresh = checkpoint.is_none() && loaded.is_none();
+        let shared_memory_agent_id = self.opts.shared_memory_agent_id.clone().or_else(|| {
+            self.opts
+                .delegation
+                .as_ref()
+                .and_then(|d| d.shared_memory_agent_id.clone())
+        });
         let (memory_documents, shared_memory_documents, skills) = if fresh {
             let store_skills = store.list_skill_catalog(tenant_id, &self.opts.agent_id)?;
-            let shared_id = self.opts.shared_memory_agent_id.as_deref().or_else(|| {
-                self.opts
-                    .delegation
-                    .as_ref()
-                    .and_then(|d| d.shared_memory_agent_id.as_deref())
-            });
-            let shared_docs = match shared_id {
+            let shared_docs = match shared_memory_agent_id.as_deref() {
                 Some(sid) => store.list_memory_documents(tenant_id, sid, None)?,
                 None => Vec::new(),
             };
@@ -844,6 +844,7 @@ impl AlwaysOnWorker {
             memory_index: Vec::new(),
             memory_documents,
             shared_memory_documents,
+            tainted_memory_proposals: false,
             skills,
             tools: registry.schemas(),
             governance: self.opts.governance.clone(),
@@ -977,6 +978,7 @@ impl AlwaysOnWorker {
             on_event: self.opts.on_event.clone(),
             poll_control: merged_poll,
             on_memory_proposal: self.opts.on_memory_proposal.clone(),
+            shared_memory_agent_id,
             lineage,
             on_prepared_request,
             trigger_trust,
@@ -1166,6 +1168,7 @@ impl DurableFlowContext {
                     on_event,
                     poll_control: None,
                     on_memory_proposal,
+                    shared_memory_agent_id: None,
                     lineage: Some(RunLineage {
                         group_id: self.group_id.clone(),
                         parent_run_id: None,

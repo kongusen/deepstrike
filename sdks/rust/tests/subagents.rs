@@ -2688,7 +2688,16 @@ async fn shared_memory_context_never_advertises_a_colliding_local_id() {
     }
     let mut read = call_turn("read", "memory_read", 1);
     read.tool_calls[0].arguments = json!({"record_id":"preferences-style"});
-    let model = Arc::new(ReplayProvider::from_results([read, text_turn("done", 1)]));
+    let mut read_shared = call_turn("shared", "memory_read", 1);
+    read_shared.tool_calls[0].arguments = json!({"record_id":"shared:preferences-style"});
+    let mut read_unlisted = call_turn("unlisted", "memory_read", 1);
+    read_unlisted.tool_calls[0].arguments = json!({"record_id":"shared:preferences-other"});
+    let model = Arc::new(ReplayProvider::from_results([
+        read,
+        read_shared,
+        read_unlisted,
+        text_turn("done", 1),
+    ]));
     let mut opts = ds_sdk::advanced::AlwaysOnWorkerOptions::new("lead", store, model.clone());
     opts.shared_memory_agent_id = Some("team".into());
     ds_sdk::advanced::AlwaysOnWorker::new(opts)
@@ -2699,17 +2708,24 @@ async fn shared_memory_context_never_advertises_a_colliding_local_id() {
     let knowledge = &requests[0].system_knowledge;
     assert_eq!(knowledge.matches("id=preferences-style").count(), 1);
     assert!(
-        knowledge
-            .contains("[SHARED_MEMORY name=style kind=preferences view=summary]\nTEAM_SUMMARY")
+        knowledge.contains(
+            "[MEMORY id=shared:preferences-style name=style kind=preferences] TEAM_SUMMARY"
+        )
     );
     assert!(requests[1].turns.iter().any(|t| matches!(
         t, TurnMessage::Tool { content, .. } if content.contains("LOCAL_BODY")
     )));
     assert!(
-        !serde_json::to_string(&requests)
+        !serde_json::to_string(&requests[..2])
             .unwrap()
             .contains("TEAM_SECRET")
     );
+    assert!(requests[2].turns.iter().any(|t| matches!(
+        t, TurnMessage::Tool { content, .. } if content.contains("TEAM_SECRET")
+    )));
+    assert!(requests[3].turns.iter().any(|t| matches!(
+        t, TurnMessage::Tool { content, .. } if content.contains("'shared:preferences-other' not found")
+    )));
 }
 
 #[tokio::test]

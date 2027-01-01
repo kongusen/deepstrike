@@ -1188,6 +1188,7 @@ export class SubagentCoordinator {
         inlineLimitBytes: spec.inlineLimitBytes,
         pollControl: mergedPollControl,
         onMemoryProposal: memoryProposalGuard,
+        sharedMemoryAgentId: context.shared_id ?? undefined,
         lineage,
         onPreparedRequest: (req: PreparedRequest) => {
           lastChildTurns = req.turns;

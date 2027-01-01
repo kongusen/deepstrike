@@ -80,25 +80,26 @@ pub(crate) fn append_memory(
             });
         }
     }
-    // memory_read resolves IDs only in this agent's namespace. Shared IDs
-    // often equal local IDs, so expose shared content as context only.
+    // Shared IDs often equal local IDs, so the index lists them under their own prefix. A run may
+    // read in full exactly the shared documents listed here (`memory::read_scope`).
     for doc in shared {
-        let pinned = inline(&doc);
-        let (view, content) = if pinned {
-            ("body", doc.body_markdown)
+        if inline(&doc) {
+            knowledge.push(InitialKnowledgeItem {
+                key: format!("shared_memory:{}:{}", doc.slot, doc.name),
+                content: format!(
+                    "[SHARED_MEMORY name={} kind={} view=body]\n{}",
+                    doc.name, doc.slot, doc.body_markdown
+                ),
+                pinned: true,
+            });
         } else if index_remaining {
-            ("summary", doc.summary)
-        } else {
-            continue;
-        };
-        knowledge.push(InitialKnowledgeItem {
-            key: format!("shared_memory:{}:{}", doc.slot, doc.name),
-            content: format!(
-                "[SHARED_MEMORY name={} kind={} view={view}]\n{content}",
-                doc.name, doc.slot
-            ),
-            pinned,
-        });
+            index.push(MemoryIndexEntry {
+                id: format!("{}{}", crate::memory::SHARED_ID_PREFIX, doc.id),
+                name: doc.name,
+                kind: doc.slot,
+                summary: doc.summary,
+            });
+        }
     }
 }
 
@@ -225,6 +226,10 @@ pub struct PlanWakeupInput {
     pub memory_documents: Vec<MemoryDocument>,
     #[serde(default)]
     pub shared_memory_documents: Vec<MemoryDocument>,
+    /// Offer `propose_memory` to a run that starts tainted. Set it only when the host reviews every
+    /// proposal: without a reviewer, [`crate::memory::proposal`] rejects tainted ones anyway.
+    #[serde(default)]
+    pub tainted_memory_proposals: bool,
     #[serde(default)]
     pub skills: Vec<SkillMetadata>,
     #[serde(default)]
@@ -469,6 +474,94 @@ pub fn build_peer_reply_follow_up_event(
         payload_json: payload,
         max_attempts: 5,
         available_at_ms: now_ms,
+        now_ms,
+    })
+}
+
+/// Payload and `host_metadata` key that counts the attempts at one piece of work.
+pub const RUN_RETRY_KEY: &str = "run_retry";
+
+/// The event a host wants queued in place of a run that failed.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunFollowUp {
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub trigger_trust: Option<String>,
+    #[serde(default)]
+    pub dedupe_key: Option<String>,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
+    pub delay_ms: u64,
+}
+
+/// Which attempt a run is, starting at 1.
+pub fn run_attempt(host_metadata: Option<&serde_json::Value>) -> u64 {
+    host_metadata
+        .and_then(|m| m[RUN_RETRY_KEY]["attempt"].as_u64())
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Build the follow-up of a failed run, for the transaction that completes the run. It starts a
+/// new run: a finished one is never reopened. A tainted run can only queue untrusted work.
+pub fn build_run_follow_up_event(
+    tenant_id: &str,
+    agent_id: &str,
+    run_id: &str,
+    host_metadata: Option<&serde_json::Value>,
+    follow_up: RunFollowUp,
+    tainted: bool,
+    now_ms: u64,
+) -> Result<PushInboxCmd, RuntimeError> {
+    let kind = follow_up.kind.unwrap_or_else(|| "event".into());
+    if matches!(kind.as_str(), "suspension_resolved" | "peer_request")
+        || crate::child_wait::internal(&kind)
+    {
+        return Err(RuntimeError::InvalidInput(format!(
+            "a run follow-up cannot have the reserved kind '{kind}'"
+        )));
+    }
+    let mut payload = follow_up.payload;
+    let Some(fields) = payload.as_object_mut() else {
+        return Err(RuntimeError::InvalidInput(
+            "a run follow-up payload must be an object".into(),
+        ));
+    };
+    fields.insert(
+        RUN_RETRY_KEY.into(),
+        serde_json::json!({
+            "attempt": run_attempt(host_metadata).saturating_add(1), "run_id": run_id,
+        }),
+    );
+    let source = follow_up.source.unwrap_or_else(|| "host".into());
+    let trust = if tainted {
+        fields.insert("tainted".into(), true.into());
+        "untrusted_external"
+    } else {
+        resolve_inbox_trigger_trust(&source, follow_up.trigger_trust.as_deref())?
+    };
+    Ok(PushInboxCmd {
+        tenant_id: tenant_id.into(),
+        agent_id: agent_id.into(),
+        source,
+        kind,
+        trigger_trust: Some(trust.into()),
+        dedupe_key: Some(
+            follow_up
+                .dedupe_key
+                .unwrap_or_else(|| format!("run_follow_up:{run_id}")),
+        ),
+        coalesce_key: None,
+        priority: follow_up.priority.unwrap_or(50),
+        payload_json: payload,
+        max_attempts: 5,
+        available_at_ms: now_ms.saturating_add(follow_up.delay_ms),
         now_ms,
     })
 }
@@ -735,6 +828,14 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
     if let Some(route) = peer_request_route(event) {
         host_metadata["peer_reply"] = route;
     }
+    // Kept in the run, because a resumed run is driven by another event.
+    if let Some(attempt) = std::iter::once(event)
+        .chain(&input.batch.coalesced_items)
+        .filter_map(|ev| ev.payload_json[RUN_RETRY_KEY]["attempt"].as_u64())
+        .max()
+    {
+        host_metadata[RUN_RETRY_KEY] = serde_json::json!({ "attempt": attempt });
+    }
     // A resolution event may contain only the suspension and run ids.
     if group_id.is_some() || spawn_depth > 0 {
         host_metadata["delegation_lineage"] =
@@ -778,7 +879,7 @@ pub fn plan_wakeup(input: PlanWakeupInput) -> Result<WakeupPlan, RuntimeError> {
         directives: input.directives,
         initial_knowledge,
         memory_index,
-        memory_writes_enabled: !effective_tainted,
+        memory_writes_enabled: !effective_tainted || input.tainted_memory_proposals,
         skills: input.skills,
         tools: input.tools,
         offload_results: false,
@@ -1008,6 +1109,7 @@ mod tests {
             memory_index: vec![],
             memory_documents: vec![],
             shared_memory_documents: vec![],
+            tainted_memory_proposals: false,
             skills: vec![],
             tools: vec![],
             governance: GovernancePolicy::default(),
@@ -1358,7 +1460,7 @@ mod tests {
         assert_eq!(create_run_cmd.group_id.as_deref(), Some("grp-9"));
         assert_eq!(create_run_cmd.parent_run_id.as_deref(), Some("run-parent"));
         assert_eq!(create_run_cmd.spawn_depth, 2);
-        assert_eq!(config.initial_knowledge.len(), 2);
+        assert_eq!(config.initial_knowledge.len(), 1);
         assert_eq!(
             config.initial_knowledge[0].key,
             "shared_memory:instructions:style"
@@ -1368,12 +1470,9 @@ mod tests {
             config.initial_knowledge[0].content,
             "[SHARED_MEMORY name=style kind=instructions view=body]\nUse concise TypeScript."
         );
-        assert!(!config.initial_knowledge[1].pinned);
-        assert_eq!(
-            config.initial_knowledge[1].content,
-            "[SHARED_MEMORY name=history kind=instructions view=summary]\nshared history"
-        );
-        assert!(config.memory_index.is_empty());
+        assert_eq!(config.memory_index.len(), 1);
+        assert_eq!(config.memory_index[0].id, "shared:sm2");
+        assert_eq!(config.memory_index[0].summary, "shared history");
 
         // 2) child_runs_result suspension_resolved resume
         let (k, _) = RunKernel::start(config, 1).unwrap();

@@ -481,6 +481,15 @@ interface SubagentInputs {
     claim: string; now_ms: number };
   validate_resume: { loaded: WaitSuspension; governance: GovernancePolicy; resolution: SuspensionResolution; now_ms: number };
   peer_reply: { tenant_id: string; peer_reply: unknown; output: string; is_error: boolean; tainted: boolean; now_ms: number };
+  run_attempt: { host_metadata?: Record<string, unknown> };
+  run_follow_up: {
+    tenant_id: string; agent_id: string; run_id: string; host_metadata?: Record<string, unknown>;
+    follow_up: {
+      payload: unknown; source?: string; kind?: string; trigger_trust?: string; dedupe_key?: string;
+      priority?: number; delay_ms?: number;
+    };
+    tainted: boolean; now_ms: number;
+  };
   wait_batch: { tenant_id: string; agent_id: string; dispatch_lane?: string; batch: WakeupBatch };
   wait_pending: { tenant_id: string; run_id: string; call_id: string; name: string; args: unknown; contracts: Record<string,string> };
   wait_checkpoint: { batch: WakeupBatch; checkpoint: RunCheckpoint };
@@ -608,6 +617,8 @@ export interface SubagentPlans {
   approval_checkpoint: boolean;
   validate_resume: SuspensionResolution;
   peer_reply: PushInboxInput | null;
+  run_attempt: number;
+  run_follow_up: PushInboxInput;
   wait_batch: boolean;
   wait_pending: [string[], Record<string,unknown>] | null;
   wait_checkpoint: boolean;
@@ -771,6 +782,11 @@ export function hostPlanMemory(input: {
   current_revision?: number;
   expected_revision?: number | null;
 }): { read_only?: string; conflict?: string };
+export function hostPlanMemory(input: {
+  op: "read";
+  record_id: string;
+  memory_index?: MemoryIndexEntry[];
+}): { scope: "local" | "shared"; id: string } | { scope: "denied" };
 export function hostPlanMemory(input: unknown): unknown {
   return JSON.parse(loadNative().hostPlanMemory(JSON.stringify(input)));
 }
@@ -787,6 +803,7 @@ export function hostPlanWakeup(input: {
   memory_index?: MemoryIndexEntry[];
   memory_documents?: Array<Record<string, unknown>>;
   shared_memory_documents?: Array<Record<string, unknown>>;
+  tainted_memory_proposals?: boolean;
   skills?: SkillMetadata[];
   tools?: ToolSchema[];
   governance?: GovernancePolicy;

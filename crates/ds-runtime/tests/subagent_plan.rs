@@ -59,17 +59,13 @@ fn pinned_memory_counts_utf8_bytes_across_namespaces_and_notices_count_scalars()
         "own": [{"id": "1", "slot": "note", "name": "a", "pinned": true, "body_markdown": body}],
         "shared": [{"id": "2", "slot": "note", "name": "b", "pinned": true, "body_markdown": "x", "summary": "overflow"}]
     }));
-    assert_eq!(knowledge["initial_knowledge"].as_array().unwrap().len(), 2);
+    assert_eq!(knowledge["initial_knowledge"].as_array().unwrap().len(), 1);
     assert_eq!(knowledge["initial_knowledge"][0]["key"], "memory:note:a");
     assert_eq!(knowledge["initial_knowledge"][0]["pinned"], true);
     assert_eq!(
-        knowledge["initial_knowledge"][1],
-        json!({
-            "key": "shared_memory:note:b", "pinned": false,
-            "content": "[SHARED_MEMORY name=b kind=note view=summary]\noverflow",
-        })
+        knowledge["memory_index"],
+        json!([{"id": "shared:2", "name": "b", "kind": "note", "summary": "overflow"}])
     );
-    assert_eq!(knowledge["memory_index"], json!([]));
     let notice = plan(&json!({
         "op": "notice", "run_id": "r", "agent_id": "a", "status": "completed", "detail": "🌐".repeat(601)
     }));
